@@ -4,3 +4,27 @@
 [submodule "lib/battlechain-lib"]
 	path = lib/battlechain-lib
 	url = https://github.com/cyfrin/battlechain-lib
+[submodule "lib_openzeppelin-contracts_lib/forge-std"]
+	branch = v1
+	path = lib/openzeppelin-contracts/lib/forge-std
+	url = https://github.com/foundry-rs/forge-std
+[submodule "lib_openzeppelin-contracts_lib/erc4626-tests"]
+	path = lib/openzeppelin-contracts/lib/erc4626-tests
+	url = https://github.com/a16z/erc4626-tests.git
+[submodule "lib_openzeppelin-contracts_lib/halmos-cheatcodes"]
+	path = lib/openzeppelin-contracts/lib/halmos-cheatcodes
+	url = https://github.com/a16z/halmos-cheatcodes
+[submodule "lib_openzeppelin-contracts-upgradeable_lib/forge-std"]
+	branch = v1
+	path = lib/openzeppelin-contracts-upgradeable/lib/forge-std
+	url = https://github.com/foundry-rs/forge-std
+[submodule "lib_openzeppelin-contracts-upgradeable_lib/erc4626-tests"]
+	path = lib/openzeppelin-contracts-upgradeable/lib/erc4626-tests
+	url = https://github.com/a16z/erc4626-tests.git
+[submodule "lib_openzeppelin-contracts-upgradeable_lib/halmos-cheatcodes"]
+	path = lib/openzeppelin-contracts-upgradeable/lib/halmos-cheatcodes
+	url = https://github.com/a16z/halmos-cheatcodes
+[submodule "lib_openzeppelin-contracts-upgradeable_lib/openzeppelin-contracts"]
+	path = lib/openzeppelin-contracts-upgradeable/lib/openzeppelin-contracts
+	url = https://github.com/OpenZeppelin/openzeppelin-contracts.git
+	branch = release-v5.5
