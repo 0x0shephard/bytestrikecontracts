@@ -1,0 +1,94 @@
+// SPDX-License-Identifier: MIT
+pragma solidity 0.8.28;
+
+/// @title IVAMM (Virtual AMM) Interface — Option A: single global liquidity
+/// @notice Exposes swap, pricing, funding, and admin hooks for the Clearinghouse and governance.
+interface IVAMM {
+    // ========= Swaps (Clearinghouse-only) =========
+    /// @notice Buy base asset by specifying the amount of base to receive.
+    /// @param baseAmount Target base quantity to acquire (1e18-scaled base units).
+    /// @param maxQuoteIn Slippage protection: maximum quote tokens willing to pay. 0 = no limit.
+    /// @return baseDelta Signed base change for the trader (positive when receiving base).
+    /// @return quoteDelta Signed quote change for the trader (negative when paying quote).
+    /// @return avgPriceX18 Volume-weighted execution price (1e18).
+    function buyBase(
+        uint128 baseAmount,
+        uint256 maxQuoteIn
+    ) external returns (int256 baseDelta, int256 quoteDelta, uint256 avgPriceX18);
+
+    /// @notice Sell base asset to receive quote. Used for shorting or closing longs.
+    /// @param baseAmount Target base quantity to sell (1e18-scaled base units).
+    /// @param minQuoteOut Slippage protection: minimum quote tokens expected to receive. 0 = no limit.
+    /// @return baseDelta Signed base change for the trader (negative when providing base).
+    /// @return quoteDelta Signed quote change for the trader (positive when receiving quote).
+    /// @return avgPriceX18 Volume-weighted execution price (1e18).
+    function sellBase(
+        uint128 baseAmount,
+        uint256 minQuoteOut
+    ) external returns (int256 baseDelta, int256 quoteDelta, uint256 avgPriceX18);
+
+    // ========= Views =========
+    /// @notice Current mark price derived from sqrtPrice (1e18-scaled quote per base).
+    function getMarkPrice() external view returns (uint256);
+
+    /// @notice Current sqrt price (Q96) and tick for diagnostics.
+    function getSqrtPriceX96() external view returns (uint160);
+    function getTick() external view returns (int24);
+
+    /// @notice Active virtual liquidity used for price impact and slippage.
+    function getLiquidity() external view returns (uint128);
+
+    /// @notice Global fee growth index per unit liquidity in Q128 (for LP accounting).
+    function feeGrowthGlobalX128() external view returns (uint256);
+
+    // Stored indices (locked at last accrual)
+    function cumulativeLongPayPerUnitX18() external view returns (uint256);
+    function cumulativeLongReceivePerUnitX18() external view returns (uint256);
+    function cumulativeShortPayPerUnitX18() external view returns (uint256);
+    function cumulativeShortReceivePerUnitX18() external view returns (uint256);
+
+    // Real-time indices (include pending accrual)
+    function currentCumulativeLongPayPerUnitX18() external view returns (uint256);
+    function currentCumulativeLongReceivePerUnitX18() external view returns (uint256);
+    function currentCumulativeShortPayPerUnitX18() external view returns (uint256);
+    function currentCumulativeShortReceivePerUnitX18() external view returns (uint256);
+
+    /// @notice Push open interest from ClearingHouse to vAMM for balanced funding scaling.
+    function updateOpenInterest(uint256 longOI, uint256 shortOI) external;
+
+    /// @notice Total long open interest tracked for funding scaling.
+    function totalLongOI() external view returns (uint256);
+
+    /// @notice Total short open interest tracked for funding scaling.
+    function totalShortOI() external view returns (uint256);
+
+    /// @notice Cached oracle index price used for continuous funding accrual.
+    function cachedIndexPrice() external view returns (uint256);
+
+    /// @notice Get current virtual reserves
+    function getReserves() external view returns (uint256 base, uint256 quote);
+
+    // ========= Admin / Keepers =========
+    /// @notice Set total virtual liquidity (used if LP shares are handled externally via cuERC20).
+    function setLiquidity(uint128 newLiquidity) external;
+
+    /// @notice Update protocol parameters for fees and funding.
+    /// @param feeBps Trade fee in basis points.
+    /// @param frMaxBpsPerHour Funding clamp per hour in bps.
+    /// @param kFundingX18 Funding scaling factor (1e18 = 1.0).
+    function setParams(
+        uint16 feeBps,
+        uint256 frMaxBpsPerHour,
+        uint256 kFundingX18
+    ) external;
+
+    /// @notice Keeper/CH trigger to advance funding indices based on mark vs index.
+    /// @return longPay     Updated cumulative long-pay index (1e18 per unit).
+    /// @return longReceive Updated cumulative long-receive index (1e18 per unit).
+    /// @return shortPay    Updated cumulative short-pay index (1e18 per unit).
+    /// @return shortReceive Updated cumulative short-receive index (1e18 per unit).
+    function pokeFunding() external returns (uint256 longPay, uint256 longReceive, uint256 shortPay, uint256 shortReceive);
+
+    /// @notice Optional trading pause (e.g., after lastTradeTimestamp for dated futures). Closing-only is enforced by CH.
+    function pauseSwaps(bool paused) external;
+}

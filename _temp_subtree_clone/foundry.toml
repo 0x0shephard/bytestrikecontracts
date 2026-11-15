@@ -1,0 +1,31 @@
+[profile.default]
+src = "src"
+out = "out"
+libs = ["lib"]
+solc_version = "0.8.28"
+evm_version = "prague"
+
+remappings = [
+    # OpenZeppelin from lib
+    "@openzeppelin/contracts/=lib/openzeppelin-contracts/contracts/",
+    "@openzeppelin/contracts-upgradeable/=lib/openzeppelin-contracts-upgradeable/contracts/",
+    "battlechain-lib/=lib/battlechain-lib/src/"
+]
+
+optimizer = true
+optimizer_runs = 1
+via_ir = true
+cbor_metadata = true
+bytecode_hash = "ipfs"
+fs_permissions = [{ access = "read-write", path = "./deployments/" }]
+
+# RPC endpoints
+[rpc_endpoints]
+sepolia = "${SEPOLIA_RPC_URL}"
+battlechain_testnet = "${BATTLECHAIN_RPC_URL}"
+
+# Etherscan API key for verification
+[etherscan]
+sepolia = { key = "${ETHERSCAN_API_KEY}" }
+
+# See more config options https://github.com/foundry-rs/foundry/blob/master/crates/config/README.md#all-options
