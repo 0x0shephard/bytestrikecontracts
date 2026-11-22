@@ -22,10 +22,6 @@ contract UpgradeVAMMWithReserveProtection is Script {
     uint256 constant NEW_BASE_RESERVE = 1_000_000_000e18; // 1 billion GPU-HRS
 
     function run() external {
-        uint256 deployerPrivateKey = vm.envOr("PRIVATE_KEY", uint256(0));
-        if (deployerPrivateKey == 0) {
-            deployerPrivateKey = 0x7857dfba6a2faf4f52f5e7b28a28d5a66be4bdf588437d03d5fd5d8522cf8348;
-        }
 
         console.log("=================================");
         console.log("Upgrading vAMM with Reserve Protection");
@@ -33,7 +29,7 @@ contract UpgradeVAMMWithReserveProtection is Script {
         console.log("Proxy Address:", VAMM_PROXY);
         console.log("");
 
-        vm.startBroadcast(deployerPrivateKey);
+        vm.startBroadcast();
 
         // Deploy new implementation
         console.log("Deploying new vAMM implementation...");
@@ -63,6 +59,7 @@ contract UpgradeVAMMWithReserveProtection is Script {
         uint256 newQuoteReserve = (NEW_BASE_RESERVE * NEW_PRICE_X18) / 1e18;
         console.log("  New Quote Reserve:", newQuoteReserve / 1e18, "USDC");
 
+        // resetReserves reverts while long and short open interest differ (audit finding 2).
         proxy.resetReserves(NEW_PRICE_X18, NEW_BASE_RESERVE);
         console.log("Reserves reset successfully!");
 

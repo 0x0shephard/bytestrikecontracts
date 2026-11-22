@@ -46,6 +46,9 @@ interface IVAMM {
     function cumulativeLongReceivePerUnitX18() external view returns (uint256);
     function cumulativeShortPayPerUnitX18() external view returns (uint256);
     function cumulativeShortReceivePerUnitX18() external view returns (uint256);
+    /// @notice Per paying unit, the part of the pay index owed to the insurance fund rather than receivers.
+    function cumulativeLongSurplusPerUnitX18() external view returns (uint256);
+    function cumulativeShortSurplusPerUnitX18() external view returns (uint256);
 
     // Real-time indices (include pending accrual)
     function currentCumulativeLongPayPerUnitX18() external view returns (uint256);
@@ -82,12 +85,15 @@ interface IVAMM {
         uint256 kFundingX18
     ) external;
 
-    /// @notice Keeper/CH trigger to advance funding indices based on mark vs index.
+    /// @notice ClearingHouse-only trigger to advance funding indices based on mark vs index.
     /// @return longPay     Updated cumulative long-pay index (1e18 per unit).
     /// @return longReceive Updated cumulative long-receive index (1e18 per unit).
     /// @return shortPay    Updated cumulative short-pay index (1e18 per unit).
     /// @return shortReceive Updated cumulative short-receive index (1e18 per unit).
     function pokeFunding() external returns (uint256 longPay, uint256 longReceive, uint256 shortPay, uint256 shortReceive);
+
+    /// @notice ClearingHouse-only: advance the funding clock without accruing (used while funding cannot be settled).
+    function skipFunding() external;
 
     /// @notice Optional trading pause (e.g., after lastTradeTimestamp for dated futures). Closing-only is enforced by CH.
     function pauseSwaps(bool paused) external;

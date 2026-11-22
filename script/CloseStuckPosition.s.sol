@@ -28,12 +28,8 @@ contract CloseStuckPosition is Script {
     bytes32 constant MARKET_ID = 0x923fe13dd90eff0f2f8b82db89ef27daef5f899aca7fba59ebb0b01a6343bfb5; // H100-PERP
 
     function run() external {
-        uint256 deployerPrivateKey = vm.envOr("PRIVATE_KEY", uint256(0));
-        if (deployerPrivateKey == 0) {
-            deployerPrivateKey = 0x7857dfba6a2faf4f52f5e7b28a28d5a66be4bdf588437d03d5fd5d8522cf8348;
-        }
 
-        address trader = vm.addr(deployerPrivateKey);
+        address trader = msg.sender;
 
         console.log("=================================");
         console.log("Closing Stuck Short Position");
@@ -66,7 +62,7 @@ contract CloseStuckPosition is Script {
         console.log("  Closing size:", absSize / 1e18, "GPU-HRS");
         console.log("  Price limit: Market (0 = no limit)");
 
-        vm.startBroadcast(deployerPrivateKey);
+        vm.startBroadcast();
 
         // Close the full position at market price (0 = no limit)
         ch.closePosition(

@@ -11,13 +11,13 @@ import {IFeeRouter} from "./Interfaces/IFeeRouter.sol";
 import {Calculations} from "./Libraries/Calculations.sol";
 
 /// @notice Logic contract for ClearingHouse heavy functions, called via delegatecall.
-/// @dev Storage layout MUST mirror ClearingHouse slots 0-10 exactly.
+/// @dev Storage layout MUST mirror ClearingHouse exactly (slots 11-14 are placeholders).
 ///      Any addition/removal of storage variables in ClearingHouse must be reflected here.
 contract ClearingHouseLogic {
     using Calculations for uint256;
 
     // =========================================================================
-    // Storage layout — must mirror ClearingHouse exactly (slots 0-10)
+    // Storage layout — must mirror ClearingHouse exactly
     // =========================================================================
 
     address public vault;           // slot 0
@@ -31,6 +31,15 @@ contract ClearingHouseLogic {
     uint256 internal totalBadDebt; // slot 8
     mapping(bytes32 => uint256) internal totalLongOI; // slot 9
     mapping(bytes32 => uint256) internal totalShortOI; // slot 10
+    // Slots 11-14 are used by ClearingHouse only; they are held here so the slots after them line up.
+    address private _slot11AllowlistManager; // slot 11
+    bool private _slot11AllowlistEnforced; // slot 11 (packed)
+    mapping(address => bool) private _slot12AllowedTraders; // slot 12
+    mapping(bytes32 => IClearingHouse.OpenInterestCaps) private _slot13OpenInterestCaps; // slot 13
+    mapping(bytes32 => uint256) private _slot14LiquidationPriceBandBps; // slot 14
+    mapping(bytes32 => uint256) internal fundingSurplus; // slot 15
+    mapping(address => mapping(address => uint256)) internal pendingTradeFees; // slot 16
+    mapping(address => mapping(address => uint256)) internal pendingLiqPenalties; // slot 17
 
     // =========================================================================
     // Constants
@@ -87,6 +96,32 @@ contract ClearingHouseLogic {
 
     function settleFundingInternal(bytes32 marketId, address account) external {
         _settleFundingInternal(marketId, account);
+    }
+
+    /// @notice Settles funding for `account` in its active markets and in `marketId` (skipped when 0).
+    /// @dev With `sameQuoteOnly`, only markets sharing `marketId`'s quote token are settled, so markets
+    ///      on other quote tokens cannot block a close or liquidation. Markets left carrying funding
+    ///      debt are settled again afterwards, so a credit settled in a later market pays the debt
+    ///      whatever order the markets are settled in.
+    function settleAccountFunding(address account, bytes32 marketId, bool sameQuoteOnly) external {
+        address quote;
+        if (sameQuoteOnly) quote = IMarketRegistry(marketRegistry).getMarket(marketId).quoteToken;
+        bytes32[] memory markets = _userActiveMarkets[account];
+        bool[] memory settled = new bool[](markets.length);
+        for (uint256 i = 0; i < markets.length; i++) {
+            if (!sameQuoteOnly || IMarketRegistry(marketRegistry).getMarket(markets[i]).quoteToken == quote) {
+                _settleFundingInternal(markets[i], account);
+                settled[i] = true;
+            }
+        }
+        if (marketId != bytes32(0) && !_isMarketActive[account][marketId]) {
+            _settleFundingInternal(marketId, account);
+        }
+        for (uint256 i = 0; i < markets.length; i++) {
+            if (settled[i] && positions[account][markets[i]].fundingDebt != 0) {
+                _settleFundingInternal(markets[i], account);
+            }
+        }
     }
 
     // =========================================================================
@@ -148,9 +183,11 @@ contract ClearingHouseLogic {
             if (s1 > 0 && s0 <= 0) {
                 position.lastFundingPayIndex = vammFI.cumulativeLongPayPerUnitX18();
                 position.lastFundingReceiveIndex = vammFI.cumulativeLongReceivePerUnitX18();
+                position.lastFundingSurplusIndex = vammFI.cumulativeLongSurplusPerUnitX18();
             } else if (s1 < 0 && s0 >= 0) {
                 position.lastFundingPayIndex = vammFI.cumulativeShortPayPerUnitX18();
                 position.lastFundingReceiveIndex = vammFI.cumulativeShortReceivePerUnitX18();
+                position.lastFundingSurplusIndex = vammFI.cumulativeShortSurplusPerUnitX18();
             }
         }
 
@@ -161,7 +198,16 @@ contract ClearingHouseLogic {
         }
 
         if (realized != 0) {
-            _settlePnLInVault(account, marketId, realized);
+            // Only a liquidation may realize a loss beyond the account's vault balance.
+            _settlePnLInVault(account, marketId, realized, isLiquidation);
+        }
+
+        // Margin share of the closed slice, taken from the margin before any realized loss.
+        bool reducing = s0 != 0 && ((s0 > 0) != (baseDelta > 0));
+        uint256 sliceMargin;
+        if (reducing) {
+            uint256 reduceAmt = absBaseDelta <= absS0 ? absBaseDelta : absS0;
+            sliceMargin = (position.margin * reduceAmt) / absS0;
         }
 
         if (realized > 0) {
@@ -169,7 +215,10 @@ contract ClearingHouseLogic {
             position.margin += credit;
             _totalReservedMargin[account] += credit;
         } else if (realized < 0) {
+            // The closed slice's own margin absorbs its loss; only the excess is charged to the
+            // margin of the size that stays open.
             uint256 loss = uint256(-realized);
+            loss = loss > sliceMargin ? loss - sliceMargin : 0;
             if (loss >= position.margin) {
                 _totalReservedMargin[account] = _totalReservedMargin[account] > position.margin
                     ? _totalReservedMargin[account] - position.margin
@@ -193,10 +242,23 @@ contract ClearingHouseLogic {
             position.margin += marginRequired;
             _totalReservedMargin[account] += marginRequired;
         } else {
-            uint256 reduceAmt = absBaseDelta <= absS0 ? absBaseDelta : absS0;
-            uint256 marginRelease = (position.margin * reduceAmt) / absS0;
+            // After a loss, release the slice's pre-loss margin share (its loss was netted against
+            // it above). After a gain or at break-even, release a proportional share.
+            uint256 marginRelease;
+            if (realized < 0) {
+                marginRelease = sliceMargin <= position.margin ? sliceMargin : position.margin;
+            } else {
+                uint256 reduceAmt = absBaseDelta <= absS0 ? absBaseDelta : absS0;
+                marginRelease = (position.margin * reduceAmt) / absS0;
+            }
             position.margin -= marginRelease;
             _totalReservedMargin[account] -= marginRelease;
+
+            // Funding debt carried on the side being reduced is paid from the balance, which now
+            // includes any profit this trade realized.
+            if (position.fundingDebt != 0) {
+                _settleFundingDebt(account, marketId, position, m.quoteToken, absBaseDelta >= absS0, isLiquidation);
+            }
 
             if (absBaseDelta > absS0) {
                 uint256 openAmt = absBaseDelta - absS0;
@@ -216,13 +278,17 @@ contract ClearingHouseLogic {
         if (!isLiquidation && absBaseDelta > 0) {
             if (m.feeBps > 0) {
                 uint256 notional2 = Calculations.mulDivRoundingUp(absBaseDelta, execPxX18, 1e18);
-                if (notional2 > 0) {
-                    tradeFee = Calculations.mulDivRoundingUp(notional2, m.feeBps, BPS_DENOMINATOR);
-                    if (tradeFee > 0) {
-                        _ensureAvailableCollateral(account, tradeFee, m.quoteToken);
-                        _routeTradeFee(account, tradeFee, m);
-                    }
-                }
+                tradeFee = Calculations.mulDivRoundingUp(notional2, m.feeBps, BPS_DENOMINATOR);
+            }
+            // Every voluntary trade that opens, increases or flips must leave the quote collateral
+            // value at or above reserved margin plus fee, even on a zero-fee market. A pure
+            // reduction checks only its fee, so de-risking is not blocked.
+            bool pureReduction = (s0 > 0 && s1 >= 0 && s1 < s0) || (s0 < 0 && s1 <= 0 && s1 > s0);
+            if (tradeFee > 0 || !pureReduction) {
+                _ensureAvailableCollateral(account, tradeFee, m.quoteToken);
+            }
+            if (tradeFee > 0) {
+                _routeTradeFee(account, tradeFee, m);
             }
         }
 
@@ -244,11 +310,14 @@ contract ClearingHouseLogic {
                     }
                 }
             }
-            if (!(marginValue >= requiredMargin)) revert IMRBreach();
+            // IMR applies to trades that open, increase or flip. A trade that only shrinks the
+            // position on the same side adds no exposure and is bounded by the maintenance check.
+            bool onlyReduces = s0 != 0 && (s0 > 0) == (s1 > 0) && absS1 < absS0;
+            if (!onlyReduces && !(marginValue >= requiredMargin)) revert IMRBreach();
 
             {
                 int256 unrealizedPnL = _computeUnrealizedPnL(position, oraclePrice);
-                int256 effectiveMargin = int256(marginValue) + unrealizedPnL;
+                int256 effectiveMargin = int256(marginValue) + unrealizedPnL - int256(position.fundingDebt);
                 uint256 riskNotional = Calculations.mulDivRoundingUp(absS1, oraclePrice, 1e18);
                 uint256 maintenanceMargin = Calculations.mulDivRoundingUp(riskNotional, rp.mmrBps, BPS_DENOMINATOR);
                 if (!(effectiveMargin >= int256(maintenanceMargin))) revert ImmediatelyLiquidatable();
@@ -273,28 +342,42 @@ contract ClearingHouseLogic {
         if (!(m.vamm != address(0))) revert MarketNotFound();
 
         IVAMM vamm = IVAMM(m.vamm);
+
+        // Funding only accrues while it can be settled in the quote token. If the quote oracle is
+        // unavailable (stale round, sequencer down or in grace period), advance the funding clock
+        // without accruing so payers are not charged for time in which they cannot act.
+        if (!_quoteOracleLive(m.quoteToken)) {
+            vamm.skipFunding();
+            return;
+        }
+
         (uint256 longPay, uint256 longReceive, uint256 shortPay, uint256 shortReceive) = vamm.pokeFunding();
 
         IClearingHouse.PositionView storage position = positions[account][marketId];
 
         uint256 currentPay;
         uint256 currentReceive;
+        uint256 currentSurplus;
         if (position.size > 0) {
             currentPay = longPay;
             currentReceive = longReceive;
+            currentSurplus = vamm.cumulativeLongSurplusPerUnitX18();
         } else if (position.size < 0) {
             currentPay = shortPay;
             currentReceive = shortReceive;
+            currentSurplus = vamm.cumulativeShortSurplusPerUnitX18();
         } else {
             position.lastFundingPayIndex = 0;
             position.lastFundingReceiveIndex = 0;
+            position.lastFundingSurplusIndex = 0;
             return;
         }
 
         uint256 payDelta = currentPay - position.lastFundingPayIndex;
         uint256 receiveDelta = currentReceive - position.lastFundingReceiveIndex;
+        uint256 debt = position.fundingDebt;
 
-        if (payDelta != 0 || receiveDelta != 0) {
+        if (payDelta != 0 || receiveDelta != 0 || debt != 0) {
             uint256 absSize = uint256(position.size > 0 ? position.size : -position.size);
 
             int256 fundingPayment;
@@ -304,32 +387,37 @@ contract ClearingHouseLogic {
                 fundingPayment = -int256(Calculations.mulDiv(payDelta - receiveDelta, absSize, 1e18));
             }
 
-            _settlePnLInVault(account, marketId, fundingPayment);
-
-            if (fundingPayment > 0) {
-                uint256 credit = uint256(fundingPayment);
-                position.margin += credit;
-                _totalReservedMargin[account] += credit;
-            } else if (fundingPayment < 0) {
-                uint256 debit = uint256(-fundingPayment);
-                if (debit >= position.margin) {
-                    uint256 shortfall = debit - position.margin;
-                    _totalReservedMargin[account] = (_totalReservedMargin[account] > position.margin)
-                        ? (_totalReservedMargin[account] - position.margin)
-                        : 0;
-                    position.margin = 0;
-                    _recoverShortfall(account, marketId, shortfall);
-                } else {
-                    position.margin -= debit;
-                    _totalReservedMargin[account] -= debit;
-                }
+            // New funding is netted against funding still owed from earlier settlements. What the
+            // vault balance cannot pay stays on the position as debt instead of being written off.
+            int256 net = fundingPayment - int256(debt);
+            position.fundingDebt = 0;
+            // This position's share of the payment no receiver is credited (owed to the insurance fund).
+            uint256 surplusX18 =
+                Calculations.mulDiv(currentSurplus - position.lastFundingSurplusIndex, absSize, 1e18);
+            if (net > 0) {
+                _settlePnLInVault(account, marketId, net, true);
+                position.margin += uint256(net);
+                _totalReservedMargin[account] += uint256(net);
+            } else if (net < 0) {
+                (uint256 paidX18, uint256 unpaidX18) = _chargeFunding(account, m.quoteToken, uint256(-net));
+                position.fundingDebt = unpaidX18;
+                // Only what the vault actually paid leaves the margin; the unpaid part is the debt.
+                _reduceMargin(account, position, paidX18);
+                // A shortfall is charged to the surplus first, so only surplus the payer actually paid
+                // into the vault is booked for the insurance fund.
+                surplusX18 = surplusX18 > unpaidX18 ? surplusX18 - unpaidX18 : 0;
+            }
+            if (surplusX18 > 0) {
+                // Booked in token units at the fixed PnL rate, rounded down.
+                fundingSurplus[marketId] += _pnlToQuoteUnits(surplusX18, m.quoteToken, false);
             }
 
-            emit FundingSettled(marketId, account, fundingPayment);
+            if (payDelta != 0 || receiveDelta != 0) emit FundingSettled(marketId, account, fundingPayment);
         }
 
         position.lastFundingPayIndex = currentPay;
         position.lastFundingReceiveIndex = currentReceive;
+        position.lastFundingSurplusIndex = currentSurplus;
     }
 
     // =========================================================================
@@ -357,23 +445,81 @@ contract ClearingHouseLogic {
         }
     }
 
-    function _settlePnLInVault(address account, bytes32 marketId, int256 realized) internal {
+    /// @dev Debits up to `debitX18` of funding (converted at the fixed PnL rate, rounded up) from the
+    /// account's vault balance. Returns the value paid and the value the balance could not cover.
+    function _chargeFunding(address account, address quoteToken, uint256 debitX18)
+        internal
+        returns (uint256 paidX18, uint256 unpaidX18)
+    {
+        uint256 owed = _pnlToQuoteUnits(debitX18, quoteToken, true);
+        uint256 available = ICollateralVault(vault).balanceOf(account, quoteToken);
+        uint256 paid = owed;
+        paidX18 = debitX18;
+        if (owed > available) {
+            paid = available;
+            paidX18 = Calculations.mulDiv(available, 1e18, ICollateralVault(vault).getConfig(quoteToken).baseUnit);
+            unpaidX18 = debitX18 - paidX18;
+        }
+        if (paid > 0) ICollateralVault(vault).settlePnL(account, quoteToken, -int256(paid));
+    }
+
+    /// @dev Lowers a position's margin and the account's reserved margin by `amount`, floored at zero.
+    function _reduceMargin(address account, IClearingHouse.PositionView storage position, uint256 amount) internal {
+        uint256 cut = amount < position.margin ? amount : position.margin;
+        position.margin -= cut;
+        _totalReservedMargin[account] = _totalReservedMargin[account] > cut ? _totalReservedMargin[account] - cut : 0;
+    }
+
+    /// @dev Settles funding debt carried by a position that a trade reduces. A close or flip settles
+    /// all of it, writing off what the balance cannot pay only in a liquidation (a voluntary trade
+    /// reverts). A partial reduction pays what the balance allows and keeps the rest as debt.
+    function _settleFundingDebt(
+        address account,
+        bytes32 marketId,
+        IClearingHouse.PositionView storage position,
+        address quoteToken,
+        bool closesSide,
+        bool isLiquidation
+    ) internal {
+        uint256 debt = position.fundingDebt;
+        position.fundingDebt = 0;
+        if (closesSide) {
+            _settlePnLInVault(account, marketId, -int256(debt), isLiquidation);
+        } else {
+            (uint256 paidX18, uint256 unpaidX18) = _chargeFunding(account, quoteToken, debt);
+            position.fundingDebt = unpaidX18;
+            _reduceMargin(account, position, paidX18);
+        }
+    }
+
+    /// @dev Books realized PnL or funding in the vault. Both legs of one zero-sum exchange are
+    /// converted at the same fixed rate (see _pnlToQuoteUnits), so the winner's credit and the
+    /// loser's debit net in tokens whatever quote-token price each settlement would read.
+    /// @param allowBadDebt True for liquidations and funding, where a loss beyond the vault balance
+    /// is written off; a voluntary trade with such a loss reverts instead.
+    function _settlePnLInVault(address account, bytes32 marketId, int256 realized, bool allowBadDebt) internal {
         IMarketRegistry.Market memory m = IMarketRegistry(marketRegistry).getMarket(marketId);
 
         if (realized > 0) {
-            uint256 profitInQuote = _notionalToQuoteUnitsDown(uint256(realized), m.quoteToken);
+            uint256 profitInQuote = _pnlToQuoteUnits(uint256(realized), m.quoteToken, false);
             if (profitInQuote > 0) {
                 ICollateralVault(vault).settlePnL(account, m.quoteToken, int256(profitInQuote));
             }
         } else {
-            uint256 lossInQuote = _notionalToQuoteUnits(uint256(-realized), m.quoteToken);
+            uint256 lossInQuote = _pnlToQuoteUnits(uint256(-realized), m.quoteToken, true);
             if (lossInQuote > 0) {
                 uint256 available = ICollateralVault(vault).balanceOf(account, m.quoteToken);
                 if (lossInQuote > available) {
+                    if (!allowBadDebt) revert InsufficientQuoteCollateral();
                     uint256 badDebt = lossInQuote - available;
                     lossInQuote = available;
-                    totalBadDebt += badDebt;
-                    emit BadDebtRecorded(account, marketId, badDebt);
+                    // The winners' credits sit in the vault: back the uncovered loss with insurance
+                    // tokens paid into the vault, and record only what the fund cannot pay.
+                    badDebt -= _drawInsurance(m, badDebt);
+                    if (badDebt > 0) {
+                        totalBadDebt += badDebt;
+                        emit BadDebtRecorded(account, marketId, badDebt);
+                    }
                 }
                 if (lossInQuote > 0) {
                     ICollateralVault(vault).settlePnL(account, m.quoteToken, -int256(lossInQuote));
@@ -382,21 +528,18 @@ contract ClearingHouseLogic {
         }
     }
 
-    function _recoverShortfall(address account, bytes32 marketId, uint256 shortfall) internal {
-        if (shortfall == 0) return;
-
-        IMarketRegistry.Market memory m = IMarketRegistry(marketRegistry).getMarket(marketId);
-        uint256 quoteBalance = ICollateralVault(vault).balanceOf(account, m.quoteToken);
-        uint256 quoteValueX18 = _quoteValueX18(m.quoteToken, quoteBalance);
-        uint256 reservedForToken = _reservedMarginForToken(account, m.quoteToken);
-        uint256 freeCollateral = quoteValueX18 > reservedForToken
-            ? quoteValueX18 - reservedForToken
-            : 0;
-        uint256 recovered = shortfall > freeCollateral ? freeCollateral : shortfall;
-
-        if (recovered > 0) {
-            _totalReservedMargin[account] += recovered;
-            positions[account][marketId].margin += recovered;
+    /// @dev Pays up to `amount` quote tokens from the market's insurance fund into the vault, capped
+    /// at the fund's tracked balance (what payout enforces). Returns the amount paid; 0 if the fund
+    /// is unset, holds a different token, is empty, or the payout reverts.
+    function _drawInsurance(IMarketRegistry.Market memory m, uint256 amount) internal returns (uint256 paid) {
+        if (m.insuranceFund == address(0)) return 0;
+        IInsuranceFund fund = IInsuranceFund(m.insuranceFund);
+        if (fund.quoteToken() != m.quoteToken) return 0;
+        uint256 tracked = fund.totalReceived() - fund.totalPaid();
+        paid = amount < tracked ? amount : tracked;
+        if (paid == 0) return 0;
+        try fund.payout(vault, paid) {} catch {
+            paid = 0;
         }
     }
 
@@ -406,13 +549,21 @@ contract ClearingHouseLogic {
         uint256 feeInQuoteDecimals = _notionalToQuoteUnits(fee, m.quoteToken);
         if (feeInQuoteDecimals == 0) return;
 
-        (uint256 actualReceived, uint256 shortfall) = _collectQuote(account, m.feeRouter, m.quoteToken, feeInQuoteDecimals, true);
+        // The fee is booked to the router's vault balance first. Withdrawing it to the router and
+        // splitting it run as one self-call (ClearingHouse.pushFee); if that fails (withdrawals or
+        // the token paused, a blacklisted router or fund) the fee stays booked for sweepFees, so the
+        // trade itself never reverts on the push.
+        (uint256 seized, uint256 shortfall) = _collectQuote(account, m.feeRouter, m.quoteToken, feeInQuoteDecimals);
         if (!(shortfall == 0)) revert InsufficientQuoteForFee();
-        IFeeRouter(m.feeRouter).onTradeFee(actualReceived);
+        (bool ok,) = address(this).call(
+            abi.encodeWithSignature("pushFee(address,address,uint256,bool)", m.feeRouter, m.quoteToken, seized, false)
+        );
+        if (!ok) pendingTradeFees[m.feeRouter][m.quoteToken] += seized;
     }
 
+    /// @dev Requires quote collateral value >= reserved margin + amount. With amount 0 it still
+    /// checks that the reserved margin is fully backed.
     function _ensureAvailableCollateral(address account, uint256 amount, address quoteToken) internal view {
-        if (amount == 0) return;
         uint256 quoteBalance = ICollateralVault(vault).balanceOf(account, quoteToken);
         uint256 quoteValueX18 = _quoteValueX18(quoteToken, quoteBalance);
         uint256 reservedForToken = _reservedMarginForToken(account, quoteToken);
@@ -427,8 +578,7 @@ contract ClearingHouseLogic {
         address account,
         address recipient,
         address quoteToken,
-        uint256 amount,
-        bool withdrawToRecipient
+        uint256 amount
     ) internal returns (uint256 actualReceived, uint256 shortfall) {
         if (amount == 0) {
             return (0, 0);
@@ -446,9 +596,6 @@ contract ClearingHouseLogic {
 
         if (seized > 0) {
             ICollateralVault(vault).seize(account, recipient, quoteToken, seized);
-            if (withdrawToRecipient) {
-                actualReceived = ICollateralVault(vault).withdrawFor(recipient, quoteToken, seized, recipient);
-            }
         }
         shortfall = amount - seized;
     }
@@ -460,6 +607,16 @@ contract ClearingHouseLogic {
             if (mkt.quoteToken == quoteToken) {
                 reserved += positions[account][markets[i]].margin;
             }
+        }
+    }
+
+    /// @dev True when the vault's oracle returns a non-zero price for the quote token.
+    function _quoteOracleLive(address quoteToken) internal view returns (bool) {
+        ICollateralVault.CollateralConfig memory cfg = ICollateralVault(vault).getConfig(quoteToken);
+        try IOracle(ICollateralVault(vault).oracle()).getPrice(cfg.oracleSymbol) returns (uint256 priceX18) {
+            return priceX18 > 0;
+        } catch {
+            return false;
         }
     }
 
@@ -478,12 +635,16 @@ contract ClearingHouseLogic {
         return Calculations.mulDivRoundingUp(notionalX18, cfg.baseUnit, priceX18);
     }
 
-    function _notionalToQuoteUnitsDown(uint256 notionalX18, address quoteToken) internal view returns (uint256) {
-        if (notionalX18 == 0) return 0;
-        ICollateralVault.CollateralConfig memory cfg = ICollateralVault(vault).getConfig(quoteToken);
-        uint256 priceX18 = IOracle(ICollateralVault(vault).oracle()).getPrice(cfg.oracleSymbol);
-        if (!(priceX18 > 0)) revert QuoteOracleUnavailable();
-        return Calculations.mulDiv(notionalX18, cfg.baseUnit, priceX18);
+    /// @dev Converts realized PnL or funding (1e18 quote value) to quote-token units at a fixed
+    /// rate of one whole token (`baseUnit`, i.e. 10**decimals) per 1e18 of quote value, independent
+    /// of the live quote-token oracle. Profits round down, losses round up.
+    /// Fees, penalties and margin valuation keep using the live oracle price.
+    function _pnlToQuoteUnits(uint256 amountX18, address quoteToken, bool roundUp) internal view returns (uint256) {
+        if (amountX18 == 0) return 0;
+        uint256 baseUnit = ICollateralVault(vault).getConfig(quoteToken).baseUnit;
+        return roundUp
+            ? Calculations.mulDivRoundingUp(amountX18, baseUnit, 1e18)
+            : Calculations.mulDiv(amountX18, baseUnit, 1e18);
     }
 
     function _getRiskPrice(IMarketRegistry.Market memory m) internal view returns (uint256) {

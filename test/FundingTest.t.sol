@@ -56,12 +56,19 @@ contract FundingTest is BaseTest {
         openLongPosition(alice, size, 0);
         _ensureCounterpartyShort(size);
 
+        // With no vAMM fee a balanced book leaves the mark at the index, so move the index below
+        // the mark to give longs something to pay.
+        setOraclePrice(1990 * PRICE_PRECISION);
+        vm.prank(address(clearingHouse));
+        vamm.pokeFunding(); // refresh the cached index
+
         uint256 fundingBefore = getCumulativeFunding();
 
         // Skip time to allow funding to accrue
         skipTime(1 hours);
 
         // Poke funding to update
+        vm.prank(address(clearingHouse));
         vamm.pokeFunding();
 
         uint256 fundingAfter = getCumulativeFunding();
@@ -193,6 +200,7 @@ contract FundingTest is BaseTest {
 
         // Skip time and update funding
         skipTime(1 hours);
+        vm.prank(address(clearingHouse));
         vamm.pokeFunding();
 
         uint256 fundingAfter = getCumulativeFunding();
@@ -218,6 +226,7 @@ contract FundingTest is BaseTest {
             skipTime(1 hours);
 
             uint256 fundingBefore = getCumulativeFunding();
+            vm.prank(address(clearingHouse));
             vamm.pokeFunding();
             uint256 fundingAfter = getCumulativeFunding();
 
@@ -298,12 +307,15 @@ contract FundingTest is BaseTest {
         openLongPosition(alice, size, 0);
         _ensureCounterpartyShort(size);
 
-        // Change oracle price to create mark-index divergence
-        setOraclePrice(2100 * PRICE_PRECISION);
+        // Change oracle price to create mark-index divergence (index below mark, so longs pay)
+        setOraclePrice(1900 * PRICE_PRECISION);
+        vm.prank(address(clearingHouse));
+        vamm.pokeFunding(); // refresh the cached index
 
         skipTime(1 hours);
 
         uint256 fundingBefore = getCumulativeFunding();
+        vm.prank(address(clearingHouse));
         vamm.pokeFunding();
         uint256 fundingAfter = getCumulativeFunding();
 
@@ -331,6 +343,7 @@ contract FundingTest is BaseTest {
         // Let funding accrue over multiple periods
         for (uint i = 0; i < 10; i++) {
             skipTime(1 hours);
+            vm.prank(address(clearingHouse));
             vamm.pokeFunding();
         }
 
@@ -456,6 +469,7 @@ contract FundingTest is BaseTest {
         skipTime(30 minutes);
 
         // Poke to lock in the high premium period
+        vm.prank(address(clearingHouse));
         vamm.pokeFunding();
         uint256 fundingAfterHighPremium = getCumulativeFunding();
 
@@ -466,6 +480,7 @@ contract FundingTest is BaseTest {
 
         // Skip 30 minutes — mark < index during this period
         skipTime(30 minutes);
+        vm.prank(address(clearingHouse));
         vamm.pokeFunding();
         uint256 fundingAfterBothPeriods = getCumulativeFunding();
 
@@ -548,6 +563,7 @@ contract FundingTest is BaseTest {
         assertEq(vamm.cachedIndexPrice(), cachedBefore, "Cache should not update on swap");
 
         // pokeFunding should refresh the cache
+        vm.prank(address(clearingHouse));
         vamm.pokeFunding();
         assertEq(vamm.cachedIndexPrice(), 2500 * PRICE_PRECISION, "Cache should update on pokeFunding");
     }
@@ -583,6 +599,7 @@ contract FundingTest is BaseTest {
         openLongPosition(alice, ethQty(10), 0);
 
         skipTime(30 minutes);
+        vm.prank(address(clearingHouse));
         vamm.pokeFunding();
         uint256 fundingBeforePause = getCumulativeFunding();
 
@@ -616,7 +633,7 @@ contract FundingTest is BaseTest {
 
         // setParams should flush funding before applying new params
         vm.prank(admin);
-        vamm.setParams(TRADE_FEE_BPS, FUNDING_MAX_BPS_PER_HOUR, 2e18); // double kFunding
+        vamm.setParams(VAMM_FEE_BPS, FUNDING_MAX_BPS_PER_HOUR, 2e18); // double kFunding
 
         uint256 fundingAfterSetParams = getCumulativeFunding();
 

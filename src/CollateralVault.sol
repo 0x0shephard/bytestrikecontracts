@@ -187,12 +187,10 @@ contract CollateralVault is ICollateralVault, AccessControl {
         require(amount > 0, "CV: amount=0");
         require(from != address(0) && to != address(0), "CV: zero address");
         require(userBalances[from][token] >= amount, "CV: insufficient balance");
-        CollateralConfig memory cfg = collateralConfigs[token];
+        // No accountCap check: seize only moves existing collateral between internal balances
+        // (liquidator incentive, fee router) and adds no deposit, so the deposit cap does not apply.
         userBalances[from][token] -= amount;
         userBalances[to][token] += amount;
-        if (cfg.accountCap != 0) {
-            require(userBalances[to][token] <= cfg.accountCap, "CV: account cap");
-        }
         emit Seize(from, to, token, amount);
     }
 
@@ -237,7 +235,8 @@ contract CollateralVault is ICollateralVault, AccessControl {
     }
 
     /// @notice Value a token amount in USD 1e18 using oracleSymbol and baseUnit, applying haircut.
-    /// @dev Returns 0 if oracle call fails to prevent blocking critical operations.
+    /// @dev Returns 0 for a disabled token, a zero amount or a zero oracle price. Reverts if the
+    ///      oracle call reverts (e.g. stale round or sequencer down); callers must handle that.
     function getTokenValueX18(address token, uint256 amount) external view override returns (uint256 usdX18) {
         CollateralConfig memory cfg = collateralConfigs[token];
         if (!cfg.enabled || amount == 0) return 0;

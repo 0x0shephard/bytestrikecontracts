@@ -63,9 +63,12 @@ contract DeployBytestrike is Script, DeployConfig {
         oracle.setBaseUnit("BTC", 1e8);
         console.log("Base units configured");
 
-        // Set staleness period (1 hour)
-        oracle.setPriceStalePeriod(3600);
-        console.log("Stale period set to 1 hour");
+        // Stale period per feed; there is no default and an unset feed cannot be read. Sepolia
+        // testnet values. On Arbitrum One set each from the feed's heartbeat (USDC/USD: 600).
+        oracle.setPriceStalePeriodForToken("ETH", 3600);
+        oracle.setPriceStalePeriodForToken("USDC", 3600);
+        oracle.setPriceStalePeriodForToken("BTC", 3600);
+        console.log("Stale periods set to 1 hour (testnet)");
 
         // ===== 2. Deploy MarketRegistry =====
         console.log("\n=== Deploying MarketRegistry ===");
@@ -138,7 +141,7 @@ contract DeployBytestrike is Script, DeployConfig {
             vammParams.initialPriceX18,
             vammParams.initialBaseReserve,
             vammParams.liquidity,
-            tradingParams.feeBps,
+            0, // vAMM fee is fixed at 0; the trading fee is the market fee
             tradingParams.frMaxBpsPerHour,
             tradingParams.kFundingX18
         );
@@ -155,7 +158,7 @@ contract DeployBytestrike is Script, DeployConfig {
         console.log("vAMM initialized with:");
         console.log("  - Initial price: 3000 ETH/USD");
         console.log("  - Base reserve: 1000 ETH");
-        console.log("  - Fee: 0.1%");
+        console.log("  - vAMM fee: 0 (trading fee is the market fee)");
 
         vm.stopBroadcast();
 
@@ -179,7 +182,8 @@ contract DeployBytestrike is Script, DeployConfig {
         console.log("\n IMPORTANT POST-DEPLOYMENT STEPS:");
         console.log("1. Deploy or obtain test token addresses (USDC, WETH, WBTC)");
         console.log("2. Deploy ClearingHouse contract (currently not implemented)");
-        console.log("3. Set clearinghouse in CollateralVault, InsuranceFund, FeeRouter, and vAMM");
+        console.log("3. Set clearinghouse in CollateralVault, FeeRouter, and vAMM; call");
+        console.log("   InsuranceFund.setAuthorized(clearingHouse, true) so it can cover bad debt");
         console.log("4. Register collateral tokens in CollateralVault");
         console.log("5. Add markets to MarketRegistry");
         console.log("6. Transfer admin roles if needed");

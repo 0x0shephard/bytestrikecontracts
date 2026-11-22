@@ -29,7 +29,7 @@ contract vAMM is Initializable, UUPSUpgradeable, Ownable2StepUpgradeable, IVAMM 
 	uint256 private reserveQuote;  // Y
 
 	// ========= Params / indices =========
-	uint16 public feeBps;                // fee on input, in bps
+	uint16 public feeBps;                // swap fee on input, in bps; fixed at 0 (slot kept for layout)
 	uint256 public frMaxBpsPerHour;      // funding clamp per hour (bps)
 	uint256 public kFundingX18;          // funding scaling factor (1e18 = 1.0)
 	// ========= Reserve Protection =========
@@ -61,6 +61,14 @@ contract vAMM is Initializable, UUPSUpgradeable, Ownable2StepUpgradeable, IVAMM 
 	/// @notice Timestamp of the last resetReserves call
 	uint64 public lastResetTimestamp;
 
+	// ========= Funding surplus (appended storage) =========
+	/// @dev Per paying unit, the part of the long (short) pay index that no receiver is credited: the
+	///      receiving side earns at most the paying rate per unit, so when the paying side is larger
+	///      its excess payment is owed to the insurance fund. ClearingHouse books each payer's share
+	///      once the payer has actually paid it.
+	uint256 private _cumulativeLongSurplusPerUnitX18;
+	uint256 private _cumulativeShortSurplusPerUnitX18;
+
 	// ========= Events =========
 	event Initialized(
 		address indexed owner,
@@ -79,6 +87,7 @@ contract vAMM is Initializable, UUPSUpgradeable, Ownable2StepUpgradeable, IVAMM 
 	event OracleChanged(address indexed newOracle);
 	event MinReservesSet(uint256 minBase, uint256 minQuote);
 	event ReservesReset(uint256 newPrice, uint256 newBaseReserve, uint256 newQuoteReserve);
+	event FundingSkipped(uint64 timestamp);
 
 	// ========= Constructor =========
 	constructor() {
@@ -90,7 +99,8 @@ contract vAMM is Initializable, UUPSUpgradeable, Ownable2StepUpgradeable, IVAMM 
 	/// @param initialPriceX18 initial mark price (quote per base, 1e18).
 	/// @param initialBaseReserve virtual base reserve (1e18 units).
 	/// @param liquidity_ fee index denominator.
-	/// @param feeBps_ trade fee bps (e.g., 10 = 0.1%).
+	/// @param feeBps_ swap fee bps; must be 0. The trading fee is the market fee ClearingHouse routes to
+	///        FeeRouter, a vAMM fee would stay in the reserves and drift the mark.
 	/// @param frMaxBpsPerHour_ funding clamp per hour (bps).
 	/// @param kFundingX18_ funding scaling factor (1e18 = 1.0).
 	function initialize(
@@ -108,7 +118,7 @@ contract vAMM is Initializable, UUPSUpgradeable, Ownable2StepUpgradeable, IVAMM 
 		require(initialPriceX18 > 0, "price=0");
 		require(initialBaseReserve > 0, "baseRes=0");
 		require(liquidity_ > 0, "L=0");
-		require(feeBps_ <= 300, "Fee too high");
+		require(feeBps_ == 0, "vAMM fee must be 0");
 		require(frMaxBpsPerHour_ > 0, "frMax=0");
 		require(kFundingX18_ > 0, "kFunding=0");
 
@@ -320,6 +330,16 @@ contract vAMM is Initializable, UUPSUpgradeable, Ownable2StepUpgradeable, IVAMM 
 		return _cumulativeShortReceivePerUnitX18;
 	}
 
+	/// @notice Per long unit, the part of the long pay index owed to the insurance fund (1e18).
+	function cumulativeLongSurplusPerUnitX18() external view returns (uint256) {
+		return _cumulativeLongSurplusPerUnitX18;
+	}
+
+	/// @notice Per short unit, the part of the short pay index owed to the insurance fund (1e18).
+	function cumulativeShortSurplusPerUnitX18() external view returns (uint256) {
+		return _cumulativeShortSurplusPerUnitX18;
+	}
+
 	/// @dev Computes the raw funding rate for the elapsed period (view helper).
 	function _computeFundingRate() internal view returns (int256 fundingRateX18) {
 		if (swapsPaused || _cachedIndexPriceX18 == 0) return 0;
@@ -360,6 +380,7 @@ contract vAMM is Initializable, UUPSUpgradeable, Ownable2StepUpgradeable, IVAMM 
 		int256 fundingRateX18 = _computeFundingRate();
 		if (fundingRateX18 < 0 && totalLongOI > 0 && totalShortOI > 0) {
 			uint256 rate = uint256(-fundingRateX18);
+			if (totalShortOI > totalLongOI) return _cumulativeLongReceivePerUnitX18 + rate;
 			return _cumulativeLongReceivePerUnitX18 + (rate * totalShortOI) / totalLongOI;
 		}
 		return _cumulativeLongReceivePerUnitX18;
@@ -377,6 +398,7 @@ contract vAMM is Initializable, UUPSUpgradeable, Ownable2StepUpgradeable, IVAMM 
 		int256 fundingRateX18 = _computeFundingRate();
 		if (fundingRateX18 > 0 && totalLongOI > 0 && totalShortOI > 0) {
 			uint256 rate = uint256(fundingRateX18);
+			if (totalLongOI > totalShortOI) return _cumulativeShortReceivePerUnitX18 + rate;
 			return _cumulativeShortReceivePerUnitX18 + (rate * totalLongOI) / totalShortOI;
 		}
 		return _cumulativeShortReceivePerUnitX18;
@@ -399,7 +421,8 @@ contract vAMM is Initializable, UUPSUpgradeable, Ownable2StepUpgradeable, IVAMM 
 	}
 
 	/// @notice Updates core trading and funding parameters for the vAMM.
-	/// @param feeBps_ New trade fee in basis points (max 3% to match MarketRegistry.MAX_FEE_BPS).
+	/// @param feeBps_ Swap fee in basis points; must be 0 (kept in the signature and storage layout).
+	///        Setting it to 0 also clears a fee left on a vAMM initialized before this rule.
 	/// @param frMaxBpsPerHour_ Maximum allowed funding rate drift per hour in basis points.
 	/// @param kFundingX18_ Funding sensitivity scaling factor.
 	function setParams(
@@ -409,7 +432,7 @@ contract vAMM is Initializable, UUPSUpgradeable, Ownable2StepUpgradeable, IVAMM 
 	) external onlyOwner {
 		// Settle accumulated funding under current parameters before applying new ones
 		_pokeFundingInternal();
-		require(feeBps_ <= 300, "Fee too high"); // Max 3% (matches MarketRegistry.MAX_FEE_BPS)
+		require(feeBps_ == 0, "vAMM fee must be 0");
 		require(frMaxBpsPerHour_ > 0, "frMax=0");
 		require(kFundingX18_ > 0, "kFunding=0");
 		feeBps = feeBps_;
@@ -420,11 +443,15 @@ contract vAMM is Initializable, UUPSUpgradeable, Ownable2StepUpgradeable, IVAMM 
 
 	/// @notice Updates the cumulative funding index using the current mark price and oracle index price.
 	/// @dev Funding rate is clamped by frMaxBpsPerHour and accumulated into the long/short cumulative indices.
-	/// @dev Gracefully handles oracle failures by advancing the timestamp (preventing accumulation of outage time).
+	/// @dev Reads the index oracle before accruing. If the oracle reverts or returns zero, the funding
+	///      timestamp is advanced without accruing, so time during an index outage is never charged.
 	/// @dev Caps timeElapsed to 1 hour so a single update never covers more than one funding interval.
+	/// @dev ClearingHouse-only: funding may only accrue when ClearingHouse can also settle it, so the
+	///      ClearingHouse checks the quote-token oracle first and calls skipFunding instead when it is down.
+	///      Keepers advance funding through ClearingHouse.settleFunding.
 	uint256 public constant MAX_FUNDING_ELAPSED = 1 hours; // 1 hour cap per update
 
-	function pokeFunding() external returns (uint256 longPay, uint256 longReceive, uint256 shortPay, uint256 shortReceive) {
+	function pokeFunding() external onlyCH returns (uint256 longPay, uint256 longReceive, uint256 shortPay, uint256 shortReceive) {
 		_pokeFundingInternal();
 		return (
 			_cumulativeLongPayPerUnitX18,
@@ -434,9 +461,20 @@ contract vAMM is Initializable, UUPSUpgradeable, Ownable2StepUpgradeable, IVAMM 
 		);
 	}
 
+	/// @notice Advances the funding clock without accruing any funding.
+	/// @dev ClearingHouse-only. Called instead of pokeFunding while funding cannot be settled
+	///      (the quote-token oracle is unavailable), so payers are never charged for time in which
+	///      they cannot close, add margin or withdraw.
+	function skipFunding() external onlyCH {
+		if (swapsPaused) return;
+		lastFundingTimestamp = uint64(block.timestamp);
+		emit FundingSkipped(uint64(block.timestamp));
+	}
+
 	/// @dev Accrue funding for the elapsed period using current mark price and cached oracle price.
 	/// Called before every reserve change to make the cumulative index a true time-integral.
-	/// Uses two separate indices scaled by OI ratio so total paid == total received.
+	/// Uses two separate indices scaled by OI ratio. A receiver earns at most the paying rate per
+	/// unit, so total paid == total received + surplus, the surplus being tracked per paying unit.
 	function _accrueFunding() internal {
 		if (swapsPaused) return;
 
@@ -474,12 +512,24 @@ contract vAMM is Initializable, UUPSUpgradeable, Ownable2StepUpgradeable, IVAMM 
 			// Longs pay shorts
 			uint256 rate = uint256(fundingRateX18);
 			_cumulativeLongPayPerUnitX18 += rate;
-			_cumulativeShortReceivePerUnitX18 += (rate * totalLongOI) / totalShortOI;
+			if (totalLongOI > totalShortOI) {
+				// Receivers earn the paying rate; the excess is surplus, spread over the paying units
+				// (rounded down, so the booked surplus never exceeds what payers pay).
+				_cumulativeShortReceivePerUnitX18 += rate;
+				_cumulativeLongSurplusPerUnitX18 += (rate * (totalLongOI - totalShortOI)) / totalLongOI;
+			} else {
+				_cumulativeShortReceivePerUnitX18 += (rate * totalLongOI) / totalShortOI;
+			}
 		} else if (fundingRateX18 < 0) {
 			// Shorts pay longs
 			uint256 rate = uint256(-fundingRateX18);
 			_cumulativeShortPayPerUnitX18 += rate;
-			_cumulativeLongReceivePerUnitX18 += (rate * totalShortOI) / totalLongOI;
+			if (totalShortOI > totalLongOI) {
+				_cumulativeLongReceivePerUnitX18 += rate;
+				_cumulativeShortSurplusPerUnitX18 += (rate * (totalShortOI - totalLongOI)) / totalShortOI;
+			} else {
+				_cumulativeLongReceivePerUnitX18 += (rate * totalShortOI) / totalLongOI;
+			}
 		}
 
 		lastFundingTimestamp = nowTs;
@@ -492,14 +542,20 @@ contract vAMM is Initializable, UUPSUpgradeable, Ownable2StepUpgradeable, IVAMM 
 		// Snapshot long pay before accrual to compute the delta for the event
 		uint256 longPayBefore = _cumulativeLongPayPerUnitX18;
 
-		// Accrue any pending funding at the current cached oracle price
-		_accrueFunding();
+		// Read the index first: funding accrues only while the index oracle is live.
+		uint256 price;
+		try IOracle(oracle).getPrice() returns (uint256 p) {
+			price = p;
+		} catch {}
 
-		// Refresh cached oracle price for future accruals
-		try IOracle(oracle).getPrice() returns (uint256 price) {
-			if (price > 0) _cachedIndexPriceX18 = price;
-		} catch {
-			// Keep old cached price; timestamp already advanced by _accrueFunding
+		if (price > 0) {
+			// Accrue pending funding at the cached price, then refresh the cache
+			_accrueFunding();
+			_cachedIndexPriceX18 = price;
+		} else {
+			// Index outage (revert or zero): advance the clock without accruing so
+			// outage time is never charged to payers.
+			lastFundingTimestamp = uint64(block.timestamp);
 		}
 
 		// Derive the signed funding rate delta from the long pay index change
@@ -559,7 +615,7 @@ contract vAMM is Initializable, UUPSUpgradeable, Ownable2StepUpgradeable, IVAMM 
 	/// @param newOracle Address of the oracle contract; must not be zero.
 	function setOracle(address newOracle) external onlyOwner {
 		require(newOracle != address(0), "oracle=0");
-		_accrueFunding(); // Flush funding at old oracle price
+		_pokeFundingInternal(); // Flush funding at old oracle price; skipped (clock advanced) while it is down
 		oracle = newOracle;
 		try IOracle(newOracle).getPrice() returns (uint256 price) {
 			if (price > 0) _cachedIndexPriceX18 = price;
@@ -579,11 +635,15 @@ contract vAMM is Initializable, UUPSUpgradeable, Ownable2StepUpgradeable, IVAMM 
 	/// @notice Emergency function to reset reserves if they become depleted
 	/// @dev Only callable by owner. Use to rescue vAMM from broken state.
 	/// Price change is limited to MAX_PRICE_CHANGE_BPS (10%) per call to prevent instant liquidations.
+	/// Only allowed while long and short open interest are equal: with a net open position, a change
+	/// of depth or price changes what the net side gets back on exit, and no account pays for it.
+	/// Mark is otherwise brought to the index by funding, not by resets.
 	/// @param newPriceX18 New mark price to set (quote per base, 1e18)
 	/// @param newBaseReserve New base reserve amount (1e18 units)
 	function resetReserves(uint256 newPriceX18, uint256 newBaseReserve) external onlyOwner {
 		require(newPriceX18 > 0, "price=0");
 		require(newBaseReserve > 0, "base=0");
+		require(totalLongOI == totalShortOI, "Net OI open");
 		require(block.timestamp >= lastResetTimestamp + RESET_COOLDOWN, "Reset cooldown active");
 
 		// Check price change is within allowed limits to prevent instant liquidations

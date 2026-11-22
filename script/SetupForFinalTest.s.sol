@@ -5,6 +5,7 @@ import {Script} from "forge-std/Script.sol";
 import {console} from "forge-std/console.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {ICollateralVault} from "../src/Interfaces/ICollateralVault.sol";
+import {IInsuranceFund} from "../src/Interfaces/IInsuranceFund.sol";
 
 /**
  * @title SetupForFinalTest
@@ -16,8 +17,7 @@ contract SetupForFinalTest is Script {
     address constant MOCK_USDC = 0x8C68933688f94BF115ad2F9C8c8e251AE5d4ade7;
 
     function run() external {
-        uint256 deployerPrivateKey = vm.envUint("PRIVATE_KEY");
-        address deployer = vm.addr(deployerPrivateKey);
+        address deployer = msg.sender;
 
         console.log("=========================================");
         console.log("  SETUP FOR FINAL TEST");
@@ -31,7 +31,7 @@ contract SetupForFinalTest is Script {
         console.log("Deployer USDC balance:", deployerBalance);
         console.log("");
 
-        vm.startBroadcast(deployerPrivateKey);
+        vm.startBroadcast();
 
         // 1. Deposit 100,000 USDC to old vault
         uint256 depositAmount = 100_000 * 1e6;
@@ -41,10 +41,11 @@ contract SetupForFinalTest is Script {
         console.log("Deposited successfully!");
         console.log("");
 
-        // 2. Transfer 50,000 USDC to InsuranceFund
+        // 2. Donate 50,000 USDC to InsuranceFund (donate books it in the tracked, payable balance)
         uint256 fundAmount = 50_000 * 1e6;
         console.log("Step 2: Funding InsuranceFund with", fundAmount, "USDC");
-        IERC20(MOCK_USDC).transfer(INSURANCE_FUND, fundAmount);
+        IERC20(MOCK_USDC).approve(INSURANCE_FUND, fundAmount);
+        IInsuranceFund(INSURANCE_FUND).donate(fundAmount);
         console.log("Funded successfully!");
 
         vm.stopBroadcast();

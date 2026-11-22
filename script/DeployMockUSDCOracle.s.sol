@@ -43,13 +43,12 @@ contract MockPriceFeed {
 
 contract DeployMockUSDCOracle is Script {
     function run() external {
-        uint256 deployerPrivateKey = vm.envUint("PRIVATE_KEY");
-        address deployer = vm.addr(deployerPrivateKey);
+        address deployer = msg.sender;
 
         console.log("Deploying Mock USDC Price Feed...");
         console.log("Deployer:", deployer);
 
-        vm.startBroadcast(deployerPrivateKey);
+        vm.startBroadcast();
 
         // Deploy mock price feed with $1.00 price (8 decimals: 100000000 = $1.00)
         MockPriceFeed mockUSDCFeed = new MockPriceFeed(100000000);
@@ -71,6 +70,12 @@ contract DeployMockUSDCOracle is Script {
         );
         require(success2, "Failed to set base unit");
         console.log("Set USDC base unit in Oracle");
+
+        // The Oracle has no default stale period; set the feed's explicitly (testnet value).
+        (bool success3,) = oracle.call(
+            abi.encodeWithSignature("setPriceStalePeriodForToken(string,uint256)", "USDC", 86_400)
+        );
+        require(success3, "Failed to set stale period");
 
         vm.stopBroadcast();
 

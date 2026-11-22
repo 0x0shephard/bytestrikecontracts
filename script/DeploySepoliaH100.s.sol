@@ -26,8 +26,9 @@ import {ICollateralVault} from "../src/Interfaces/ICollateralVault.sol";
 ///         market registration, risk params, and oracle commit. Phase 5 (reveal +
 ///         seed trades + unpause) runs in a separate script after a 1-block delay.
 ///
+/// @dev Sign with the deployer EOA (must have >= 0.5 Sepolia ETH) via
+///      `--account <keystore-name> --sender <address>` or `--ledger`.
 /// @dev Required env vars:
-///        PRIVATE_KEY        - deployer EOA, must have >= 0.5 Sepolia ETH
 ///        SEED_LONG_ADDR     - address that will open the seed long
 ///        SEED_SHORT_ADDR    - address that will open the seed short
 ///        TREASURY_ADDR      - FeeRouter treasury admin
@@ -53,12 +54,13 @@ contract DeploySepoliaH100 is Script {
     uint256 constant INITIAL_PRICE_X18    = 4_220_000_000_000_000_000;     // $4.22
     uint256 constant INITIAL_BASE_RESERVE = 10_000e18;                      // 10k H100-hr virtual
     uint128 constant LIQUIDITY            = 1e24;
-    uint16  constant FEE_BPS              = 10;                             // 0.1%
+    uint16  constant FEE_BPS              = 20; // market fee: 0.2%, incl. the 10 bps formerly charged inside the vAMM
     uint256 constant FR_MAX_BPS_PER_HOUR  = 100;                            // L-18: non-zero
     uint256 constant K_FUNDING_X18        = 1e18;                           // L-18: non-zero
     uint256 constant IMR_BPS              = 1_000;                          // 10% (user spec)
     uint256 constant MMR_BPS              = 500;                            // 5% (user spec)
     uint256 constant LIQ_PENALTY_BPS      = 200;                            // 2%
+    uint256 constant LIQ_PRICE_BAND_BPS   = 300;                            // 3% = MMR - penalty (max allowed)
     uint256 constant LIQ_PENALTY_CAP      = 10_000e18;                      // $10k
 
     // ========= FeeRouter splits =========
@@ -75,7 +77,9 @@ contract DeploySepoliaH100 is Script {
     // ========= Oracle parameters =========
     uint256 constant CU_ORACLE_MIN_INTERVAL = 1;        // 1s testnet — production should raise
     uint256 constant CU_ORACLE_MAX_AGE      = 12 hours;
-    uint256 constant ORACLE_STALE_PERIOD    = 86_400;   // 24h on testnet (slow Sepolia feeds)
+    // USDC/USD stale period: 24h on Sepolia, whose USDC/USD feed has a 24h heartbeat. There is no
+    // default; on Arbitrum One use 600 (the feed's heartbeat is 255s).
+    uint256 constant USDC_STALE_PERIOD      = 86_400;
 
     // ========= Collateral params (USDC) =========
     uint16  constant USDC_HAIRCUT_BPS       = 100;             // 1%
@@ -108,8 +112,7 @@ contract DeploySepoliaH100 is Script {
     Deployment internal d;
 
     function run() external {
-        uint256 deployerPk = vm.envUint("PRIVATE_KEY");
-        d.deployer  = vm.addr(deployerPk);
+        d.deployer  = msg.sender;
         d.treasury  = vm.envAddress("TREASURY_ADDR");
         d.seedLong  = vm.envAddress("SEED_LONG_ADDR");
         d.seedShort = vm.envAddress("SEED_SHORT_ADDR");
@@ -124,7 +127,7 @@ contract DeploySepoliaH100 is Script {
 
         _logHeader();
 
-        vm.startBroadcast(deployerPk);
+        vm.startBroadcast();
 
         _phase1_tokens();
         _phase2_oracles();
@@ -162,7 +165,7 @@ contract DeploySepoliaH100 is Script {
         d.oracle = new Oracle();
         d.oracle.setPriceFeed("USDC", USDC_USD_FEED);
         d.oracle.setBaseUnit("USDC", USDC_UNIT);
-        d.oracle.setPriceStalePeriod(ORACLE_STALE_PERIOD);
+        d.oracle.setPriceStalePeriodForToken("USDC", USDC_STALE_PERIOD);
 
         // Commit-reveal oracle for the H100 index price.
         d.cuOracle = new CuOracle(d.deployer, CU_ORACLE_MIN_INTERVAL);
@@ -225,7 +228,7 @@ contract DeploySepoliaH100 is Script {
                 INITIAL_PRICE_X18,
                 INITIAL_BASE_RESERVE,
                 LIQUIDITY,
-                FEE_BPS,
+                0, // vAMM fee is fixed at 0; the trading fee is the market fee (FEE_BPS)
                 FR_MAX_BPS_PER_HOUR,
                 K_FUNDING_X18
             )
@@ -292,6 +295,8 @@ contract DeploySepoliaH100 is Script {
             0,               // maxPositionSize: unlimited (testnet)
             0                // minPositionSize: 0 (allow tiny test positions)
         );
+        // liquidation price band (pre-trade mark vs index); band + penalty must not exceed MMR
+        d.ch.setLiquidationPriceBand(H100_PERP, LIQ_PRICE_BAND_BPS);
 
         // 4.5 commit H100 index price = $4.22 with caller-supplied random nonce
         bytes32 commitment = keccak256(abi.encodePacked(INITIAL_PRICE_X18, nonce));
@@ -356,7 +361,7 @@ contract DeploySepoliaH100 is Script {
         console.log(" 1. Wait for at least 1 block (CuOracle minCommitRevealDelay).");
         console.log(" 2. Run script/SeedAndUnpauseH100.s.sol with the SAME H100_NONCE:");
         console.log("    forge script script/SeedAndUnpauseH100.s.sol \\");
-        console.log("      --rpc-url sepolia --broadcast --legacy");
+        console.log("      --rpc-url sepolia --account <keystore-name> --sender <deployer> --broadcast --legacy");
         console.log("");
         console.log(" Nonce in use (do NOT reuse for future commits):");
         console.logBytes32(nonce);

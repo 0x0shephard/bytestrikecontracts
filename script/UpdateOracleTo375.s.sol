@@ -16,12 +16,6 @@ contract UpdateOracleTo375 is Script {
     address constant ORACLE = 0x3cA2Da03e4b6dB8fe5a24c22Cf5EB2A34B59cbad;
     
     function run() external {
-        // Get private key from environment or use the one passed via --private-key
-        uint256 deployerPrivateKey = vm.envOr("PRIVATE_KEY", uint256(0));
-        if (deployerPrivateKey == 0) {
-            // If not in env, the --private-key flag will be used by forge
-            deployerPrivateKey = 0x7857dfba6a2faf4f52f5e7b28a28d5a66be4bdf588437d03d5fd5d8522cf8348;
-        }
         
         // New price: $3.75 in 1e18 format
         uint256 newPrice = 3_75e16; // 3.75 * 1e18 = 3750000000000000000
@@ -33,7 +27,7 @@ contract UpdateOracleTo375 is Script {
         console.log("New Price: $3.75");
         console.log("");
         
-        vm.startBroadcast(deployerPrivateKey);
+        vm.startBroadcast();
         
         IMockOracle oracle = IMockOracle(ORACLE);
         

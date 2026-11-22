@@ -21,6 +21,7 @@ import {ERC1967Proxy} from "@openzeppelin/contracts/proxy/ERC1967/ERC1967Proxy.s
 /// Run:
 ///   forge script script/DeployH100Market.s.sol \
 ///     --rpc-url battlechain_testnet \
+///     --account <keystore-name> --sender <deployer-address> \
 ///     --broadcast \
 ///     --legacy
 ///
@@ -28,7 +29,7 @@ import {ERC1967Proxy} from "@openzeppelin/contracts/proxy/ERC1967/ERC1967Proxy.s
 ///   cast send 0x2E3f3D9aC763C3c7D8F5A9D6A94dD745D76D9e8f \
 ///     "updatePrices(bytes32,uint256,bytes32)" \
 ///     <H100_ASSET_ID> 3000000000000000000 <NONCE> \
-///     --rpc-url $BATTLECHAIN_RPC_URL --private-key $PRIVATE_KEY --legacy
+///     --rpc-url $BATTLECHAIN_RPC_URL --account <keystore-name> --legacy
 contract DeployH100Market is Script {
     // ── Existing deployed contracts ──────────────────────────────────────────
     CuOracle constant CU_ORACLE        = CuOracle(0x2E3f3D9aC763C3c7D8F5A9D6A94dD745D76D9e8f);
@@ -50,12 +51,13 @@ contract DeployH100Market is Script {
     uint256 constant INITIAL_PRICE        = 3e18;       // $3.00 per H100 hour
     uint256 constant INITIAL_BASE_RESERVE = 1_000e18;   // 1,000 H100 virtual reserve
     uint128 constant LIQUIDITY            = 1e24;
-    uint16  constant FEE_BPS              = 10;          // 0.1% trade fee
+    uint16  constant FEE_BPS              = 20; // market fee: 0.2%, incl. the 10 bps formerly charged inside the vAMM
     uint256 constant FR_MAX_BPS_PER_HOUR  = 100;         // 1% max funding/hr
     uint256 constant K_FUNDING_X18        = 1e18;
     uint256 constant IMR_BPS              = 1_000;       // 10% initial margin
     uint256 constant MMR_BPS              = 500;         // 5% maintenance margin
     uint256 constant LIQ_PENALTY_BPS      = 200;         // 2% liquidation penalty
+    uint256 constant LIQ_PRICE_BAND_BPS   = 300;         // 3% = MMR - penalty (max allowed)
     // aderyn-ignore-next-line(large-numeric-literal)
     uint256 constant LIQ_PENALTY_CAP      = 10_000e18;  // $10,000 cap
 
@@ -63,8 +65,7 @@ contract DeployH100Market is Script {
     bytes32 constant SEED_NONCE = keccak256("h100-seed-v1");
 
     function run() external {
-        uint256 deployerPrivateKey = vm.envUint("PRIVATE_KEY");
-        address deployer = vm.addr(deployerPrivateKey);
+        address deployer = msg.sender;
 
         bytes32 commitment = keccak256(abi.encodePacked(INITIAL_PRICE, SEED_NONCE));
 
@@ -75,7 +76,7 @@ contract DeployH100Market is Script {
         console.log("Commitment:    ", vm.toString(commitment));
         console.log("");
 
-        vm.startBroadcast(deployerPrivateKey);
+        vm.startBroadcast();
 
         // 1. Register H100 in existing CuOracle (onlyOwner)
         CU_ORACLE.registerAsset(H100_ASSET_ID);
@@ -97,7 +98,7 @@ contract DeployH100Market is Script {
             INITIAL_PRICE,
             INITIAL_BASE_RESERVE,
             LIQUIDITY,
-            FEE_BPS,
+            0, // vAMM fee is fixed at 0; the trading fee is the market fee (FEE_BPS)
             FR_MAX_BPS_PER_HOUR,
             K_FUNDING_X18
         );
@@ -130,6 +131,10 @@ contract DeployH100Market is Script {
             0   // minPositionSize: none
         );
         console.log("Risk params: IMR=10% MMR=5% penalty=2%");
+
+        // Liquidation price band (pre-trade mark vs index); must satisfy band + penalty <= MMR.
+        CH.setLiquidationPriceBand(H100_PERP, LIQ_PRICE_BAND_BPS);
+        console.log("Liquidation price band: 3%");
 
         // 7. Wire vAMM to MarketRegistry (enables pauseSwaps)
         h100Vamm.setRegistry(address(REGISTRY));

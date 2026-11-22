@@ -11,6 +11,12 @@ interface IClearingHouse {
         uint256 lastFundingPayIndex;
         uint256 lastFundingReceiveIndex;
         int256 realizedPnL;
+        // Funding the vault balance could not pay when it was settled, in quote value (1e18). Kept as a
+        // claim on the position, subtracted from its equity, and settled when the position closes.
+        uint256 fundingDebt;
+        // Funding surplus index (IVAMM.cumulative{Long,Short}SurplusPerUnitX18) of the position's side
+        // at its last settlement.
+        uint256 lastFundingSurplusIndex;
     }
 
     struct MarketRiskParams {
@@ -107,7 +113,7 @@ interface IClearingHouse {
     /// @notice Withdraw collateral from the vault.
     function withdraw(address token, uint256 amount) external;
 
-    /// @notice Add margin to a specific position.
+    /// @notice Add margin to an open position (allowed while the market is paused).
     function addMargin(bytes32 marketId, uint256 amount) external;
 
     /// @notice Remove margin from a specific position.

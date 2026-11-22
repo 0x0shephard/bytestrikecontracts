@@ -220,7 +220,7 @@ uint8 public observationIndex;
 uint32 public observationWindow;  // TWAP window in seconds
 
 // Parameters
-uint16 public feeBps;             // Swap fee
+uint16 public feeBps;             // Swap fee, fixed at 0 (the trading fee is the market fee)
 uint256 public frMaxBpsPerHour;   // Max funding rate per hour
 uint256 public kFundingX18;       // Funding rate sensitivity
 ```
@@ -234,7 +234,7 @@ markPrice = quoteReserve * 1e18 / baseReserve
 ```solidity
 // For buying `baseOut` units of base:
 quoteIn = (baseOut * quoteReserve) / (baseReserve - baseOut)
-// Fee applied: actualQuoteIn = quoteIn * (10000 + feeBps) / 10000
+// vAMM feeBps is fixed at 0, so swaps stay on the x*y=k curve
 
 // Reserve updates:
 baseReserve -= baseOut
@@ -245,7 +245,7 @@ quoteReserve += quoteIn
 ```solidity
 // For selling `baseIn` units of base:
 quoteOut = (baseIn * quoteReserve) / (baseReserve + baseIn)
-// Fee applied: actualQuoteOut = quoteOut * (10000 - feeBps) / 10000
+// vAMM feeBps is fixed at 0, so swaps stay on the x*y=k curve
 
 // Reserve updates:
 baseReserve += baseIn
@@ -306,20 +306,12 @@ mapping(address => bool) public isAuthorized;
 ```
 
 **Responsibilities**:
-- Receive fees from FeeRouter
-- Cover bad debt when liquidation results in negative equity
-- Track total fund balance
+- Receive fees from FeeRouter (`onFeeReceived`) and donations (`donate`); fund it with `donate`, not a plain transfer (owner `sync()` books plain transfers)
+- Cover bad debt: when a liquidation realizes a loss (including funding debt carried on the position) beyond the trader's vault balance, ClearingHouse pays the uncovered part from the fund into the CollateralVault, which holds the winners' credits
+- Pay the liquidator incentive when it cannot be collected from the liquidated account
+- Track `totalReceived` / `totalPaid`; payouts are limited to the tracked balance `totalReceived - totalPaid`
 
-**Graceful Degradation**: If insurance fund has insufficient balance for bad debt coverage, it pays what it can rather than reverting:
-```solidity
-function withdraw(uint256 amount) external onlyAuthorized returns (uint256 actual) {
-    uint256 balance = IERC20(quoteToken).balanceOf(address(this));
-    actual = amount > balance ? balance : amount;
-    if (actual > 0) {
-        IERC20(quoteToken).safeTransfer(msg.sender, actual);
-    }
-}
-```
+**Graceful Degradation**: ClearingHouse sizes every payout by the fund's tracked balance, so an underfunded fund pays what it can rather than reverting. Only the part it cannot pay is added to `totalBadDebt` (`BadDebtRecorded`). A voluntary trade whose realized loss exceeds the trader's vault balance reverts instead of creating bad debt.
 
 ---
 
@@ -374,7 +366,8 @@ Flow:
    - Return remaining margin to collateral
    - Remove from _userActiveMarkets
 9. If partially closed:
-   - Verify remaining position meets margin requirements
+   - The closed slice's loss is netted against that slice's margin share; only the excess reaches the remaining margin
+   - Verify the remaining position stays above maintenance margin (IMR applies only to opens, increases and flips)
 ```
 
 ### Margin System
@@ -402,10 +395,12 @@ marginRatio = (margin + unrealizedPnL) * 10000 / notionalValue
 // Add margin from collateral to position
 clearingHouse.addMargin(marketId, amount)
 // Transfers from vault balance to position.margin
+// Requires an open position; allowed while the market is paused
 
 // Remove margin from position to collateral
 clearingHouse.removeMargin(marketId, amount)
-// Checked: remaining margin >= IMR * notional
+// Checked: remaining margin + min(unrealizedPnL, 0) >= IMR * size * max(mark, index)
+//          remaining margin + unrealizedPnL >= MMR, and remaining margin >= liquidation penalty
 // Transfers from position.margin back to vault balance
 ```
 
@@ -476,6 +471,8 @@ position.margin -= fundingPayment  // Can go negative, triggering liquidatabilit
 position.lastFundingIndex = cumulativeFundingPerUnitX18
 ```
 
+**Funding debt**: a funding debit larger than the trader's vault balance is not written off. The part the balance cannot pay is kept on the position as `fundingDebt`, netted against later funding, retried against the balance at every settlement (and after the account's other markets on the same quote token are settled, so their credits pay it), and subtracted from equity in every margin check. A position carrying funding debt, or whose pending funding would leave it with debt, is liquidatable. The debt is settled when the position closes or flips: a voluntary close that cannot pay it reverts, a liquidation writes off the rest (insurance fund first, then `totalBadDebt`).
+
 ---
 
 ## User Flows
@@ -488,11 +485,11 @@ IERC20(usdc).approve(address(vault), amount);
 // 2. Deposit collateral (goes to vault balance)
 clearingHouse.deposit(usdc, amount);
 
-// 3. Add margin to specific market
-clearingHouse.addMargin(marketId, marginAmount);
-
-// 4. Open position (long 10 units, max price $5)
+// 3. Open position (long 10 units, max price $5); IMR is reserved from free collateral
 clearingHouse.openPosition(marketId, true, 10e18, 5e18);
+
+// 4. Optionally add margin to the open position
+clearingHouse.addMargin(marketId, marginAmount);
 
 // ... time passes, funding accrues ...
 
@@ -537,8 +534,10 @@ if (canLiquidate) {
 
 ### Trading Fees
 - Charged on every position open/close
-- Calculated: `notionalValue * feeBps / 10000`
-- Typical: 10 bps (0.1%)
+- Calculated: `notionalValue * feeBps / 10000` using the market's feeBps
+- Typical: 20 bps (0.2%)
+- The vAMM swap fee is fixed at 0: a fee kept in the virtual reserves would drift the mark
+  and leave USDC in the vault that no account owns
 - Precision: Uses `mulDivRoundingUp` for low-decimal tokens
 
 ### Fee Distribution
@@ -574,6 +573,11 @@ Liquidation Penalty
 1. Admin commits: `commitPrice(assetId, keccak256(price, nonce))`
 2. Wait minimum delay
 3. Admin reveals: `updatePrices(assetId, price, nonce)`
+
+**Publisher bounds**: a publisher (non-owner) reveal must be within `maxPriceMoveBps` (default 300 = 3%)
+of both the asset's last price and the owner's last revealed price (`ownerAnchorPrices`), so chained
+publisher reveals cannot compound. Only the owner can set the first price or move beyond the band; an
+owner reveal re-centres the anchor.
 
 **State**:
 ```solidity
@@ -620,6 +624,26 @@ forge test --gas-report
 # Coverage
 forge coverage
 ```
+
+### Running Scripts (Signing)
+
+Broadcasting scripts never read a private key from the environment. Each script calls a bare
+`vm.startBroadcast()` and signs with the wallet passed on the command line:
+
+```bash
+# One-time: import the deployer/admin key into an encrypted keystore
+cast wallet import <keystore-name> --interactive
+
+# Run a script with the keystore (or use --ledger for a hardware wallet)
+forge script script/<Script>.s.sol:<Contract> \
+  --rpc-url <rpc> \
+  --account <keystore-name> \
+  --sender <signer-address> \
+  --broadcast
+```
+
+Inside scripts, the signer address is `msg.sender`. Seed-trade scripts still read the
+non-privileged seed wallets (`SEED_LONG_PK`, `SEED_SHORT_PK`) from the environment.
 
 ---
 

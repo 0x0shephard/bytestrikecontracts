@@ -51,7 +51,7 @@ contract SetupH100Live is Script {
     uint256 constant INITIAL_PRICE        = 3e18;
     uint256 constant INITIAL_BASE_RESERVE = 1_000e18;
     uint128 constant LIQUIDITY            = 1e24;
-    uint16  constant FEE_BPS              = 10;
+    uint16  constant FEE_BPS              = 20; // market fee: 0.2%, incl. the 10 bps formerly charged inside the vAMM
     uint256 constant FR_MAX_BPS_PER_HOUR  = 100;
     uint256 constant K_FUNDING_X18        = 1e18;
     uint16  constant TRADE_TO_FUND_BPS    = 5_000;
@@ -59,6 +59,7 @@ contract SetupH100Live is Script {
     uint256 constant IMR_BPS              = 1_000;
     uint256 constant MMR_BPS              = 500;
     uint256 constant LIQ_PENALTY_BPS      = 200;
+    uint256 constant LIQ_PRICE_BAND_BPS   = 300; // MMR - penalty (max allowed)
     // aderyn-ignore-next-line(large-numeric-literal)
     uint256 constant LIQ_PENALTY_CAP      = 10_000e18;
 
@@ -67,14 +68,13 @@ contract SetupH100Live is Script {
     uint128 constant POSITION_SIZE   = 1e18;       // 1 H100 GPU hour
 
     function run() external {
-        uint256 deployerPrivateKey = vm.envUint("PRIVATE_KEY");
-        address deployer = vm.addr(deployerPrivateKey);
+        address deployer = msg.sender;
 
         console.log("=== SetupH100Live ===");
         console.log("Deployer:", deployer);
         console.log("H100-PERP-LIVE ID:", vm.toString(H100_PERP_LIVE));
 
-        vm.startBroadcast(deployerPrivateKey);
+        vm.startBroadcast();
 
         // ── 1. Mint USDC to deployer ─────────────────────────────────────────
         MockERC20(USDC_LIVE).mint(deployer, DEPOSIT_AMOUNT * 2);  // 20k buffer
@@ -128,7 +128,7 @@ contract SetupH100Live is Script {
             INITIAL_PRICE,
             INITIAL_BASE_RESERVE,
             LIQUIDITY,
-            FEE_BPS,
+            0, // vAMM fee is fixed at 0; the trading fee is the market fee (FEE_BPS)
             FR_MAX_BPS_PER_HOUR,
             K_FUNDING_X18
         );
@@ -161,6 +161,8 @@ contract SetupH100Live is Script {
             0
         );
         console.log("Risk params set: IMR=10% MMR=5%");
+        ClearingHouse(payable(CH)).setLiquidationPriceBand(H100_PERP_LIVE, LIQ_PRICE_BAND_BPS);
+        console.log("Liquidation price band: 3%");
 
         // ── 10. Wire vAMM to registry ────────────────────────────────────────
         h100Vamm.setRegistry(REGISTRY);
