@@ -26,11 +26,12 @@ contract AuditFixesPart2LiquidationTest is BaseTest {
     // Draft finding 21: penalty on the filled size
     // ---------------------------------------------------------------------
 
-    /// @dev A long liquidated while the mark trades well above its entry and the index, with the
-    /// vAMM reserve floor clamping the fill to half the requested size: the penalty is charged
-    /// on the filled half only.
+    /// @dev A long liquidated while the mark trades well above its entry and the index, with a vAMM
+    /// reserve floor that would clamp a trade to half the requested size. Liquidations trade through
+    /// the floor (finding 43), so the whole size fills and the penalty is charged on it. A partial
+    /// (capped) fill is charged on its filled size: see test_CappedLiquidationChargesPenaltyOnFilledSize.
     function test_LiquidationPenaltyOnFilledSize() public {
-        fundAndDeposit(alice, 1_100 * USDC_UNIT);
+        fundAndDeposit(alice, 1_300 * USDC_UNIT);
         fundAndDeposit(bob, 200_000 * USDC_UNIT);
 
         vm.prank(alice);
@@ -52,8 +53,7 @@ contract AuditFixesPart2LiquidationTest is BaseTest {
 
         IClearingHouse.PositionView memory pos = getPosition(alice);
         uint256 filled = 10 ether - uint256(pos.size);
-        assertGt(pos.size, 0, "fill was clamped");
-        assertApproxEqAbs(filled, 5 ether, 1e6);
+        assertEq(filled, 10 ether, "liquidation clamped by the reserve floor");
 
         uint256 penalty = (((filled * index) / 1e18) * LIQUIDATION_PENALTY_BPS + 9_999) / 10_000;
         uint256 liqIncentive = penalty - penalty / 2;
@@ -96,7 +96,9 @@ contract AuditFixesPart2LiquidationTest is BaseTest {
     }
 
     /// @dev Finding 4: a long of 8% of the base reserve, liquidatable with the mark at the index,
-    /// used to revert because its own price impact pushed the average fill below the band.
+    /// used to revert because its own price impact pushed the average fill below the band. It now
+    /// goes through: each call fills up to the liquidation fill bound (findings 1 + 4) and the rest
+    /// is liquidated once the mark is back at the index.
     function test_LargeLiquidationFromUnpushedMarkSucceeds() public {
         uint128 size = 80 ether;
         fundAndDeposit(alice, 40_000 * USDC_UNIT);
@@ -113,8 +115,16 @@ contract AuditFixesPart2LiquidationTest is BaseTest {
         // the close's own average fill is more than 5% under the index
         assertLt(_quoteOutForSell(size) * 1e18 / size, INITIAL_ETH_PRICE * 95 / 100);
 
+        (uint256 x0, uint256 y0) = getReserves();
         vm.prank(liquidator);
         clearingHouse.liquidate(alice, ETH_PERP, size, 0);
+        (uint256 x1, uint256 y1) = getReserves();
+        assertGt(getPosition(alice).size, 0, "first call capped");
+        uint256 d = MMR_BPS - LIQUIDATION_PENALTY_BPS;
+        assertGe((y0 - y1) * 1e18 / (x1 - x0), INITIAL_ETH_PRICE * (10_000 - d) / 10_000, "fill beyond bound");
+
+        _bobMovesMarkTo(INITIAL_ETH_PRICE);
+        assertGt(liquidateFully(alice, ETH_PERP, bob), 0);
         assertEq(getPosition(alice).size, 0);
     }
 
@@ -149,7 +159,8 @@ contract AuditFixesPart2LiquidationTest is BaseTest {
     /// used to revert MustLiquidateMore because the remainder stayed liquidatable. It now passes,
     /// pays the penalty from free collateral and leaves the remainder's ratio no worse.
     function test_PartialLiquidationAtLossWithinSliceMarginSucceeds() public {
-        _liquidatableLong(530 ether, 1_900 ether);
+        // The open's reserve already holds its ~200 loss at the index, so less is added on top.
+        _liquidatableLong(330 ether, 1_900 ether);
         (int256 effBefore, uint256 sizeBefore) = _effAndSize(alice);
         uint256 marginBefore = getMargin(alice);
 
@@ -170,8 +181,46 @@ contract AuditFixesPart2LiquidationTest is BaseTest {
         assertEq(getPosition(alice).size, 0);
     }
 
+    /// @dev Finding 5 (follow-up): when free collateral pays the penalty and the slice's loss stays
+    /// within its margin share, the remainder keeps exactly the starting margin ratio, so the strict
+    /// check was settled by rounding. Here the released slice margin and the remainder's unrealized
+    /// PnL divide exactly while the whole position's unrealized PnL truncates by half a wei,
+    /// so the remainder's ratio compared lower by rounding alone and the call reverted with
+    /// MustLiquidateMore. One wei of slack lets it through.
+    function test_PartialLiquidationRatioCheckToleratesRounding() public {
+        uint128 size = 4.5 ether;
+        uint128 slice = 2.5 ether;
+        fundAndDeposit(alice, 10_000 * USDC_UNIT);
+        vm.prank(alice);
+        clearingHouse.openPosition(ETH_PERP, true, size, 0);
+        // margin a multiple of 9, so the slice's share (5/9 of it) divides exactly
+        uint256 m0 = getMargin(alice);
+        uint256 target = 800 ether - (800 ether % 9);
+        vm.prank(alice);
+        clearingHouse.addMargin(ETH_PERP, target - m0);
+        assertEq(getMargin(alice) % 9, 0);
+
+        // index 150e18 + 1 wei under the entry: the unrealized PnL of 2 ETH is exact, of 4.5 ETH it
+        // truncates half a wei
+        uint256 index = getPosition(alice).entryPriceX18 - 150 ether - 1;
+        setOraclePrice(index);
+        _bobMovesMarkTo(index);
+        assertTrue(isLiquidatable(alice));
+        (int256 effBefore, uint256 sizeBefore) = _effAndSize(alice);
+
+        vm.prank(liquidator);
+        clearingHouse.liquidate(alice, ETH_PERP, slice, 0);
+
+        (int256 effAfter, uint256 sizeAfter) = _effAndSize(alice);
+        assertEq(sizeAfter, size - slice);
+        // the ratio is unchanged up to rounding
+        assertLe(effAfter * int256(sizeBefore), effBefore * int256(sizeAfter));
+        assertGe((effAfter + 1) * int256(sizeBefore), effBefore * int256(sizeAfter));
+    }
+
     /// @dev A partial liquidation whose slice loss exceeds the slice's margin would worsen the
-    /// remainder's ratio, so a liquidator-chosen partial size still reverts.
+    /// remainder's ratio, so a liquidator-chosen partial size below the fill bound still reverts.
+    /// A request at or above the bound is capped to it and exempt (findings 1 + 4).
     function test_PartialLiquidationThatWorsensRatioReverts() public {
         _liquidatableLong(0, 1_900 ether);
 
@@ -179,22 +228,19 @@ contract AuditFixesPart2LiquidationTest is BaseTest {
         vm.expectRevert(ClearingHouse.MustLiquidateMore.selector);
         clearingHouse.liquidate(alice, ETH_PERP, 5 ether, 0);
 
-        vm.prank(liquidator);
-        clearingHouse.liquidate(alice, ETH_PERP, 10 ether, 0);
+        liquidateFully(alice, ETH_PERP, bob);
         assertEq(getPosition(alice).size, 0);
     }
 
-    /// @dev Finding 5: a fill the vAMM reserve floor clamps below the requested size is exempt from
-    /// the remainder check, so the liquidation closes what reserves allow.
-    function test_ClampedLiquidationAtLossSucceeds() public {
+    /// @dev Finding 5 originally exempted a fill the vAMM reserve floor clamped. Since finding 43
+    /// liquidations trade through the floor, so a liquidation at a loss closes the requested size.
+    function test_ReserveFloorDoesNotClampLiquidationAtLoss() public {
         _liquidatableLong(0, 1_900 ether);
         _clampSellsTo(5 ether);
 
         vm.prank(liquidator);
         clearingHouse.liquidate(alice, ETH_PERP, 10 ether, 0);
-        int256 remaining = getPosition(alice).size;
-        assertGt(remaining, 0);
-        assertLt(remaining, 10 ether);
+        assertEq(getPosition(alice).size, 0);
     }
 
     // ---------------------------------------------------------------------
@@ -250,12 +296,42 @@ contract AuditFixesPart2LiquidationTest is BaseTest {
         vm.expectRevert(ClearingHouse.InvalidLiquidationPriceBand.selector);
         clearingHouse.setRiskParams(ETH_PERP, 1_000, 500, 201, PENALTY_CAP, 0, 0);
 
-        // with the band reset to default, only penalty <= mmr is required; the default is capped
+        // with the band reset to default, mmr - penalty must still leave the minimum band; the
+        // default is capped at that gap
         clearingHouse.setLiquidationPriceBand(ETH_PERP, 0);
-        clearingHouse.setRiskParams(ETH_PERP, 1_000, 500, 450, PENALTY_CAP, 0, 0);
-        assertEq(clearingHouse.liquidationPriceBandBps(ETH_PERP), 50);
+        clearingHouse.setRiskParams(ETH_PERP, 1_000, 500, 400, PENALTY_CAP, 0, 0);
+        assertEq(clearingHouse.liquidationPriceBandBps(ETH_PERP), 100);
         vm.expectRevert(ClearingHouse.InvalidLiquidationPriceBand.selector);
         clearingHouse.setRiskParams(ETH_PERP, 1_000, 500, 501, PENALTY_CAP, 0, 0);
+        vm.stopPrank();
+    }
+
+    /// @dev Finding 9 (follow-up): with no band stored, setRiskParams only required penalty <= mmr, so
+    /// a penalty at or just under the MMR left an effective band of 0 or a few bps, and one long
+    /// liquidation leaving the mark under the index blocked the next. The gap mmr - penalty must now
+    /// be at least MIN_LIQUIDATION_BAND_BPS, and an explicit band may not be narrower.
+    function test_SetRiskParamsRequiresMinimumBand() public {
+        uint256 minBand = clearingHouse.MIN_LIQUIDATION_BAND_BPS();
+        assertEq(minBand, 100);
+        vm.startPrank(admin);
+        // penalty equal to the MMR (band 0) and a 1 bps gap are rejected
+        vm.expectRevert(ClearingHouse.InvalidLiquidationPriceBand.selector);
+        clearingHouse.setRiskParams(ETH_PERP, 1_000, 500, 500, PENALTY_CAP, 0, 0);
+        vm.expectRevert(ClearingHouse.InvalidLiquidationPriceBand.selector);
+        clearingHouse.setRiskParams(ETH_PERP, 1_000, 500, 499, PENALTY_CAP, 0, 0);
+        vm.expectRevert(ClearingHouse.InvalidLiquidationPriceBand.selector);
+        clearingHouse.setRiskParams(ETH_PERP, 1_000, 500, 500 - minBand + 1, PENALTY_CAP, 0, 0);
+
+        // the smallest allowed gap gives the minimum band
+        clearingHouse.setRiskParams(ETH_PERP, 1_000, 500, 500 - minBand, PENALTY_CAP, 0, 0);
+        assertEq(clearingHouse.liquidationPriceBandBps(ETH_PERP), minBand);
+
+        // an explicit band narrower than the minimum is rejected
+        clearingHouse.setRiskParams(ETH_PERP, 1_000, 500, 200, PENALTY_CAP, 0, 0);
+        vm.expectRevert(ClearingHouse.InvalidLiquidationPriceBand.selector);
+        clearingHouse.setLiquidationPriceBand(ETH_PERP, minBand - 1);
+        clearingHouse.setLiquidationPriceBand(ETH_PERP, minBand);
+        assertEq(clearingHouse.liquidationPriceBandBps(ETH_PERP), minBand);
         vm.stopPrank();
     }
 }

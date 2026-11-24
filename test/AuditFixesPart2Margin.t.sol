@@ -96,6 +96,44 @@ contract AuditFixesPart2MarginTest is BaseTest {
         clearingHouse.closePosition(ETH_PERP, 9 ether, 0);
     }
 
+    /// @dev Finding 13 (profit half, merged draft 62): a partial close in profit used to add the
+    /// realized profit to the margin before the proportional release, so part of a profit already
+    /// credited to the vault stayed reserved on the remaining size and blocked its withdrawal.
+    function test_PartialCloseInProfitReleasesRealizedProfit() public {
+        uint128 size = 10 ether;
+        uint128 closeAmt = 5 ether;
+
+        fundAndDeposit(alice, 10_000 * USDC_UNIT);
+        fundAndDeposit(bob, 50_000 * USDC_UNIT);
+        vm.prank(alice);
+        clearingHouse.openPosition(ETH_PERP, false, size, 0);
+
+        // the index falls and bob's short brings the vAMM mark down to it
+        setOraclePrice(1800 ether);
+        vm.prank(bob);
+        clearingHouse.openPosition(ETH_PERP, false, 45 ether, 0);
+
+        IClearingHouse.PositionView memory before = getPosition(alice);
+        assertGt(before.entryPriceX18, getMarkPrice());
+        uint256 reservedBefore = clearingHouse._totalReservedMargin(alice);
+
+        vm.prank(alice);
+        clearingHouse.closePosition(ETH_PERP, closeAmt, 0);
+
+        IClearingHouse.PositionView memory afterPos = getPosition(alice);
+        assertGt(afterPos.realizedPnL, 0);
+        // the remaining size keeps only its proportional share of the pre-trade margin
+        uint256 propMargin = before.margin - (before.margin * closeAmt) / size;
+        assertEq(afterPos.margin, propMargin);
+        assertEq(clearingHouse._totalReservedMargin(alice), reservedBefore - (before.margin - propMargin));
+
+        // the whole profit is free collateral: everything above the remaining margin can be withdrawn
+        uint256 bal = getCollateralBalance(alice);
+        vm.prank(alice);
+        clearingHouse.withdraw(address(usdc), bal - afterPos.margin);
+        assertEq(getCollateralBalance(alice), afterPos.margin);
+    }
+
     // ---------------------------------------------------------------------
     // Finding 15 (+ draft 48): removeMargin enforces the initial margin
     // ---------------------------------------------------------------------
@@ -157,8 +195,11 @@ contract AuditFixesPart2MarginTest is BaseTest {
         vm.prank(alice);
         clearingHouse.openPosition(ETH_PERP, true, 10 ether, 0);
 
-        // price rises: the long is in profit at both mark and index
-        setOraclePrice(2_200 ether);
+        // price rises: the long is in profit at both mark and index. The open reserved its own loss
+        // at the 2,000 index on top of the initial margin, so the index rises far enough for the
+        // initial margin to outgrow that margin.
+        uint256 index = 2_600 ether;
+        setOraclePrice(index);
         vm.prank(bob);
         clearingHouse.openPosition(ETH_PERP, true, 40 ether, 0);
         IClearingHouse.PositionView memory pos = getPosition(alice);
@@ -167,7 +208,7 @@ contract AuditFixesPart2MarginTest is BaseTest {
         (uint256 imrReq,) = _imrAndLoss(alice);
         uint256 margin = getMargin(alice);
         assertLt(margin, imrReq);
-        uint256 px = getMarkPrice() < 2_200 ether ? getMarkPrice() : 2_200 ether;
+        uint256 px = getMarkPrice() < index ? getMarkPrice() : index;
         uint256 profit = (px - pos.entryPriceX18) * 10; // 10 ETH position
         // counting the profit would leave plenty above IMR
         assertGt(margin + profit - 1 ether, imrReq);
@@ -210,5 +251,31 @@ contract AuditFixesPart2MarginTest is BaseTest {
         clearingHouse.removeMargin(ETH_PERP, amount);
         assertEq(getMargin(alice), remaining);
         assertFalse(isLiquidatable(alice));
+    }
+
+    // ---------------------------------------------------------------------
+    // Finding 46: per-slice IMR reserve rounding
+    // ---------------------------------------------------------------------
+
+    /// @dev Finding 46: a short added at an unchanged index with no funding paid used to revert
+    /// IMRBreach by 1 wei, because each slice's reserve was rounded down while the requirement on the
+    /// whole position is rounded down once. Slice reserves now round up.
+    function test_Finding46_sameSideAddAtUnchangedIndexNeverBreachesByRounding() public {
+        fundAndDeposit(alice, 50_000 * USDC_UNIT);
+        setOraclePrice(2_000.123456789123456789e18); // non-round index so each step rounds
+        uint256 seed = 0x46;
+        for (uint256 i = 0; i < 40; i++) {
+            seed = uint256(keccak256(abi.encode(seed)));
+            uint128 first = uint128(0.1 ether + seed % 2 ether);
+            uint128 second = uint128(0.1 ether + (seed >> 128) % 2 ether);
+
+            uint256 snap = vm.snapshotState();
+            vm.startPrank(alice);
+            clearingHouse.openPosition(ETH_PERP, false, first, 0);
+            clearingHouse.openPosition(ETH_PERP, false, second, 0); // mark falls, index unchanged
+            vm.stopPrank();
+            assertEq(getPosition(alice).size, -int256(uint256(first) + uint256(second)));
+            vm.revertToState(snap);
+        }
     }
 }

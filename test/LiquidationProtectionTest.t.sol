@@ -10,19 +10,22 @@ import {IClearingHouse} from "../src/Interfaces/IClearingHouse.sol";
 contract LiquidationProtectionTest is BaseTest {
     uint128 internal constant VICTIM_SIZE = 50 ether; // 5% of the 1,000 ETH virtual reserve
     uint128 internal constant PUSH_SIZE = 400 ether;
-    uint256 internal constant VICTIM_DEPOSIT = 8_400 * 1e18;
+    // Covers the open's reserve (initial margin plus its own loss at the index) and fee.
+    uint256 internal constant VICTIM_DEPOSIT = 11_000 * 1e18;
     uint256 internal constant ATTACKER_DEPOSIT = 250_000 * 1e18;
 
-    /// @dev Thin long that passes IMR and the post-trade MMR check.
+    /// @dev Thin long: its margin, net of its own loss at the index, is just the initial margin.
     function _openThinLong() internal {
         fundAndDeposit(alice, VICTIM_DEPOSIT);
-        openWithMargin(alice, ETH_PERP, true, VICTIM_SIZE, 0, 2_600 * USDC_UNIT);
+        vm.prank(alice);
+        clearingHouse.openPosition(ETH_PERP, true, VICTIM_SIZE, 0);
     }
 
     /// @dev Thin short mirroring _openThinLong.
     function _openThinShort() internal {
         fundAndDeposit(alice, VICTIM_DEPOSIT);
-        openWithMargin(alice, ETH_PERP, false, VICTIM_SIZE, 0, 2_600 * USDC_UNIT);
+        vm.prank(alice);
+        clearingHouse.openPosition(ETH_PERP, false, VICTIM_SIZE, 0);
     }
 
     function _attackerPushes(bool isLong) internal {
@@ -40,7 +43,7 @@ contract LiquidationProtectionTest is BaseTest {
 
     function test_FrontRunLiquidationOfLongReverts() public {
         _openThinLong();
-        setOraclePrice(1_990 * PRICE_PRECISION);
+        setOraclePrice(1_930 * PRICE_PRECISION);
         assertTrue(isLiquidatable(alice));
 
         _attackerPushes(false); // mark pushed far below index
@@ -63,7 +66,7 @@ contract LiquidationProtectionTest is BaseTest {
 
     function test_FrontRunLiquidationOfShortReverts() public {
         _openThinShort();
-        setOraclePrice(2_010 * PRICE_PRECISION);
+        setOraclePrice(2_060 * PRICE_PRECISION);
         assertTrue(isLiquidatable(alice));
 
         _attackerPushes(true); // mark pushed far above index
@@ -86,7 +89,7 @@ contract LiquidationProtectionTest is BaseTest {
 
     function test_OwnerCanWidenTheBand() public {
         _openThinLong();
-        setOraclePrice(1_990 * PRICE_PRECISION);
+        setOraclePrice(1_930 * PRICE_PRECISION);
         _attackerPushes(false);
 
         // The band is capped at mmrBps - liquidationPenaltyBps, so widening it means raising the MMR.
@@ -100,11 +103,11 @@ contract LiquidationProtectionTest is BaseTest {
 
     function test_BandIsMeasuredOnThePreTradeMark() public {
         _openThinLong();
-        setOraclePrice(1_990 * PRICE_PRECISION);
+        setOraclePrice(1_930 * PRICE_PRECISION);
         _attackerPushes(false);
 
-        // Even a tiny band violation by the pushed pre-trade mark is caught.
-        _setBand(1);
+        // Even at the narrowest allowed band, the pushed pre-trade mark is caught.
+        _setBand(clearingHouse.MIN_LIQUIDATION_BAND_BPS());
         vm.prank(liquidator);
         vm.expectPartialRevert(ClearingHouse.LiquidationPriceOutOfBand.selector);
         clearingHouse.liquidate(alice, ETH_PERP, VICTIM_SIZE, 0);
@@ -114,18 +117,22 @@ contract LiquidationProtectionTest is BaseTest {
 
     function test_DefaultBandIsFivePercentCappedAtMmrMinusPenalty() public view {
         assertEq(clearingHouse.DEFAULT_LIQUIDATION_PRICE_BAND_BPS(), 500);
-        // Harness: MMR 250 bps, penalty 200 bps, so the default is capped at 50 bps.
+        // Harness: MMR 250 bps, penalty 150 bps, so the default is capped at 100 bps.
         assertEq(clearingHouse.liquidationPriceBandBps(ETH_PERP), MMR_BPS - LIQUIDATION_PENALTY_BPS);
     }
 
     function test_OwnerSetsBandAndZeroRestoresDefault() public {
+        // widen mmr - penalty to 250 bps so a set band differs from the capped default
+        vm.prank(admin);
+        clearingHouse.setRiskParams(ETH_PERP, IMR_BPS, 400, LIQUIDATION_PENALTY_BPS, PENALTY_CAP, 0, 0);
+
         vm.expectEmit(true, false, false, true, address(clearingHouse));
-        emit IClearingHouse.LiquidationPriceBandSet(ETH_PERP, 30);
-        _setBand(30);
-        assertEq(clearingHouse.liquidationPriceBandBps(ETH_PERP), 30);
+        emit IClearingHouse.LiquidationPriceBandSet(ETH_PERP, 120);
+        _setBand(120);
+        assertEq(clearingHouse.liquidationPriceBandBps(ETH_PERP), 120);
 
         _setBand(0);
-        assertEq(clearingHouse.liquidationPriceBandBps(ETH_PERP), MMR_BPS - LIQUIDATION_PENALTY_BPS);
+        assertEq(clearingHouse.liquidationPriceBandBps(ETH_PERP), 400 - LIQUIDATION_PENALTY_BPS);
     }
 
     function test_BandSetterValidation() public {
@@ -143,9 +150,9 @@ contract LiquidationProtectionTest is BaseTest {
     }
 
     function test_BandStorageIsAppendedAtSlot14() public {
-        _setBand(30);
+        _setBand(100);
         bytes32 entry = keccak256(abi.encode(ETH_PERP, uint256(14)));
-        assertEq(uint256(vm.load(address(clearingHouse), entry)), 30);
+        assertEq(uint256(vm.load(address(clearingHouse), entry)), 100);
     }
 
     // --- M-6: a reverting insurance payout does not block liquidation ---
@@ -169,8 +176,7 @@ contract LiquidationProtectionTest is BaseTest {
         usdc.transfer(address(insuranceFund), 1);
 
         uint256 badDebtBefore = clearingHouse.totalBadDebt();
-        vm.prank(liquidator);
-        clearingHouse.liquidate(alice, ETH_PERP, VICTIM_SIZE, 0);
+        liquidateFully(alice, ETH_PERP, bob);
 
         assertEq(getPosition(alice).size, 0);
         assertGt(clearingHouse.totalBadDebt(), badDebtBefore);

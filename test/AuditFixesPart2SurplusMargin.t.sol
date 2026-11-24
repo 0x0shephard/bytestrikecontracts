@@ -71,25 +71,31 @@ contract AuditFixesPart2SurplusMarginTest is BaseTest {
 
         fundAndDeposit(bob, 100_000e18);
         vm.prank(bob);
-        clearingHouse.openPosition(ETH_PERP, false, 25e18, 0);
-        setOraclePrice(1_950e18);
+        // Pushed deep enough that the long's liquidation loss, which its larger opening margin
+        // (initial margin plus its own loss at the index) absorbs, still leaves it short of the penalty.
+        clearingHouse.openPosition(ETH_PERP, false, 30e18, 0);
+        setOraclePrice(INDEX);
         assertTrue(clearingHouse.isLiquidatable(alice, ETH_PERP), "A not liquidatable");
         assertFalse(clearingHouse.isLiquidatable(alice, MARKET_B), "B liquidatable");
     }
 
-    // 2% of 10 ETH at the 1,950 index, half to the liquidator and half to the fee router
-    uint256 internal constant PENALTY = 390e18;
+    // Index after the drop. The long's open reserved its own loss at the index on top of the
+    // initial margin, so the index falls below the 1,950 that liquidated a long holding only the
+    // initial margin.
+    uint256 internal constant INDEX = 1_900e18;
+    // 1.5% of 10 ETH at the index, half to the liquidator and half to the fee router
+    uint256 internal constant PENALTY = 10 * INDEX * LIQUIDATION_PENALTY_BPS / 10_000;
 
     function test_Finding12_penaltyDrawnFromSurplusMarginOnOtherPosition() public {
         _setUp(10e18, true);
         uint256 marginB = clearingHouse.getPosition(alice, MARKET_B).margin;
         uint256 badDebtBefore = clearingHouse.totalBadDebt();
 
-        vm.prank(liquidator);
-        clearingHouse.liquidate(alice, ETH_PERP, 10e18, 0);
+        liquidateFully(alice, ETH_PERP, bob);
 
         // The account pays the whole penalty: the liquidator is paid in the vault, not by the fund.
-        assertEq(vault.balanceOf(liquidator, address(usdc)), PENALTY / 2, "incentive not collected");
+        // (each liquidation call rounds its incentive up by at most 1 wei)
+        assertApproxEqAbs(vault.balanceOf(liquidator, address(usdc)), PENALTY / 2, 2, "incentive not collected");
         assertEq(usdc.balanceOf(liquidator), 0, "insurance paid the liquidator");
         assertEq(clearingHouse.totalBadDebt(), badDebtBefore, "protocol share written off");
 
@@ -101,14 +107,13 @@ contract AuditFixesPart2SurplusMarginTest is BaseTest {
     }
 
     function test_Finding12_drawStopsAtPenaltyFloor() public {
-        _setUp(2e18, false);
+        _setUp(1e18, false);
         uint256 marginB = clearingHouse.getPosition(alice, MARKET_B).margin;
-        // B's own penalty floor: 2% of 2 ETH at the index.
-        uint256 floorB = 78e18;
+        // B's own penalty floor: 1.5% of 1 ETH at the index.
+        uint256 floorB = INDEX * LIQUIDATION_PENALTY_BPS / 10_000;
         assertLt(marginB - floorB, PENALTY, "test setup: B surplus covers the whole penalty");
 
-        vm.prank(liquidator);
-        clearingHouse.liquidate(alice, ETH_PERP, 10e18, 0);
+        liquidateFully(alice, ETH_PERP, bob);
 
         assertEq(clearingHouse.getPosition(alice, MARKET_B).margin, floorB, "B drawn below its penalty floor");
         assertFalse(clearingHouse.isLiquidatable(alice, MARKET_B), "B left liquidatable");
@@ -130,5 +135,47 @@ contract AuditFixesPart2SurplusMarginTest is BaseTest {
         vm.prank(liquidator);
         clearingHouse.liquidate(alice, ETH_PERP, 10e18, 0);
         assertEq(clearingHouse.getPosition(alice, MARKET_B).margin, marginB, "unreadable market drawn");
+    }
+
+    /// @dev Finding 5 (follow-up): a partial liquidation whose slice loss leaves too little released
+    /// margin to pay the penalty used to cut the remaining position's margin before surplus margin on
+    /// the account's other positions was drawn, so the remainder's ratio worsened and the call
+    /// reverted with MustLiquidateMore although B held ample surplus.
+    function test_Finding5_partialLiquidationDrawsSurplusBeforeCuttingRemainder() public {
+        fundAndDeposit(alice, 10_000e18);
+        vm.startPrank(alice);
+        clearingHouse.openPosition(ETH_PERP, true, 10e18, 0);
+        clearingHouse.openPosition(MARKET_B, false, 10e18, 0);
+        clearingHouse.addMargin(MARKET_B, _freeCollateral(alice));
+        vm.stopPrank();
+        assertEq(_freeCollateral(alice), 0, "free collateral left");
+
+        // bob's short brings ETH_PERP's mark to 1,920 and the index follows (low enough that the
+        // released slice margin, which includes the open's own loss at the index, falls short of
+        // the penalty)
+        uint256 target = 1_920e18;
+        fundAndDeposit(bob, 500_000e18);
+        (uint256 x, uint256 y) = getReserves();
+        uint256 xTarget = _sqrtBase((x * y / target) * 1e18);
+        openWithMargin(bob, ETH_PERP, false, uint128(xTarget - x), 0, 300_000e18);
+        setOraclePrice(target);
+        assertTrue(clearingHouse.isLiquidatable(alice, ETH_PERP), "A not liquidatable");
+        assertFalse(clearingHouse.isLiquidatable(alice, MARKET_B), "B liquidatable");
+
+        uint256 marginA = clearingHouse.getPosition(alice, ETH_PERP).margin;
+        uint256 marginB = clearingHouse.getPosition(alice, MARKET_B).margin;
+        uint256 badDebtBefore = clearingHouse.totalBadDebt();
+
+        vm.prank(liquidator);
+        clearingHouse.liquidate(alice, ETH_PERP, 5e18, 0);
+
+        // the requested half was filled, the remainder kept its proportional margin, and B's surplus
+        // paid the part of the penalty the released slice margin could not
+        assertEq(clearingHouse.getPosition(alice, ETH_PERP).size, 5e18, "fill capped or clamped");
+        assertEq(clearingHouse.getPosition(alice, ETH_PERP).margin, marginA - marginA / 2, "remainder margin cut");
+        assertLt(clearingHouse.getPosition(alice, MARKET_B).margin, marginB, "B margin untouched");
+        assertFalse(clearingHouse.isLiquidatable(alice, MARKET_B), "B left liquidatable");
+        assertEq(clearingHouse.totalBadDebt(), badDebtBefore, "penalty written off");
+        assertGe(getCollateralBalance(alice), clearingHouse._totalReservedMargin(alice), "reserved margin unbacked");
     }
 }

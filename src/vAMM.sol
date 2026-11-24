@@ -15,6 +15,8 @@ contract vAMM is Initializable, UUPSUpgradeable, Ownable2StepUpgradeable, IVAMM 
 	using Calculations for uint256;
 
 	// ========= Roles =========
+	/// @dev Set once in initialize: the ClearingHouse proxy is upgraded in place, so the market's
+	///      positions never move to another clearinghouse.
 	address public clearinghouse;
 	address public registry;
 	address public oracle;
@@ -82,7 +84,6 @@ contract vAMM is Initializable, UUPSUpgradeable, Ownable2StepUpgradeable, IVAMM 
 	event ParamsSet(uint16 feeBps, uint256 frMaxBpsPerHour, uint256 kFundingX18);
 	event SwapsPaused(bool paused);
 	event FundingPoked(uint256 longPay, uint256 longReceive, uint256 shortPay, uint256 shortReceive, uint64 timestamp, int256 fundingRateX18);
-	event ClearinghouseChanged(address indexed newCH);
 	event RegistryChanged(address indexed newRegistry);
 	event OracleChanged(address indexed newOracle);
 	event MinReservesSet(uint256 minBase, uint256 minQuote);
@@ -154,7 +155,9 @@ contract vAMM is Initializable, UUPSUpgradeable, Ownable2StepUpgradeable, IVAMM 
 
 	/// @notice Buy base asset by paying quote. Trader receives baseAmount of base.
 	/// @param baseAmount Amount of base asset to buy (receive).
-	/// @param maxQuoteIn Slippage protection: maximum quote tokens willing to pay. 0 = no limit.
+	/// @param maxQuoteIn Slippage protection: maximum quote tokens willing to pay for baseAmount. 0 = no
+	///        limit. If the reserve floor clamps the fill, the limit is scaled to the filled amount so the
+	///        limit price per unit is kept.
 	/// @return baseDelta Positive base received by trader.
 	/// @return quoteDelta Negative quote paid by trader.
 	/// @return avgPriceX18 Effective execution price.
@@ -162,23 +165,63 @@ contract vAMM is Initializable, UUPSUpgradeable, Ownable2StepUpgradeable, IVAMM 
 		uint128 baseAmount,
 		uint256 maxQuoteIn
 	) external onlyCH returns (int256 baseDelta, int256 quoteDelta, uint256 avgPriceX18) {
+		return _buyBase(baseAmount, maxQuoteIn, true);
+	}
+
+	/// @notice Sell base asset to receive quote. Used for shorting or closing longs.
+	/// @param baseAmount Amount of base asset to sell.
+	/// @param minQuoteOut Slippage protection: minimum quote tokens expected to receive for baseAmount. 0 =
+	///        no limit. If the reserve floor clamps the fill, the limit is scaled to the base consumed so
+	///        the limit price per unit is kept.
+	/// @return baseDelta Negative base sold by trader.
+	/// @return quoteDelta Positive quote received by trader.
+	/// @return avgPriceX18 Effective execution price.
+	function sellBase(
+		uint128 baseAmount,
+		uint256 minQuoteOut
+	) external onlyCH returns (int256 baseDelta, int256 quoteDelta, uint256 avgPriceX18) {
+		return _sellBase(baseAmount, minQuoteOut, true);
+	}
+
+	/// @notice Closes a liquidated position: buys (`buy`) or sells `baseAmount` of base, ignoring the
+	///         reserve floors, so a trade that parks a reserve on its floor cannot block liquidations.
+	/// @dev ClearingHouse-only. ClearingHouse.liquidate caps the size so the average fill stays within
+	///      mmrBps - liquidationPenaltyBps of the index (_maxLiquidationBase), which bounds how far the
+	///      reserves can move. The floors still clamp every other trade.
+	/// @param amountLimit maxQuoteIn when buying, minQuoteOut when selling; 0 = no limit.
+	function liquidationSwap(
+		bool buy,
+		uint128 baseAmount,
+		uint256 amountLimit
+	) external onlyCH returns (int256 baseDelta, int256 quoteDelta, uint256 avgPriceX18) {
+		return buy ? _buyBase(baseAmount, amountLimit, false) : _sellBase(baseAmount, amountLimit, false);
+	}
+
+	/// @dev buyBase, with the base reserve floor applied only when `useFloor`.
+	function _buyBase(
+		uint128 baseAmount,
+		uint256 maxQuoteIn,
+		bool useFloor
+	) internal returns (int256 baseDelta, int256 quoteDelta, uint256 avgPriceX18) {
 		require(!swapsPaused, "Swaps paused");
 		require(baseAmount > 0, "amount=0");
 		uint256 X = reserveBase;
 		uint256 Y = reserveQuote;
 		uint256 fee_ = feeBps;
-		require(uint256(baseAmount) < X, "insufficient X");
+		uint256 requestedBase = uint256(baseAmount);
 
 		// Clamp to available capacity at the reserve boundary so that
 		// near-boundary trades are partially filled instead of reverting.
 		// This prevents front-running from blocking liquidations.
-		if (minReserveBase > 0) {
+		if (useFloor && minReserveBase > 0) {
 			uint256 available = X > minReserveBase ? X - minReserveBase : 0;
 			require(available > 0, "Reserve base depleted");
 			if (uint256(baseAmount) > available) {
 				baseAmount = uint128(available);
 			}
 		}
+		// After the clamp, so that with a floor every oversized order is partly filled
+		require(uint256(baseAmount) < X, "insufficient X");
 
 		// Uniswap v2 inverse formula (solve for gross quote in given base out):
 		// inWithFeeScaled = dx * Y * 10000 / (X - dx)
@@ -187,7 +230,11 @@ contract vAMM is Initializable, UUPSUpgradeable, Ownable2StepUpgradeable, IVAMM 
 		uint256 grossQuoteIn = Calculations.mulDivRoundingUp(inWithFeeScaled, 1, BPS_DENOMINATOR - fee_);
 
 		avgPriceX18 = Calculations.mulDivRoundingUp(grossQuoteIn, 1e18, uint256(baseAmount));
-		require(maxQuoteIn == 0 || grossQuoteIn <= maxQuoteIn, "slippage");
+		// maxQuoteIn is a total for requestedBase: scale it to a clamped fill (rounded down)
+		require(
+			maxQuoteIn == 0 || grossQuoteIn <= Calculations.mulDiv(maxQuoteIn, uint256(baseAmount), requestedBase),
+			"slippage"
+		);
 
 		// Accrue funding at current (pre-trade) mark price before reserves change
 		_accrueFunding();
@@ -207,16 +254,12 @@ contract vAMM is Initializable, UUPSUpgradeable, Ownable2StepUpgradeable, IVAMM 
 		emit Swap(msg.sender, baseDelta, quoteDelta, avgPriceX18);
 	}
 
-	/// @notice Sell base asset to receive quote. Used for shorting or closing longs.
-	/// @param baseAmount Amount of base asset to sell.
-	/// @param minQuoteOut Slippage protection: minimum quote tokens expected to receive. 0 = no limit.
-	/// @return baseDelta Negative base sold by trader.
-	/// @return quoteDelta Positive quote received by trader.
-	/// @return avgPriceX18 Effective execution price.
-	function sellBase(
+	/// @dev sellBase, with the quote reserve floor applied only when `useFloor`.
+	function _sellBase(
 		uint128 baseAmount,
-		uint256 minQuoteOut
-	) external onlyCH returns (int256 baseDelta, int256 quoteDelta, uint256 avgPriceX18) {
+		uint256 minQuoteOut,
+		bool useFloor
+	) internal returns (int256 baseDelta, int256 quoteDelta, uint256 avgPriceX18) {
 		require(!swapsPaused, "Swaps paused");
 		require(baseAmount > 0, "amount=0");
 		uint256 X = reserveBase;
@@ -232,7 +275,7 @@ contract vAMM is Initializable, UUPSUpgradeable, Ownable2StepUpgradeable, IVAMM 
 
 		// Clamp to available reserve capacity so that near-boundary trades
 		// are partially filled instead of reverting.
-		if (minReserveQuote > 0) {
+		if (useFloor && minReserveQuote > 0) {
 			uint256 newReserveQuote = Y - quoteOut;
 			if (newReserveQuote < minReserveQuote) {
 				uint256 maxQuoteOut = Y > minReserveQuote ? Y - minReserveQuote : 0;
@@ -251,7 +294,12 @@ contract vAMM is Initializable, UUPSUpgradeable, Ownable2StepUpgradeable, IVAMM 
 		require(quoteOut > 0, "no out");
 
 		avgPriceX18 = Calculations.mulDiv(quoteOut, 1e18, grossBaseIn);
-		require(minQuoteOut == 0 || quoteOut >= minQuoteOut, "slippage");
+		// minQuoteOut is a total for baseAmount: scale it to a clamped fill (rounded up)
+		require(
+			minQuoteOut == 0
+				|| quoteOut >= Calculations.mulDivRoundingUp(minQuoteOut, grossBaseIn, uint256(baseAmount)),
+			"slippage"
+		);
 
 		// Accrue funding at current (pre-trade) mark price before reserves change
 		_accrueFunding();
@@ -556,6 +604,7 @@ contract vAMM is Initializable, UUPSUpgradeable, Ownable2StepUpgradeable, IVAMM 
 			// Index outage (revert or zero): advance the clock without accruing so
 			// outage time is never charged to payers.
 			lastFundingTimestamp = uint64(block.timestamp);
+			emit FundingSkipped(uint64(block.timestamp));
 		}
 
 		// Derive the signed funding rate delta from the long pay index change
@@ -572,9 +621,12 @@ contract vAMM is Initializable, UUPSUpgradeable, Ownable2StepUpgradeable, IVAMM 
 	}
 
 	/// @notice Toggles the swap execution flag, enabling or disabling all trading through the vAMM.
+	/// @dev Registry-only, so the flag always moves with MarketRegistry.pauseMarket and funding never
+	///      runs while the registry keeps the market paused. setRegistry must be called on every vAMM
+	///      before its market can be paused.
 	/// @param paused True to pause swaps, false to resume.
 	function pauseSwaps(bool paused) external {
-		require(msg.sender == owner() || msg.sender == clearinghouse || msg.sender == registry, "Not authorized");
+		require(msg.sender == registry, "Not authorized");
 		if (paused) {
 			// Flush any accumulated funding under the current price before pausing
 			_pokeFundingInternal();
@@ -594,14 +646,6 @@ contract vAMM is Initializable, UUPSUpgradeable, Ownable2StepUpgradeable, IVAMM 
 		totalShortOI = shortOI;
 	}
 
-	/// @notice Updates the clearinghouse contract authorized to interact with the vAMM.
-	/// @param newCH Address of the replacement clearinghouse.
-	function setClearinghouse(address newCH) external onlyOwner {
-		require(newCH != address(0), "CH=0");
-		clearinghouse = newCH;
-		emit ClearinghouseChanged(newCH);
-	}
-
 	/// @notice Updates the market registry authorized to pause/unpause swaps.
 	/// @param newRegistry Address of the replacement registry.
 	function setRegistry(address newRegistry) external onlyOwner {
@@ -611,15 +655,18 @@ contract vAMM is Initializable, UUPSUpgradeable, Ownable2StepUpgradeable, IVAMM 
 	}
 
 	/// @notice Sets the oracle used to retrieve index prices for funding calculations.
-	/// @dev Flushes pending funding at the old oracle price, then refreshes the cache with the new oracle.
-	/// @param newOracle Address of the oracle contract; must not be zero.
-	function setOracle(address newOracle) external onlyOwner {
+	/// @dev Registry-only: MarketRegistry.setOracle (and addMarket) move the market's risk oracle and
+	///      this funding oracle in one call, so the two never split. Flushes pending funding at the old
+	///      oracle price, then seeds the cache from the new oracle, which must report a price.
+	/// @param newOracle Address of the oracle contract; must not be zero and must return a non-zero price.
+	function setOracle(address newOracle) external {
+		require(msg.sender == registry, "Not registry");
 		require(newOracle != address(0), "oracle=0");
 		_pokeFundingInternal(); // Flush funding at old oracle price; skipped (clock advanced) while it is down
+		uint256 price = IOracle(newOracle).getPrice();
+		require(price > 0, "oracle price=0");
 		oracle = newOracle;
-		try IOracle(newOracle).getPrice() returns (uint256 price) {
-			if (price > 0) _cachedIndexPriceX18 = price;
-		} catch {}
+		_cachedIndexPriceX18 = price;
 		emit OracleChanged(newOracle);
 	}
 

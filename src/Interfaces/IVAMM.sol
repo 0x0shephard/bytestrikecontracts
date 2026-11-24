@@ -27,6 +27,14 @@ interface IVAMM {
         uint256 minQuoteOut
     ) external returns (int256 baseDelta, int256 quoteDelta, uint256 avgPriceX18);
 
+    /// @notice ClearingHouse-only liquidation close: buys (`buy`) or sells `baseAmount` of base without
+    ///         the reserve floor clamp. `amountLimit` is maxQuoteIn when buying, minQuoteOut when selling.
+    function liquidationSwap(
+        bool buy,
+        uint128 baseAmount,
+        uint256 amountLimit
+    ) external returns (int256 baseDelta, int256 quoteDelta, uint256 avgPriceX18);
+
     // ========= Views =========
     /// @notice Current mark price derived from sqrtPrice (1e18-scaled quote per base).
     function getMarkPrice() external view returns (uint256);
@@ -97,4 +105,13 @@ interface IVAMM {
 
     /// @notice Optional trading pause (e.g., after lastTradeTimestamp for dated futures). Closing-only is enforced by CH.
     function pauseSwaps(bool paused) external;
+
+    /// @notice Registry-only: moves the funding index oracle (MarketRegistry.setOracle / addMarket).
+    function setOracle(address newOracle) external;
+
+    /// @notice Index oracle read for funding.
+    function oracle() external view returns (address);
+
+    /// @notice Market registry allowed to pause swaps and set the oracle.
+    function registry() external view returns (address);
 }
