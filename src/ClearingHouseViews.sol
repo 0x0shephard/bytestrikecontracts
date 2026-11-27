@@ -59,8 +59,9 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
     ///      Replays settleAccountFunding over the account's markets on the same quote token, in the
     ///      same order and with the same rules: a credit adds its tokens to the balance and their value
     ///      to that market's margin; a debit (pending funding net of carried debt) is paid up to the
-    ///      paying market's margin plus the free collateral value and the balance, the rest staying as
-    ///      debt; then markets left in debt are retried. Pending funding is read from the vAMMs'
+    ///      backed part of the paying market's margin plus the free collateral value and the balance
+    ///      (cutting paid * reserved / value of nominal margin when the balance is worth less than the
+    ///      reserve), the rest staying as debt; then markets left in debt are retried. Pending funding is read from the vAMMs'
     ///      current indices.
     function carriesFundingDebt(address account, bytes32 marketId) external view returns (bool) {
         if (_pendingFunding(account, marketId) - int256(positions[account][marketId].fundingDebt) >= 0) {
@@ -95,7 +96,7 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
                 if (!sameQuote[i] || x == 0 || (pass == 1 && x > 0)) continue;
                 if (x > 0) {
                     uint256 units = Calculations.mulDiv(uint256(x), baseUnit, 1e18);
-                    uint256 v = _quoteValueX18(quote, units);
+                    uint256 v = _creditValueX18(quote, units);
                     bal += units;
                     margin[i] += v;
                     reserved += v;
@@ -103,7 +104,10 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
                 } else {
                     uint256 debit = uint256(-x);
                     uint256 value = bal == 0 ? 0 : _quoteValueX18(quote, bal);
-                    uint256 cap = margin[i] + (value > reserved ? value - reserved : 0);
+                    // Below the reserved margin each margin is backed only in the ratio value / reserved.
+                    uint256 cap = value >= reserved
+                        ? margin[i] + (value - reserved)
+                        : Calculations.mulDiv(margin[i], value, reserved);
                     uint256 paidX18 = debit < cap ? debit : cap;
                     uint256 units = Calculations.mulDivRoundingUp(paidX18, baseUnit, 1e18);
                     if (units > bal) {
@@ -111,7 +115,10 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
                         paidX18 = Calculations.mulDiv(bal, 1e18, baseUnit);
                     }
                     bal -= units;
-                    uint256 cut = paidX18 < margin[i] ? paidX18 : margin[i];
+                    uint256 cut = paidX18 == 0 || value >= reserved
+                        ? paidX18
+                        : Calculations.mulDivRoundingUp(paidX18, reserved, value);
+                    if (cut > margin[i]) cut = margin[i];
                     margin[i] -= cut;
                     reserved = reserved > cut ? reserved - cut : 0;
                     net[i] = -int256(debit - paidX18);
@@ -119,29 +126,5 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
             }
         }
         return net[target] < 0;
-    }
-
-    /// @dev Funding not yet settled for a position, from the vAMM's current (accrued) indices, minus
-    ///      the holding fee accrued since its last settlement.
-    function _pendingFunding(address account, bytes32 marketId) internal view returns (int256) {
-        IClearingHouse.PositionView storage position = positions[account][marketId];
-        if (position.size == 0) return 0;
-        IMarketRegistry.Market memory m = IMarketRegistry(marketRegistry).getMarket(marketId);
-        IVAMM vamm = IVAMM(m.vamm);
-        uint256 payDelta;
-        uint256 receiveDelta;
-        if (position.size > 0) {
-            payDelta = vamm.currentCumulativeLongPayPerUnitX18() - position.lastFundingPayIndex;
-            receiveDelta = vamm.currentCumulativeLongReceivePerUnitX18() - position.lastFundingReceiveIndex;
-        } else {
-            payDelta = vamm.currentCumulativeShortPayPerUnitX18() - position.lastFundingPayIndex;
-            receiveDelta = vamm.currentCumulativeShortReceivePerUnitX18() - position.lastFundingReceiveIndex;
-        }
-        uint256 absSize = uint256(position.size > 0 ? position.size : -position.size);
-        return (
-            receiveDelta >= payDelta
-                ? int256(Calculations.mulDiv(receiveDelta - payDelta, absSize, 1e18))
-                : -int256(Calculations.mulDivRoundingUp(payDelta - receiveDelta, absSize, 1e18))
-        ) - int256(_holdingFeeDue(position, m.oracle, _holdingFeeIndex(holdingFees[marketId])));
     }
 }

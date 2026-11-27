@@ -23,6 +23,10 @@ interface IClearingHouse {
         uint256 fundingDebtSurplus;
         // Market holding fee index (HoldingFee.cumulativeX18) at the position's last settlement.
         uint256 lastHoldingFeeIndexX18;
+        // Liquidation penalty charged since the position last became liquidatable, in quote value
+        // (1e18). The penalties of one liquidatable episode are capped at penaltyCap in total; reset
+        // once a liquidation leaves the position healthy or closed, and by addMargin or a trade.
+        uint256 liquidationPenaltyCharged;
     }
 
     struct MarketRiskParams {
@@ -121,6 +125,9 @@ interface IClearingHouse {
         uint256 oldReservedMargin,
         uint256 newReservedMargin
     );
+
+    /// @notice The MarketRegistry this ClearingHouse reads markets from.
+    function marketRegistry() external view returns (address);
 
     /// @notice Deposit collateral into the vault.
     function deposit(address token, uint256 amount) external;

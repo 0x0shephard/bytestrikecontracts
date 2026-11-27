@@ -5,6 +5,7 @@ import {IClearingHouse} from "./Interfaces/IClearingHouse.sol";
 import {ICollateralVault} from "./Interfaces/ICollateralVault.sol";
 import {IMarketRegistry} from "./Interfaces/IMarketRegistry.sol";
 import {IOracle} from "./Interfaces/IOracle.sol";
+import {IVAMM} from "./Interfaces/IVAMM.sol";
 import {Calculations} from "./Libraries/Calculations.sol";
 
 /// @notice Storage layout and shared helpers of the ClearingHouse delegatecall targets
@@ -89,6 +90,30 @@ abstract contract ClearingHouseLogicBase {
         return Calculations.mulDivRoundingUp(notional, feeIndex - position.lastHoldingFeeIndexX18, 1e18);
     }
 
+    /// @dev Funding not yet settled for a position, from the vAMM's current (accrued) indices, minus
+    ///      the holding fee accrued since its last settlement.
+    function _pendingFunding(address account, bytes32 marketId) internal view returns (int256) {
+        IClearingHouse.PositionView storage position = positions[account][marketId];
+        if (position.size == 0) return 0;
+        IMarketRegistry.Market memory m = IMarketRegistry(marketRegistry).getMarket(marketId);
+        IVAMM vamm = IVAMM(m.vamm);
+        uint256 payDelta;
+        uint256 receiveDelta;
+        if (position.size > 0) {
+            payDelta = vamm.currentCumulativeLongPayPerUnitX18() - position.lastFundingPayIndex;
+            receiveDelta = vamm.currentCumulativeLongReceivePerUnitX18() - position.lastFundingReceiveIndex;
+        } else {
+            payDelta = vamm.currentCumulativeShortPayPerUnitX18() - position.lastFundingPayIndex;
+            receiveDelta = vamm.currentCumulativeShortReceivePerUnitX18() - position.lastFundingReceiveIndex;
+        }
+        uint256 absSize = uint256(position.size > 0 ? position.size : -position.size);
+        return (
+            receiveDelta >= payDelta
+                ? int256(Calculations.mulDiv(receiveDelta - payDelta, absSize, 1e18))
+                : -int256(Calculations.mulDivRoundingUp(payDelta - receiveDelta, absSize, 1e18))
+        ) - int256(_holdingFeeDue(position, m.oracle, _holdingFeeIndex(holdingFees[marketId])));
+    }
+
     function _reservedMarginForToken(address account, address quoteToken) internal view returns (uint256 reserved) {
         bytes32[] memory markets = _userActiveMarkets[account];
         for (uint256 i = 0; i < markets.length; i++) {
@@ -113,9 +138,23 @@ abstract contract ClearingHouseLogicBase {
     ///      price capped at par (1e18 per whole token, before the haircut). Realized PnL and funding
     ///      are debited at par, so a token must not back more margin than it pays at that rate.
     function _quoteValueX18(address quoteToken, uint256 amount) internal view returns (uint256) {
+        return _parValueX18(quoteToken, amount, true);
+    }
+
+    /// @dev Value of credited tokens (realized profit or funding credit) as margin: the same par-capped
+    ///      value, but a credit the vault values at zero (dust after the haircut) backs no margin
+    ///      instead of reverting, so a dust credit cannot block the settlement that carries it.
+    function _creditValueX18(address quoteToken, uint256 amount) internal view returns (uint256) {
+        return _parValueX18(quoteToken, amount, false);
+    }
+
+    function _parValueX18(address quoteToken, uint256 amount, bool strict) private view returns (uint256) {
         if (amount == 0) return 0;
         uint256 v = ICollateralVault(vault).getTokenValueX18(quoteToken, amount);
-        if (!(v > 0)) revert QuoteTokenValuationUnavailable();
+        if (v == 0) {
+            if (strict) revert QuoteTokenValuationUnavailable();
+            return 0;
+        }
         ICollateralVault.CollateralConfig memory cfg = ICollateralVault(vault).getConfig(quoteToken);
         uint256 par = Calculations.mulDiv(
             Calculations.mulDiv(1e18, amount, cfg.baseUnit), BPS_DENOMINATOR - cfg.haircutBps, BPS_DENOMINATOR
