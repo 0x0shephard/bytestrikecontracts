@@ -62,6 +62,11 @@ contract vAMM is Initializable, UUPSUpgradeable, Ownable2StepUpgradeable, IVAMM 
 	uint256 public constant RESET_COOLDOWN = 1 hours;
 	/// @notice Timestamp of the last resetReserves call
 	uint64 public lastResetTimestamp;
+	/// @notice Largest reserve floor, in bps of the live reserve: a floor may take at most half of it,
+	///         so trades keep real headroom above it.
+	uint256 public constant MAX_FLOOR_BPS = 5_000;
+	/// @notice Largest funding clamp per hour (1%), well inside the margin buffer above maintenance.
+	uint256 public constant MAX_FR_BPS_PER_HOUR = 100;
 
 	// ========= Funding surplus (appended storage) =========
 	/// @dev Per paying unit, the part of the long (short) pay index that no receiver is credited: the
@@ -121,6 +126,7 @@ contract vAMM is Initializable, UUPSUpgradeable, Ownable2StepUpgradeable, IVAMM 
 		require(liquidity_ > 0, "L=0");
 		require(feeBps_ == 0, "vAMM fee must be 0");
 		require(frMaxBpsPerHour_ > 0, "frMax=0");
+		require(frMaxBpsPerHour_ <= MAX_FR_BPS_PER_HOUR, "frMax too high");
 		require(kFundingX18_ > 0, "kFunding=0");
 
 		__Ownable_init(msg.sender);
@@ -482,6 +488,7 @@ contract vAMM is Initializable, UUPSUpgradeable, Ownable2StepUpgradeable, IVAMM 
 		_pokeFundingInternal();
 		require(feeBps_ == 0, "vAMM fee must be 0");
 		require(frMaxBpsPerHour_ > 0, "frMax=0");
+		require(frMaxBpsPerHour_ <= MAX_FR_BPS_PER_HOUR, "frMax too high");
 		require(kFundingX18_ > 0, "kFunding=0");
 		feeBps = feeBps_;
 		frMaxBpsPerHour = frMaxBpsPerHour_;
@@ -497,6 +504,9 @@ contract vAMM is Initializable, UUPSUpgradeable, Ownable2StepUpgradeable, IVAMM 
 	/// @dev ClearingHouse-only: funding may only accrue when ClearingHouse can also settle it, so the
 	///      ClearingHouse checks the quote-token oracle first and calls skipFunding instead when it is down.
 	///      Keepers advance funding through ClearingHouse.settleFunding.
+	/// @dev Funding for a gap past the cap is not charged, so a keeper must settle every market at least
+	///      every 30 minutes (script/FundingKeeper.s.sol). The cap stays: it bounds what the first
+	///      settlement after an outage that no settlement observed can charge.
 	uint256 public constant MAX_FUNDING_ELAPSED = 1 hours; // 1 hour cap per update
 
 	function pokeFunding() external onlyCH returns (uint256 longPay, uint256 longReceive, uint256 shortPay, uint256 shortReceive) {
@@ -509,14 +519,21 @@ contract vAMM is Initializable, UUPSUpgradeable, Ownable2StepUpgradeable, IVAMM 
 		);
 	}
 
-	/// @notice Advances the funding clock without accruing any funding.
+	/// @notice Accrues funding up to `liveUntil`, then advances the funding clock to now without
+	///         accruing the rest.
 	/// @dev ClearingHouse-only. Called instead of pokeFunding while funding cannot be settled
 	///      (the quote-token oracle is unavailable), so payers are never charged for time in which
-	///      they cannot close, add margin or withdraw.
-	function skipFunding() external onlyCH {
+	///      they cannot close, add margin or withdraw. `liveUntil` is when settlement stopped being
+	///      possible (e.g. the moment the quote feed went stale or the sequencer went down): the time
+	///      before it was live and is still accrued. Pass 0 when that moment is unknown, which skips
+	///      the whole interval since the last accrual.
+	/// @param liveUntil Last timestamp at which funding could be settled, or 0 if unknown.
+	function skipFunding(uint64 liveUntil) external onlyCH {
 		if (swapsPaused) return;
-		lastFundingTimestamp = uint64(block.timestamp);
-		emit FundingSkipped(uint64(block.timestamp));
+		uint64 nowTs = uint64(block.timestamp);
+		if (liveUntil > lastFundingTimestamp) _accrueFundingUntil(liveUntil < nowTs ? liveUntil : nowTs);
+		lastFundingTimestamp = nowTs;
+		emit FundingSkipped(nowTs);
 	}
 
 	/// @dev Accrue funding for the elapsed period using current mark price and cached oracle price.
@@ -524,9 +541,14 @@ contract vAMM is Initializable, UUPSUpgradeable, Ownable2StepUpgradeable, IVAMM 
 	/// Uses two separate indices scaled by OI ratio. A receiver earns at most the paying rate per
 	/// unit, so total paid == total received + surplus, the surplus being tracked per paying unit.
 	function _accrueFunding() internal {
+		_accrueFundingUntil(uint64(block.timestamp));
+	}
+
+	/// @dev Accrues funding from lastFundingTimestamp to `nowTs` (at most block.timestamp) and moves
+	///      the clock to `nowTs`.
+	function _accrueFundingUntil(uint64 nowTs) internal {
 		if (swapsPaused) return;
 
-		uint64 nowTs = uint64(block.timestamp);
 		uint64 lastTs = lastFundingTimestamp;
 		if (nowTs <= lastTs) return;
 		if (_cachedIndexPriceX18 == 0) return;
@@ -630,9 +652,14 @@ contract vAMM is Initializable, UUPSUpgradeable, Ownable2StepUpgradeable, IVAMM 
 		if (paused) {
 			// Flush any accumulated funding under the current price before pausing
 			_pokeFundingInternal();
-		} else {
-			// Skip the paused interval for funding so it doesn't retroactively accrue
+		} else if (swapsPaused) {
+			// Skip the paused interval for funding so it doesn't retroactively accrue. Only on a
+			// paused-to-unpaused transition: a redundant unpause must not erase funding owed.
 			lastFundingTimestamp = uint64(block.timestamp);
+			// Refresh the index cached at pause time so the first accrual prices against the current index
+			try IOracle(oracle).getPrice() returns (uint256 price) {
+				if (price > 0) _cachedIndexPriceX18 = price;
+			} catch {}
 		}
 		swapsPaused = paused;
 		emit SwapsPaused(paused);
@@ -671,9 +698,14 @@ contract vAMM is Initializable, UUPSUpgradeable, Ownable2StepUpgradeable, IVAMM 
 	}
 
 	/// @notice Sets minimum reserve thresholds to prevent reserve depletion
+	/// @dev Each floor may be at most MAX_FLOOR_BPS (half) of the live reserve, so a floor never sits at
+	///      or just under a reserve and blocks closes and liquidations on one side. A rescue sets the
+	///      floors after resetReserves, not before.
 	/// @param minBase_ Minimum base reserve (1e18 units)
 	/// @param minQuote_ Minimum quote reserve (1e18 units)
 	function setMinReserves(uint256 minBase_, uint256 minQuote_) external onlyOwner {
+		require(minBase_ <= reserveBase * MAX_FLOOR_BPS / BPS_DENOMINATOR, "minBase too close to reserve");
+		require(minQuote_ <= reserveQuote * MAX_FLOOR_BPS / BPS_DENOMINATOR, "minQuote too close to reserve");
 		minReserveBase = minBase_;
 		minReserveQuote = minQuote_;
 		emit MinReservesSet(minBase_, minQuote_);
@@ -681,11 +713,14 @@ contract vAMM is Initializable, UUPSUpgradeable, Ownable2StepUpgradeable, IVAMM 
 
 	/// @notice Emergency function to reset reserves if they become depleted
 	/// @dev Only callable by owner. Use to rescue vAMM from broken state.
-	/// Price change is limited to MAX_PRICE_CHANGE_BPS (10%) per call to prevent instant liquidations.
+	/// Price change is limited to MAX_PRICE_CHANGE_BPS (10%) per call to prevent instant liquidations:
+	/// a target further from the mark at execution is clamped to that limit, so the call is one step of
+	/// at most 10% toward the target (pass the index itself) and a trade landing first cannot revert it
+	/// or make it move the mark away from the target.
 	/// Only allowed while long and short open interest are equal: with a net open position, a change
 	/// of depth or price changes what the net side gets back on exit, and no account pays for it.
 	/// Mark is otherwise brought to the index by funding, not by resets.
-	/// @param newPriceX18 New mark price to set (quote per base, 1e18)
+	/// @param newPriceX18 Target mark price (quote per base, 1e18); clamped to within 10% of the current mark
 	/// @param newBaseReserve New base reserve amount (1e18 units)
 	function resetReserves(uint256 newPriceX18, uint256 newBaseReserve) external onlyOwner {
 		require(newPriceX18 > 0, "price=0");
@@ -699,7 +734,11 @@ contract vAMM is Initializable, UUPSUpgradeable, Ownable2StepUpgradeable, IVAMM 
 			? newPriceX18 - currentPrice
 			: currentPrice - newPriceX18;
 		uint256 maxAllowedChange = (currentPrice * MAX_PRICE_CHANGE_BPS) / BPS_DENOMINATOR;
-		require(priceDiff <= maxAllowedChange, "Price change too large");
+		if (priceDiff > maxAllowedChange) {
+			newPriceX18 = newPriceX18 > currentPrice
+				? currentPrice + maxAllowedChange
+				: currentPrice - maxAllowedChange;
+		}
 
 		// Calculate new quote reserve: Y = X * Price
 		uint256 newQuoteReserve = Calculations.mulDiv(newBaseReserve, newPriceX18, 1e18);
@@ -707,8 +746,8 @@ contract vAMM is Initializable, UUPSUpgradeable, Ownable2StepUpgradeable, IVAMM 
 		require(Calculations.mulDiv(newQuoteReserve, 1e18, newBaseReserve) > 0, "mark price=0");
 
 		// Ensure new reserves meet minimum requirements
-		require(newBaseReserve >= minReserveBase, "base < min");
-		require(newQuoteReserve >= minReserveQuote, "quote < min");
+		require(minReserveBase <= newBaseReserve * MAX_FLOOR_BPS / BPS_DENOMINATOR, "base too close to min");
+		require(minReserveQuote <= newQuoteReserve * MAX_FLOOR_BPS / BPS_DENOMINATOR, "quote too close to min");
 
 		// Flush funding at current (pre-reset) mark price and refresh oracle cache
 		_pokeFundingInternal();
@@ -727,5 +766,11 @@ contract vAMM is Initializable, UUPSUpgradeable, Ownable2StepUpgradeable, IVAMM 
 	}
 
 	function _authorizeUpgrade(address newImplementation) internal override onlyOwner {}
+
+	/// @notice Disabled: renouncing would permanently remove upgrade and repair authority
+	///         (setOracle via the registry aside, resetReserves, setMinReserves, setParams).
+	function renounceOwnership() public pure override {
+		revert("vAMM: renounce disabled");
+	}
 
 }

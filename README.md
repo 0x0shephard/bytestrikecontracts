@@ -349,23 +349,25 @@ User calls: clearingHouse.closePosition(marketId, size, priceLimit)
 
 Flow:
 1. Settle pending funding
-2. Verify size <= |position.size|
-3. Execute reverse swap on vAMM:
+2. Revert if this position, or any other position of the account on the same quote token,
+   is liquidatable (cure it with addMargin first)
+3. Verify size <= |position.size|
+4. Execute reverse swap on vAMM:
    - Long closing: Sell base, receive quote
    - Short closing: Buy base, pay quote
-4. Apply slippage check
-5. Calculate realized PnL:
+5. Apply slippage check
+6. Calculate realized PnL:
    - Long: (exitPrice - entryPrice) * closedSize / 1e18
    - Short: (entryPrice - exitPrice) * closedSize / 1e18
-6. Apply fees
-7. Update position:
+7. Apply fees
+8. Update position:
    - size -= closedSize (or += for shorts)
    - margin adjusted by PnL and fees
    - realizedPnL accumulated
-8. If fully closed:
+9. If fully closed:
    - Return remaining margin to collateral
    - Remove from _userActiveMarkets
-9. If partially closed:
+10. If partially closed:
    - The closed slice's loss is netted against that slice's margin share; only the excess reaches the remaining margin
    - Verify the remaining position stays above maintenance margin (IMR applies only to opens, increases and flips)
 ```
@@ -398,10 +400,17 @@ marginRatio = equity * 1e18 / notionalValue
 clearingHouse.addMargin(marketId, amount)
 // Transfers from vault balance to position.margin
 // Requires an open position; allowed while the market is paused
+// While a position on the same quote token is liquidatable, only liquidatable positions take margin
+
+// Deposit quote tokens straight into a position's margin (top-up)
+clearingHouse.depositMargin(marketId, tokenAmount)
+// Works while vault deposits are paused or the caps are full; reverts if the position's equity
+// after it (margin + unrealizedPnL at the index - funding debt) exceeds IMR * size * max(mark, index)
 
 // Remove margin from position to collateral
 clearingHouse.removeMargin(marketId, amount)
-// Checked: remaining margin + min(unrealizedPnL, 0) >= IMR * size * max(mark, index)
+// Checked (unrealizedPnL at the index, funding debt deducted):
+//          remaining margin + min(unrealizedPnL, 0) >= IMR * size * max(mark, index)
 //          remaining margin + unrealizedPnL >= MMR, and remaining margin >= liquidation penalty
 // Transfers from position.margin back to vault balance
 ```
@@ -412,7 +421,9 @@ clearingHouse.removeMargin(marketId, amount)
 Liquidator calls: clearingHouse.liquidate(user, marketId)
 
 Flow:
-1. Settle user's pending funding (updates unrealizedPnL)
+1. Settle user's pending funding (updates unrealizedPnL). Liquidation stays closed for 30 minutes
+   after the quote oracle's post-restart sequencer grace period ends (Oracle.sequencerGraceEndsAt),
+   so traders can top up first
 2. Check isLiquidatable(user, marketId):
    - equity < requiredMaintenanceMargin (getMarginRatio < mmrBps * 1e14), or settling funding
      would leave the position with funding debt
@@ -466,6 +477,8 @@ fundingRatePerHour = clamp(kFundingX18 * premiumFraction / 1e18, -frMaxBpsPerHou
 cumulativeFundingPerUnitX18 += fundingRatePerHour * elapsedHours
 lastFundingTime = block.timestamp
 ```
+
+**Accrual cap and funding keeper**: one accrual covers at most `MAX_FUNDING_ELAPSED` (1 hour); the funding clock still moves to the current time, so the part of a gap past the first hour is never charged. The cap is kept because it bounds what the first settlement after an oracle outage that no settlement observed can charge. A keeper must therefore call `ClearingHouse.settleFunding(marketId, address(0))` on every market at least every 30 minutes (`script/FundingKeeper.s.sol`, run with `CLEARING_HOUSE` and a comma-separated `MARKET_IDS`). While the quote-token oracle is down, settlement accrues funding up to the moment the feed went down (stale round, sequencer outage) and skips only the outage itself.
 
 **Settlement for User**:
 ```solidity
@@ -546,6 +559,19 @@ if (canLiquidate) {
 - The vAMM swap fee is fixed at 0: a fee kept in the virtual reserves would drift the mark
   and leave USDC in the vault that no account owns
 - Precision: Uses `mulDivRoundingUp` for low-decimal tokens
+
+### Holding Fee
+- Optional per market, set by the owner with `setHoldingFeeRate(marketId, rateBpsPerYear)` (0 = off,
+  at most 10,000 = 100% a year); a change applies from the moment it is set
+- Every open position pays `|size| * indexPrice * rate * time` at each funding settlement, so a
+  delta-neutral pair parked on the gross OI cap pays for the capacity it blocks
+- Charged after funding, up to the position's margin plus free collateral, and booked to the market's
+  fee router like a trade fee (pushed by `sweepFees`); without a router it goes to the funding
+  surplus. What the balance cannot pay is carried as funding debt (the position becomes liquidatable)
+  and goes to the insurance fund once paid
+- Time in which funding settlement is skipped (market paused, quote or index oracle down) is not charged;
+  on a quote-feed outage the live time before the feed became unavailable is still charged, as for funding
+- The pending fee counts in `isLiquidatable` and `getMarginRatio` like pending funding
 
 ### Fee Distribution
 ```

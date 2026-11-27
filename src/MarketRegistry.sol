@@ -3,15 +3,18 @@ pragma solidity 0.8.28;
 
 import {IMarketRegistry} from "./Interfaces/IMarketRegistry.sol";
 import {IVAMM} from "./Interfaces/IVAMM.sol";
-import {AccessControl} from "@openzeppelin/contracts/access/AccessControl.sol";
+import {AccessControlDefaultAdminRules} from "@openzeppelin/contracts/access/extensions/AccessControlDefaultAdminRules.sol";
 
 
 /// @title MarketRegistry
 /// @notice Registers, updates, and pauses perpetual markets (vAMM + Oracle + params) keyed by marketId.
-/// @dev Uses AccessControl for role-separated permissions. Events are inherited from the interface.
-contract MarketRegistry is IMarketRegistry, AccessControl {
+/// @dev Uses AccessControlDefaultAdminRules for role-separated permissions with a two-step, delayed
+///      default admin transfer. Events are inherited from the interface.
+contract MarketRegistry is IMarketRegistry, AccessControlDefaultAdminRules {
     // marketId => Market data
     mapping(bytes32 MarketId => Market) public markets;
+    /// @notice Whether a vAMM already backs a registered market (a vAMM serves exactly one market).
+    mapping(address vamm => bool) public vammInUse;
 
     /// @notice Max trade fee in basis points that governance allows (3.00%).
     uint16 public constant MAX_FEE_BPS = 300; // 3.00% cap
@@ -34,10 +37,14 @@ contract MarketRegistry is IMarketRegistry, AccessControl {
     }
 
 
+    /// @notice Delay before a scheduled DEFAULT_ADMIN_ROLE transfer can be accepted.
+    uint48 public constant INITIAL_DEFAULT_ADMIN_DELAY = 1 days;
+
     /// @notice Constructor grants DEFAULT_ADMIN to the deployer to bootstrap role assignments.
-    constructor() {
-        _grantRole(DEFAULT_ADMIN_ROLE, msg.sender);
-    }
+    /// @dev DEFAULT_ADMIN_ROLE has a single holder and moves only in two steps
+    ///      (beginDefaultAdminTransfer, then acceptDefaultAdminTransfer by the new admin after the
+    ///      delay); renouncing it goes through the same delayed two steps.
+    constructor() AccessControlDefaultAdminRules(INITIAL_DEFAULT_ADMIN_DELAY, msg.sender) {}
 
 
     /// @notice Register a new perpetual market with its vAMM, oracle, fee router, insurance fund and metadata.
@@ -62,6 +69,7 @@ contract MarketRegistry is IMarketRegistry, AccessControl {
         require(config.marketId != bytes32(0), "Zero marketId");
         require(market.vamm == address(0), "Market Exists");
         require(config.vamm != address(0), "vAMM addr(0)");
+        require(!vammInUse[config.vamm], "vAMM in use");
         require(config.oracle != address(0), "Oracle addr(0)");
         require(config.baseAsset != address(0), "Base addr(0)");
         require(config.quoteToken != address(0), "Quote addr(0)");
@@ -77,6 +85,7 @@ contract MarketRegistry is IMarketRegistry, AccessControl {
         Market storage market
     ) private {
         market.vamm = config.vamm;
+        vammInUse[config.vamm] = true;
         market.feeBps = config.feeBps;
         market.paused = false;          // markets start unpaused
         market.oracle = config.oracle;
