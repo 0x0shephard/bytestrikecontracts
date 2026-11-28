@@ -14,6 +14,10 @@ import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol
 import {ClearingHouseLogicBase} from "./ClearingHouseLogicBase.sol";
 import {ClearingHouseViews} from "./ClearingHouseViews.sol";
 
+interface IPenaltyEpisode {
+    function endPenaltyEpisode(address account, bytes32 marketId) external;
+}
+
 /// @notice Logic contract for ClearingHouse heavy functions, called via delegatecall.
 /// @dev Storage layout comes from ClearingHouseLogicBase and MUST mirror ClearingHouse exactly.
 ///      Selectors not implemented here (views moved out for size) are forwarded by the fallback to
@@ -134,12 +138,13 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
     }
 
     /// @notice Sets a market's holding fee rate, in bps of notional per year.
-    /// @dev Delegatecall target of ClearingHouse.setHoldingFeeRate (owner only). The old rate is
-    ///      accrued up to now first, so a change applies from this moment on.
+    /// @dev Delegatecall target of ClearingHouse.setHoldingFeeRate (owner only). The market's funding
+    ///      clock is first brought up to now as a settlement does (accrued while funding can be settled,
+    ///      skipped while the market is paused or an oracle is down) and the old rate accrued over it,
+    ///      so a change applies from this moment on and charges no paused or outage time.
     function setHoldingFeeRate(bytes32 marketId, uint256 rateBpsPerYear) external {
-        if (IMarketRegistry(marketRegistry).getMarket(marketId).vamm == address(0)) revert MarketNotFound();
         if (rateBpsPerYear > MAX_HOLDING_FEE_BPS_PER_YEAR) revert InvalidHoldingFeeRate();
-        _accrueHoldingFee(marketId, block.timestamp);
+        _settleFundingInternal(marketId, address(0));
         holdingFees[marketId].rateBpsPerYear = rateBpsPerYear;
         emit HoldingFeeRateSet(marketId, rateBpsPerYear);
     }
@@ -172,6 +177,21 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
                 _settleFundingInternal(markets[i], account);
             }
         }
+        // A position that is no longer liquidatable ends its penalty episode before the account trades
+        // or withdraws (every settled market) or closes it (marketId), so the protocol's owed share is
+        // collected. A liquidation's own market is still liquidatable, and its siblings are left as they are.
+        for (uint256 i = 0; i < markets.length; i++) {
+            if (settled[i] && (!sameQuoteOnly || markets[i] == marketId)) _endPenaltyEpisodeIfOpen(account, markets[i]);
+        }
+    }
+
+    /// @dev ClearingHouse.endPenaltyEpisode (a self-call) for a position in a penalty episode
+    ///      (anything charged or owed).
+    function _endPenaltyEpisodeIfOpen(address account, bytes32 marketId) internal {
+        IClearingHouse.PositionView storage position = positions[account][marketId];
+        if (position.liquidationPenaltyCharged != 0 || position.liquidationPenaltyOwed != 0) {
+            IPenaltyEpisode(address(this)).endPenaltyEpisode(account, marketId);
+        }
     }
 
     /// @notice Moves a market's booked funding surplus out of the vault to the market's insurance fund.
@@ -193,66 +213,19 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
         emit FundingSurplusSwept(marketId, m.insuranceFund, received);
     }
 
-    /// @notice Takes up to `need` token units of surplus margin from the account's positions in
-    ///         `quoteToken` (except `skipMarket`) into free collateral; see _drawSurplusMargin.
-    /// @dev Delegatecall target of ClearingHouse._collectQuote.
-    function drawSurplusMargin(address account, address quoteToken, uint256 need, uint256 balanceLeft, bytes32 skipMarket)
-        external
-        returns (uint256)
-    {
-        return _drawSurplusMargin(account, quoteToken, need, balanceLeft, skipMarket);
-    }
 
-    /// @notice Makes a liquidation penalty of `penalty` (1e18 quote value) collectable from the account.
-    /// @dev Delegatecall target of ClearingHouse.liquidate, after the trade. The penalty is charged on
-    ///      the filled size at the pre-trade risk price, and the penalties of one liquidatable episode
-    ///      are capped at penaltyCap in total (PositionView.liquidationPenaltyCharged), so a liquidation
-    ///      split over several calls pays no more than one done at once. Free collateral (which holds
-    ///      the closed slice's released margin) pays first. What it cannot cover is drawn from surplus
-    ///      margin on the account's other positions, and only the rest is cut from the margin of the
-    ///      liquidated position's remaining size, so a partial liquidation's remainder keeps its margin
-    ///      whenever the account holds surplus elsewhere.
-    function chargeLiquidationPenalty(
-        address account,
-        bytes32 marketId,
-        address quoteToken,
-        uint256 filled,
-        uint256 riskPrice
-    ) external returns (uint256 notional, uint256 penalty) {
-        notional = Calculations.mulDivRoundingUp(filled, riskPrice, 1e18);
-        IClearingHouse.MarketRiskParams storage rp = marketRiskParams[marketId];
-        penalty = Calculations.mulDivRoundingUp(notional, rp.liquidationPenaltyBps, BPS_DENOMINATOR);
-        IClearingHouse.PositionView storage position = positions[account][marketId];
-        if (rp.penaltyCap > 0) {
-            uint256 charged = position.liquidationPenaltyCharged;
-            uint256 left = rp.penaltyCap > charged ? rp.penaltyCap - charged : 0;
-            if (penalty > left) penalty = left;
-            position.liquidationPenaltyCharged = charged + penalty;
-        }
-        uint256 freeValue = _freeQuoteValue(account, quoteToken);
-        if (penalty > freeValue) {
-            uint256 balance = ICollateralVault(vault).balanceOf(account, quoteToken);
-            uint256 reservedUnits = _notionalToQuoteUnits(_reservedMarginForToken(account, quoteToken), quoteToken);
-            _drawSurplusMargin(
-                account,
-                quoteToken,
-                _notionalToQuoteUnits(penalty - freeValue, quoteToken),
-                balance < reservedUnits ? balance : reservedUnits,
-                marketId
-            );
-            freeValue = _freeQuoteValue(account, quoteToken);
-        }
-        if (penalty > freeValue) _reduceMargin(account, position, penalty - freeValue);
-    }
 
-    /// @dev Brings the market's holding fee clock up to now, accruing at the current rate only up to
-    ///      `liveUntil` (capped at now): block.timestamp accrues the whole interval, 0 none of it (time
-    ///      in which funding is skipped), and the moment the quote feed became unavailable accrues the
-    ///      live time before it, as vAMM.skipFunding does for funding. Returns the index.
-    function _accrueHoldingFee(bytes32 marketId, uint256 liveUntil) internal returns (uint256) {
+    /// @dev Brings the market's holding fee index up to the vAMM's funding clock: the current rate is
+    ///      accrued over the seconds funding has accrued since the last call (vAMM.liveFundingSeconds),
+    ///      so time funding skips (market paused, quote or index oracle down, gaps past the 1 hour
+    ///      cap) is never charged, and the live time a pause or other vAMM flush accrued before it
+    ///      is. Call after the vAMM's clock was moved. Returns the index.
+    function _accrueHoldingFee(bytes32 marketId, address vamm) internal returns (uint256) {
         IClearingHouse.HoldingFee storage h = holdingFees[marketId];
-        uint256 until = liveUntil < block.timestamp ? liveUntil : block.timestamp;
-        if (until > h.updatedAt) h.cumulativeX18 += h.rateBpsPerYear * 1e14 * (until - h.updatedAt) / 365 days;
+        uint256 live = IVAMM(vamm).liveFundingSeconds();
+        uint256 at = holdingFeeLiveSecondsAt[marketId];
+        if (live > at) h.cumulativeX18 += h.rateBpsPerYear * 1e14 * (live - at) / 365 days;
+        holdingFeeLiveSecondsAt[marketId] = live;
         h.updatedAt = block.timestamp;
         return h.cumulativeX18;
     }
@@ -281,11 +254,6 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
         }
     }
 
-    /// @dev Value of the account's quote-token balance above the margin reserved on that token.
-    function _freeQuoteValue(address account, address quoteToken) internal view returns (uint256) {
-        (uint256 value, uint256 reserved) = _quoteBacking(account, quoteToken);
-        return value > reserved ? value - reserved : 0;
-    }
 
     // =========================================================================
     // Core logic (moved from ClearingHouse)
@@ -349,8 +317,12 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
         // the account's other positions; a larger loss reverts. Taken before the position changes (a
         // full close drops the market from the reserved total, which would count its margin twice).
         uint256 lossCapUnits = type(uint256).max;
+        uint256 backingValue;
+        uint256 backingReserved;
         if (realized < 0 && !isLiquidation) {
-            lossCapUnits = _pnlToQuoteUnits(_fundingCapX18(account, position.margin, m.quoteToken), m.quoteToken, true);
+            (backingValue, backingReserved) = _quoteBacking(account, m.quoteToken);
+            lossCapUnits =
+                _pnlToQuoteUnits(_capX18(position.margin, backingValue, backingReserved), m.quoteToken, true);
         }
 
         position.size = s1;
@@ -490,6 +462,14 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
             }
         }
 
+        // While the account's quote value is below its reserved margin, a voluntary trade that realizes
+        // a loss may not lower value / reserved margin: a partial close then loses at most its slice's
+        // backed share, so it cannot strip the backing of the account's other positions.
+        if (backingValue < backingReserved) {
+            (uint256 valueAfter, uint256 reservedAfter) = _quoteBacking(account, m.quoteToken);
+            if (valueAfter * backingReserved < backingValue * reservedAfter) revert BackingRatioLowered();
+        }
+
         if (!isLiquidation && absBaseDelta > 0) {
             if (m.feeBps > 0) {
                 uint256 notional2 = Calculations.mulDivRoundingUp(absBaseDelta, execPxX18, 1e18);
@@ -569,10 +549,11 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
         IVAMM vamm = IVAMM(m.vamm);
 
         // No funding accrues while the market is not active: its traders cannot top up, trade or close.
+        // What the pause flushed (debit or credit) is still settled below, so a liquidation's own
+        // settlement books a paused sibling's flushed funding; the paused time itself stays uncharged.
         if (!IMarketRegistry(marketRegistry).isActive(marketId)) {
             vamm.skipFunding(0);
-            _accrueHoldingFee(marketId, 0);
-            return;
+            _accrueHoldingFee(marketId, m.vamm);
         }
 
         // Funding only accrues while it can be settled in the quote token. If the quote oracle is
@@ -580,22 +561,27 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
         // moment it became unavailable and the clock is then advanced without accruing, so payers are
         // not charged for time in which they cannot act and the live time before it is not dropped.
         // The same holds while the market's index oracle (the risk price) is down, since positions can
-        // then be neither closed nor liquidated; that time is skipped entirely.
-        // The holding fee index follows the same clock.
-        if (!_indexOracleLive(m.oracle)) {
-            vamm.skipFunding(0);
-            _accrueHoldingFee(marketId, 0);
-            return;
+        // then be neither closed nor liquidated: up to the moment the index oracle reports it became
+        // unreadable (IOracleAvailability, e.g. CuOracleAdapter's lastUpdatedAt + maxAge), or none of
+        // it when that moment is unknown. The holding fee index follows the same clock.
+        {
+            uint64 liveUntil = type(uint64).max;
+            if (!_indexOracleLive(m.oracle)) liveUntil = _unavailableSince(m.oracle, "");
+            if (!_quoteOracleLive(m.quoteToken)) {
+                uint64 quoteLiveUntil = _quoteUnavailableSince(m.quoteToken);
+                if (quoteLiveUntil < liveUntil) liveUntil = quoteLiveUntil;
+            }
+            if (liveUntil != type(uint64).max) {
+                vamm.skipFunding(liveUntil);
+                _accrueHoldingFee(marketId, m.vamm);
+                return;
+            }
         }
-        if (!_quoteOracleLive(m.quoteToken)) {
-            uint64 liveUntil = _quoteUnavailableSince(m.quoteToken);
-            vamm.skipFunding(liveUntil);
-            _accrueHoldingFee(marketId, liveUntil);
-            return;
-        }
+        // The vAMM's own funding flushes use the quote token to skip quote outages too.
+        if (vamm.quoteToken() == address(0)) vamm.bindQuoteToken(m.quoteToken);
 
         (uint256 longPay, uint256 longReceive, uint256 shortPay, uint256 shortReceive) = vamm.pokeFunding();
-        uint256 feeIndex = _accrueHoldingFee(marketId, block.timestamp);
+        uint256 feeIndex = _accrueHoldingFee(marketId, m.vamm);
 
         IClearingHouse.PositionView storage position = positions[account][marketId];
 
@@ -747,23 +733,7 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
         return value >= reserved ? margin + (value - reserved) : Calculations.mulDiv(margin, value, reserved);
     }
 
-    /// @dev Value of the account's quote-token balance and the margin reserved on that token.
-    function _quoteBacking(address account, address quoteToken)
-        internal
-        view
-        returns (uint256 value, uint256 reserved)
-    {
-        uint256 balance = ICollateralVault(vault).balanceOf(account, quoteToken);
-        value = balance == 0 ? 0 : _quoteValueX18(quoteToken, balance);
-        reserved = _reservedMarginForToken(account, quoteToken);
-    }
 
-    /// @dev Lowers a position's margin and the account's reserved margin by `amount`, floored at zero.
-    function _reduceMargin(address account, IClearingHouse.PositionView storage position, uint256 amount) internal {
-        uint256 cut = amount < position.margin ? amount : position.margin;
-        position.margin -= cut;
-        _totalReservedMargin[account] = _totalReservedMargin[account] > cut ? _totalReservedMargin[account] - cut : 0;
-    }
 
     /// @dev Settles funding debt carried by a position that a trade reduces. A close or flip settles
     /// all of it, writing off what the balance cannot pay only in a liquidation (a voluntary trade
@@ -952,83 +922,18 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
         shortfall = amount - seized;
     }
 
-    /// @dev Takes up to `need` token units from margin the account's open positions in `quoteToken` hold
-    ///      above both their maintenance requirement (equity net of funding debt and of pending funding
-    ///      owed) and their liquidation penalty floor, lowering those margins so reserved margin stays
-    ///      backed by the balance. A market whose index cannot be read keeps its margin instead of
-    ///      reverting the liquidation.
-    ///      `skipMarket` (the market being liquidated, or 0) is never drawn from.
-    function _drawSurplusMargin(
-        address account,
-        address quoteToken,
-        uint256 need,
-        uint256 balanceLeft,
-        bytes32 skipMarket
-    ) internal returns (uint256 drawn) {
-        if (balanceLeft == 0) return 0;
-        if (need > balanceLeft) need = balanceLeft;
-        uint256 reserved = _reservedMarginForToken(account, quoteToken);
-        if (reserved == 0) return 0;
-        uint256 valueX18 = _quoteValueX18(quoteToken, balanceLeft);
-        // A balance worth less than the reserved margin backs each margin only in that ratio.
-        uint256 backedX18 = valueX18 < reserved ? valueX18 : reserved;
-        bytes32[] memory markets = _userActiveMarkets[account];
-        for (uint256 i = 0; i < markets.length && drawn < need; i++) {
-            IMarketRegistry.Market memory mkt = IMarketRegistry(marketRegistry).getMarket(markets[i]);
-            if (markets[i] == skipMarket || mkt.quoteToken != quoteToken || mkt.oracle == address(0)) continue;
-            IClearingHouse.PositionView storage p = positions[account][markets[i]];
-            if (p.size == 0 || p.margin == 0) continue;
-            uint256 riskPrice;
-            try IOracle(mkt.oracle).getPrice() returns (uint256 price) {
-                riskPrice = price;
-            } catch {
-                continue;
-            }
-            if (riskPrice == 0) continue;
-            IClearingHouse.MarketRiskParams storage rp = marketRiskParams[markets[i]];
-            uint256 notional = Calculations.mulDivRoundingUp(uint256(p.size > 0 ? p.size : -p.size), riskPrice, 1e18);
-            uint256 penaltyFloor = Calculations.mulDivRoundingUp(notional, rp.liquidationPenaltyBps, BPS_DENOMINATOR);
-            if (rp.penaltyCap > 0 && penaltyFloor > rp.penaltyCap) penaltyFloor = rp.penaltyCap;
-            if (p.margin <= penaltyFloor) continue;
-            uint256 mm = Calculations.mulDivRoundingUp(notional, rp.mmrBps, BPS_DENOMINATOR);
-            uint256 backedMargin = Calculations.mulDiv(p.margin, backedX18, reserved);
-            int256 equity = int256(backedMargin) + _computeUnrealizedPnL(p, riskPrice) - int256(p.fundingDebt);
-            // Funding it still owes (unsettled, e.g. flushed when its market was paused) is charged at its
-            // next settlement, so it is not surplus either; pending credits are not counted.
-            {
-                int256 pending = _pendingFunding(account, markets[i]);
-                if (pending < 0) equity += pending;
-            }
-            if (equity <= int256(mm)) continue;
-            // Value that can leave: above maintenance, within the backed margin, and leaving the
-            // position at least its penalty floor (taken in nominal margin below).
-            uint256 x = uint256(equity - int256(mm));
-            if (x > backedMargin) x = backedMargin;
-            uint256 wantX18 = Calculations.mulDivRoundingUp(need - drawn, valueX18, balanceLeft);
-            uint256 units;
-            if (x >= wantX18) {
-                x = wantX18;
-                units = need - drawn;
-            } else {
-                units = Calculations.mulDiv(x, balanceLeft, valueX18);
-            }
-            uint256 take = Calculations.mulDivRoundingUp(x, reserved, backedX18);
-            uint256 maxTake = p.margin - penaltyFloor;
-            if (take > maxTake) {
-                // Scale the draw down to what the penalty floor allows.
-                units = Calculations.mulDiv(units, maxTake, take);
-                take = maxTake;
-            }
-            p.margin -= take;
-            _totalReservedMargin[account] = _totalReservedMargin[account] >= take ? _totalReservedMargin[account] - take : 0;
-            drawn += units;
-        }
-    }
 
     /// @dev When the vault oracle's quote-token price became unreadable (0 if unknown or unsupported).
     function _quoteUnavailableSince(address quoteToken) internal view returns (uint64) {
-        string memory sym = ICollateralVault(vault).getConfig(quoteToken).oracleSymbol;
-        try IOracleAvailability(ICollateralVault(vault).oracle()).priceUnavailableSince(sym) returns (uint256 t) {
+        return _unavailableSince(
+            ICollateralVault(vault).oracle(), ICollateralVault(vault).getConfig(quoteToken).oracleSymbol
+        );
+    }
+
+    /// @dev When the oracle's price for `sym` became unreadable (IOracleAvailability; 0 if unknown or
+    ///      unsupported).
+    function _unavailableSince(address priceOracle, string memory sym) internal view returns (uint64) {
+        try IOracleAvailability(priceOracle).priceUnavailableSince(sym) returns (uint256 t) {
             return t > block.timestamp ? 0 : uint64(t);
         } catch {
             return 0;
@@ -1045,13 +950,6 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
         }
     }
 
-    function _notionalToQuoteUnits(uint256 notionalX18, address quoteToken) internal view returns (uint256) {
-        if (notionalX18 == 0) return 0;
-        ICollateralVault.CollateralConfig memory cfg = ICollateralVault(vault).getConfig(quoteToken);
-        uint256 priceX18 = IOracle(ICollateralVault(vault).oracle()).getPrice(cfg.oracleSymbol);
-        if (!(priceX18 > 0)) revert QuoteOracleUnavailable();
-        return Calculations.mulDivRoundingUp(notionalX18, cfg.baseUnit, priceX18);
-    }
 
     /// @dev Converts realized PnL or funding (1e18 quote value) to quote-token units at a fixed
     /// rate of one whole token (`baseUnit`, i.e. 10**decimals) per 1e18 of quote value, independent
@@ -1072,18 +970,4 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
         return Calculations.mulDivRoundingUp(isLong ? pxX18 - indexX18 : indexX18 - pxX18, qty, 1e18);
     }
 
-    function _computeUnrealizedPnL(IClearingHouse.PositionView storage position, uint256 priceX18) internal view returns (int256) {
-        int256 size = position.size;
-        uint256 entryPrice = position.entryPriceX18;
-        if (priceX18 == 0 || size == 0 || entryPrice == 0) {
-            return 0;
-        }
-
-        uint256 absSize = uint256(size > 0 ? size : -size);
-        if (size > 0) {
-            return (int256(priceX18) - int256(entryPrice)) * int256(absSize) / 1e18;
-        } else {
-            return (int256(entryPrice) - int256(priceX18)) * int256(absSize) / 1e18;
-        }
-    }
 }
