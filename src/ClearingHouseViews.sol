@@ -5,6 +5,7 @@ import {IClearingHouse} from "./Interfaces/IClearingHouse.sol";
 import {ICollateralVault} from "./Interfaces/ICollateralVault.sol";
 import {IMarketRegistry} from "./Interfaces/IMarketRegistry.sol";
 import {IVAMM} from "./Interfaces/IVAMM.sol";
+import {IOracle} from "./Interfaces/IOracle.sol";
 import {Calculations} from "./Libraries/Calculations.sol";
 import {ClearingHouseLogicBase} from "./ClearingHouseLogicBase.sol";
 
@@ -12,6 +13,157 @@ import {ClearingHouseLogicBase} from "./ClearingHouseLogicBase.sol";
 /// @dev Deployed by ClearingHouseLogic's constructor and reached through its fallback, i.e. always by
 ///      delegatecall in ClearingHouse's storage context.
 contract ClearingHouseViews is ClearingHouseLogicBase {
+    /// @dev Mirrors ClearingHouse.DEFAULT_LIQUIDATION_PRICE_BAND_BPS and MIN_LIQUIDATION_BAND_BPS.
+    uint256 internal constant DEFAULT_LIQUIDATION_PRICE_BAND_BPS = 500;
+    uint256 internal constant MIN_LIQUIDATION_BAND_BPS = 100;
+    /// @dev Mirrors ClearingHouse.LIQUIDATION_REACTION_WINDOW.
+    uint256 internal constant LIQUIDATION_REACTION_WINDOW = 30 minutes;
+
+    error IMRBelowMMR();
+    error MMRZero();
+    error MinExceedsMax();
+    error InvalidLiquidationPriceBand();
+    error InvalidOpenInterestCaps();
+    error LiquidationReactionWindow();
+    error LiquidationPriceOutOfBand(uint256 markPriceX18, uint256 indexPriceX18);
+
+    // Admin setters, moved from ClearingHouse for size (ClearingHouse checks onlyAdmin and forwards).
+
+    /// @notice Sets the risk parameters for a market. Delegatecall target of ClearingHouse.setRiskParams.
+    function setRiskParams(
+        bytes32 marketId,
+        uint256 imrBps,
+        uint256 mmrBps,
+        uint256 liquidationPenaltyBps,
+        uint256 penaltyCap,
+        uint256 maxPositionSize,
+        uint256 minPositionSize
+    ) external {
+        if (!(IMarketRegistry(marketRegistry).getMarket(marketId).vamm != address(0))) revert MarketNotFound();
+        if (!(imrBps >= mmrBps)) revert IMRBelowMMR();
+        if (!(mmrBps > 0)) revert MMRZero();
+        if (!(minPositionSize <= maxPositionSize || maxPositionSize == 0)) revert MinExceedsMax();
+        // A liquidation inside the band must leave a position at the maintenance threshold enough
+        // margin to fund the penalty: band + penalty <= mmr. An unset band is capped by the getter
+        // at mmr - penalty, which must itself leave at least the minimum band.
+        {
+            uint256 band = _liquidationPriceBandBps[marketId];
+            if (band < MIN_LIQUIDATION_BAND_BPS) band = MIN_LIQUIDATION_BAND_BPS;
+            if (!(band + liquidationPenaltyBps <= mmrBps)) revert InvalidLiquidationPriceBand();
+        }
+
+        marketRiskParams[marketId] = IClearingHouse.MarketRiskParams({
+            imrBps: imrBps,
+            mmrBps: mmrBps,
+            liquidationPenaltyBps: liquidationPenaltyBps,
+            penaltyCap: penaltyCap,
+            maxPositionSize: maxPositionSize,
+            minPositionSize: minPositionSize
+        });
+
+        emit IClearingHouse.RiskParamsSet(
+            marketId, imrBps, mmrBps, liquidationPenaltyBps, penaltyCap, maxPositionSize, minPositionSize
+        );
+    }
+
+    /// @notice Sets the aggregate open-interest caps for a market. 0 disables a cap.
+    /// @dev Delegatecall target of ClearingHouse.setOpenInterestCaps. Lowering a cap below current OI
+    ///      never traps positions: closes, pure reductions and liquidations are never capped. Above the
+    ///      gross cap, a trade is accepted only if it moves the vAMM mark toward the index without
+    ///      crossing it, so a pushed premium can always be traded back (see checkOpenInterestCaps).
+    /// @param maxGrossOI Cap on long OI + short OI, in base units (1e18).
+    /// @param maxNetOI Cap on |long OI - short OI|, in base units (1e18). Limits new one-sided exposure only;
+    ///        closes can still leave net OI above it. Requires a non-zero maxGrossOI.
+    function setOpenInterestCaps(bytes32 marketId, uint128 maxGrossOI, uint128 maxNetOI) external {
+        if (!(IMarketRegistry(marketRegistry).getMarket(marketId).vamm != address(0))) revert MarketNotFound();
+        // Net OI can be pushed past its cap by building both sides and then closing one, so the
+        // gross cap is the hard bound and a net cap is only accepted alongside one.
+        if (maxNetOI != 0 && (maxGrossOI == 0 || maxNetOI > maxGrossOI)) revert InvalidOpenInterestCaps();
+
+        openInterestCaps[marketId] = IClearingHouse.OpenInterestCaps({maxGrossOI: maxGrossOI, maxNetOI: maxNetOI});
+        emit IClearingHouse.OpenInterestCapsSet(marketId, maxGrossOI, maxNetOI);
+    }
+
+    /// @notice Sets how far the pre-trade mark may be worse than the index for a liquidation.
+    ///         0 restores the default (5%, capped at mmrBps - liquidationPenaltyBps).
+    /// @dev Delegatecall target of ClearingHouse.setLiquidationPriceBand.
+    /// @param bandBps Band in bps; at least MIN_LIQUIDATION_BAND_BPS, and bandBps + liquidationPenaltyBps
+    ///        must not exceed mmrBps, so the market's risk parameters must be set first.
+    function setLiquidationPriceBand(bytes32 marketId, uint256 bandBps) external {
+        if (!(IMarketRegistry(marketRegistry).getMarket(marketId).vamm != address(0))) revert MarketNotFound();
+        IClearingHouse.MarketRiskParams storage rp = marketRiskParams[marketId];
+        if (bandBps != 0 && (bandBps < MIN_LIQUIDATION_BAND_BPS || bandBps + rp.liquidationPenaltyBps > rp.mmrBps)) {
+            revert InvalidLiquidationPriceBand();
+        }
+        _liquidationPriceBandBps[marketId] = bandBps;
+        emit IClearingHouse.LiquidationPriceBandSet(marketId, bandBps);
+    }
+
+    /// @notice 1 if a position of the account on `quoteToken`, other than the one in `skip`, is
+    ///         liquidatable (ClearingHouse.isLiquidatable); otherwise 2 if `mode` skipped a position,
+    ///         else 0.
+    /// @dev Delegatecall target of ClearingHouse._hasLiquidatable. Mode 0 (withdraw, openPosition)
+    ///      reads every position and reverts if an index cannot be read. Mode 1 (addMargin) skips a
+    ///      position whose index cannot be read; mode 2 (closePosition) also skips a liquidatable
+    ///      position on a paused market. No keeper can liquidate a skipped position until its index or
+    ///      market is back, so it does not block the call.
+    function hasLiquidatable(address account, address quoteToken, bytes32 skip, uint256 mode)
+        external
+        view
+        returns (uint256 result)
+    {
+        bytes32[] memory markets = _userActiveMarkets[account];
+        for (uint256 i = 0; i < markets.length; i++) {
+            if (markets[i] == skip) continue;
+            IMarketRegistry.Market memory mk = IMarketRegistry(marketRegistry).getMarket(markets[i]);
+            if (mk.quoteToken != quoteToken) continue;
+            if (mode != 0 && !_indexReadable(mk.oracle)) {
+                result = 2;
+                continue;
+            }
+            if (IClearingHouse(address(this)).isLiquidatable(account, markets[i])) {
+                if (mode == 2 && !IMarketRegistry(marketRegistry).isActive(markets[i])) {
+                    result = 2;
+                    continue;
+                }
+                return 1;
+            }
+        }
+    }
+
+    /// @notice Reverts if a close's average fill is worse than the index by more than the market's
+    ///         liquidation price band: below index * (1 - band) closing a long, above
+    ///         index * (1 + band) closing a short.
+    /// @dev Delegatecall target of ClearingHouse.closePosition while it skips another position of the
+    ///      account that no keeper can liquidate yet, so a mark pushed by a second account cannot move
+    ///      the collateral that liquidation will draw on out through the close. The band is
+    ///      ClearingHouse.liquidationPriceBandBps.
+    function checkCloseFill(bytes32 marketId, bool closingLong, int256 baseDelta, int256 quoteDelta) external view {
+        uint256 absBase = uint256(baseDelta >= 0 ? baseDelta : -baseDelta);
+        if (absBase == 0) return;
+        uint256 fillX18 = Calculations.mulDiv(uint256(quoteDelta >= 0 ? quoteDelta : -quoteDelta), 1e18, absBase);
+        uint256 indexX18 = _getRiskPrice(IMarketRegistry(marketRegistry).getMarket(marketId));
+        uint256 band = _liquidationPriceBandBps[marketId];
+        if (band == 0) band = DEFAULT_LIQUIDATION_PRICE_BAND_BPS;
+        IClearingHouse.MarketRiskParams storage rp = marketRiskParams[marketId];
+        uint256 maxBand = rp.mmrBps > rp.liquidationPenaltyBps ? rp.mmrBps - rp.liquidationPenaltyBps : 0;
+        if (band > maxBand) band = maxBand;
+        if (
+            closingLong
+                ? fillX18 < Calculations.mulDiv(indexX18, BPS_DENOMINATOR - band, BPS_DENOMINATOR)
+                : fillX18 > Calculations.mulDiv(indexX18, BPS_DENOMINATOR + band, BPS_DENOMINATOR)
+        ) revert LiquidationPriceOutOfBand(fillX18, indexX18);
+    }
+
+    function _indexReadable(address indexOracle) internal view returns (bool) {
+        if (indexOracle == address(0)) return false;
+        try IOracle(indexOracle).getPrice() returns (uint256 price) {
+            return price > 0;
+        } catch {
+            return false;
+        }
+    }
+
     /// @notice Reverts if an openPosition trade (not a pure reduction) breaks the market's OI caps.
     /// @dev Delegatecall target of ClearingHouse.openPosition, after the trade. A trade that leaves gross
     ///      OI above its cap is accepted only if it moved the vAMM mark toward the index without
@@ -128,6 +280,36 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
         return net[target] < 0;
     }
 
+    /// @notice Reverts while liquidations of positions on `quoteToken` wait for traders to top up:
+    ///         until LIQUIDATION_REACTION_WINDOW after the vault oracle's post-restart sequencer grace
+    ///         period ends (sequencerGraceEndsAt), and after the round that made the token's price
+    ///         readable again after it was stale (priceResumedAt). addMargin and depositMargin cannot
+    ///         value collateral while the quote price is unreadable, so they need that time first.
+    /// @dev Delegatecall target of ClearingHouse.liquidate. Each time is probed with a low-level
+    ///      staticcall: a failed call or short return data (an oracle without the function) reads as
+    ///      0, which leaves liquidation open.
+    function checkLiquidationWindow(address quoteToken) external view {
+        address quoteOracle = ICollateralVault(vault).oracle();
+        uint256 opensAt = _probeTime(quoteOracle, abi.encodeWithSignature("sequencerGraceEndsAt()"));
+        uint256 resumedAt = _probeTime(
+            quoteOracle,
+            abi.encodeWithSignature(
+                "priceResumedAt(string,uint256)",
+                ICollateralVault(vault).getConfig(quoteToken).oracleSymbol,
+                LIQUIDATION_REACTION_WINDOW
+            )
+        );
+        if (resumedAt > opensAt) opensAt = resumedAt;
+        if (opensAt != 0 && block.timestamp < opensAt + LIQUIDATION_REACTION_WINDOW) {
+            revert LiquidationReactionWindow();
+        }
+    }
+
+    function _probeTime(address target, bytes memory data) internal view returns (uint256) {
+        (bool ok, bytes memory ret) = target.staticcall(data);
+        return ok && ret.length >= 32 ? abi.decode(ret, (uint256)) : 0;
+    }
+
     // Liquidation penalty steps, moved from ClearingHouseLogic for size (reached through its fallback).
 
     /// @notice Takes up to `need` token units of surplus margin from the account's positions in
@@ -145,7 +327,8 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
     ///      the filled size at the pre-trade risk price, and the penalties of one liquidatable episode
     ///      are capped at penaltyCap in total (PositionView.liquidationPenaltyCharged), so a liquidation
     ///      split over several calls pays no more than one done at once. Free collateral (which holds
-    ///      the closed slice's released margin) pays first. What it cannot cover is drawn from surplus
+    ///      the closed slice's released margin) pays first, except the protocol shares earlier calls
+    ///      of the account's episodes left owed, which stay there until those episodes end. What it cannot cover is drawn from surplus
     ///      margin on the account's other positions, and only the rest is cut from the margin of the
     ///      liquidated position's remaining size, so a partial liquidation's remainder keeps its margin
     ///      whenever the account holds surplus elsewhere.
@@ -166,7 +349,8 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
             if (penalty > left) penalty = left;
             position.liquidationPenaltyCharged = charged + penalty;
         }
-        uint256 freeValue = _freeQuoteValue(account, quoteToken);
+        // The protocol's shares earlier calls left owed stay in free collateral for the episode's end.
+        uint256 freeValue = _unowedFreeValue(account, quoteToken, marketId);
         if (penalty > freeValue) {
             uint256 balance = ICollateralVault(vault).balanceOf(account, quoteToken);
             uint256 reservedUnits = _notionalToQuoteUnits(_reservedMarginForToken(account, quoteToken), quoteToken);
@@ -177,9 +361,31 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
                 balance < reservedUnits ? balance : reservedUnits,
                 marketId
             );
-            freeValue = _freeQuoteValue(account, quoteToken);
+            freeValue = _unowedFreeValue(account, quoteToken, marketId);
         }
         if (penalty > freeValue) _reduceMargin(account, position, penalty - freeValue);
+    }
+
+    /// @notice Free quote value the account can spend or move into margin: the value of its balance
+    ///         above the margin reserved on `quoteToken`, less the protocol penalty shares its positions
+    ///         on that token still owe (PositionView.liquidationPenaltyOwed, collected when their
+    ///         liquidation episode ends). Delegatecall target of ClearingHouse.addMargin.
+    /// @dev `marketId`'s owed share is counted even when the position has just been closed and left
+    ///      the account's active markets.
+    function unowedFreeValue(address account, address quoteToken, bytes32 marketId) external view returns (uint256) {
+        return _unowedFreeValue(account, quoteToken, marketId);
+    }
+
+    function _unowedFreeValue(address account, address quoteToken, bytes32 marketId) internal view returns (uint256) {
+        uint256 owed = positions[account][marketId].liquidationPenaltyOwed;
+        bytes32[] memory markets = _userActiveMarkets[account];
+        for (uint256 i = 0; i < markets.length; i++) {
+            if (markets[i] != marketId && IMarketRegistry(marketRegistry).getMarket(markets[i]).quoteToken == quoteToken) {
+                owed += positions[account][markets[i]].liquidationPenaltyOwed;
+            }
+        }
+        uint256 free = _freeQuoteValue(account, quoteToken);
+        return free > owed ? free - owed : 0;
     }
 
 }

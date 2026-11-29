@@ -350,7 +350,10 @@ User calls: clearingHouse.closePosition(marketId, size, priceLimit)
 Flow:
 1. Settle pending funding
 2. Revert if this position, or any other position of the account on the same quote token,
-   is liquidatable (cure it with addMargin first)
+   is liquidatable (cure it with addMargin first). Another position whose index cannot be read,
+   or a liquidatable one on a paused market, does not block the close (no keeper can liquidate
+   it either), but while one is skipped the close's average fill must stay inside the
+   liquidation price band around the index
 3. Verify size <= |position.size|
 4. Execute reverse swap on vAMM:
    - Long closing: Sell base, receive quote
@@ -401,10 +404,12 @@ clearingHouse.addMargin(marketId, amount)
 // Transfers from vault balance to position.margin
 // Requires an open position; allowed while the market is paused
 // While a position on the same quote token is liquidatable, only liquidatable positions take margin
+// (a position whose index cannot be read counts as not liquidatable for this check)
 
 // Deposit quote tokens straight into a position's margin (top-up)
 clearingHouse.depositMargin(marketId, tokenAmount)
-// Works while vault deposits are paused or the caps are full; reverts if the position's equity
+// Works while vault deposits are paused, the caps are full or the quote token is disabled
+// (being retired); reverts if the position's equity
 // after it (margin + unrealizedPnL at the index - funding debt) exceeds IMR * size * max(mark, index)
 
 // Remove margin from position to collateral
@@ -423,7 +428,8 @@ Liquidator calls: clearingHouse.liquidate(user, marketId)
 Flow:
 1. Settle user's pending funding (updates unrealizedPnL). Liquidation stays closed for 30 minutes
    after the quote oracle's post-restart sequencer grace period ends (Oracle.sequencerGraceEndsAt),
-   so traders can top up first
+   and for 30 minutes after a quote price round lands that ends a stale period
+   (Oracle.priceResumedAt), so traders can top up first
 2. Check isLiquidatable(user, marketId):
    - equity < requiredMaintenanceMargin (getMarginRatio < mmrBps * 1e14), or settling funding
      would leave the position with funding debt
