@@ -263,6 +263,8 @@ abstract contract ClearingHouseLogicBase {
         uint256 reserved = _reservedMarginForToken(account, quoteToken);
         if (reserved == 0) return 0;
         uint256 valueX18 = _quoteValueX18(quoteToken, balanceLeft);
+        // A dust balance worth nothing backs no margin, so there is no value to draw.
+        if (valueX18 == 0) return 0;
         // A balance worth less than the reserved margin backs each margin only in that ratio.
         uint256 backedX18 = valueX18 < reserved ? valueX18 : reserved;
         bytes32[] memory markets = _userActiveMarkets[account];
