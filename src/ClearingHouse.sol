@@ -1191,8 +1191,15 @@ contract ClearingHouse is Initializable, Ownable2StepUpgradeable, UUPSUpgradeabl
     function _quoteValueX18(address quoteToken, uint256 amount) internal view returns (uint256) {
         if (amount == 0) return 0;
         uint256 v = ICollateralVault(vault).getTokenValueX18(quoteToken, amount);
-        if (!(v > 0)) revert QuoteTokenValuationUnavailable();
         ICollateralVault.CollateralConfig memory cfg = ICollateralVault(vault).getConfig(quoteToken);
+        // A balance the vault values at 0 is dust (worth less than a value unit after the haircut) when
+        // a whole token still has a value; only a token that cannot be priced reverts.
+        if (v == 0) {
+            if (ICollateralVault(vault).getTokenValueX18(quoteToken, cfg.baseUnit) == 0) {
+                revert QuoteTokenValuationUnavailable();
+            }
+            return 0;
+        }
         uint256 par = Calculations.mulDiv(
             Calculations.mulDiv(1e18, amount, cfg.baseUnit), BPS_DENOMINATOR - cfg.haircutBps, BPS_DENOMINATOR
         );

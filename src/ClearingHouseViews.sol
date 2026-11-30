@@ -377,13 +377,7 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
     }
 
     function _unowedFreeValue(address account, address quoteToken, bytes32 marketId) internal view returns (uint256) {
-        uint256 owed = positions[account][marketId].liquidationPenaltyOwed;
-        bytes32[] memory markets = _userActiveMarkets[account];
-        for (uint256 i = 0; i < markets.length; i++) {
-            if (markets[i] != marketId && IMarketRegistry(marketRegistry).getMarket(markets[i]).quoteToken == quoteToken) {
-                owed += positions[account][markets[i]].liquidationPenaltyOwed;
-            }
-        }
+        uint256 owed = _owedPenaltyShares(account, quoteToken, marketId);
         uint256 free = _freeQuoteValue(account, quoteToken);
         return free > owed ? free - owed : 0;
     }
