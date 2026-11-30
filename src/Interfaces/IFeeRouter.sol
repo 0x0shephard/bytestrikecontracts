@@ -28,6 +28,11 @@ interface IFeeRouter {
     /// @notice Emitted when a liquidation penalty is split and routed.
     event LiquidationPenaltyRouted(uint256 totalAmount, uint256 toInsuranceFund, uint256 toTreasury);
 
+    // ========= Views =========
+
+    /// @notice The ERC20 this router splits and withdraws; it cannot route any other token.
+    function quoteToken() external view returns (address);
+
     // ========= Fee Routing =========
 
     /// @notice Routes a trade fee to the insurance fund and treasury according to the configured split.
