@@ -143,6 +143,8 @@ abstract contract ClearingHouseLogicBase {
     /// @dev Value of a quote-token amount as margin: the vault's haircut oracle value, with the token
     ///      price capped at par (1e18 per whole token, before the haircut). Realized PnL and funding
     ///      are debited at par, so a token must not back more margin than it pays at that rate.
+    ///      A balance the vault values at 0 while a whole token still has a value is dust and is
+    ///      valued at 0; only a token that cannot be priced reverts.
     function _quoteValueX18(address quoteToken, uint256 amount) internal view returns (uint256) {
         return _parValueX18(quoteToken, amount, true);
     }
@@ -157,11 +159,13 @@ abstract contract ClearingHouseLogicBase {
     function _parValueX18(address quoteToken, uint256 amount, bool strict) private view returns (uint256) {
         if (amount == 0) return 0;
         uint256 v = ICollateralVault(vault).getTokenValueX18(quoteToken, amount);
+        ICollateralVault.CollateralConfig memory cfg = ICollateralVault(vault).getConfig(quoteToken);
         if (v == 0) {
-            if (strict) revert QuoteTokenValuationUnavailable();
+            if (strict && ICollateralVault(vault).getTokenValueX18(quoteToken, cfg.baseUnit) == 0) {
+                revert QuoteTokenValuationUnavailable();
+            }
             return 0;
         }
-        ICollateralVault.CollateralConfig memory cfg = ICollateralVault(vault).getConfig(quoteToken);
         uint256 par = Calculations.mulDiv(
             Calculations.mulDiv(1e18, amount, cfg.baseUnit), BPS_DENOMINATOR - cfg.haircutBps, BPS_DENOMINATOR
         );
