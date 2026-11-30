@@ -183,6 +183,23 @@ abstract contract ClearingHouseLogicBase {
         return value > reserved ? value - reserved : 0;
     }
 
+    /// @dev Protocol penalty shares the account's positions on `quoteToken` still owe
+    ///      (PositionView.liquidationPenaltyOwed, collected when their liquidation episode ends).
+    ///      `marketId`'s share is counted even when the position has just left the active markets.
+    function _owedPenaltyShares(address account, address quoteToken, bytes32 marketId)
+        internal
+        view
+        returns (uint256 owed)
+    {
+        owed = positions[account][marketId].liquidationPenaltyOwed;
+        bytes32[] memory markets = _userActiveMarkets[account];
+        for (uint256 i = 0; i < markets.length; i++) {
+            if (markets[i] != marketId && IMarketRegistry(marketRegistry).getMarket(markets[i]).quoteToken == quoteToken) {
+                owed += positions[account][markets[i]].liquidationPenaltyOwed;
+            }
+        }
+    }
+
     /// @dev Value of the account's quote-token balance and the margin reserved on that token.
     function _quoteBacking(address account, address quoteToken)
         internal

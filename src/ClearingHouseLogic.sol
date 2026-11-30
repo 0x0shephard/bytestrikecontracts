@@ -314,15 +314,23 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
 
         // A voluntary trade's realized loss is paid only up to the position's margin plus the account's
         // free collateral, the same cap as a funding debit, so it never takes the collateral that backs
-        // the account's other positions; a larger loss reverts. Taken before the position changes (a
-        // full close drops the market from the reserved total, which would count its margin twice).
+        // the account's other positions; a larger loss reverts. The free collateral is net of the
+        // protocol penalty shares still owed on the quote token, which stay free until their episode
+        // ends. Taken before the position changes (a full close drops the market from the reserved
+        // total, which would count its margin twice).
         uint256 lossCapUnits = type(uint256).max;
         uint256 backingValue;
         uint256 backingReserved;
         if (realized < 0 && !isLiquidation) {
             (backingValue, backingReserved) = _quoteBacking(account, m.quoteToken);
-            lossCapUnits =
-                _pnlToQuoteUnits(_capX18(position.margin, backingValue, backingReserved), m.quoteToken, true);
+            uint256 owedCut = backingValue > backingReserved ? backingValue - backingReserved : 0;
+            {
+                uint256 owed = _owedPenaltyShares(account, m.quoteToken, marketId);
+                if (owedCut > owed) owedCut = owed;
+            }
+            lossCapUnits = _pnlToQuoteUnits(
+                _capX18(position.margin, backingValue - owedCut, backingReserved), m.quoteToken, true
+            );
         }
 
         position.size = s1;
@@ -410,7 +418,7 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
             uint256 marginRequired = Calculations.mulDivRoundingUp(tradeNotional, rp.imrBps, BPS_DENOMINATOR)
                 + _sliceLoss(baseDelta > 0, execPxX18, absBaseDelta, oraclePrice);
             if (!isLiquidation && marginRequired > 0) {
-                _ensureAvailableCollateral(account, marginRequired, m.quoteToken);
+                _ensureAvailableCollateral(account, marginRequired, m.quoteToken, marketId);
             }
             position.margin += marginRequired;
             _totalReservedMargin[account] += marginRequired;
@@ -455,7 +463,7 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
                 // Only what the kept margin is short of the new position's requirement is reserved.
                 marginRequired = marginRequired > position.margin ? marginRequired - position.margin : 0;
                 if (!isLiquidation && marginRequired > 0) {
-                    _ensureAvailableCollateral(account, marginRequired, m.quoteToken);
+                    _ensureAvailableCollateral(account, marginRequired, m.quoteToken, marketId);
                 }
                 position.margin += marginRequired;
                 _totalReservedMargin[account] += marginRequired;
@@ -480,7 +488,7 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
             // reduction checks only its fee, so de-risking is not blocked.
             bool pureReduction = (s0 > 0 && s1 >= 0 && s1 < s0) || (s0 < 0 && s1 <= 0 && s1 > s0);
             if (tradeFee > 0 || !pureReduction) {
-                _ensureAvailableCollateral(account, tradeFee, m.quoteToken);
+                _ensureAvailableCollateral(account, tradeFee, m.quoteToken, marketId);
             }
             if (tradeFee > 0) {
                 _routeTradeFee(account, tradeFee, m);
@@ -877,11 +885,18 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
 
     /// @dev Requires quote collateral value >= reserved margin + amount. With amount 0 it still
     /// checks that the reserved margin is fully backed.
-    function _ensureAvailableCollateral(address account, uint256 amount, address quoteToken) internal view {
+    /// @dev A voluntary trade's fee or margin reservation spends only free collateral net of the
+    ///      protocol penalty shares still owed on the quote token (as ClearingHouse.addMargin).
+    function _ensureAvailableCollateral(address account, uint256 amount, address quoteToken, bytes32 marketId)
+        internal
+        view
+    {
         uint256 quoteBalance = ICollateralVault(vault).balanceOf(account, quoteToken);
         uint256 quoteValueX18 = _quoteValueX18(quoteToken, quoteBalance);
         uint256 reservedForToken = _reservedMarginForToken(account, quoteToken);
-        if (!(quoteValueX18 >= reservedForToken + amount)) revert InsufficientQuoteCollateral();
+        if (!(quoteValueX18 >= reservedForToken + _owedPenaltyShares(account, quoteToken, marketId) + amount)) {
+            revert InsufficientQuoteCollateral();
+        }
     }
 
     // =========================================================================

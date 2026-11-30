@@ -426,16 +426,22 @@ Flow:
    penalty = min(notional * liquidationPenaltyBps / 10000, penaltyCap - alreadyCharged)
    where alreadyCharged is the penalty the position has paid since it last became liquidatable,
    so a liquidation split over several calls pays at most penaltyCap in total. The running
-   total resets once the position is no longer liquidatable: after a liquidation leaves it
-   healthy or closed, after a top-up (addMargin, depositMargin) that cures it, or at the
-   account's next settlement, trade or withdrawal. A top-up that leaves it liquidatable keeps
-   the running total.
+   total resets once the position is no longer liquidatable, at the first of: a liquidation
+   that leaves it healthy or closed, a top-up (addMargin, depositMargin) that cures it, the
+   settlement before the account opens or changes a position with openPosition or withdraws
+   (every one of its positions), or a settlement of that position's own market (closePosition
+   or settleFunding on it). closePosition, settleFunding and liquidate on another market leave
+   the position's episode open. A top-up that leaves it liquidatable keeps the running total.
    A call that leaves size open collects only the keeper's half of its penalty; the protocol's
    half stays owed on the position (PositionView.liquidationPenaltyOwed) until the episode ends,
    so the account's collateral first covers the loss of the later calls and the insurance fund
    never pays for loss that half would have covered. At the end of the episode the owed half is
    collected (free collateral, then surplus margin); what the account cannot pay is recorded as
    bad debt.
+   While an episode is open its owed share stays out of the free collateral the account can
+   spend: a later penalty, addMargin, and a voluntary trade's realized loss, fee or margin
+   reservation on any position on the same quote token use only free collateral net of the
+   owed shares.
 5. Calculate equity:
    equity = position.margin + realizedPnL (from closing)
 
