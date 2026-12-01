@@ -241,7 +241,7 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
         IMarketRegistry.Market memory m,
         uint256 feeX18
     ) internal {
-        (uint256 paidX18, uint256 unpaidX18) = _chargeFunding(account, position, m.quoteToken, feeX18);
+        (uint256 paidX18, uint256 unpaidX18) = _chargeFunding(account, marketId, position, m.quoteToken, feeX18);
         position.fundingDebt += unpaidX18;
         position.fundingDebtSurplus += unpaidX18;
         uint256 units = _pnlToQuoteUnits(paidX18, m.quoteToken, false);
@@ -322,15 +322,9 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
         uint256 backingValue;
         uint256 backingReserved;
         if (realized < 0 && !isLiquidation) {
-            (backingValue, backingReserved) = _quoteBacking(account, m.quoteToken);
-            uint256 owedCut = backingValue > backingReserved ? backingValue - backingReserved : 0;
-            {
-                uint256 owed = _owedPenaltyShares(account, m.quoteToken, marketId);
-                if (owedCut > owed) owedCut = owed;
-            }
-            lossCapUnits = _pnlToQuoteUnits(
-                _capX18(position.margin, backingValue - owedCut, backingReserved), m.quoteToken, true
-            );
+            (backingValue, backingReserved) = _unowedBacking(account, m.quoteToken, marketId);
+            lossCapUnits =
+                _pnlToQuoteUnits(_capX18(position.margin, backingValue, backingReserved), m.quoteToken, true);
         }
 
         position.size = s1;
@@ -646,7 +640,7 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
                 _totalReservedMargin[account] += creditValue;
             } else if (net < 0) {
                 // Only what the vault actually paid leaves the margin; the unpaid part is the debt.
-                (, uint256 unpaidX18) = _chargeFunding(account, position, m.quoteToken, uint256(-net));
+                (, uint256 unpaidX18) = _chargeFunding(account, marketId, position, m.quoteToken, uint256(-net));
                 position.fundingDebt = unpaidX18;
                 // The surplus is the last part of the debit to be paid: up to the unpaid amount of it is
                 // carried with the debt, and only the rest, which the payer actually paid, is booked.
@@ -696,18 +690,20 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
 
     /// @dev Debits up to `debitX18` of funding (converted at the fixed PnL rate, rounded up) from the
     /// account's vault balance, but never more than the backed part of the paying position's margin
-    /// plus the account's free collateral value (_fundingCapX18), so one position's funding never
-    /// takes the collateral that backs the account's other positions. The paying margin is cut by
+    /// plus the account's free collateral value net of the protocol penalty shares still owed on the
+    /// quote token (_unowedBacking), so one position's funding never takes the collateral that backs
+    /// the account's other positions, nor an owed share that its episode's end must collect. The paying margin is cut by
     /// the nominal margin the payment used: the value paid, or paid * R / V when the balance value V
     /// is below the reserved margin R, so the other margins keep their backing ratio. Returns the
     /// value paid and the value left unpaid, which the caller carries as funding debt.
     function _chargeFunding(
         address account,
+        bytes32 marketId,
         IClearingHouse.PositionView storage position,
         address quoteToken,
         uint256 debitX18
     ) internal returns (uint256 paidX18, uint256 unpaidX18) {
-        (uint256 value, uint256 reserved) = _quoteBacking(account, quoteToken);
+        (uint256 value, uint256 reserved) = _unowedBacking(account, quoteToken, marketId);
         uint256 cap = _capX18(position.margin, value, reserved);
         paidX18 = debitX18 < cap ? debitX18 : cap;
         uint256 paid = _pnlToQuoteUnits(paidX18, quoteToken, true);
@@ -725,14 +721,6 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
                 value < reserved ? Calculations.mulDivRoundingUp(paidX18, reserved, value) : paidX18
             );
         }
-    }
-
-    /// @dev Most funding (or voluntary realized loss) a position with `margin` can be charged now: the
-    /// part of its margin the balance backs plus the value of the account's collateral that no
-    /// position reserves.
-    function _fundingCapX18(address account, uint256 margin, address quoteToken) internal view returns (uint256) {
-        (uint256 value, uint256 reserved) = _quoteBacking(account, quoteToken);
-        return _capX18(margin, value, reserved);
     }
 
     /// @dev margin + (V - R) when the balance value V covers the reserved margin R; otherwise each
@@ -760,11 +748,15 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
         position.fundingDebtSurplus = 0;
         if (closesSide) {
             // Paid from the position's margin and the free collateral only (see _chargeFunding); in a
-            // liquidation the rest is written off, a voluntary trade reverts.
-            uint256 capUnits = _pnlToQuoteUnits(_fundingCapX18(account, position.margin, quoteToken), quoteToken, true);
+            // liquidation the rest is written off, a voluntary trade reverts. A voluntary trade's free
+            // collateral is net of the owed penalty shares; a liquidation pays the funding its
+            // counterparties are owed before the protocol's deferred share.
+            (uint256 value, uint256 reserved) =
+                isLiquidation ? _quoteBacking(account, quoteToken) : _unowedBacking(account, quoteToken, marketId);
+            uint256 capUnits = _pnlToQuoteUnits(_capX18(position.margin, value, reserved), quoteToken, true);
             _settlePnLInVault(account, marketId, -int256(debt), isLiquidation, surplusX18, capUnits);
         } else {
-            (, uint256 unpaidX18) = _chargeFunding(account, position, quoteToken, debt);
+            (, uint256 unpaidX18) = _chargeFunding(account, marketId, position, quoteToken, debt);
             position.fundingDebt = unpaidX18;
             _bookFundingSurplus(marketId, quoteToken, _carryDebtSurplus(position, surplusX18, unpaidX18));
         }
