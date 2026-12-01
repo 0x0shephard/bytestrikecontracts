@@ -444,7 +444,9 @@ Flow:
    close settles) on any position on the same quote token use only free collateral net of the
    owed shares. Funding the cap leaves unpaid stays on the position as funding debt; only a
    liquidation's settlement of funding debt may still spend the owed shares, so counterparties
-   are paid before the protocol's deferred share.
+   are paid before the protocol's deferred share. The health check replays pending funding under
+   the same cap, so a position whose settlement would leave funding debt that only its owed shares
+   could pay stays liquidatable and its episode stays open (running total and owed share kept).
 5. Calculate equity:
    equity = position.margin + realizedPnL (from closing)
 
