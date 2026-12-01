@@ -211,7 +211,8 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
     ///      Replays settleAccountFunding over the account's markets on the same quote token, in the
     ///      same order and with the same rules: a credit adds its tokens to the balance and their value
     ///      to that market's margin; a debit (pending funding net of carried debt) is paid up to the
-    ///      backed part of the paying market's margin plus the free collateral value and the balance
+    ///      backed part of the paying market's margin plus the free collateral value net of the
+    ///      protocol penalty shares still owed on the quote token (_unowedBacking) and the balance
     ///      (cutting paid * reserved / value of nominal margin when the balance is worth less than the
     ///      reserve), the rest staying as debt; then markets left in debt are retried. Pending funding is read from the vAMMs'
     ///      current indices.
@@ -241,6 +242,9 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
         uint256 bal = ICollateralVault(vault).balanceOf(account, quote);
         uint256 reserved = _reservedMarginForToken(account, quote);
         uint256 baseUnit = ICollateralVault(vault).getConfig(quote).baseUnit;
+        // Owed protocol penalty shares are kept out of every debit, as in ClearingHouseLogic._chargeFunding
+        // (_unowedBacking): they are not free collateral that can pay funding.
+        uint256 owed = _owedPenaltyShares(account, quote, marketId);
         // Pass 0 settles every market; pass 1 retries those left in debt.
         for (uint256 pass = 0; pass < 2; pass++) {
             for (uint256 i = 0; i < n; i++) {
@@ -256,6 +260,7 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
                 } else {
                     uint256 debit = uint256(-x);
                     uint256 value = bal == 0 ? 0 : _quoteValueX18(quote, bal);
+                    if (value > reserved) value -= owed < value - reserved ? owed : value - reserved;
                     // Below the reserved margin each margin is backed only in the ratio value / reserved.
                     uint256 cap = value >= reserved
                         ? margin[i] + (value - reserved)

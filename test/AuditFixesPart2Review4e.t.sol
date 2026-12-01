@@ -11,7 +11,8 @@ import {ERC1967Proxy} from "@openzeppelin/contracts/proxy/ERC1967/ERC1967Proxy.s
 /// capped liquidation of the ETH long leaves the protocol's half of its penalty owed. The long then turns
 /// healthy but pays funding, and alice's settlement debits a day of it at once. Funding is charged only
 /// up to the position's margin plus the free collateral net of the owed share, the rest staying as
-/// funding debt, so the episode ends with the owed share collected in full and no bad debt.
+/// funding debt. The owed share is left untouched and no bad debt is recorded; the health check applies the
+/// same cap, so the long carries funding debt, stays liquidatable and its episode stays open.
 contract AuditFixesPart2Review4eTest is BaseTest {
     bytes32 internal constant MARKET_Z = keccak256("Z-PERP");
 
@@ -131,15 +132,17 @@ contract AuditFixesPart2Review4eTest is BaseTest {
         uint256 routerBefore = usdc.balanceOf(address(feeRouter)) + insuranceFund.totalReceived();
         clearingHouse.settleFunding(ETH_PERP, alice);
 
-        // the episode ended while healthy and routed the whole owed share to the fee router: the funding
-        // debit left it alone, and the part of the funding it could not pay stays as funding debt
-        assertEq(getPosition(alice).liquidationPenaltyOwed, 0, "episode not ended");
+        // the funding debit left the owed share alone, and the part of the funding it could not pay stays as
+        // funding debt: the long is liquidatable, so the episode stays open with its owed share kept
+        assertGt(getPosition(alice).fundingDebt, 0, "funding fully paid: the cap never bound");
+        assertEq(getPosition(alice).liquidationPenaltyOwed, owed, "episode ended with funding debt");
+        assertGe(getCollateralBalance(alice), owed, "owed share spent by funding");
+        assertTrue(isLiquidatable(alice), "long with funding debt not liquidatable");
         assertEq(clearingHouse.totalBadDebt(), badDebtBefore, "owed share recorded as bad debt");
         assertEq(
-            usdc.balanceOf(address(feeRouter)) + insuranceFund.totalReceived() - routerBefore,
-            owed,
-            "owed share not routed in full"
+            usdc.balanceOf(address(feeRouter)) + insuranceFund.totalReceived(),
+            routerBefore,
+            "owed share routed while the episode is open"
         );
-        assertGt(getPosition(alice).fundingDebt, 0, "funding fully paid: the cap never bound");
     }
 }
