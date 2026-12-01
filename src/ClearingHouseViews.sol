@@ -209,80 +209,121 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
     ///         carrying funding debt.
     /// @dev View behind ClearingHouse._isLiquidatable (reached through ClearingHouse.delegateView).
     ///      Replays settleAccountFunding over the account's markets on the same quote token, in the
-    ///      same order and with the same rules: a credit adds its tokens to the balance and their value
-    ///      to that market's margin; a debit (pending funding net of carried debt) is paid up to the
-    ///      backed part of the paying market's margin plus the free collateral value net of the
-    ///      protocol penalty shares still owed on the quote token (_unowedBacking) and the balance
-    ///      (cutting paid * reserved / value of nominal margin when the balance is worth less than the
-    ///      reserve), the rest staying as debt; then markets left in debt are retried. Pending funding is read from the vAMMs'
-    ///      current indices.
+    ///      same order and with the same rules. For each market, its funding net of carried debt: a
+    ///      credit adds its tokens to the balance and their value to that market's margin; a debit is
+    ///      paid up to the backed part of the paying market's margin plus the free collateral value net
+    ///      of the protocol penalty shares still owed on the quote token (_unowedBacking) and the
+    ///      balance (cutting paid * reserved / value of nominal margin when the balance is worth less
+    ///      than the reserve), the rest staying as debt. Then that market's holding fee, as a separate
+    ///      debit under the same rules (finding 26). Then markets left in debt are retried. Each debit is
+    ///      paid at par but lowers the balance value by less when a token is worth less than par as
+    ///      margin, so the debits are replayed one by one as the settlement charges them. Pending
+    ///      funding and the holding fee are read from the vAMMs' current indices.
     function carriesFundingDebt(address account, bytes32 marketId) external view returns (bool) {
-        if (_pendingFunding(account, marketId) - int256(positions[account][marketId].fundingDebt) >= 0) {
+        (int256 targetFunding, uint256 targetFee) = _pendingFundingAndFee(account, marketId);
+        if (targetFee == 0 && targetFunding - int256(positions[account][marketId].fundingDebt) >= 0) {
             return false;
         }
-        address quote = IMarketRegistry(marketRegistry).getMarket(marketId).quoteToken;
+        FundingReplay memory r;
+        r.quote = IMarketRegistry(marketRegistry).getMarket(marketId).quoteToken;
         // Funding is not settled while the quote oracle is down: the carried debt stays as it is.
-        if (!_quoteOracleLive(quote)) return positions[account][marketId].fundingDebt != 0;
+        if (!_quoteOracleLive(r.quote)) return positions[account][marketId].fundingDebt != 0;
 
         bytes32[] memory markets = _userActiveMarkets[account];
         uint256 n = markets.length;
         int256[] memory net = new int256[](n);
-        uint256[] memory margin = new uint256[](n);
+        uint256[] memory fee = new uint256[](n);
+        r.margin = new uint256[](n);
         bool[] memory sameQuote = new bool[](n);
         uint256 target;
         for (uint256 i = 0; i < n; i++) {
-            if (IMarketRegistry(marketRegistry).getMarket(markets[i]).quoteToken != quote) continue;
+            if (IMarketRegistry(marketRegistry).getMarket(markets[i]).quoteToken != r.quote) continue;
             sameQuote[i] = true;
             IClearingHouse.PositionView storage p = positions[account][markets[i]];
-            net[i] = _pendingFunding(account, markets[i]) - int256(p.fundingDebt);
-            margin[i] = p.margin;
+            (int256 funding, uint256 f) = _pendingFundingAndFee(account, markets[i]);
+            net[i] = funding - int256(p.fundingDebt);
+            fee[i] = f;
+            r.margin[i] = p.margin;
             if (markets[i] == marketId) target = i;
         }
 
-        uint256 bal = ICollateralVault(vault).balanceOf(account, quote);
-        uint256 reserved = _reservedMarginForToken(account, quote);
-        uint256 baseUnit = ICollateralVault(vault).getConfig(quote).baseUnit;
+        r.bal = ICollateralVault(vault).balanceOf(account, r.quote);
+        r.reserved = _reservedMarginForToken(account, r.quote);
+        r.baseUnit = ICollateralVault(vault).getConfig(r.quote).baseUnit;
         // Owed protocol penalty shares are kept out of every debit, as in ClearingHouseLogic._chargeFunding
         // (_unowedBacking): they are not free collateral that can pay funding.
-        uint256 owed = _owedPenaltyShares(account, quote, marketId);
-        // Pass 0 settles every market; pass 1 retries those left in debt.
-        for (uint256 pass = 0; pass < 2; pass++) {
-            for (uint256 i = 0; i < n; i++) {
-                int256 x = net[i];
-                if (!sameQuote[i] || x == 0 || (pass == 1 && x > 0)) continue;
-                if (x > 0) {
-                    uint256 units = Calculations.mulDiv(uint256(x), baseUnit, 1e18);
-                    uint256 v = _creditValueX18(quote, units);
-                    bal += units;
-                    margin[i] += v;
-                    reserved += v;
-                    net[i] = 0;
-                } else {
-                    uint256 debit = uint256(-x);
-                    uint256 value = bal == 0 ? 0 : _quoteValueX18(quote, bal);
-                    if (value > reserved) value -= owed < value - reserved ? owed : value - reserved;
-                    // Below the reserved margin each margin is backed only in the ratio value / reserved.
-                    uint256 cap = value >= reserved
-                        ? margin[i] + (value - reserved)
-                        : Calculations.mulDiv(margin[i], value, reserved);
-                    uint256 paidX18 = debit < cap ? debit : cap;
-                    uint256 units = Calculations.mulDivRoundingUp(paidX18, baseUnit, 1e18);
-                    if (units > bal) {
-                        units = bal;
-                        paidX18 = Calculations.mulDiv(bal, 1e18, baseUnit);
-                    }
-                    bal -= units;
-                    uint256 cut = paidX18 == 0 || value >= reserved
-                        ? paidX18
-                        : Calculations.mulDivRoundingUp(paidX18, reserved, value);
-                    if (cut > margin[i]) cut = margin[i];
-                    margin[i] -= cut;
-                    reserved = reserved > cut ? reserved - cut : 0;
-                    net[i] = -int256(debit - paidX18);
-                }
+        r.owed = _owedPenaltyShares(account, r.quote, marketId);
+        // Debt each market carries after the first pass: its unpaid funding plus its unpaid holding fee.
+        uint256[] memory debt = new uint256[](n);
+        for (uint256 i = 0; i < n; i++) {
+            if (!sameQuote[i]) continue;
+            int256 x = net[i];
+            if (x > 0) {
+                uint256 units = Calculations.mulDiv(uint256(x), r.baseUnit, 1e18);
+                uint256 v = _creditValueX18(r.quote, units);
+                r.bal += units;
+                r.margin[i] += v;
+                r.reserved += v;
+            } else if (x < 0) {
+                debt[i] = _replayDebit(r, i, uint256(-x));
             }
+            if (fee[i] != 0) debt[i] += _replayDebit(r, i, fee[i]);
         }
-        return net[target] < 0;
+        // The retry of the markets left in debt.
+        for (uint256 i = 0; i < n; i++) {
+            if (debt[i] != 0) debt[i] = _replayDebit(r, i, debt[i]);
+        }
+        return debt[target] != 0;
+    }
+
+    /// @dev State of the funding settlement carriesFundingDebt replays.
+    struct FundingReplay {
+        address quote;
+        uint256 bal;
+        uint256 reserved;
+        uint256 baseUnit;
+        uint256 owed;
+        uint256[] margin;
+    }
+
+    /// @dev Pending funding of a position without the holding fee, and the holding fee: the two
+    ///      debits ClearingHouseLogic._settleFundingInternal charges separately. _pendingFunding folds
+    ///      the fee into the funding.
+    function _pendingFundingAndFee(address account, bytes32 marketId)
+        internal
+        view
+        returns (int256 funding, uint256 fee)
+    {
+        IClearingHouse.PositionView storage p = positions[account][marketId];
+        if (p.size == 0) return (0, 0);
+        IMarketRegistry.Market memory m = IMarketRegistry(marketRegistry).getMarket(marketId);
+        fee = _holdingFeeDue(p, m.oracle, _holdingFeeIndex(marketId, m.vamm));
+        funding = _pendingFunding(account, marketId) + int256(fee);
+    }
+
+    /// @dev Replays ClearingHouseLogic._chargeFunding of `debit` against market `i` and returns the
+    ///      part left unpaid.
+    function _replayDebit(FundingReplay memory r, uint256 i, uint256 debit) internal view returns (uint256) {
+        uint256 value = r.bal == 0 ? 0 : _quoteValueX18(r.quote, r.bal);
+        if (value > r.reserved) value -= r.owed < value - r.reserved ? r.owed : value - r.reserved;
+        // Below the reserved margin each margin is backed only in the ratio value / reserved.
+        uint256 cap = value >= r.reserved
+            ? r.margin[i] + (value - r.reserved)
+            : Calculations.mulDiv(r.margin[i], value, r.reserved);
+        uint256 paidX18 = debit < cap ? debit : cap;
+        uint256 units = Calculations.mulDivRoundingUp(paidX18, r.baseUnit, 1e18);
+        if (units > r.bal) {
+            units = r.bal;
+            paidX18 = Calculations.mulDiv(r.bal, 1e18, r.baseUnit);
+        }
+        r.bal -= units;
+        uint256 cut = paidX18 == 0 || value >= r.reserved
+            ? paidX18
+            : Calculations.mulDivRoundingUp(paidX18, r.reserved, value);
+        if (cut > r.margin[i]) cut = r.margin[i];
+        r.margin[i] -= cut;
+        r.reserved = r.reserved > cut ? r.reserved - cut : 0;
+        return debit - paidX18;
     }
 
     /// @notice Reverts while liquidations of positions on `quoteToken` wait for traders to top up:
