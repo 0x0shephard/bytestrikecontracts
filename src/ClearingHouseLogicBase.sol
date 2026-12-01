@@ -204,6 +204,22 @@ abstract contract ClearingHouseLogicBase {
         }
     }
 
+    /// @dev _quoteBacking with the balance value cut by the protocol penalty shares still owed on the
+    ///      quote token (_owedPenaltyShares), up to the value above the reserved margin: what a voluntary
+    ///      loss or a funding or holding-fee debit may spend leaves the owed shares free until their
+    ///      episode ends. Below the reserved margin nothing is cut.
+    function _unowedBacking(address account, address quoteToken, bytes32 marketId)
+        internal
+        view
+        returns (uint256 value, uint256 reserved)
+    {
+        (value, reserved) = _quoteBacking(account, quoteToken);
+        if (value > reserved) {
+            uint256 owed = _owedPenaltyShares(account, quoteToken, marketId);
+            value -= owed < value - reserved ? owed : value - reserved;
+        }
+    }
+
     /// @dev Value of the account's quote-token balance and the margin reserved on that token.
     function _quoteBacking(address account, address quoteToken)
         internal

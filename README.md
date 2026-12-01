@@ -439,9 +439,12 @@ Flow:
    collected (free collateral, then surplus margin); what the account cannot pay is recorded as
    bad debt.
    While an episode is open its owed share stays out of the free collateral the account can
-   spend: a later penalty, addMargin, and a voluntary trade's realized loss, fee or margin
-   reservation on any position on the same quote token use only free collateral net of the
-   owed shares.
+   spend: a later penalty, addMargin, a voluntary trade's realized loss, fee or margin
+   reservation, and a funding or holding-fee debit (including the funding debt a voluntary
+   close settles) on any position on the same quote token use only free collateral net of the
+   owed shares. Funding the cap leaves unpaid stays on the position as funding debt; only a
+   liquidation's settlement of funding debt may still spend the owed shares, so counterparties
+   are paid before the protocol's deferred share.
 5. Calculate equity:
    equity = position.margin + realizedPnL (from closing)
 
