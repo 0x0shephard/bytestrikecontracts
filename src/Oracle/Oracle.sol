@@ -33,14 +33,31 @@ contract Oracle is Ownable2Step {
     /// @notice Grace period to wait after sequencer comes back online before trusting prices
     /// @dev Recommended by Chainlink to avoid stale prices right after sequencer restarts
     uint256 public constant SEQUENCER_GRACE_PERIOD = 3600; // 1 hour
-    /// @notice Most rounds priceResumedAt walks back through to find the end of a stale period.
-    uint256 public constant RESUME_LOOKBACK_ROUNDS = 16;
+    /// @notice Most rounds priceResumedAt walks back through to find the end of an unreadable period.
+    ///         A feed that prints more rounds than this inside the caller's window needs
+    ///         recordPriceResume to be called for the recovery to stay reported.
+    uint256 public constant RESUME_LOOKBACK_ROUNDS = 256;
+    /// @notice How far back a recovery is still looked for when it is recorded in storage (by
+    ///         recordPriceResume and by the owner setters). Callers of priceResumedAt may ask for any
+    ///         window up to this.
+    uint256 public constant RESUME_RETENTION = 1 hours;
+
+    /// @notice Latest recorded time at which a token's price became readable again: found on the feed
+    ///         by recordPriceResume or before an owner change, or the time of an owner change (new
+    ///         feed, longer stale period) that itself made the price readable.
+    mapping(string => uint256) public priceRestoredAt;
+    /// @notice Latest recorded end of a sequencer grace period that the current uptime feed no longer
+    ///         shows: the grace end the replaced feed reported, or the time of an uptime feed change
+    ///         that itself made prices readable.
+    uint256 public sequencerRestoredAt;
 
     // --- Events ---
     event PriceFeedSet(string indexed tokenSymbol, address indexed priceFeedAddress);
     event BaseUnitSet(string indexed tokenSymbol, uint256 baseUnit);
     event SequencerUptimeFeedSet(address indexed uptimeFeedAddress);
     event PriceStalePeriodSetForToken(string indexed tokenSymbol, uint256 newStalePeriod);
+    event PriceRestoredAtRecorded(string indexed tokenSymbol, uint256 restoredAt);
+    event SequencerRestoredAtRecorded(uint256 restoredAt);
 
     constructor() Ownable(msg.sender) {}
 
@@ -65,36 +82,71 @@ contract Oracle is Ownable2Step {
     /**
      * @notice Time at which the grace period after the latest sequencer restart ends.
      * @dev ClearingHouse keeps liquidations closed for a reaction window after it, so traders can top
-     *      up positions the index moved while getPrice reverted.
-     * @return The end of the grace period, or 0 when no uptime feed is set.
+     *      up positions the index moved while getPrice reverted. The later of the current uptime
+     *      feed's grace end and sequencerRestoredAt, which keeps the time across uptime feed changes.
+     * @return The end of the grace period, or 0 when no uptime feed is or was set.
      */
     function sequencerGraceEndsAt() external view returns (uint256) {
-        if (address(sequencerUptimeFeed) == address(0)) return 0;
-        (, , uint256 sequencerStartedAt, , ) = sequencerUptimeFeed.latestRoundData();
-        return sequencerStartedAt + SEQUENCER_GRACE_PERIOD;
+        uint256 endsAt = sequencerRestoredAt;
+        if (address(sequencerUptimeFeed) != address(0)) {
+            (, , uint256 sequencerStartedAt, , ) = sequencerUptimeFeed.latestRoundData();
+            if (sequencerStartedAt + SEQUENCER_GRACE_PERIOD > endsAt) endsAt = sequencerStartedAt + SEQUENCER_GRACE_PERIOD;
+        }
+        return endsAt;
     }
 
     /**
-     * @notice Time at which the token's price became readable again after it was last stale, when
-     *         that was less than `_within` seconds ago.
+     * @notice Time at which the token's price became readable again after it was last unreadable,
+     *         when that was less than `_within` seconds ago.
      * @dev ClearingHouse keeps liquidations closed for a reaction window after it, as after the
      *      sequencer grace period, so traders can top up positions the index moved while getPrice
-     *      reverted. Walks back from the latest round while the rounds are younger than `_within`,
-     *      through at most RESUME_LOOKBACK_ROUNDS rounds, and returns the updatedAt of the first round
-     *      that landed more than the stale period after the round before it. Returns 0 when no such
-     *      round is found, when no feed or stale period is set, or when a previous round cannot be
-     *      read (e.g. the first round of a new aggregator phase).
+     *      reverted. The later of the recovery found on the current feed (_scanResume) and
+     *      priceRestoredAt, which keeps a recovery across feed and stale period changes and past the
+     *      scan's round limit.
      * @param _tokenSymbol The symbol of the token (e.g., "USDC").
-     * @param _within How far back, in seconds, a stale period's end is still reported.
-     * @return The updatedAt of the round that ended the latest stale period within `_within`, or 0.
+     * @param _within How far back, in seconds, a recovery is still reported.
+     * @return The time of the latest recovery within `_within`, or 0.
      */
     function priceResumedAt(string memory _tokenSymbol, uint256 _within) external view returns (uint256) {
+        uint256 resumed = _scanResume(_tokenSymbol, _within);
+        uint256 recorded = priceRestoredAt[_tokenSymbol];
+        if (recorded > resumed && recorded <= block.timestamp && block.timestamp - recorded < _within) {
+            resumed = recorded;
+        }
+        return resumed;
+    }
+
+    /**
+     * @notice Records the recovery _scanResume finds for a token now, so it stays reported after the
+     *         feed prints more than RESUME_LOOKBACK_ROUNDS later rounds. Callable by anyone.
+     * @param _tokenSymbol The symbol of the token (e.g., "USDC").
+     */
+    function recordPriceResume(string memory _tokenSymbol) external {
+        _recordRestored(_tokenSymbol, _scanResume(_tokenSymbol, RESUME_RETENTION));
+    }
+
+    /**
+     * @dev Walks back from the latest round while the rounds are younger than `_within`, through at
+     *      most RESUME_LOOKBACK_ROUNDS rounds, and returns the updatedAt of the first round that ended
+     *      an unreadable period: one that landed more than the stale period after the round before
+     *      it, or whose previous round getPrice could not have read (non-positive answer, incomplete
+     *      or carried-over round, answer at or outside the aggregator's bounds). Only readable rounds
+     *      are walked, so a round that left the price unreadable never starts the clock. Returns 0
+     *      when no such round is found, when the latest round is itself unreadable, when no feed or
+     *      stale period is set, or when a previous round cannot be fetched (e.g. the first round of a
+     *      new aggregator phase).
+     */
+    function _scanResume(string memory _tokenSymbol, uint256 _within) internal view returns (uint256) {
         uint256 stalePeriod = priceStalePeriods[_tokenSymbol];
         AggregatorV3Interface priceFeed = priceFeeds[_tokenSymbol];
         if (stalePeriod == 0 || address(priceFeed) == address(0)) return 0;
+        (bool bounded, int256 minAnswer, int256 maxAnswer) = _answerBounds(priceFeed);
         uint80 roundId;
         uint256 updatedAt;
-        try priceFeed.latestRoundData() returns (uint80 latestId, int256, uint256, uint256 latestUpdatedAt, uint80) {
+        try priceFeed.latestRoundData() returns (
+            uint80 latestId, int256 answer, uint256 startedAt, uint256 latestUpdatedAt, uint80 answeredInRound
+        ) {
+            if (!_roundReadable(latestId, answer, startedAt, answeredInRound, bounded, minAnswer, maxAnswer)) return 0;
             roundId = latestId;
             updatedAt = latestUpdatedAt;
         } catch {
@@ -104,8 +156,15 @@ contract Oracle is Ownable2Step {
             if (roundId == 0 || updatedAt == 0 || updatedAt > block.timestamp || block.timestamp - updatedAt >= _within) {
                 return 0;
             }
-            try priceFeed.getRoundData(roundId - 1) returns (uint80, int256, uint256, uint256 prevUpdatedAt, uint80) {
+            try priceFeed.getRoundData(roundId - 1) returns (
+                uint80, int256 prevAnswer, uint256 prevStartedAt, uint256 prevUpdatedAt, uint80 prevAnsweredInRound
+            ) {
                 if (prevUpdatedAt == 0 || prevUpdatedAt > updatedAt) return 0;
+                if (
+                    !_roundReadable(
+                        roundId - 1, prevAnswer, prevStartedAt, prevAnsweredInRound, bounded, minAnswer, maxAnswer
+                    )
+                ) return updatedAt;
                 if (updatedAt - prevUpdatedAt > stalePeriod) return updatedAt;
                 updatedAt = prevUpdatedAt;
             } catch {
@@ -114,6 +173,79 @@ contract Oracle is Ownable2Step {
             roundId--;
         }
         return 0;
+    }
+
+    /// @dev Whether a round passes the answer, metadata and bounds conditions of _getLatestPrice.
+    function _roundReadable(
+        uint80 roundId,
+        int256 answer,
+        uint256 startedAt,
+        uint80 answeredInRound,
+        bool bounded,
+        int256 minAnswer,
+        int256 maxAnswer
+    ) internal pure returns (bool) {
+        if (answer <= 0 || startedAt == 0 || answeredInRound < roundId) return false;
+        return !bounded || (answer > minAnswer && answer < maxAnswer);
+    }
+
+    /// @dev The feed's aggregator answer bounds, when it exposes them (as _getLatestPrice reads them).
+    function _answerBounds(AggregatorV3Interface priceFeed)
+        internal
+        view
+        returns (bool bounded, int256 minAnswer, int256 maxAnswer)
+    {
+        try priceFeed.aggregator() returns (address aggregatorAddr) {
+            if (aggregatorAddr != address(0)) {
+                try AggregatorInterface(aggregatorAddr).minAnswer() returns (int192 lo) {
+                    try AggregatorInterface(aggregatorAddr).maxAnswer() returns (int192 hi) {
+                        return (true, int256(lo), int256(hi));
+                    } catch {}
+                } catch {}
+            }
+        } catch {}
+    }
+
+    function _recordRestored(string memory _tokenSymbol, uint256 restoredAt) internal {
+        if (restoredAt > priceRestoredAt[_tokenSymbol]) {
+            priceRestoredAt[_tokenSymbol] = restoredAt;
+            emit PriceRestoredAtRecorded(_tokenSymbol, restoredAt);
+        }
+    }
+
+    /// @dev Whether getPrice(symbol) can be read now.
+    function _priceReadable(string memory _tokenSymbol) internal view returns (bool) {
+        try this.getPrice(_tokenSymbol) returns (uint256) {
+            return true;
+        } catch {
+            return false;
+        }
+    }
+
+    /// @dev Keeps a token's recovery time across an owner change of its feed or stale period: the
+    ///      recovery the old configuration shows is recorded first, and if the change itself makes an
+    ///      unreadable price readable, the change is the recovery. A symbol being configured for the
+    ///      first time has nothing to recover from.
+    modifier keepsPriceRecovery(string memory _tokenSymbol) {
+        bool configured = priceStalePeriods[_tokenSymbol] != 0 && address(priceFeeds[_tokenSymbol]) != address(0);
+        uint256 restoredAt = _scanResume(_tokenSymbol, RESUME_RETENTION);
+        bool readableBefore = _priceReadable(_tokenSymbol);
+        _;
+        if (configured && !readableBefore && _priceReadable(_tokenSymbol)) restoredAt = block.timestamp;
+        _recordRestored(_tokenSymbol, restoredAt);
+    }
+
+    /// @dev Whether the uptime feed blocks getPrice now (down, in its grace period or unreadable), and
+    ///      the end of its grace period when it does not.
+    function _sequencerState() internal view returns (bool blocked, uint256 graceEndsAt) {
+        if (address(sequencerUptimeFeed) == address(0)) return (false, 0);
+        try sequencerUptimeFeed.latestRoundData() returns (uint80, int256 answer, uint256 startedAt, uint256, uint80) {
+            if (answer != 0 || startedAt == 0 || startedAt > block.timestamp) return (true, 0);
+            if (block.timestamp - startedAt <= SEQUENCER_GRACE_PERIOD) return (true, 0);
+            return (false, startedAt + SEQUENCER_GRACE_PERIOD);
+        } catch {
+            return (true, 0);
+        }
     }
 
     /**
@@ -206,7 +338,11 @@ contract Oracle is Ownable2Step {
      * @param _tokenSymbol The symbol of the token (e.g., "ETH").
      * @param _priceFeedAddress The address of the Chainlink price feed contract.
      */
-    function setPriceFeed(string memory _tokenSymbol, address _priceFeedAddress) external onlyOwner {
+    function setPriceFeed(string memory _tokenSymbol, address _priceFeedAddress)
+        external
+        onlyOwner
+        keepsPriceRecovery(_tokenSymbol)
+    {
         if (_priceFeedAddress == address(0)) revert Oracle_InvalidAddress();
         priceFeeds[_tokenSymbol] = AggregatorV3Interface(_priceFeedAddress);
         emit PriceFeedSet(_tokenSymbol, _priceFeedAddress);
@@ -229,18 +365,35 @@ contract Oracle is Ownable2Step {
      * @param _uptimeFeedAddress The address of the uptime feed contract.
      */
     function setSequencerUptimeFeed(address _uptimeFeedAddress) external onlyOwner {
+        // The grace end the replaced feed shows is kept; if the old feed blocked prices and the new
+        // one does not, prices are restored by this change and the reaction window starts now.
+        (bool blockedBefore, uint256 restoredAt) = _sequencerState();
         sequencerUptimeFeed = AggregatorV3Interface(_uptimeFeedAddress);
+        if (blockedBefore) {
+            (bool blockedAfter, ) = _sequencerState();
+            if (!blockedAfter) restoredAt = block.timestamp;
+        }
+        if (restoredAt > sequencerRestoredAt) {
+            sequencerRestoredAt = restoredAt;
+            emit SequencerRestoredAtRecorded(restoredAt);
+        }
         emit SequencerUptimeFeedSet(_uptimeFeedAddress);
     }
 
     /**
      * @notice Sets the maximum age for a price update for a specific token's feed.
      * @dev Set it from the feed's published heartbeat plus a small margin (e.g. 600s for the 255s
-     *      Arbitrum One USDC/USD feed). Setting 0 makes the feed unreadable.
+     *      Arbitrum One USDC/USD feed). Setting 0 makes the feed unreadable. Raising it while the
+     *      latest round is stale makes that round readable again: that counts as a recovery
+     *      (priceRestoredAt), so ClearingHouse's liquidation reaction window starts from the change.
      * @param _tokenSymbol The symbol of the token (e.g., "ETH").
      * @param _stalePeriod The new stale period in seconds.
      */
-    function setPriceStalePeriodForToken(string memory _tokenSymbol, uint256 _stalePeriod) external onlyOwner {
+    function setPriceStalePeriodForToken(string memory _tokenSymbol, uint256 _stalePeriod)
+        external
+        onlyOwner
+        keepsPriceRecovery(_tokenSymbol)
+    {
         priceStalePeriods[_tokenSymbol] = _stalePeriod;
         emit PriceStalePeriodSetForToken(_tokenSymbol, _stalePeriod);
     }
