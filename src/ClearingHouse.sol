@@ -326,10 +326,14 @@ contract ClearingHouse is Initializable, Ownable2StepUpgradeable, UUPSUpgradeabl
     ///      index cannot be read (the topped-up one or another) counts as not liquidatable for this
     ///      check, so one stale feed does not block top-ups. The protocol penalty shares the account's
     ///      positions still owe cannot be moved, so they stay collectable when their episode ends.
+    ///      Funding is settled for every position of the account on the market's quote token first.
     /// @param marketId The ID of the market for the position.
     /// @param amount The amount of margin to add (in quote currency value, 1e18).
     function addMargin(bytes32 marketId, uint256 amount) external override {
-        _settleFundingInternal(marketId, msg.sender);
+        // Every position on the market's quote token is settled first: a sibling's pending funding
+        // debit lowers its reserved margin by more than it lowers the haircut value of the balance,
+        // so the sibling check and the free collateral below are read after it.
+        _settleAccountFunding(msg.sender, marketId, true);
         if (!(amount > 0)) revert AmountZero();
         if (positions[msg.sender][marketId].size == 0) revert NoPosition();
         IMarketRegistry.Market memory m = IMarketRegistry(marketRegistry).getMarket(marketId);
@@ -355,14 +359,6 @@ contract ClearingHouse is Initializable, Ownable2StepUpgradeable, UUPSUpgradeabl
         if (amount > freeX18) revert InsufficientQuoteBalance();
         positions[msg.sender][marketId].margin += amount;
         _totalReservedMargin[msg.sender] += amount;
-        // Before an open penalty episode may close, siblings on the same quote token are settled, so
-        // its owed share is collected against the backing their funding leaves.
-        {
-            PositionView storage p = positions[msg.sender][marketId];
-            if (p.liquidationPenaltyCharged != 0 || p.liquidationPenaltyOwed != 0) {
-                _settleAccountFunding(msg.sender, marketId, true);
-            }
-        }
         _endPenaltyEpisode(msg.sender, marketId);
         emit MarginAdded(msg.sender, marketId, amount);
     }
