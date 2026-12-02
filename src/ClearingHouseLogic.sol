@@ -406,8 +406,9 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
 
         if (!isLiquidation && absBaseDelta > 0) {
             if (m.feeBps > 0) {
-                uint256 notional2 = Calculations.mulDivRoundingUp(absBaseDelta, execPxX18, 1e18);
-                tradeFee = Calculations.mulDivRoundingUp(notional2, m.feeBps, BPS_DENOMINATOR);
+                // On the quote the vAMM actually exchanged: a notional rebuilt from the truncated
+                // execution price can be smaller.
+                tradeFee = Calculations.mulDivRoundingUp(absQuote, m.feeBps, BPS_DENOMINATOR);
             }
             // Every voluntary trade that opens, increases or flips must leave the quote collateral
             // value at or above reserved margin plus fee, even on a zero-fee market. A pure
