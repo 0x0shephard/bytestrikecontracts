@@ -200,38 +200,53 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
     }
 
     /// @notice Funding not yet settled for a position, net of the holding fee accrued since its last
-    ///         settlement. View behind ClearingHouse._getPendingFunding.
+    ///         settlement.
     function pendingFunding(address account, bytes32 marketId) external view returns (int256) {
         return _pendingFunding(account, marketId);
     }
 
-    /// @notice True if settling the account's funding now would leave the position in `marketId`
-    ///         carrying funding debt.
-    /// @dev View behind ClearingHouse._isLiquidatable (reached through ClearingHouse.delegateView).
-    ///      Replays settleAccountFunding over the account's markets on the same quote token, in the
-    ///      same order and with the same rules, leaving out the markets whose index oracle cannot be
-    ///      read, which the settlement skips. For each market, its funding net of carried debt: a
-    ///      credit adds its tokens to the balance and their value to that market's margin; a debit is
-    ///      paid up to the backed part of the paying market's margin plus the free collateral value net
-    ///      of the protocol penalty shares still owed on the quote token (_unowedBacking) and the
-    ///      balance (cutting paid * reserved / value of nominal margin when the balance is worth less
-    ///      than the reserve), the rest staying as debt. Then that market's holding fee, as a separate
-    ///      debit under the same rules (finding 26). Then markets left in debt are retried. Each debit is
-    ///      paid at par but lowers the balance value by less when a token is worth less than par as
-    ///      margin, so the debits are replayed one by one as the settlement charges them. Pending
-    ///      funding and the holding fee are read from the vAMMs' current indices.
-    function carriesFundingDebt(address account, bytes32 marketId) external view returns (bool) {
-        (int256 targetFunding, uint256 targetFee) = _pendingFundingAndFee(account, marketId);
-        if (targetFee == 0 && targetFunding - int256(positions[account][marketId].fundingDebt) >= 0) {
-            return false;
-        }
+    /// @notice The position's margin as funding settlement would leave it, and whether settlement would
+    ///         leave it carrying funding debt.
+    /// @dev View behind ClearingHouse._marginState and _isLiquidatable (reached through
+    ///      ClearingHouse.delegateView). `margin` is the margin valued at the backing collateral
+    ///      (margin * value / reserved when the quote balance is worth less than the reserved margin),
+    ///      minus the funding debt left (finding 59): a pending debit above the margin is paid from
+    ///      the free collateral first, as ClearingHouseLogic._chargeFunding pays it.
+    ///      When the position has no pending debit and no holding fee due, or its funding cannot be
+    ///      settled now (quote or own index oracle down), nothing is replayed: `margin` is the backed
+    ///      margin plus pending funding (net of the holding fee) minus carried debt, and debt is left
+    ///      only if the position carries debt that cannot be settled.
+    ///      Otherwise replays settleAccountFunding over the account's markets on the same quote token,
+    ///      in the same order and with the same rules, leaving out the markets whose index oracle
+    ///      cannot be read, which the settlement skips (finding 61). For each market, its funding net
+    ///      of carried debt: a credit adds its tokens to the balance and their value to that market's
+    ///      margin; a debit is paid up to the backed part of the paying market's margin plus the free
+    ///      collateral value net of the protocol penalty shares still owed on the quote token
+    ///      (_unowedBacking) and the balance (cutting paid * reserved / value of nominal margin when
+    ///      the balance is worth less than the reserve), the rest staying as debt. Then that market's
+    ///      holding fee, as a separate debit under the same rules (finding 26). Then markets left in
+    ///      debt are retried. Each debit is paid at par but lowers the balance value by less when a
+    ///      token is worth less than par as margin, so the debits are replayed one by one as the
+    ///      settlement charges them. Pending funding and the holding fee are read from the vAMMs'
+    ///      current indices.
+    function settledMargin(address account, bytes32 marketId) external view returns (bool debtLeft, int256 margin) {
         FundingReplay memory r;
-        IMarketRegistry.Market memory own = IMarketRegistry(marketRegistry).getMarket(marketId);
-        r.quote = own.quoteToken;
-        // Funding is not settled while the quote oracle or the position's own index oracle is down:
-        // the carried debt stays as it is.
-        if (!_quoteOracleLive(r.quote) || !_indexReadable(own.oracle)) {
-            return positions[account][marketId].fundingDebt != 0;
+        {
+            IClearingHouse.PositionView storage pos = positions[account][marketId];
+            (int256 targetFunding, uint256 targetFee) = _pendingFundingAndFee(account, marketId);
+            IMarketRegistry.Market memory own = IMarketRegistry(marketRegistry).getMarket(marketId);
+            r.quote = own.quoteToken;
+            r.bal = ICollateralVault(vault).balanceOf(account, r.quote);
+            r.reserved = _reservedMarginForToken(account, r.quote);
+            bool noDebit = targetFee == 0 && targetFunding - int256(pos.fundingDebt) >= 0;
+            // Funding is not settled while the quote oracle or the position's own index oracle is
+            // down: the carried debt stays as it is.
+            if (noDebit || !_quoteOracleLive(r.quote) || !_indexReadable(own.oracle)) {
+                return (
+                    !noDebit && pos.fundingDebt != 0,
+                    int256(_backedMargin(r, pos.margin)) + targetFunding - int256(targetFee) - int256(pos.fundingDebt)
+                );
+            }
         }
 
         bytes32[] memory markets = _userActiveMarkets[account];
@@ -255,8 +270,6 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
             if (markets[i] == marketId) target = i;
         }
 
-        r.bal = ICollateralVault(vault).balanceOf(account, r.quote);
-        r.reserved = _reservedMarginForToken(account, r.quote);
         r.baseUnit = ICollateralVault(vault).getConfig(r.quote).baseUnit;
         // Owed protocol penalty shares are kept out of every debit, as in ClearingHouseLogic._chargeFunding
         // (_unowedBacking): they are not free collateral that can pay funding.
@@ -281,10 +294,19 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
         for (uint256 i = 0; i < n; i++) {
             if (debt[i] != 0) debt[i] = _replayDebit(r, i, debt[i]);
         }
-        return debt[target] != 0;
+        debtLeft = debt[target] != 0;
+        margin = int256(_backedMargin(r, r.margin[target])) - int256(debt[target]);
     }
 
-    /// @dev State of the funding settlement carriesFundingDebt replays.
+    /// @dev Part of `nominal` margin the quote balance backs: all of it, or nominal * value / reserved
+    ///      when the balance is worth less than the reserved margin.
+    function _backedMargin(FundingReplay memory r, uint256 nominal) internal view returns (uint256) {
+        if (r.reserved == 0) return nominal;
+        uint256 value = r.bal == 0 ? 0 : _quoteValueX18(r.quote, r.bal);
+        return value < r.reserved ? Calculations.mulDiv(nominal, value, r.reserved) : nominal;
+    }
+
+    /// @dev State of the funding settlement settledMargin replays.
     struct FundingReplay {
         address quote;
         uint256 bal;
