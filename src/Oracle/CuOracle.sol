@@ -3,6 +3,12 @@ pragma solidity 0.8.28;
 
 import {Ownable, Ownable2Step} from "@openzeppelin/contracts/access/Ownable2Step.sol";
 
+/// @dev MarketRegistry's freshness limit for a CuOracle: the smallest positive maxAge among the
+///      registered markets' adapters that read it (0 when there is none).
+interface ICuOracleFreshness {
+    function minActiveMaxAge(address cuOracle) external view returns (uint256);
+}
+
 /**
  * @title CuOracle
  * @author Sheep
@@ -37,6 +43,8 @@ contract CuOracle is Ownable2Step {
     error InvalidPriceMoveLimit();
     error PriceMoveTooLarge(uint256 previousPrice, uint256 newPrice);
     error RenounceOwnershipDisabled();
+    error CadenceExceedsFreshness(uint256 cadence, uint256 smallestMaxAge);
+    error MarketRegistryInUse();
 
     // --- Constants ---
     uint256 public constant BPS_DENOMINATOR = 10_000;
@@ -50,6 +58,9 @@ contract CuOracle is Ownable2Step {
     uint256 public minTimeInterval; // Minimum time between commits for same asset
     uint256 public minCommitRevealDelay; // Minimum time between commit and reveal
     uint256 public maxCommitAge; // Maximum time a commit is valid
+    /// @notice MarketRegistry whose markets read this oracle through CuOracleAdapters. The cadence
+    ///         setters keep minTimeInterval + minCommitRevealDelay within its minActiveMaxAge.
+    address public marketRegistry;
 
     // --- Events ---
     event AssetRegistered(bytes32 indexed assetId);
@@ -65,6 +76,7 @@ contract CuOracle is Ownable2Step {
     event MinTimeIntervalSet(uint256 indexed minTimeInterval);
     event MaxCommitAgeSet(uint256 indexed maxCommitAge);
     event MinCommitRevealDelaySet(uint256 indexed minCommitRevealDelay);
+    event MarketRegistrySet(address indexed marketRegistry);
     
 
 
@@ -235,6 +247,7 @@ contract CuOracle is Ownable2Step {
     function updateMinTimeInterval(uint256 _newMinTimeInterval) external onlyOwner {
         if (_newMinTimeInterval == 0) revert InvalidInterval();
         if (_newMinTimeInterval == minTimeInterval) revert InvalidInterval();
+        _checkCadence(_newMinTimeInterval, minCommitRevealDelay);
 
         minTimeInterval = _newMinTimeInterval;
         emit TimeIntervalUpdated(_newMinTimeInterval);
@@ -247,8 +260,30 @@ contract CuOracle is Ownable2Step {
     function updateCommitRevealDelay(uint256 _newDelay) external onlyOwner {
         // The delay must stay below the maximum commit age, or no commit could ever be revealed
         if (_newDelay >= maxCommitAge) revert InvalidInterval();
+        _checkCadence(minTimeInterval, _newDelay);
         minCommitRevealDelay = _newDelay;
         emit CommitRevealDelayUpdated(_newDelay);
+    }
+
+    /**
+     * @dev Names the MarketRegistry whose markets read this oracle. MarketRegistry only accepts a
+     * CuOracleAdapter with a staleness bound when its CuOracle names that registry, and from then on
+     * updateMinTimeInterval and updateCommitRevealDelay keep
+     * minTimeInterval + minCommitRevealDelay <= the smallest such bound, so the earliest next reveal
+     * can always land before the current price goes stale. The registry cannot be replaced while one
+     * of its markets still reads this oracle through a bounded adapter.
+     * @param _marketRegistry The registry; its current freshness limit must already hold.
+     */
+    function setMarketRegistry(address _marketRegistry) external onlyOwner {
+        if (_marketRegistry == address(0)) revert InvalidAddress();
+        address current = marketRegistry;
+        if (
+            current != address(0) && current != _marketRegistry
+                && ICuOracleFreshness(current).minActiveMaxAge(address(this)) != 0
+        ) revert MarketRegistryInUse();
+        marketRegistry = _marketRegistry;
+        _checkCadence(minTimeInterval, minCommitRevealDelay);
+        emit MarketRegistrySet(_marketRegistry);
     }
 
     /**
@@ -323,6 +358,20 @@ contract CuOracle is Ownable2Step {
     }
 
     // --- Internal Functions ---
+
+    /**
+     * @dev Rejects a commit cadence (interval between commits plus the commit-reveal delay) longer
+     * than the smallest staleness bound of the live-market adapters reading this oracle: the price
+     * would go stale before the next one could be revealed. Adapters without a bound do not count.
+     */
+    function _checkCadence(uint256 _interval, uint256 _delay) internal view {
+        address registry = marketRegistry;
+        if (registry == address(0)) return;
+        uint256 smallestMaxAge = ICuOracleFreshness(registry).minActiveMaxAge(address(this));
+        if (smallestMaxAge != 0 && _interval + _delay > smallestMaxAge) {
+            revert CadenceExceedsFreshness(_interval + _delay, smallestMaxAge);
+        }
+    }
 
     /**
      * @dev Rejects a publisher price when there is no reference price and any move above maxPriceMoveBps.

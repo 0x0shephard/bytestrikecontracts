@@ -60,6 +60,10 @@ interface IMarketRegistry {
     ///         non-zero the router's insurance fund cannot be changed (FeeRouter.setInsuranceFund).
     function routerMarketCount(address router) external view returns (uint256);
 
+    /// @notice Smallest positive maxAge among the registered markets' CuOracleAdapter oracles that
+    ///         read `cuOracle`, or 0 when there is none. CuOracle keeps its commit cadence within it.
+    function minActiveMaxAge(address cuOracle) external view returns (uint256);
+
     function addMarket(AddMarketConfig calldata config) external;
 
     function setMarketParams(

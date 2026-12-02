@@ -37,6 +37,10 @@ contract CompleteSepoliaMarkets is Script {
     uint16 constant FEE_BPS = 20; // market fee; the vAMM fee is fixed at 0 and its 10 bps moved here
     uint256 constant FR_MAX_BPS_PER_HOUR = 100;
     uint256 constant K_FUNDING_X18 = 1e18;
+    // NOTE (CuOracle cadence): on a MarketRegistry deployed from the current sources, a CuOracleAdapter
+    // with a non-zero maxAge is only accepted when its CuOracle names that registry
+    // (CuOracle.setMarketRegistry, oracle owner) and minTimeInterval + minCommitRevealDelay <= maxAge.
+    // Run that wiring before this script; the registry call below reverts otherwise.
     uint256 constant CU_ORACLE_MAX_AGE = 12 hours;
 
     struct Spec {

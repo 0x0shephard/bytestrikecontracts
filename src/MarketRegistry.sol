@@ -21,6 +21,13 @@ interface IFeeRouterSplits {
     function liqToFundBps() external view returns (uint16);
 }
 
+/// @dev CuOracle commit cadence, and the registry it reads its freshness limit from.
+interface ICuOracleCadence {
+    function marketRegistry() external view returns (address);
+    function minTimeInterval() external view returns (uint256);
+    function minCommitRevealDelay() external view returns (uint256);
+}
+
 /// @title MarketRegistry
 /// @notice Registers, updates, and pauses perpetual markets (vAMM + Oracle + params) keyed by marketId.
 /// @dev Uses AccessControlDefaultAdminRules for role-separated permissions with a two-step, delayed
@@ -30,6 +37,8 @@ contract MarketRegistry is IMarketRegistry, AccessControlDefaultAdminRules {
     mapping(bytes32 MarketId => Market) public markets;
     /// @notice Whether a vAMM already backs a registered market (a vAMM serves exactly one market).
     mapping(address vamm => bool) public vammInUse;
+    /// @notice Every registered market id, in registration order (markets are never removed).
+    bytes32[] public marketIds;
     /// @notice The ClearingHouse proxy that trades this registry's markets. Set once (setClearingHouse);
     ///         every market's vAMM must be bound to it.
     address public override clearingHouse;
@@ -96,7 +105,9 @@ contract MarketRegistry is IMarketRegistry, AccessControlDefaultAdminRules {
         // Uniqueness and basic sanity checks
         Market storage market = markets[config.marketId];
         _validateConfig(config, market);
+        _checkOracleCadence(config.oracle);
         _storeMarket(config, market);
+        marketIds.push(config.marketId);
         IVAMM vamm = IVAMM(config.vamm);
         require(vamm.registry() == address(this), "vAMM registry mismatch");
         require(clearingHouse != address(0), "CH not set");
@@ -161,6 +172,45 @@ contract MarketRegistry is IMarketRegistry, AccessControlDefaultAdminRules {
         routerMarketCount[feeRouter]++;
     }
 
+    /// @dev A CuOracleAdapter's freshness clock starts at the commit, and the next commit can only be
+    ///      made minTimeInterval later and revealed minCommitRevealDelay after that. An adapter with a
+    ///      staleness bound is therefore only accepted when
+    ///      minTimeInterval + minCommitRevealDelay <= maxAge, so the earliest next reveal can land
+    ///      before the current price goes stale, and when its CuOracle reads this registry, so the
+    ///      oracle's cadence setters keep that bound afterwards (minActiveMaxAge). Oracles that are
+    ///      not CuOracleAdapters, and adapters with maxAge 0, are not bounded.
+    function _checkOracleCadence(address oracle) private view {
+        (address cuOracle, uint256 maxAge) = _cuOracleAdapter(oracle);
+        if (maxAge == 0) return;
+        ICuOracleCadence cu = ICuOracleCadence(cuOracle);
+        require(cu.marketRegistry() == address(this), "CuOracle registry mismatch");
+        require(cu.minTimeInterval() + cu.minCommitRevealDelay() <= maxAge, "Oracle cadence exceeds maxAge");
+    }
+
+    /// @dev The CuOracle and maxAge of `oracle` when it is a CuOracleAdapter, else (0, 0).
+    function _cuOracleAdapter(address oracle) private view returns (address cuOracle, uint256 maxAge) {
+        (bool ok, bytes memory ret) = oracle.staticcall(abi.encodeWithSignature("cuOracle()"));
+        if (!ok || ret.length != 32) return (address(0), 0);
+        cuOracle = abi.decode(ret, (address));
+        (ok, ret) = oracle.staticcall(abi.encodeWithSignature("maxAge()"));
+        if (!ok || ret.length != 32) return (address(0), 0);
+        maxAge = abi.decode(ret, (uint256));
+    }
+
+    /// @inheritdoc IMarketRegistry
+    function minActiveMaxAge(address cuOracle) external view override returns (uint256 smallest) {
+        uint256 n = marketIds.length;
+        for (uint256 i = 0; i < n; i++) {
+            (address cu, uint256 maxAge) = _cuOracleAdapter(markets[marketIds[i]].oracle);
+            if (cu == cuOracle && maxAge != 0 && (smallest == 0 || maxAge < smallest)) smallest = maxAge;
+        }
+    }
+
+    /// @notice Number of registered markets.
+    function marketCount() external view returns (uint256) {
+        return marketIds.length;
+    }
+
     function _storeMarket(
         AddMarketConfig calldata config,
         Market storage market
@@ -221,6 +271,8 @@ contract MarketRegistry is IMarketRegistry, AccessControlDefaultAdminRules {
     /// WARNING: The new oracle price takes effect immediately for all risk calculations
     /// (margin checks, liquidation eligibility). Positions healthy under the old oracle
     /// may become instantly liquidatable if the new oracle returns a different price.
+    /// A CuOracleAdapter with a staleness bound must leave room for the CuOracle's commit cadence
+    /// (see _checkOracleCadence).
     /// Consider pausing the market before switching oracles to give users time to adjust.
     /// @param marketId The ID of the market to update.
     /// @param newOracle The new oracle contract address.
@@ -228,6 +280,7 @@ contract MarketRegistry is IMarketRegistry, AccessControlDefaultAdminRules {
         Market storage market = markets[marketId];
         require(market.vamm != address(0), "No such market");
         require(newOracle != address(0), "Oracle addr(0)");
+        _checkOracleCadence(newOracle);
         
         address oldOracle = market.oracle;
         market.oracle = newOracle;
