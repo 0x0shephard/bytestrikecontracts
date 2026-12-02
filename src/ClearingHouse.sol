@@ -354,58 +354,10 @@ contract ClearingHouse is Initializable, Ownable2StepUpgradeable, UUPSUpgradeabl
     /// @param marketId The ID of the market for the position.
     /// @param amount The amount of margin to remove (in quote currency value, 1e18).
     function removeMargin(bytes32 marketId, uint256 amount) external override {
+        amount;
         _settleFundingInternal(marketId, msg.sender);
-        if (!(amount > 0)) revert AmountZero();
-        if (!(IMarketRegistry(marketRegistry).isActive(marketId))) revert MarketNotActive();
-        PositionView storage position = positions[msg.sender][marketId];
-        if (!(position.margin >= amount)) revert InsufficientMargin();
-        // Unrealized PnL is taken at the index only: the vAMM mark can be moved for one call by a
-        // second account, so it must not decide how much margin leaves. Profit never counts towards
-        // the initial margin below.
-        IMarketRegistry.Market memory m = IMarketRegistry(marketRegistry).getMarket(marketId);
-        uint256 riskPrice = _getRiskPrice(m);
-        int256 unrealizedPnL = _computeUnrealizedPnL(position, riskPrice);
-        uint256 maintenanceMargin = _getMaintenanceMargin(msg.sender, marketId);
-        // Use real-time collateral value for the margin component
-        uint256 nominalAfter = position.margin - amount;
-        uint256 marginValueAfter = nominalAfter;
-        {
-            // Value the post-removal state: `amount` leaves the reserved sum together with the margin.
-            uint256 reserved = _reservedMarginForToken(msg.sender, m.quoteToken);
-            if (_isMarketActive[msg.sender][marketId]) reserved -= amount;
-            if (reserved > 0) {
-                uint256 vaultBal = ICollateralVault(vault).balanceOf(msg.sender, m.quoteToken);
-                uint256 vaultValX18 = _quoteValueX18(m.quoteToken, vaultBal);
-                if (vaultValX18 < reserved) {
-                    marginValueAfter = Calculations.mulDiv(nominalAfter, vaultValX18, reserved);
-                }
-            }
-        }
-        // Funding debt the position carries counts against the margin left.
-        int256 debt = int256(position.fundingDebt);
-        int256 effectiveMarginAfter = int256(marginValueAfter) + unrealizedPnL - debt;
-        if (!(effectiveMarginAfter >= int256(maintenanceMargin))) revert WouldBeLiquidatable();
-
-        if (position.size != 0) {
-            // Enforce minimum margin floor: position margin must always cover the liquidation penalty
-            uint256 minMargin = _getLiquidationPenalty(msg.sender, marketId);
-            if (!(nominalAfter >= minMargin)) revert MarginBelowPenalty();
-
-            // The margin left plus min(unrealized PnL at the index, 0), net of funding debt, must meet
-            // the initial margin of the whole position at max(mark, index), the price and rate of an
-            // open or increase. Moving the mark can only raise this requirement.
-            uint256 markPrice = IVAMM(m.vamm).getMarkPrice();
-            uint256 imrPrice = markPrice > riskPrice ? markPrice : riskPrice;
-            uint256 absSize = uint256(position.size > 0 ? position.size : -position.size);
-            uint256 requiredMargin =
-                absSize.mulDiv(imrPrice, 1e18).mulDiv(marketRiskParams[marketId].imrBps, BPS_DENOMINATOR);
-            int256 imrEquity = int256(marginValueAfter) + (unrealizedPnL < 0 ? unrealizedPnL : int256(0)) - debt;
-            if (!(imrEquity >= int256(requiredMargin))) revert IMRBreach();
-        }
-
-        position.margin -= amount;
-        _totalReservedMargin[msg.sender] -= amount;
-        emit MarginRemoved(msg.sender, marketId, amount);
+        // The checks and the margin change run in ClearingHouseViews.removeMargin.
+        _delegate(msg.data);
     }
 
 
@@ -508,23 +460,6 @@ contract ClearingHouse is Initializable, Ownable2StepUpgradeable, UUPSUpgradeabl
         uint256 riskPrice = _getRiskPrice(m);
         uint256 notionalValue = Calculations.mulDivRoundingUp(positionSize, riskPrice, 1e18);
         return Calculations.mulDivRoundingUp(notionalValue, mmrBps, BPS_DENOMINATOR);
-    }
-
-    /// @notice Computes the liquidation penalty for a position using the same formula as liquidate().
-    function _getLiquidationPenalty(address account, bytes32 marketId) internal view returns (uint256) {
-        PositionView storage position = positions[account][marketId];
-        if (position.size == 0) return 0;
-
-        IMarketRegistry.Market memory m = IMarketRegistry(marketRegistry).getMarket(marketId);
-        uint256 riskPrice = _getRiskPrice(m);
-        uint256 absSize = uint256(position.size > 0 ? position.size : -position.size);
-        uint256 notional = Calculations.mulDivRoundingUp(absSize, riskPrice, 1e18);
-        uint256 penalty = Calculations.mulDivRoundingUp(notional, marketRiskParams[marketId].liquidationPenaltyBps, BPS_DENOMINATOR);
-        uint256 cap = marketRiskParams[marketId].penaltyCap;
-        if (cap > 0 && penalty > cap) {
-            penalty = cap;
-        }
-        return penalty;
     }
 
     /// @notice Internal function to calculate unrealized PnL for liquidation risk using oracle (index) price.
@@ -730,7 +665,7 @@ contract ClearingHouse is Initializable, Ownable2StepUpgradeable, UUPSUpgradeabl
     /// @dev Can only be called by a whitelisted liquidator. Reverts if the vAMM mark before the close
     ///      is outside the market's band around the index (on the side that hurts the position). The
     ///      fill is capped at the size whose average price stays within mmrBps - liquidationPenaltyBps
-    ///      of the index (see _maxLiquidationBase), with amountLimit scaled to the capped size. The
+    ///      of the index (see ClearingHouseViews.liquidationFill), with amountLimit scaled to the capped size. The
     ///      penalty is charged on the filled size. A partial liquidation must leave the remainder with
     ///      a margin ratio no worse than before, unless the fill was capped. The close trades through
     ///      the vAMM reserve floors (vAMM.liquidationSwap), so a parked reserve cannot block it.
@@ -774,19 +709,23 @@ contract ClearingHouse is Initializable, Ownable2StepUpgradeable, UUPSUpgradeabl
         uint256 filled;
         bool capped;
         {
-            IVAMM vamm = IVAMM(m.vamm);
             bool closingLong = position.size > 0;
-            _checkLiquidationMark(marketId, closingLong, vamm.getMarkPrice(), riskPrice);
-            uint256 maxBase = _maxLiquidationBase(vamm, rp, closingLong, riskPrice);
-            if (maxBase == 0) revert LiquidationPriceOutOfBand(vamm.getMarkPrice(), riskPrice);
-            uint128 tradeSize = size;
-            if (uint256(size) >= maxBase) {
-                capped = true;
-                tradeSize = uint128(maxBase);
-                // Scale the quote limit with the size so it keeps the same average price.
-                amountLimit = Calculations.mulDiv(amountLimit, maxBase, size);
-            }
-            (int256 baseDelta, int256 quoteDelta, ) = vamm.liquidationSwap(!closingLong, tradeSize, amountLimit);
+            uint128 tradeSize;
+            (tradeSize, amountLimit, capped) = abi.decode(
+                _delegate(
+                    abi.encodeWithSignature(
+                        "liquidationFill(bytes32,bool,uint128,uint256,uint256)",
+                        marketId,
+                        closingLong,
+                        size,
+                        amountLimit,
+                        riskPrice
+                    )
+                ),
+                (uint128, uint256, bool)
+            );
+            (int256 baseDelta, int256 quoteDelta, ) =
+                IVAMM(m.vamm).liquidationSwap(!closingLong, tradeSize, amountLimit);
             _applyTrade(account, marketId, baseDelta, quoteDelta, true, 0);
             filled = uint256(baseDelta >= 0 ? baseDelta : -baseDelta);
         }
@@ -901,54 +840,6 @@ contract ClearingHouse is Initializable, Ownable2StepUpgradeable, UUPSUpgradeabl
     /// @dev Runs in ClearingHouseViews.setLiquidationPriceBand (through ClearingHouseLogic's fallback).
     function setLiquidationPriceBand(bytes32, uint256) external onlyAdmin {
         _delegate(msg.data);
-    }
-
-    /// @notice Reverts if the vAMM mark before a liquidation is worse than the index by more than the
-    ///         market's band.
-    /// @dev Stops an attacker from pushing the vAMM price just before a liquidation to turn the
-    ///      victim's loss into bad debt. Only the side that hurts the protocol is checked: a mark below
-    ///      the index when closing a long, or above it when closing a short. The close's own price
-    ///      impact is bounded separately by capping the filled size (_maxLiquidationBase).
-    function _checkLiquidationMark(
-        bytes32 marketId,
-        bool closingLong,
-        uint256 markPriceX18,
-        uint256 indexPriceX18
-    ) internal view {
-        uint256 band = liquidationPriceBandBps(marketId);
-
-        if (closingLong) {
-            uint256 floorPx = Calculations.mulDiv(indexPriceX18, BPS_DENOMINATOR - band, BPS_DENOMINATOR);
-            if (markPriceX18 < floorPx) revert LiquidationPriceOutOfBand(markPriceX18, indexPriceX18);
-        } else {
-            uint256 ceilPx = Calculations.mulDiv(indexPriceX18, BPS_DENOMINATOR + band, BPS_DENOMINATOR);
-            if (markPriceX18 > ceilPx) revert LiquidationPriceOutOfBand(markPriceX18, indexPriceX18);
-        }
-    }
-
-    /// @notice Largest base size a liquidation can close from the current vAMM reserves with its
-    ///         average fill no worse than index * (1 - d) closing a long, or index * (1 + d) closing
-    ///         a short, where d = mmrBps - liquidationPenaltyBps.
-    /// @dev Bounds the close's own price impact, so a position at the maintenance edge always keeps
-    ///      enough margin for its loss and the penalty. Constant product with no swap fee (the vAMM
-    ///      fee is fixed at 0): selling dx fills at y / (x + dx), buying dx at y / (x - dx).
-    function _maxLiquidationBase(IVAMM vamm, MarketRiskParams memory rp, bool closingLong, uint256 indexPriceX18)
-        internal
-        view
-        returns (uint256)
-    {
-        uint256 d = rp.mmrBps > rp.liquidationPenaltyBps ? rp.mmrBps - rp.liquidationPenaltyBps : 0;
-        (uint256 x, uint256 y) = vamm.getReserves();
-        if (closingLong) {
-            uint256 xMax = Calculations.mulDiv(
-                y, 1e18, Calculations.mulDivRoundingUp(indexPriceX18, BPS_DENOMINATOR - d, BPS_DENOMINATOR)
-            );
-            return xMax > x ? xMax - x : 0;
-        }
-        uint256 xMin = Calculations.mulDivRoundingUp(
-            y, 1e18, Calculations.mulDiv(indexPriceX18, BPS_DENOMINATOR + d, BPS_DENOMINATOR)
-        );
-        return x > xMin ? x - xMin : 0;
     }
 
     /// @notice Internal function to get market information from the registry.

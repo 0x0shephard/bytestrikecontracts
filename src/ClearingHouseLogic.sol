@@ -32,8 +32,8 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
         _views = address(new ClearingHouseViews());
     }
 
-    /// @dev Forwards the views that live in ClearingHouseViews (pendingFunding, settledMargin,
-    ///      checkOpenInterestCaps). Reached only through ClearingHouse's delegatecall, so the second
+    /// @dev Forwards the functions that live in ClearingHouseViews (the views, the admin setters,
+    ///      fillOpen, sweepFundingSurplus, removeMargin and the liquidation steps). Reached only through ClearingHouse's delegatecall, so the second
     ///      delegatecall keeps ClearingHouse's storage, msg.sender and address(this).
     fallback() external {
         address target = _views;
@@ -72,7 +72,6 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
     );
     event FundingSettled(bytes32 indexed marketId, address indexed account, int256 fundingPayment);
     event BadDebtRecorded(address indexed account, bytes32 indexed marketId, uint256 shortfall);
-    event FundingSurplusSwept(bytes32 indexed marketId, address indexed insuranceFund, uint256 amount);
     event HoldingFeeRateSet(bytes32 indexed marketId, uint256 rateBpsPerYear);
 
     // =========================================================================
@@ -88,53 +87,6 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
         uint256 closeQuote
     ) external {
         _applyTrade(account, marketId, baseDelta, quoteDelta, isLiquidation, closeQuote);
-    }
-
-    /// @notice Fills an openPosition trade on the vAMM; ClearingHouse then applies it with applyTrade.
-    /// @dev Delegatecall target of ClearingHouse.openPosition. A flip (an opposite-side trade larger
-    ///      than the position) is filled as two swaps, the closing size first and then the rest, so
-    ///      the closed position is realized at the closing swap's price and the new position entered
-    ///      at the opening swap's price, as closePosition followed by openPosition would. The caller's
-    ///      amountLimit applies to the summed quote (scaled to the filled size if a reserve floor
-    ///      clamps a leg); if the closing swap is clamped, the opening one is skipped.
-    ///      Returns the trade deltas, the closing swap quote of a flip (else 0) and the average price.
-    function fillOpen(address account, bytes32 marketId, bool isLong, uint128 size, uint256 amountLimit)
-        external
-        returns (int256 baseDelta, int256 quoteDelta, uint256 closeQuote, uint256 avgPriceX18)
-    {
-        IVAMM vamm = IVAMM(IMarketRegistry(marketRegistry).getMarket(marketId).vamm);
-        int256 s0 = positions[account][marketId].size;
-        uint256 absS0 = uint256(s0 >= 0 ? s0 : -s0);
-        if (s0 == 0 || (s0 > 0) == isLong || uint256(size) <= absS0) {
-            (baseDelta, quoteDelta, avgPriceX18) = _swap(vamm, isLong, size, amountLimit);
-        } else {
-            (baseDelta, quoteDelta,) = _swap(vamm, isLong, uint128(absS0), 0);
-            closeQuote = uint256(quoteDelta >= 0 ? quoteDelta : -quoteDelta);
-            if (uint256(baseDelta >= 0 ? baseDelta : -baseDelta) == absS0) {
-                (int256 b2, int256 q2,) = _swap(vamm, isLong, size - uint128(absS0), 0);
-                baseDelta += b2;
-                quoteDelta += q2;
-            }
-            uint256 filled = uint256(baseDelta >= 0 ? baseDelta : -baseDelta);
-            uint256 totalQuote = uint256(quoteDelta >= 0 ? quoteDelta : -quoteDelta);
-            if (amountLimit != 0) {
-                // Same rule as the vAMM: a total for `size`, scaled to the filled size.
-                require(
-                    isLong
-                        ? totalQuote <= Calculations.mulDiv(amountLimit, filled, size)
-                        : totalQuote >= Calculations.mulDivRoundingUp(amountLimit, filled, size),
-                    "slippage"
-                );
-            }
-            avgPriceX18 = Calculations.mulDiv(totalQuote, 1e18, filled);
-        }
-    }
-
-    function _swap(IVAMM vamm, bool isLong, uint128 size, uint256 limit)
-        internal
-        returns (int256, int256, uint256)
-    {
-        return isLong ? vamm.buyBase(size, limit) : vamm.sellBase(size, limit);
     }
 
     /// @notice Sets a market's holding fee rate, in bps of notional per year.
@@ -193,27 +145,6 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
             IPenaltyEpisode(address(this)).endPenaltyEpisode(account, marketId);
         }
     }
-
-    /// @notice Moves a market's booked funding surplus out of the vault to the market's insurance fund.
-    /// @dev Delegatecall target of ClearingHouse.sweepFundingSurplus (which holds the reentrancy guard).
-    function sweepFundingSurplus(bytes32 marketId) external {
-        IMarketRegistry.Market memory m = IMarketRegistry(marketRegistry).getMarket(marketId);
-        if (!(m.vamm != address(0))) revert MarketNotFound();
-        uint256 amount = fundingSurplus[marketId];
-        if (amount == 0) revert AmountZero();
-        if (m.insuranceFund == address(0)) revert ZeroAddress();
-        fundingSurplus[marketId] = 0;
-
-        // The payers' excess debits sit in the vault with no owner: book them to the clearing house,
-        // withdraw them, and donate them to the fund (pull pattern).
-        ICollateralVault(vault).settlePnL(address(this), m.quoteToken, int256(amount));
-        uint256 received = ICollateralVault(vault).withdrawFor(address(this), m.quoteToken, amount, address(this));
-        SafeERC20.forceApprove(IERC20(m.quoteToken), m.insuranceFund, received);
-        IInsuranceFund(m.insuranceFund).donate(received);
-        emit FundingSurplusSwept(marketId, m.insuranceFund, received);
-    }
-
-
 
     /// @dev Brings the market's holding fee index up to the vAMM's funding clock: the current rate is
     ///      accrued over the seconds funding has accrued since the last call (vAMM.liveFundingSeconds),
