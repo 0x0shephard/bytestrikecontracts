@@ -5,6 +5,8 @@ import {BaseTest} from "test/BaseTest.sol";
 import {IOracle} from "src/Interfaces/IOracle.sol";
 import {Oracle} from "src/Oracle/Oracle.sol";
 import {AggregatorV3Interface} from "src/Oracle/Interfaces/AggregatorV3Interface.sol";
+import {MultiAssetOracle} from "src/Oracle/MultiAssetOracle.sol";
+import {MultiAssetOracleAdapter} from "src/Oracle/MultiAssetOracleAdapter.sol";
 
 contract Rescan45RoundFeed {
     struct Round {
@@ -278,5 +280,80 @@ contract AuditFixesPart2Rescan45GasTest is BaseTest {
         clearingHouse.settleFunding(ETH_PERP, keeper);
         assertEq(vamm.cumulativeLongPayPerUnitX18(), beforePay);
         assertEq(vamm.lastFundingTimestamp(), targetTime);
+    }
+}
+
+/// @notice Finding 45: MultiAssetOracleAdapter reports when its price went stale, so the first
+/// settlement after the index turns stale accrues the live time before that moment and skips only
+/// the outage.
+contract AuditFixesPart2Rescan45AdapterTest is BaseTest {
+    bytes32 internal constant ASSET_ID = keccak256("GPU_HOURLY");
+    uint256 internal constant MAX_AGE = 1 days;
+    uint256 internal constant LIVE_GAP = 25 minutes;
+    uint256 internal constant INDEX_PRICE = 1960e18;
+
+    MultiAssetOracle internal underlying;
+    MultiAssetOracleAdapter internal adapter;
+
+    function setUp() public override {
+        super.setUp();
+        underlying = new MultiAssetOracle();
+        underlying.registerAsset(ASSET_ID, INDEX_PRICE);
+        adapter = new MultiAssetOracleAdapter(address(underlying), ASSET_ID, MAX_AGE);
+    }
+
+    function test_StaleMultiAssetIndexKeepsKnownLiveTime() public {
+        fundAndDeposit(alice, 100_000e18);
+        fundAndDeposit(bob, 100_000e18);
+        vm.prank(alice);
+        clearingHouse.openPosition(ETH_PERP, true, 10e18, 0);
+        vm.prank(bob);
+        clearingHouse.openPosition(ETH_PERP, false, 1e18, 0);
+
+        vm.prank(admin);
+        marketRegistry.setOracle(ETH_PERP, address(adapter));
+        vm.prank(admin);
+        clearingHouse.setHoldingFeeRate(ETH_PERP, 1_000);
+
+        uint256 updatedAt = underlying.lastUpdated(ASSET_ID);
+        vm.warp(updatedAt + MAX_AGE - LIVE_GAP);
+        uint256 staleSettleAt = updatedAt + MAX_AGE + 1 minutes;
+        clearingHouse.settleFunding(ETH_PERP, address(0));
+        uint256 liveBefore = vamm.liveFundingSeconds();
+        uint256 payBefore = vamm.cumulativeLongPayPerUnitX18();
+        (, uint256 feeBefore,) = clearingHouse.holdingFees(ETH_PERP);
+        uint256 mark = vamm.getMarkPrice();
+        assertGt(mark, INDEX_PRICE);
+
+        vm.warp(updatedAt + MAX_AGE);
+        assertEq(adapter.getPrice(), INDEX_PRICE, "price is readable at the exact boundary");
+        assertEq(adapter.priceUnavailableSince(""), 0, "no outage while readable");
+        vm.warp(staleSettleAt);
+        vm.expectRevert(MultiAssetOracleAdapter.MultiAssetOracleAdapter_PriceStale.selector);
+        adapter.getPrice();
+        assertEq(adapter.priceUnavailableSince(""), updatedAt + MAX_AGE, "stale boundary not reported");
+
+        // The 25 live minutes since the last settlement are below the one-hour cap and unclamped
+        uint256 expectedFunding = (mark - INDEX_PRICE) * FUNDING_K * LIVE_GAP / (1 days * 1e18);
+        uint256 expectedHolding = 1_000 * 1e14 * LIVE_GAP / 365 days;
+        assertGt(expectedFunding, 0);
+        assertLt(expectedFunding, FUNDING_MAX_BPS_PER_HOUR * LIVE_GAP * INDEX_PRICE / (1 hours * 10_000));
+        assertGt(expectedHolding, 0);
+
+        clearingHouse.settleFunding(ETH_PERP, address(0));
+        (, uint256 feeAfter,) = clearingHouse.holdingFees(ETH_PERP);
+        assertEq(uint256(vamm.lastFundingTimestamp()), staleSettleAt);
+        assertEq(vamm.liveFundingSeconds(), liveBefore + LIVE_GAP, "known live seconds dropped");
+        assertEq(vamm.cumulativeLongPayPerUnitX18(), payBefore + expectedFunding, "known live funding dropped");
+        assertEq(feeAfter, feeBefore + expectedHolding, "known live holding fee dropped");
+    }
+
+    function test_BoundaryIsZeroWithoutAStalenessBoundOrAPrice() public {
+        MultiAssetOracleAdapter unbounded = new MultiAssetOracleAdapter(address(underlying), ASSET_ID, 0);
+        vm.warp(block.timestamp + 30 days);
+        assertEq(unbounded.priceUnavailableSince(""), 0);
+
+        underlying.removeAsset(ASSET_ID);
+        assertEq(adapter.priceUnavailableSince(""), 0);
     }
 }
