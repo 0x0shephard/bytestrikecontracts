@@ -428,13 +428,14 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
         // The protocol's shares earlier calls left owed stay in free collateral for the episode's end.
         uint256 freeValue = _unowedFreeValue(account, quoteToken, marketId);
         if (penalty > freeValue) {
-            uint256 balance = ICollateralVault(vault).balanceOf(account, quoteToken);
-            uint256 reservedUnits = _notionalToQuoteUnits(_reservedMarginForToken(account, quoteToken), quoteToken);
+            // The siblings' backing is measured on the whole live balance: _drawSurplusMargin applies the
+            // haircut and caps the backed value at the reserved margin itself, so a balance cut to the
+            // reserved margin's units first would be haircut twice and hide surplus that is there.
             _drawSurplusMargin(
                 account,
                 quoteToken,
                 _notionalToQuoteUnits(penalty - freeValue, quoteToken),
-                balance < reservedUnits ? balance : reservedUnits,
+                ICollateralVault(vault).balanceOf(account, quoteToken),
                 marketId
             );
             freeValue = _unowedFreeValue(account, quoteToken, marketId);
