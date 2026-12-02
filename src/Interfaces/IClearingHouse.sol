@@ -84,6 +84,9 @@ interface IClearingHouse {
     event LiquidationDebtRecorded(
         address indexed account, address indexed quoteToken, bytes32 indexed marketId, uint256 insuranceUnits, uint256 penaltyUnits
     );
+    event PendingFeesRerouted(
+        address indexed fromRouter, address indexed toRouter, address indexed token, uint256 tradeFees, uint256 liqPenalties
+    );
     event LiquidationDebtRecouped(
         address indexed account, address indexed quoteToken, uint256 insuranceUnits, uint256 penaltyUnits
     );

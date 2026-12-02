@@ -7,6 +7,7 @@ import {IMarketRegistry} from "./Interfaces/IMarketRegistry.sol";
 import {IVAMM} from "./Interfaces/IVAMM.sol";
 import {IOracle} from "./Interfaces/IOracle.sol";
 import {IInsuranceFund} from "./Interfaces/IInsuranceFund.sol";
+import {IFeeRouter} from "./Interfaces/IFeeRouter.sol";
 import {Calculations} from "./Libraries/Calculations.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
@@ -30,6 +31,7 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
     error LiquidationReactionWindow();
     error LiquidationPriceOutOfBand(uint256 markPriceX18, uint256 indexPriceX18);
     error MarketNotActive();
+    error InvalidFeeRoute();
     error InsufficientMargin();
     error WouldBeLiquidatable();
     error MarginBelowPenalty();
@@ -780,5 +782,27 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
         IClearingHouse.MarginLock storage lock = marginLocks[account][marketId];
         lock.amount = _lockedMargin(lock, absSize) + valueX18;
         lock.size = absSize;
+    }
+
+    /// @notice Moves the fees and penalty shares pending for `fromRouter` in `token`, and the vault
+    ///         balance booked for them, to `toRouter`.
+    /// @dev Delegatecall target of ClearingHouse.reroutePendingFees (owner only). The new router must
+    ///      route `token` and be bound to this clearing house (probed with a staticcall, so a router
+    ///      without the getter is refused), so sweepFees can push to it.
+    function reroutePendingFees(address fromRouter, address toRouter, address token) external {
+        (bool ok, bytes memory ret) = toRouter.staticcall(abi.encodeWithSignature("clearinghouse()"));
+        if (
+            toRouter == fromRouter || !ok || ret.length < 32 || abi.decode(ret, (address)) != address(this)
+                || IFeeRouter(toRouter).quoteToken() != token
+        ) revert InvalidFeeRoute();
+        uint256 tradeFees = pendingTradeFees[fromRouter][token];
+        uint256 liqPenalties = pendingLiqPenalties[fromRouter][token];
+        if (tradeFees + liqPenalties == 0) revert AmountZero();
+        delete pendingTradeFees[fromRouter][token];
+        delete pendingLiqPenalties[fromRouter][token];
+        pendingTradeFees[toRouter][token] += tradeFees;
+        pendingLiqPenalties[toRouter][token] += liqPenalties;
+        ICollateralVault(vault).seize(fromRouter, toRouter, token, tradeFees + liqPenalties);
+        emit IClearingHouse.PendingFeesRerouted(fromRouter, toRouter, token, tradeFees, liqPenalties);
     }
 }

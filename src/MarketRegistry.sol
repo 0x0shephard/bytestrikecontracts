@@ -8,6 +8,11 @@ import {IFeeRouter} from "./Interfaces/IFeeRouter.sol";
 import {AccessControlDefaultAdminRules} from "@openzeppelin/contracts/access/extensions/AccessControlDefaultAdminRules.sol";
 
 
+/// @dev The clearing house a vAMM or fee router is bound to (both expose it under this name).
+interface IClearinghouseBound {
+    function clearinghouse() external view returns (address);
+}
+
 /// @title MarketRegistry
 /// @notice Registers, updates, and pauses perpetual markets (vAMM + Oracle + params) keyed by marketId.
 /// @dev Uses AccessControlDefaultAdminRules for role-separated permissions with a two-step, delayed
@@ -81,6 +86,11 @@ contract MarketRegistry is IMarketRegistry, AccessControlDefaultAdminRules {
         require(config.insuranceFund != address(0), "IF addr(0)");
         require(IInsuranceFund(config.insuranceFund).quoteToken() == config.quoteToken, "IF quote mismatch");
         require(IFeeRouter(config.feeRouter).quoteToken() == config.quoteToken, "FeeRouter quote mismatch");
+        // The router only takes hooks from its own clearing house, which must be the one trading the market
+        require(
+            IClearinghouseBound(config.feeRouter).clearinghouse() == IClearinghouseBound(config.vamm).clearinghouse(),
+            "FeeRouter CH mismatch"
+        );
         require(config.feeBps <= MAX_FEE_BPS, "Fee too high");
     }
 
@@ -116,6 +126,12 @@ contract MarketRegistry is IMarketRegistry, AccessControlDefaultAdminRules {
         require(IInsuranceFund(insuranceFund).quoteToken() == market.quoteToken, "IF quote mismatch");
         // The router splits and withdraws only its own token, so it must route the market's quote token
         require(IFeeRouter(feeRouter).quoteToken() == market.quoteToken, "FeeRouter quote mismatch");
+        // The router only takes hooks from its own clearing house, which must be the one trading the
+        // market: fees pushed to any other router fail and stay pending in the vault
+        require(
+            IClearinghouseBound(feeRouter).clearinghouse() == IClearinghouseBound(market.vamm).clearinghouse(),
+            "FeeRouter CH mismatch"
+        );
 
         market.feeBps = feeBps;
         market.feeRouter = feeRouter;

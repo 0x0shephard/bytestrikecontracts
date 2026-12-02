@@ -133,6 +133,7 @@ contract ClearingHouse is Initializable, Ownable2StepUpgradeable, UUPSUpgradeabl
     error InsufficientQuoteCollateral();
     error InsufficientQuoteForFee();
     error InvalidAdmin();
+    error InvalidFeeRoute();
     error InvalidHoldingFeeRate();
     error BackingRatioLowered();
     error InvalidLiquidationPriceBand();
@@ -1238,6 +1239,14 @@ contract ClearingHouse is Initializable, Ownable2StepUpgradeable, UUPSUpgradeabl
         if (tradeFees > 0) _sendFee(feeRouter, token, tradeFees, false);
         if (liqPenalties > 0) _sendFee(feeRouter, token, liqPenalties, true);
         emit FeesSwept(feeRouter, token, tradeFees, liqPenalties);
+    }
+
+    /// @notice Moves the trade fees and penalty shares pending for one fee router, with the vault
+    ///         balance that holds them, to another router, so fees stranded on a route that cannot be
+    ///         pushed (e.g. a router bound to another clearing house) can be swept through a valid one.
+    /// @dev Owner only. Runs in ClearingHouseViews.reroutePendingFees.
+    function reroutePendingFees(address, address, address) external onlyAdmin nonReentrant {
+        _delegate(msg.data);
     }
 
     /// @notice Withdraws a fee booked on a fee router's vault balance to the router and runs its split.
