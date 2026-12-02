@@ -149,6 +149,7 @@ contract ClearingHouse is Initializable, Ownable2StepUpgradeable, UUPSUpgradeabl
     error MarginTopUpLocked();
     error MarketNotActive();
     error MarketNotFound();
+    error OracleProbeOutOfGas();
     error MinExceedsMax();
     error MustLiquidateMore();
     error NoPosition();

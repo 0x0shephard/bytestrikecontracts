@@ -22,6 +22,16 @@ interface IPenaltyEpisode {
 /// @dev Storage layout comes from ClearingHouseLogicBase and MUST mirror ClearingHouse exactly.
 ///      Selectors not implemented here (views moved out for size) are forwarded by the fallback to
 ///      ClearingHouseViews, which runs in the same storage context.
+/// @dev Optional extension of the quote oracle: unreadable periods ended by a change of its settings.
+interface IOracleOutageHistory {
+    function restoredOutageSince(string memory symbol, uint256 afterTime) external view returns (uint256);
+}
+
+/// @dev The vAMM's last funding accrual time.
+interface IFundingClock {
+    function lastFundingTimestamp() external view returns (uint64);
+}
+
 contract ClearingHouseLogic is ClearingHouseLogicBase {
     using Calculations for uint256;
 
@@ -501,15 +511,19 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
         // it when that moment is unknown. The holding fee index follows the same clock.
         {
             uint64 liveUntil = type(uint64).max;
-            if (!_indexOracleLive(m.oracle)) liveUntil = _unavailableSince(m.oracle, "");
-            if (!_quoteOracleLive(m.quoteToken)) {
-                uint64 quoteLiveUntil = _quoteUnavailableSince(m.quoteToken);
-                if (quoteLiveUntil < liveUntil) liveUntil = quoteLiveUntil;
-            }
+            bool down = !_indexOracleLive(m.oracle);
+            if (down) liveUntil = _unavailableSince(m.oracle, "");
+            (uint64 quoteLiveUntil, bool quoteDown) = _quoteLiveUntil(m.quoteToken, m.vamm);
+            if (quoteLiveUntil < liveUntil) liveUntil = quoteLiveUntil;
             if (liveUntil != type(uint64).max) {
                 vamm.skipFunding(liveUntil);
-                _accrueHoldingFee(marketId, m.vamm);
-                return;
+                // While a price is down nothing can be settled. After an outage that an oracle
+                // setting change ended, both are readable: the clock has been moved past the outage
+                // and the account is settled below as usual.
+                if (down || quoteDown) {
+                    _accrueHoldingFee(marketId, m.vamm);
+                    return;
+                }
             }
         }
         // The vAMM's own funding flushes use the quote token to skip quote outages too.
@@ -871,19 +885,32 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
     }
 
 
-    /// @dev When the vault oracle's quote-token price became unreadable (0 if unknown or unsupported).
-    function _quoteUnavailableSince(address quoteToken) internal view returns (uint64) {
-        return _unavailableSince(
-            ICollateralVault(vault).oracle(), ICollateralVault(vault).getConfig(quoteToken).oracleSymbol
-        );
+    /// @dev Until when funding could be settled in the quote token since the market's last accrual:
+    ///      type(uint64).max while the vault oracle prices it and reports no outage that an owner
+    ///      change of the oracle ended since then (IOracleOutageHistory); otherwise when the price
+    ///      became unreadable (0 if unknown or unsupported). `down` tells whether it is unreadable now.
+    function _quoteLiveUntil(address quoteToken, address vamm) internal view returns (uint64, bool down) {
+        address quoteOracle = ICollateralVault(vault).oracle();
+        string memory sym = ICollateralVault(vault).getConfig(quoteToken).oracleSymbol;
+        if (!_quoteOracleLive(quoteToken)) return (_unavailableSince(quoteOracle, sym), true);
+        uint256 g = gasleft();
+        try IOracleOutageHistory(quoteOracle).restoredOutageSince(sym, IFundingClock(vamm).lastFundingTimestamp())
+        returns (uint256 since) {
+            if (since < type(uint64).max) return (uint64(since), false);
+        } catch {
+            _probeGas(g);
+        }
+        return (type(uint64).max, false);
     }
 
     /// @dev When the oracle's price for `sym` became unreadable (IOracleAvailability; 0 if unknown or
     ///      unsupported).
     function _unavailableSince(address priceOracle, string memory sym) internal view returns (uint64) {
+        uint256 g = gasleft();
         try IOracleAvailability(priceOracle).priceUnavailableSince(sym) returns (uint256 t) {
             return t > block.timestamp ? 0 : uint64(t);
         } catch {
+            _probeGas(g);
             return 0;
         }
     }
@@ -891,9 +918,11 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
     /// @dev True when the market's index oracle is set and returns a non-zero price.
     function _indexOracleLive(address oracle) internal view returns (bool) {
         if (oracle == address(0)) return false;
+        uint256 g = gasleft();
         try IOracle(oracle).getPrice() returns (uint256 priceX18) {
             return priceX18 > 0;
         } catch {
+            _probeGas(g);
             return false;
         }
     }

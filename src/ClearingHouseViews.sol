@@ -169,9 +169,11 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
 
     function _indexReadable(address indexOracle) internal view returns (bool) {
         if (indexOracle == address(0)) return false;
+        uint256 g = gasleft();
         try IOracle(indexOracle).getPrice() returns (uint256 price) {
             return price > 0;
         } catch {
+            _probeGas(g);
             return false;
         }
     }
@@ -375,7 +377,7 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
     ///         value collateral while the quote price is unreadable, so they need that time first.
     /// @dev Delegatecall target of ClearingHouse.liquidate. Each time is probed with a low-level
     ///      staticcall: a failed call or short return data (an oracle without the function) reads as
-    ///      0, which leaves liquidation open.
+    ///      0, which leaves liquidation open. A call that fails for lack of gas reverts instead.
     function checkLiquidationWindow(address quoteToken) external view {
         address quoteOracle = ICollateralVault(vault).oracle();
         uint256 opensAt = _probeTime(quoteOracle, abi.encodeWithSignature("sequencerGraceEndsAt()"));
@@ -394,7 +396,9 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
     }
 
     function _probeTime(address target, bytes memory data) internal view returns (uint256) {
+        uint256 g = gasleft();
         (bool ok, bytes memory ret) = target.staticcall(data);
+        if (!ok) _probeGas(g);
         return ok && ret.length >= 32 ? abi.decode(ret, (uint256)) : 0;
     }
 

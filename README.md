@@ -510,6 +510,8 @@ position.lastFundingIndex = cumulativeFundingPerUnitX18
 
 **Funding debt**: a funding debit larger than the trader's vault balance is not written off. The part the balance cannot pay is kept on the position as `fundingDebt`, netted against later funding, retried against the balance at every settlement (and after the account's other markets on the same quote token are settled, so their credits pay it), and subtracted from equity in every margin check. A position carrying funding debt, or whose pending funding would leave it with debt, is liquidatable. The debt is settled when the position closes or flips: a voluntary close that cannot pay it reverts, a liquidation writes off the rest (insurance fund first, then `totalBadDebt`).
 
+**Quote oracle outages and setting changes**: funding and the holding fee accrue only for time in which the quote price was readable. A change of the quote oracle's settings (stale period, price feed, sequencer uptime feed) does not reclassify time that already passed: a price the change makes unreadable counts as live until the change (`Oracle.policyMarks`), and an unreadable period the change ends stays uncharged (`Oracle.restoredOutageSince`, read by ClearingHouse and the vAMM with the market's last funding time). The first settlement after such a recovery accrues up to the start of the outage and skips the rest up to that settlement, so settle every market (`settleFunding(marketId, address(0))`) in the transaction that changes the setting. An oracle read that fails because the caller supplied too little gas is not taken for an outage: the call reverts (`OracleProbeOutOfGas`).
+
 ---
 
 ## User Flows

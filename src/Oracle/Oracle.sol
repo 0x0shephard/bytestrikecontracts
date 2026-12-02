@@ -17,6 +17,7 @@ error Oracle_StalePeriodNotSet();
 error GracePeriodNotOver();
 error PriceOutOfBounds();
 error Oracle_RenounceOwnershipDisabled();
+error Oracle_ProbeOutOfGas();
 
 /**
  * @title Oracle
@@ -51,6 +52,31 @@ contract Oracle is Ownable2Step {
     ///         shows: the grace end the replaced feed reported, or the time of an uptime feed change
     ///         that itself made prices readable.
     uint256 public sequencerRestoredAt;
+
+    /// @dev Readability of a price at the last owner change that could alter it (`at`): whether it
+    ///      was unreadable just before the change and, if so, since when (0 if unknown).
+    struct PolicyMark {
+        uint64 at;
+        uint64 since;
+        bool wasUnreadable;
+    }
+
+    /// @dev An unreadable period that an owner change ended at `until`; it began at `since` (0 if
+    ///      unknown).
+    struct RestoredOutage {
+        uint64 since;
+        uint64 until;
+    }
+
+    /// @notice Per token: readability at the last change of its feed or stale period. Time before
+    ///         the change keeps the classification it had under the settings of that time.
+    mapping(string => PolicyMark) public policyMarks;
+    /// @notice Per token: the last unreadable period that a change of its feed or stale period ended.
+    mapping(string => RestoredOutage) public restoredOutages;
+    /// @notice Readability under the sequencer uptime feed at its last change.
+    PolicyMark public sequencerMark;
+    /// @notice The last sequencer-blocked period that an uptime feed change ended.
+    RestoredOutage public sequencerOutage;
 
     // --- Events ---
     event PriceFeedSet(string indexed tokenSymbol, address indexed priceFeedAddress);
@@ -144,6 +170,7 @@ contract Oracle is Ownable2Step {
         (bool bounded, int256 minAnswer, int256 maxAnswer) = _answerBounds(priceFeed);
         uint80 roundId;
         uint256 updatedAt;
+        uint256 g1 = gasleft();
         try priceFeed.latestRoundData() returns (
             uint80 latestId, int256 answer, uint256 startedAt, uint256 latestUpdatedAt, uint80 answeredInRound
         ) {
@@ -151,12 +178,14 @@ contract Oracle is Ownable2Step {
             roundId = latestId;
             updatedAt = latestUpdatedAt;
         } catch {
+            _requireGas(g1);
             return 0;
         }
         for (uint256 i = 0; i < RESUME_LOOKBACK_ROUNDS; i++) {
             if (roundId == 0 || updatedAt == 0 || updatedAt > block.timestamp || block.timestamp - updatedAt >= _within) {
                 return 0;
             }
+            uint256 g2 = gasleft();
             try priceFeed.getRoundData(roundId - 1) returns (
                 uint80, int256 prevAnswer, uint256 prevStartedAt, uint256 prevUpdatedAt, uint80 prevAnsweredInRound
             ) {
@@ -169,6 +198,7 @@ contract Oracle is Ownable2Step {
                 if (updatedAt - prevUpdatedAt > stalePeriod) return updatedAt;
                 updatedAt = prevUpdatedAt;
             } catch {
+                _requireGas(g2);
                 return 0;
             }
             roundId--;
@@ -196,15 +226,25 @@ contract Oracle is Ownable2Step {
         view
         returns (bool bounded, int256 minAnswer, int256 maxAnswer)
     {
+        uint256 g3 = gasleft();
         try priceFeed.aggregator() returns (address aggregatorAddr) {
             if (aggregatorAddr != address(0)) {
+                uint256 g4 = gasleft();
                 try AggregatorInterface(aggregatorAddr).minAnswer() returns (int192 lo) {
+                    uint256 g5 = gasleft();
                     try AggregatorInterface(aggregatorAddr).maxAnswer() returns (int192 hi) {
                         return (true, int256(lo), int256(hi));
-                    } catch {}
-                } catch {}
+                    } catch { _requireGas(g5); }
+                } catch { _requireGas(g4); }
             }
-        } catch {}
+        } catch { _requireGas(g3); }
+    }
+
+    /// @dev Called first in every catch block with the gas left before the call. A call that fails
+    ///      because the caller gave too little gas leaves almost none of it; treating that as a feed
+    ///      failure would let a caller choose the oracle's answer through its gas limit.
+    function _requireGas(uint256 gasBefore) internal view {
+        if (gasleft() < gasBefore / 2) revert Oracle_ProbeOutOfGas();
     }
 
     function _recordRestored(string memory _tokenSymbol, uint256 restoredAt) internal {
@@ -216,9 +256,11 @@ contract Oracle is Ownable2Step {
 
     /// @dev Whether getPrice(symbol) can be read now.
     function _priceReadable(string memory _tokenSymbol) internal view returns (bool) {
+        uint256 g6 = gasleft();
         try this.getPrice(_tokenSymbol) returns (uint256) {
             return true;
         } catch {
+            _requireGas(g6);
             return false;
         }
     }
@@ -231,8 +273,17 @@ contract Oracle is Ownable2Step {
         bool configured = priceStalePeriods[_tokenSymbol] != 0 && address(priceFeeds[_tokenSymbol]) != address(0);
         uint256 restoredAt = _scanResume(_tokenSymbol, RESUME_RETENTION);
         bool readableBefore = _priceReadable(_tokenSymbol);
+        uint256 sinceBefore = readableBefore ? 0 : priceUnavailableSince(_tokenSymbol);
         _;
-        if (configured && !readableBefore && _priceReadable(_tokenSymbol)) restoredAt = block.timestamp;
+        if (configured) {
+            // Time before the change keeps its classification: an outage the change ends is kept as
+            // an outage, and a price the change makes unreadable was live until the change.
+            if (!readableBefore && _priceReadable(_tokenSymbol)) {
+                restoredAt = block.timestamp;
+                restoredOutages[_tokenSymbol] = RestoredOutage(uint64(sinceBefore), uint64(block.timestamp));
+            }
+            policyMarks[_tokenSymbol] = PolicyMark(uint64(block.timestamp), uint64(sinceBefore), !readableBefore);
+        }
         _recordRestored(_tokenSymbol, restoredAt);
     }
 
@@ -240,11 +291,13 @@ contract Oracle is Ownable2Step {
     ///      the end of its grace period when it does not.
     function _sequencerState() internal view returns (bool blocked, uint256 graceEndsAt) {
         if (address(sequencerUptimeFeed) == address(0)) return (false, 0);
+        uint256 g7 = gasleft();
         try sequencerUptimeFeed.latestRoundData() returns (uint80, int256 answer, uint256 startedAt, uint256, uint80) {
             if (answer != 0 || startedAt == 0 || startedAt > block.timestamp) return (true, 0);
             if (block.timestamp - startedAt <= SEQUENCER_GRACE_PERIOD) return (true, 0);
             return (false, startedAt + SEQUENCER_GRACE_PERIOD);
         } catch {
+            _requireGas(g7);
             return (true, 0);
         }
     }
@@ -278,13 +331,80 @@ contract Oracle is Ownable2Step {
      * @param _tokenSymbol The symbol of the token (e.g., "USDC").
      * @return since Timestamp from which the price has been unreadable, or 0.
      */
-    function priceUnavailableSince(string memory _tokenSymbol) external view returns (uint256 since) {
+    function priceUnavailableSince(string memory _tokenSymbol) public view returns (uint256 since) {
+        uint256 roundAt;
+        (since, roundAt) = _priceUnavailableSince(_tokenSymbol);
+        // An outage that an owner change left in place (no round has landed since) keeps the start
+        // it had before the change, or stays unknown.
+        PolicyMark memory mark = policyMarks[_tokenSymbol];
+        if (since != 0 && mark.wasUnreadable && roundAt <= mark.at && mark.since < since) since = mark.since;
+    }
+
+    /**
+     * @notice Start of an unreadable period that an owner change (feed, stale period or uptime feed)
+     *         ended after `_after`, so a caller that accrued up to `_after` can leave it out.
+     * @dev ClearingHouse and vAMM call it with the market's last funding time when the price is
+     *      readable: a change that makes an unreadable price readable must not turn the time it was
+     *      unreadable into chargeable time.
+     * @return since Start of the earliest such period (0 if its start is unknown), or
+     *         type(uint256).max when there is none.
+     */
+    function restoredOutageSince(string memory _tokenSymbol, uint256 _after) external view returns (uint256 since) {
+        since = type(uint256).max;
+        RestoredOutage memory outage = restoredOutages[_tokenSymbol];
+        if (outage.until > _after) since = outage.since;
+        outage = sequencerOutage;
+        if (outage.until > _after && outage.since < since) since = outage.since;
+    }
+
+    /// @dev priceUnavailableSince under the current settings, with the latest round's updatedAt.
+    function _priceUnavailableSince(string memory _tokenSymbol) internal view returns (uint256 since, uint256 roundAt) {
         uint256 stalePeriod = priceStalePeriods[_tokenSymbol];
         AggregatorV3Interface priceFeed = priceFeeds[_tokenSymbol];
-        if (stalePeriod == 0 || address(priceFeed) == address(0)) return 0;
+        if (stalePeriod == 0 || address(priceFeed) == address(0)) return (0, 0);
         since = type(uint256).max;
 
+        since = _sequencerBlockedSince();
+        if (since == 0) return (0, 0);
+
+        uint256 g8 = gasleft();
+        try priceFeed.latestRoundData() returns (
+            uint80 roundId, int256 price, uint256 startedAt, uint256 updatedAt, uint80 answeredInRound
+        ) {
+            if (price <= 0 || startedAt == 0 || answeredInRound < roundId || updatedAt > block.timestamp) return (0, 0);
+            // A round at or outside the aggregator's bounds is unreadable (getPrice reverts
+            // PriceOutOfBounds) from the moment it landed, which this round does not tell: unknown.
+            uint256 g9 = gasleft();
+            try priceFeed.aggregator() returns (address aggregatorAddr) {
+                if (aggregatorAddr != address(0)) {
+                    AggregatorInterface aggregator = AggregatorInterface(aggregatorAddr);
+                    if (price <= int256(aggregator.minAnswer()) || price >= int256(aggregator.maxAnswer())) return (0, 0);
+                }
+            } catch { _requireGas(g9); }
+            roundAt = updatedAt;
+            uint256 staleFrom = updatedAt + stalePeriod;
+            if (staleFrom < block.timestamp) {
+                // Readable at the last owner change: live through it, whatever the new settings say
+                PolicyMark memory mark = policyMarks[_tokenSymbol];
+                if (!mark.wasUnreadable && mark.at > staleFrom) staleFrom = mark.at;
+                if (staleFrom < since) since = staleFrom;
+            }
+        } catch {
+            _requireGas(g8);
+            return (0, 0);
+        }
+
+        // Nothing found that makes the price unreadable now: it is readable, or the cause is unknown
+        if (since > block.timestamp) return (0, 0);
+    }
+
+    /// @dev Since when the uptime feed blocks getPrice: type(uint256).max when it does not (or none is
+    ///      set), 0 when it does and the start cannot be determined. A feed that was not blocking at
+    ///      the last uptime feed change was live through that change.
+    function _sequencerBlockedSince() internal view returns (uint256 since) {
+        since = type(uint256).max;
         if (address(sequencerUptimeFeed) != address(0)) {
+            uint256 g10 = gasleft();
             try sequencerUptimeFeed.latestRoundData() returns (
                 uint80 roundId, int256 answer, uint256 statusStartedAt, uint256, uint80
             ) {
@@ -296,40 +416,27 @@ contract Oracle is Ownable2Step {
                     // Back up but inside the grace period: unreadable since the outage began, which is
                     // when the previous (down) status round started
                     if (roundId == 0) return 0;
+                    uint256 g11 = gasleft();
                     try sequencerUptimeFeed.getRoundData(roundId - 1) returns (
                         uint80, int256 prevAnswer, uint256 prevStartedAt, uint256, uint80
                     ) {
                         if (prevAnswer == 0 || prevStartedAt == 0 || prevStartedAt > statusStartedAt) return 0;
                         since = prevStartedAt;
                     } catch {
+                        _requireGas(g11);
                         return 0;
                     }
                 }
             } catch {
+                _requireGas(g10);
                 return 0;
             }
         }
 
-        try priceFeed.latestRoundData() returns (
-            uint80 roundId, int256 price, uint256 startedAt, uint256 updatedAt, uint80 answeredInRound
-        ) {
-            if (price <= 0 || startedAt == 0 || answeredInRound < roundId || updatedAt > block.timestamp) return 0;
-            // A round at or outside the aggregator's bounds is unreadable (getPrice reverts
-            // PriceOutOfBounds) from the moment it landed, which this round does not tell: unknown.
-            try priceFeed.aggregator() returns (address aggregatorAddr) {
-                if (aggregatorAddr != address(0)) {
-                    AggregatorInterface aggregator = AggregatorInterface(aggregatorAddr);
-                    if (price <= int256(aggregator.minAnswer()) || price >= int256(aggregator.maxAnswer())) return 0;
-                }
-            } catch {}
-            uint256 staleFrom = updatedAt + stalePeriod;
-            if (staleFrom < block.timestamp && staleFrom < since) since = staleFrom;
-        } catch {
-            return 0;
+        if (since != type(uint256).max) {
+            PolicyMark memory mark = sequencerMark;
+            if (!mark.wasUnreadable && mark.at > since) since = mark.at;
         }
-
-        // Nothing found that makes the price unreadable now: it is readable, or the cause is unknown
-        if (since > block.timestamp) return 0;
     }
 
     // --- Owner Functions ---
@@ -350,9 +457,12 @@ contract Oracle is Ownable2Step {
         if (_priceFeedAddress == address(0) || _priceFeedAddress.code.length == 0) revert Oracle_InvalidAddress();
         // The feed must answer the calls getPrice makes; for a symbol already in use (its stale period
         // is set) its latest round must also be one getPrice can read now.
+        uint256 g12 = gasleft();
         try AggregatorV3Interface(_priceFeedAddress).decimals() returns (uint8) {} catch {
+            _requireGas(g12);
             revert Oracle_IncompatibleFeed();
         }
+        uint256 g13 = gasleft();
         try AggregatorV3Interface(_priceFeedAddress).latestRoundData() returns (
             uint80 roundId, int256 answer, uint256 startedAt, uint256 updatedAt, uint80 answeredInRound
         ) {
@@ -365,6 +475,7 @@ contract Oracle is Ownable2Step {
                     )
             ) revert Oracle_IncompatibleFeed();
         } catch {
+            _requireGas(g13);
             revert Oracle_IncompatibleFeed();
         }
         priceFeeds[_tokenSymbol] = AggregatorV3Interface(_priceFeedAddress);
@@ -391,20 +502,28 @@ contract Oracle is Ownable2Step {
         // Zero disables the check; any other address must be a contract that answers latestRoundData.
         if (_uptimeFeedAddress != address(0)) {
             if (_uptimeFeedAddress.code.length == 0) revert Oracle_InvalidAddress();
+            uint256 g14 = gasleft();
             try AggregatorV3Interface(_uptimeFeedAddress).latestRoundData() returns (
                 uint80, int256, uint256, uint256, uint80
             ) {} catch {
+                _requireGas(g14);
                 revert Oracle_IncompatibleFeed();
             }
         }
         // The grace end the replaced feed shows is kept; if the old feed blocked prices and the new
         // one does not, prices are restored by this change and the reaction window starts now.
         (bool blockedBefore, uint256 restoredAt) = _sequencerState();
+        uint256 sinceBefore = blockedBefore ? _sequencerBlockedSince() : 0;
+        if (sinceBefore == type(uint256).max) sinceBefore = 0;
         sequencerUptimeFeed = AggregatorV3Interface(_uptimeFeedAddress);
         if (blockedBefore) {
             (bool blockedAfter, ) = _sequencerState();
-            if (!blockedAfter) restoredAt = block.timestamp;
+            if (!blockedAfter) {
+                restoredAt = block.timestamp;
+                sequencerOutage = RestoredOutage(uint64(sinceBefore), uint64(block.timestamp));
+            }
         }
+        sequencerMark = PolicyMark(uint64(block.timestamp), uint64(sinceBefore), blockedBefore);
         if (restoredAt > sequencerRestoredAt) {
             sequencerRestoredAt = restoredAt;
             emit SequencerRestoredAtRecorded(restoredAt);
@@ -450,6 +569,7 @@ contract Oracle is Ownable2Step {
         if (stalePeriod == 0) revert Oracle_StalePeriodNotSet();
 
         if (address(sequencerUptimeFeed) != address(0)) {
+            uint256 g15 = gasleft();
             try sequencerUptimeFeed.latestRoundData() returns (
                 uint80 /*roundID*/,
                 int256 answer,
@@ -470,11 +590,13 @@ contract Oracle is Ownable2Step {
                     revert GracePeriodNotOver();
                 }
             } catch {
+                _requireGas(g15);
                 revert SequencerDown();
             }
         }
 
         AggregatorV3Interface priceFeed = priceFeeds[symbol];
+        uint256 g16 = gasleft();
         try priceFeed.latestRoundData() returns (
             uint80 roundID,
             int256 price,
@@ -489,6 +611,7 @@ contract Oracle is Ownable2Step {
 
             // FIX #3: Check price is within Chainlink's min/max bounds
             // During flash crashes, oracle may return minAnswer even if actual price is lower
+            uint256 g17 = gasleft();
             try priceFeed.aggregator() returns (address aggregatorAddr) {
                 if (aggregatorAddr != address(0)) {
                     AggregatorInterface aggregator = AggregatorInterface(aggregatorAddr);
@@ -500,12 +623,14 @@ contract Oracle is Ownable2Step {
                     }
                 }
             } catch {
+                _requireGas(g17);
                 // If aggregator() call fails, skip bounds check (some feeds may not support it)
             }
 
             uPrice = uint256(price);
             timeStamp = updatedAt;
         } catch {
+            _requireGas(g16);
             revert ChainlinkOracle_NoPriceFeed();
         }
     }

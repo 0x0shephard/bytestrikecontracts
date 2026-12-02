@@ -12,6 +12,11 @@ import {Ownable2StepUpgradeable} from "@openzeppelin/contracts-upgradeable/acces
 
 
 /// @dev ClearingHouse's vault getter, read by the funding flushes to value the quote token.
+/// @dev Optional extension of the quote oracle: unreadable periods ended by a change of its settings.
+interface IOracleOutageHistory {
+	function restoredOutageSince(string memory symbol, uint256 afterTime) external view returns (uint256);
+}
+
 interface IVaultHolder {
 	function vault() external view returns (address);
 }
@@ -600,27 +605,52 @@ contract vAMM is Initializable, UUPSUpgradeable, Ownable2StepUpgradeable, IVAMM 
 		ICollateralVault vault = ICollateralVault(IVaultHolder(clearinghouse).vault());
 		address quoteOracle = vault.oracle();
 		string memory sym = vault.getConfig(quote).oracleSymbol;
+		uint256 g = gasleft();
 		try IOracle(quoteOracle).getPrice(sym) returns (uint256 price) {
-			if (price > 0) return type(uint256).max;
-		} catch {}
+			if (price > 0) {
+				// Readable now: an outage that an owner change of the oracle ended since the last
+				// accrual still is not charged.
+				g = gasleft();
+				try IOracleOutageHistory(quoteOracle).restoredOutageSince(sym, lastFundingTimestamp) returns (uint256 since) {
+					return since;
+				} catch {
+					_probeGas(g);
+					return type(uint256).max;
+				}
+			}
+		} catch {
+			_probeGas(g);
+		}
 		return _unavailableSince(quoteOracle, sym);
 	}
 
 	/// @dev type(uint256).max while the index oracle returns a price, otherwise when it became unreadable.
 	function _indexLiveUntil() internal view returns (uint256) {
+		uint256 g = gasleft();
 		try IOracle(oracle).getPrice() returns (uint256 price) {
 			if (price > 0) return type(uint256).max;
-		} catch {}
+		} catch {
+			_probeGas(g);
+		}
 		return _unavailableSince(oracle, "");
 	}
 
 	/// @dev When the oracle's price for `sym` became unreadable (IOracleAvailability), 0 if unknown.
 	function _unavailableSince(address priceOracle, string memory sym) internal view returns (uint256) {
+		uint256 g = gasleft();
 		try IOracleAvailability(priceOracle).priceUnavailableSince(sym) returns (uint256 t) {
 			return t > block.timestamp ? 0 : t;
 		} catch {
+			_probeGas(g);
 			return 0;
 		}
+	}
+
+	/// @dev Called first in the catch block of an oracle probe, with the gas left before the call. A
+	///      probe that fails because the caller gave too little gas leaves almost none of it; taking
+	///      that for an oracle outage would let a caller skip funding through its gas limit.
+	function _probeGas(uint256 gasBefore) internal view {
+		require(gasleft() >= gasBefore / 2, "probe out of gas");
 	}
 
 	/// @dev Accrue funding for the elapsed period using current mark price and cached oracle price.
@@ -703,9 +733,12 @@ contract vAMM is Initializable, UUPSUpgradeable, Ownable2StepUpgradeable, IVAMM 
 
 		// Read the index first: funding accrues only while the index oracle is live.
 		uint256 price;
+		uint256 g = gasleft();
 		try IOracle(oracle).getPrice() returns (uint256 p) {
 			price = p;
-		} catch {}
+		} catch {
+			_probeGas(g);
+		}
 
 		if (price > 0) {
 			// Accrue pending funding at the cached price, then refresh the cache
