@@ -162,8 +162,8 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
     }
 
     /// @dev Charges a position's holding fee like a funding debit: paid up to its margin plus the free
-    ///      collateral, the paid part credited to the market's fee router (booked for sweepFees) or,
-    ///      without a router, to the funding surplus for the insurance fund. The unpaid part is carried
+    ///      collateral, the units debited credited to the market's fee router (booked for sweepFees)
+    ///      or, without a router, to the funding surplus for the insurance fund. The unpaid part is carried
     ///      as funding debt with a surplus share, so once paid it goes to the insurance fund.
     function _chargeHoldingFee(
         address account,
@@ -172,10 +172,11 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
         IMarketRegistry.Market memory m,
         uint256 feeX18
     ) internal {
-        (uint256 paidX18, uint256 unpaidX18) = _chargeFunding(account, marketId, position, m.quoteToken, feeX18);
+        // The fee's destination is credited the token units the payer was debited (rounded up, and
+        // clamped to its balance), so no unit leaves the payer without reaching the destination.
+        (uint256 units, uint256 unpaidX18) = _chargeFunding(account, marketId, position, m.quoteToken, feeX18);
         position.fundingDebt += unpaidX18;
         position.fundingDebtSurplus += unpaidX18;
-        uint256 units = _pnlToQuoteUnits(paidX18, m.quoteToken, false);
         if (units == 0) return;
         if (m.feeRouter == address(0)) {
             fundingSurplus[marketId] += units;
@@ -628,18 +629,18 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
     /// the account's other positions, nor an owed share that its episode's end must collect. The paying margin is cut by
     /// the nominal margin the payment used: the value paid, or paid * R / V when the balance value V
     /// is below the reserved margin R, so the other margins keep their backing ratio. Returns the
-    /// value paid and the value left unpaid, which the caller carries as funding debt.
+    /// token units debited and the value left unpaid, which the caller carries as funding debt.
     function _chargeFunding(
         address account,
         bytes32 marketId,
         IClearingHouse.PositionView storage position,
         address quoteToken,
         uint256 debitX18
-    ) internal returns (uint256 paidX18, uint256 unpaidX18) {
+    ) internal returns (uint256 paid, uint256 unpaidX18) {
         (uint256 value, uint256 reserved) = _unowedBacking(account, quoteToken, marketId);
         uint256 cap = _capX18(position.margin, value, reserved);
-        paidX18 = debitX18 < cap ? debitX18 : cap;
-        uint256 paid = _pnlToQuoteUnits(paidX18, quoteToken, true);
+        uint256 paidX18 = debitX18 < cap ? debitX18 : cap;
+        paid = _pnlToQuoteUnits(paidX18, quoteToken, true);
         uint256 available = ICollateralVault(vault).balanceOf(account, quoteToken);
         if (paid > available) {
             paid = available;
