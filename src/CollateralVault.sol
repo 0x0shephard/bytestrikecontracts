@@ -301,7 +301,10 @@ contract CollateralVault is ICollateralVault, AccessControlDefaultAdminRules {
     }
 
     /// @notice Sum haircut-adjusted USD value across all enabled collaterals for a user.
-    /// @dev Skips tokens whose oracle fails to prevent blocking critical operations.
+    /// @dev Skips a token whose oracle price cannot be read (the call reverts or returns 0), so one
+    ///      failed feed does not make the whole view revert. The sum is then a lower bound: it leaves
+    ///      out the balance held in that token. Use getTokenValueX18 for a per-token value that
+    ///      reverts on a failed feed.
     function getAccountCollateralValueX18(address user) external view override returns (uint256 usdX18) {
         address[] memory tokens = registeredTokens;
         for (uint256 i = 0; i < tokens.length; i++) {
@@ -310,7 +313,12 @@ contract CollateralVault is ICollateralVault, AccessControlDefaultAdminRules {
             uint256 bal = userBalances[user][tokens[i]];
             if (bal == 0) continue;
 
-            uint256 pxX18 = Oracle(oracle).getPrice(cfg.oracleSymbol);
+            uint256 pxX18;
+            try Oracle(oracle).getPrice(cfg.oracleSymbol) returns (uint256 px) {
+                pxX18 = px;
+            } catch {
+                continue;
+            }
             if (pxX18 == 0) continue;
 
             uint256 v = Calculations.mulDiv(pxX18, bal, cfg.baseUnit);
