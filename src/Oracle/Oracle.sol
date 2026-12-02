@@ -10,6 +10,7 @@ import {AggregatorV3Interface, AggregatorInterface} from "./Interfaces/Aggregato
 error ChainlinkOracle_NoPriceFeed();
 error ChainlinkOracle_ZeroPrice();
 error Oracle_InvalidAddress();
+error Oracle_IncompatibleFeed();
 error SequencerDown();
 error PriceIsStale();
 error Oracle_StalePeriodNotSet();
@@ -335,6 +336,9 @@ contract Oracle is Ownable2Step {
 
     /**
      * @notice Sets the address of the price feed for a given token symbol.
+     * @dev Reverts for an address without code or one that does not answer decimals() and
+     *      latestRoundData(). When the symbol's stale period is already set, the feed's latest round
+     *      must be readable now.
      * @param _tokenSymbol The symbol of the token (e.g., "ETH").
      * @param _priceFeedAddress The address of the Chainlink price feed contract.
      */
@@ -343,7 +347,26 @@ contract Oracle is Ownable2Step {
         onlyOwner
         keepsPriceRecovery(_tokenSymbol)
     {
-        if (_priceFeedAddress == address(0)) revert Oracle_InvalidAddress();
+        if (_priceFeedAddress == address(0) || _priceFeedAddress.code.length == 0) revert Oracle_InvalidAddress();
+        // The feed must answer the calls getPrice makes; for a symbol already in use (its stale period
+        // is set) its latest round must also be one getPrice can read now.
+        try AggregatorV3Interface(_priceFeedAddress).decimals() returns (uint8) {} catch {
+            revert Oracle_IncompatibleFeed();
+        }
+        try AggregatorV3Interface(_priceFeedAddress).latestRoundData() returns (
+            uint80 roundId, int256 answer, uint256 startedAt, uint256 updatedAt, uint80 answeredInRound
+        ) {
+            uint256 stalePeriod = priceStalePeriods[_tokenSymbol];
+            if (
+                stalePeriod != 0
+                    && (
+                        answer <= 0 || startedAt == 0 || startedAt > block.timestamp || answeredInRound < roundId
+                            || updatedAt > block.timestamp || block.timestamp - updatedAt > stalePeriod
+                    )
+            ) revert Oracle_IncompatibleFeed();
+        } catch {
+            revert Oracle_IncompatibleFeed();
+        }
         priceFeeds[_tokenSymbol] = AggregatorV3Interface(_priceFeedAddress);
         emit PriceFeedSet(_tokenSymbol, _priceFeedAddress);
     }
@@ -365,6 +388,15 @@ contract Oracle is Ownable2Step {
      * @param _uptimeFeedAddress The address of the uptime feed contract.
      */
     function setSequencerUptimeFeed(address _uptimeFeedAddress) external onlyOwner {
+        // Zero disables the check; any other address must be a contract that answers latestRoundData.
+        if (_uptimeFeedAddress != address(0)) {
+            if (_uptimeFeedAddress.code.length == 0) revert Oracle_InvalidAddress();
+            try AggregatorV3Interface(_uptimeFeedAddress).latestRoundData() returns (
+                uint80, int256, uint256, uint256, uint80
+            ) {} catch {
+                revert Oracle_IncompatibleFeed();
+            }
+        }
         // The grace end the replaced feed shows is kept; if the old feed blocked prices and the new
         // one does not, prices are restored by this change and the reaction window starts now.
         (bool blockedBefore, uint256 restoredAt) = _sequencerState();

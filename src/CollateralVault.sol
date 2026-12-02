@@ -6,6 +6,7 @@ import {ICollateralVault} from "./Interfaces/ICollateralVault.sol";
 import {Oracle} from "./Oracle/Oracle.sol";
 import {AccessControlDefaultAdminRules} from "@openzeppelin/contracts/access/extensions/AccessControlDefaultAdminRules.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
+import {IERC20Metadata} from "@openzeppelin/contracts/token/ERC20/extensions/IERC20Metadata.sol";
 import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
 import {Calculations} from "./Libraries/Calculations.sol";
 
@@ -57,8 +58,21 @@ contract CollateralVault is ICollateralVault, AccessControlDefaultAdminRules {
     constructor() AccessControlDefaultAdminRules(INITIAL_DEFAULT_ADMIN_DELAY, msg.sender) {}
 
     /// @notice Set the global Oracle contract used for valuation.
+    /// @dev The oracle cannot be zero, and it must return a non-zero price now for the symbol of every
+    ///      registered token the vault holds: valuing a held balance through an oracle that cannot
+    ///      price it reverts top-ups, closes, liquidations and withdrawals for its holders.
     /// @param _oracle Oracle address implementing getPrice(symbol) returning 1e18 price.
     function setOracle(address _oracle) external onlyAllowed override {
+        require(_oracle != address(0), "CV: oracle=0");
+        address[] memory tokens = registeredTokens;
+        for (uint256 i = 0; i < tokens.length; i++) {
+            if (IERC20(tokens[i]).balanceOf(address(this)) == 0) continue;
+            try Oracle(_oracle).getPrice(collateralConfigs[tokens[i]].oracleSymbol) returns (uint256 pxX18) {
+                require(pxX18 > 0, "CV: oracle price 0");
+            } catch {
+                revert("CV: oracle cannot price");
+            }
+        }
         oracle = _oracle;
         emit OracleSet(_oracle);
     }
@@ -74,7 +88,8 @@ contract CollateralVault is ICollateralVault, AccessControlDefaultAdminRules {
 
     /// @notice Register a new collateral token with full params.
     /// @dev If the token already exists, config is updated but not re-added to array.
-    /// Be mindful that changing baseUnit or oracleSymbol affects valuation.
+    /// baseUnit must be 10**decimals of the token and cannot change once the token is registered.
+    /// Be mindful that changing oracleSymbol affects valuation.
     function registerCollateral(CollateralConfig calldata cfg) external onlyAllowed override {
         require(cfg.token != address(0), "CV: token=0");
         _validateConfig(cfg);
@@ -237,8 +252,16 @@ contract CollateralVault is ICollateralVault, AccessControlDefaultAdminRules {
 
     /// @dev Validate collateral config parameters to prevent division-by-zero
     /// and underflow in valuation helpers.
-    function _validateConfig(CollateralConfig calldata cfg) internal pure {
+    function _validateConfig(CollateralConfig calldata cfg) internal view {
         require(cfg.baseUnit > 0, "CV: baseUnit zero");
+        // The unit every raw balance is read in: set from the token's decimals at first registration
+        // and fixed from then on, so live balances are never reinterpreted.
+        uint256 registeredUnit = collateralConfigs[cfg.token].baseUnit;
+        if (registeredUnit == 0) {
+            require(cfg.baseUnit == 10 ** uint256(IERC20Metadata(cfg.token).decimals()), "CV: baseUnit != decimals");
+        } else {
+            require(cfg.baseUnit == registeredUnit, "CV: baseUnit change");
+        }
         // A 100% haircut would value every balance at 0 and freeze positions quoted in the token
         require(cfg.haircutBps < BPS_DENOMINATOR, "CV: haircutBps exceeds max");
         require(cfg.liqIncentiveBps <= BPS_DENOMINATOR, "CV: liqIncentiveBps exceeds max");
