@@ -197,10 +197,14 @@ contract CollateralVault is ICollateralVault, AccessControlDefaultAdminRules {
     }
 
     /// @notice Withdraw collateral on behalf of a user to a destination address. CH only.
-    /// @dev Uses balance delta to support fee-on-transfer tokens. Returns actual amount received.
+    /// @dev Uses balance deltas on both sides. `received` is what the destination actually got (less
+    /// than `amount` for a recipient-side transfer fee). If the token takes more than `amount` from
+    /// the vault (a sender-side surcharge), the extra is debited from the same user's balance too, so
+    /// the vault never holds less than the remaining claims; the withdrawal reverts when the user's
+    /// balance cannot cover it (withdraw less, leaving room for the surcharge).
     /// @param user Account whose balance is decreased.
     /// @param token ERC20 token to withdraw.
-    /// @param amount Amount to withdraw from user's balance.
+    /// @param amount Amount to transfer out of the vault.
     /// @param to Destination address receiving the tokens.
     /// @return received Actual amount received by destination (may be less due to transfer fees).
     function withdrawFor(address user, address token, uint256 amount, address to) external onlyClearingHouse override returns (uint256 received) {
@@ -212,10 +216,20 @@ contract CollateralVault is ICollateralVault, AccessControlDefaultAdminRules {
 
         userBalances[user][token] -= amount;
 
-        // Use balance delta for fee-on-transfer support
+        // Balance deltas: what the destination received and what the vault actually lost
         uint256 balanceBefore = IERC20(token).balanceOf(to);
+        uint256 vaultBefore = IERC20(token).balanceOf(address(this));
         IERC20(token).safeTransfer(to, amount);
         received = IERC20(token).balanceOf(to) - balanceBefore;
+        uint256 vaultAfter = IERC20(token).balanceOf(address(this));
+
+        // Sender-side surcharge: the vault lost more than `amount`; the withdrawing account pays it
+        if (vaultAfter + amount < vaultBefore) {
+            uint256 surcharge = vaultBefore - vaultAfter - amount;
+            require(userBalances[user][token] >= surcharge, "CV: surcharge exceeds balance");
+            userBalances[user][token] -= surcharge;
+            emit WithdrawSurcharge(user, token, surcharge);
+        }
 
         emit Withdraw(msg.sender, user, token, amount, to, received);
     }
