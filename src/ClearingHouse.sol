@@ -299,18 +299,23 @@ contract ClearingHouse is Initializable, Ownable2StepUpgradeable, UUPSUpgradeabl
         // What the account owes from earlier liquidations is collected from its free balance first.
         _recoup(msg.sender, token);
 
-        // Ensure the withdrawn token's remaining balance still covers all margin
-        // reserved against it.
+        // The withdrawn token's remaining balance must still cover all margin reserved against it
+        // (checked after the vault call, below).
         uint256 reservedForToken = _reservedMarginForToken(msg.sender, token);
         if (reservedForToken > 0) {
             uint256 balAfter = ICollateralVault(vault).balanceOf(msg.sender, token);
             if (!(balAfter >= amount)) revert InsufficientBalance();
-            uint256 valueAfter = _quoteValueX18(token, balAfter - amount);
-            if (!(valueAfter >= reservedForToken)) revert InsufficientQuoteCollateral();
         }
 
         // withdrawFor returns actual received amount (fee-on-transfer support)
         uint256 received = ICollateralVault(vault).withdrawFor(msg.sender, token, amount, msg.sender);
+
+        // Checked on the balance the vault left, not on balance - amount: the vault debits what it
+        // actually lost, which for a token with a sender-side surcharge is more than `amount`.
+        if (
+            reservedForToken > 0
+                && _quoteValueX18(token, ICollateralVault(vault).balanceOf(msg.sender, token)) < reservedForToken
+        ) revert InsufficientQuoteCollateral();
 
         // Post-withdrawal check: no position backed by the withdrawn token may become liquidatable.
         // Positions on other quote tokens are unaffected, so their feeds cannot block the withdrawal.
