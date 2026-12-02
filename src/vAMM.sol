@@ -313,14 +313,21 @@ contract vAMM is Initializable, UUPSUpgradeable, Ownable2StepUpgradeable, IVAMM 
 			if (newReserveQuote < minReserveQuote) {
 				uint256 maxQuoteOut = Y > minReserveQuote ? Y - minReserveQuote : 0;
 				require(maxQuoteOut > 0, "Reserve quote depleted");
-				quoteOut = maxQuoteOut;
-				// Reverse-solve for the actual base consumed:
-				// quoteOut = Y*dx*f / (X*10000 + dx*f)
-				//   → dx = quoteOut * X * 10000 / (f * (Y - quoteOut))
+				// Largest base input whose forward output stays within the capacity:
+				// floor(Y*dx*f / (X*10000 + dx*f)) <= maxQuoteOut
+				//   <=> dx * f * (minReserveQuote - 1) < (maxQuoteOut + 1) * X * 10000
+				// (always true when minReserveQuote == 1, but then the full order fits and this
+				// branch is not reached). It is below the offered base, whose output exceeds the capacity.
 				uint256 f = BPS_DENOMINATOR - fee_;
-				grossBaseIn = Calculations.mulDivRoundingUp(maxQuoteOut, X * BPS_DENOMINATOR, f * minReserveQuote);
-				// Safety: never consume more base than the caller offered
-				if (grossBaseIn > uint256(baseAmount)) grossBaseIn = uint256(baseAmount);
+				if (minReserveQuote > 1) {
+					uint256 maxBaseIn = Calculations.mulDivRoundingUp(
+						maxQuoteOut + 1, X * BPS_DENOMINATOR, f * (minReserveQuote - 1)
+					) - 1;
+					if (maxBaseIn < grossBaseIn) grossBaseIn = maxBaseIn;
+				}
+				require(grossBaseIn > 0, "Reserve quote depleted");
+				// The fill is paid what the curve gives for the base actually consumed
+				quoteOut = (Y * grossBaseIn * f) / (X * BPS_DENOMINATOR + grossBaseIn * f);
 			}
 		}
 
