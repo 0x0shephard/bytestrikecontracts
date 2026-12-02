@@ -249,7 +249,9 @@ contract ClearingHouse is Initializable, Ownable2StepUpgradeable, UUPSUpgradeabl
     /// @param marketId The market of the position.
     /// @param amount The amount of the market's quote token to deposit, in token units.
     function depositMargin(bytes32 marketId, uint256 amount) external override nonReentrant {
-        _settleFundingInternal(marketId, msg.sender);
+        // Every position on the market's quote token is settled first, so the penalty episode this
+        // top-up may close collects its owed share against the backing their funding leaves.
+        _settleAccountFunding(msg.sender, marketId, true);
         if (!(amount > 0)) revert AmountZero();
         PositionView storage position = positions[msg.sender][marketId];
         if (position.size == 0) revert NoPosition();
@@ -343,6 +345,14 @@ contract ClearingHouse is Initializable, Ownable2StepUpgradeable, UUPSUpgradeabl
         if (amount > freeX18) revert InsufficientQuoteBalance();
         positions[msg.sender][marketId].margin += amount;
         _totalReservedMargin[msg.sender] += amount;
+        // Before an open penalty episode may close, siblings on the same quote token are settled, so
+        // its owed share is collected against the backing their funding leaves.
+        {
+            PositionView storage p = positions[msg.sender][marketId];
+            if (p.liquidationPenaltyCharged != 0 || p.liquidationPenaltyOwed != 0) {
+                _settleAccountFunding(msg.sender, marketId, true);
+            }
+        }
         _endPenaltyEpisode(msg.sender, marketId);
         emit MarginAdded(msg.sender, marketId, amount);
     }

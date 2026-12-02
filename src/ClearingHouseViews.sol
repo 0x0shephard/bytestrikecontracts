@@ -51,6 +51,9 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
         if (!(IMarketRegistry(marketRegistry).getMarket(marketId).vamm != address(0))) revert MarketNotFound();
         if (!(imrBps >= mmrBps)) revert IMRBelowMMR();
         if (!(mmrBps > 0)) revert MMRZero();
+        // The liquidation fill bound is index * (1 -/+ (mmr - penalty)): the gap must stay below 100%
+        // for the long-side floor price to be positive (liquidationFill divides by it).
+        if (!(mmrBps < BPS_DENOMINATOR + liquidationPenaltyBps)) revert InvalidLiquidationPriceBand();
         if (!(minPositionSize <= maxPositionSize || maxPositionSize == 0)) revert MinExceedsMax();
         // A liquidation inside the band must leave a position at the maintenance threshold enough
         // margin to fund the penalty: band + penalty <= mmr. An unset band is capped by the getter
@@ -611,7 +614,10 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
         if (uint256(size) >= maxBase) {
             capped = true;
             tradeSize = uint128(maxBase);
-            limit = Calculations.mulDiv(amountLimit, maxBase, size);
+            // A long's limit is a minimum quote out and rounds up; a short's is a maximum in and rounds down.
+            limit = closingLong
+                ? Calculations.mulDivRoundingUp(amountLimit, maxBase, size)
+                : Calculations.mulDiv(amountLimit, maxBase, size);
         }
     }
 
@@ -652,7 +658,8 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
     ///         a short, where d = mmrBps - liquidationPenaltyBps.
     /// @dev Bounds the close's own price impact, so a position at the maintenance edge always keeps
     ///      enough margin for its loss and the penalty. Constant product with no swap fee (the vAMM
-    ///      fee is fixed at 0): selling dx fills at y / (x + dx), buying dx at y / (x - dx).
+    ///      fee is fixed at 0): selling dx fills at y / (x + dx), buying dx at y / (x - dx). The size
+    ///      allows for the vAMM's rounding of the quote, so the executed quote itself meets the bound.
     function _maxLiquidationBase(IVAMM vamm, IClearingHouse.MarketRiskParams memory rp, bool closingLong, uint256 indexPriceX18)
         internal
         view
@@ -660,15 +667,28 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
     {
         uint256 d = rp.mmrBps > rp.liquidationPenaltyBps ? rp.mmrBps - rp.liquidationPenaltyBps : 0;
         (uint256 x, uint256 y) = vamm.getReserves();
+        // `edge` is the base reserve at which the unrounded average fill meets the bound price.
+        uint256 boundPx;
+        uint256 edge;
+        uint256 maxBase;
         if (closingLong) {
-            uint256 xMax = Calculations.mulDiv(
-                y, 1e18, Calculations.mulDivRoundingUp(indexPriceX18, BPS_DENOMINATOR - d, BPS_DENOMINATOR)
-            );
-            return xMax > x ? xMax - x : 0;
+            boundPx = Calculations.mulDivRoundingUp(indexPriceX18, BPS_DENOMINATOR - d, BPS_DENOMINATOR);
+            edge = Calculations.mulDiv(y, 1e18, boundPx);
+            maxBase = edge > x ? edge - x : 0;
+        } else {
+            boundPx = Calculations.mulDiv(indexPriceX18, BPS_DENOMINATOR + d, BPS_DENOMINATOR);
+            edge = Calculations.mulDivRoundingUp(y, 1e18, boundPx);
+            maxBase = x > edge ? x - edge : 0;
         }
-        uint256 xMin = Calculations.mulDivRoundingUp(
-            y, 1e18, Calculations.mulDiv(indexPriceX18, BPS_DENOMINATOR + d, BPS_DENOMINATOR)
-        );
-        return x > xMin ? x - xMin : 0;
+        if (maxBase == 0) return 0;
+        // The vAMM rounds the quote against the trader (a sale's output down, a purchase's input up),
+        // and the bound in quote is rounded the other way, so the size is cut by enough base to gain
+        // two quote wei on the bound: stepping the reserve k wei back from the edge gains
+        // k * boundPx / 1e18 per unit of the remaining size, and k = ceil(8e18 * edge / (boundPx * maxBase))
+        // + 1 gains 2 * (edge + k) / (maxBase - k) while k <= maxBase / 2 and k <= edge. A size too
+        // small to give that up is dust and is not filled.
+        uint256 k = Calculations.mulDivRoundingUp(8e18, edge, boundPx * maxBase) + 1;
+        if (k > maxBase / 2 || k > edge) return 0;
+        return maxBase - k;
     }
 }
