@@ -64,6 +64,7 @@ contract AuditFixesPart2Rescan66WithdrawTest is BaseTest {
         insuranceFund.setAuthorized(address(clearingHouse), true);
         vault.setClearinghouse(address(clearingHouse));
         vamm.setRegistry(address(marketRegistry));
+        marketRegistry.setClearingHouse(address(clearingHouse));
         vault.registerCollateral(ICollateralVault.CollateralConfig(
             address(usdc), U, 0, uint16(LIQUIDATION_PENALTY_BPS),
             type(uint256).max, type(uint256).max, true, false, false, "USDC"
@@ -100,11 +101,8 @@ contract AuditFixesPart2Rescan66WithdrawTest is BaseTest {
 
     function test_WithdrawalCannotLeaveTheBalanceUnderReservedMargin() public {
         bob = makeAddr("bob");
-        // Applies once the vault debits the surcharge from the withdrawing account.
-        if (!_vaultDebitsSurcharge()) {
-            vm.skip(true);
-            return;
-        }
+        // The vault debits the surcharge from the withdrawing account.
+        assertTrue(_vaultDebitsSurcharge(), "vault does not debit the surcharge");
         _deposit(alice, 10_000 * U);
         vm.prank(alice);
         clearingHouse.openPosition(ETH_PERP, true, 10e18, 0);

@@ -56,6 +56,7 @@ contract AuditFixesPart2Rescan74Test is BaseTest {
         insuranceFund.setAuthorized(address(clearingHouse), true);
         vault.setClearinghouse(address(clearingHouse));
         vamm.setRegistry(address(marketRegistry));
+        marketRegistry.setClearingHouse(address(clearingHouse));
         vault.registerCollateral(ICollateralVault.CollateralConfig(
             address(usdc), U, 0, uint16(LIQUIDATION_PENALTY_BPS),
             type(uint256).max, type(uint256).max, true, false, false, "USDC"

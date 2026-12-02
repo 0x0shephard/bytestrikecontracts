@@ -53,6 +53,7 @@ contract AuditFixesPart2Rescan67Test is BaseTest {
         insuranceFund.setAuthorized(address(clearingHouse), true);
         vault.setClearinghouse(address(clearingHouse));
         vamm.setRegistry(address(marketRegistry));
+        marketRegistry.setClearingHouse(address(clearingHouse));
         vault.registerCollateral(ICollateralVault.CollateralConfig(address(usdc), U, 100, uint16(LIQUIDATION_PENALTY_BPS), type(uint256).max, type(uint256).max, true, false, false, "USDC"));
         marketRegistry.grantRole(marketRegistry.MARKET_ADMIN_ROLE(), admin);
         marketRegistry.addMarket(IMarketRegistry.AddMarketConfig(ETH_PERP, address(vamm), address(oracle), address(weth), address(usdc), U, TRADE_FEE_BPS, address(feeRouter), address(insuranceFund)));

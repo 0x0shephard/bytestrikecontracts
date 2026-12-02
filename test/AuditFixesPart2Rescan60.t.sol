@@ -6,6 +6,7 @@ import {vAMM} from "../src/vAMM.sol";
 import {ClearingHouse} from "../src/ClearingHouse.sol";
 import {ClearingHouseLogic} from "../src/ClearingHouseLogic.sol";
 import {MarketRegistry} from "../src/MarketRegistry.sol";
+import {FeeRouter} from "../src/FeeRouter.sol";
 import {IMarketRegistry} from "../src/Interfaces/IMarketRegistry.sol";
 import {ERC1967Proxy} from "@openzeppelin/contracts/proxy/ERC1967/ERC1967Proxy.sol";
 
@@ -51,8 +52,17 @@ contract AuditFixesPart2Rescan60Test is BaseTest {
         vAMM wrongVamm = _newVamm(address(secondCH));
         wrongVamm.setRegistry(address(marketRegistry));
 
+        // Its fee router is bound to that second ClearingHouse too and the fund accepts it, so the
+        // router and the vAMM agree with each other and every routing check passes: only the
+        // registry's own ClearingHouse tells them apart
+        IMarketRegistry.AddMarketConfig memory wrongConfig = _config(address(wrongVamm));
+        wrongConfig.feeRouter = address(new FeeRouter(
+            address(usdc), address(insuranceFund), treasury, address(secondCH),
+            FEE_TO_INSURANCE_BPS, FEE_TO_INSURANCE_BPS
+        ));
+        insuranceFund.setFeeRouter(wrongConfig.feeRouter, true);
         vm.expectRevert(bytes("vAMM CH mismatch"));
-        marketRegistry.addMarket(_config(address(wrongVamm)));
+        marketRegistry.addMarket(wrongConfig);
         assertEq(marketRegistry.getMarket(NEW_MARKET).vamm, address(0), "market ID consumed");
 
         // The ID is still free for a vAMM bound to the registry's ClearingHouse, and it trades

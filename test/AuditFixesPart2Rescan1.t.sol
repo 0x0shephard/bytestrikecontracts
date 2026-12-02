@@ -146,6 +146,7 @@ abstract contract Rescan1Base is Test {
         insuranceFund.setAuthorized(address(clearingHouse), true);
         vault.setClearinghouse(address(clearingHouse));
         vamm.setRegistry(address(marketRegistry));
+        marketRegistry.setClearingHouse(address(clearingHouse));
 
         // 6. Register collateral
         vault.registerCollateral(
@@ -539,6 +540,7 @@ contract AuditFixesPart2Rescan1Test is Rescan1Base {
         );
         vammB = vAMM(address(new ERC1967Proxy(address(new vAMM()), init)));
         vammB.setRegistry(address(marketRegistry));
+        cuB.setMarketRegistry(address(marketRegistry));
         marketRegistry.addMarket(IMarketRegistry.AddMarketConfig({
             marketId: MARKET_B, vamm: address(vammB), oracle: address(oracleB),
             baseAsset: address(gpu), quoteToken: address(usdc), baseUnit: 1e18,

@@ -60,6 +60,8 @@ contract AuditFixesPart2Rescan8Test is BaseTest {
         vm.startPrank(admin);
         FeeRouter wrongRouter = _router(makeAddr("otherClearingHouse"));
         marketRegistry.grantRole(marketRegistry.PARAM_ADMIN_ROLE(), admin);
+        // The fund accepts the router, so the pairing checks pass and only the binding is wrong
+        insuranceFund.setFeeRouter(address(wrongRouter), true);
         vm.stopPrank();
         vm.mockCall(address(wrongRouter), abi.encodeWithSignature("clearinghouse()"), abi.encode(address(clearingHouse)));
         vm.prank(admin);

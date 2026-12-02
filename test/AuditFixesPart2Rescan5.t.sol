@@ -63,6 +63,7 @@ contract AuditFixesPart2Rescan5Test is Test {
         router = new FeeRouter(address(usdc), address(fund), address(this), address(ch), 5000, 5000);
         fund.setFeeRouter(address(router), true);
         fund.setAuthorized(address(ch), true);
+        registry.setClearingHouse(address(ch));
         targetVamm = _market(TARGET, targetOracle);
         siblingVamm = _market(SIBLING, siblingOracle);
         ch.setWhitelistedLiquidator(keeper, true);
