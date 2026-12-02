@@ -161,6 +161,7 @@ contract vAMM is Initializable, UUPSUpgradeable, Ownable2StepUpgradeable, IVAMM 
 		reserveBase = initialBaseReserve;
 		reserveQuote = Calculations.mulDiv(initialBaseReserve, initialPriceX18, 1e18);
 		require(reserveQuote > 0, "quote=0");
+		_checkReserveBounds(initialBaseReserve, reserveQuote);
 		require(getMarkPrice() > 0, "mark price=0");
 
 		_liquidity = liquidity_;
@@ -270,6 +271,7 @@ contract vAMM is Initializable, UUPSUpgradeable, Ownable2StepUpgradeable, IVAMM 
 		_accrueFunding();
 
 		// Update reserves (v2 style: reserves add gross input, subtract output)
+		_checkReserveBounds(X, Y + grossQuoteIn);
 		reserveQuote = Y + grossQuoteIn;
 		reserveBase = X - uint256(baseAmount);
 
@@ -335,6 +337,7 @@ contract vAMM is Initializable, UUPSUpgradeable, Ownable2StepUpgradeable, IVAMM 
 		_accrueFunding();
 
 		// Update reserves
+		_checkReserveBounds(X + grossBaseIn, Y);
 		reserveBase = X + grossBaseIn;
 		reserveQuote = Y - quoteOut;
 
@@ -865,10 +868,24 @@ contract vAMM is Initializable, UUPSUpgradeable, Ownable2StepUpgradeable, IVAMM 
 				: currentPrice - maxAllowedChange;
 		}
 
-		// Calculate new quote reserve: Y = X * Price
-		uint256 newQuoteReserve = Calculations.mulDiv(newBaseReserve, newPriceX18, 1e18);
+		// Calculate new quote reserve: Y = X * Price, rounded toward the current mark so the rounding
+		// cannot carry the new mark past the target
+		uint256 newQuoteReserve = newPriceX18 < currentPrice
+			? Calculations.mulDivRoundingUp(newBaseReserve, newPriceX18, 1e18)
+			: Calculations.mulDiv(newBaseReserve, newPriceX18, 1e18);
 		require(newQuoteReserve > 0, "quote=0");
-		require(Calculations.mulDiv(newQuoteReserve, 1e18, newBaseReserve) > 0, "mark price=0");
+		// The mark the stored reserves give, not only the requested price, must be within the step
+		{
+			uint256 newMark = Calculations.mulDiv(newQuoteReserve, 1e18, newBaseReserve);
+			require(newMark > 0, "mark price=0");
+			require(
+				(newMark > currentPrice ? newMark - currentPrice : currentPrice - newMark) <= maxAllowedChange,
+				"mark step too large"
+			);
+		}
+		// Deep enough for every open short to buy back (OI is balanced here, so for every long too)
+		require(newBaseReserve > totalShortOI, "depth below OI");
+		_checkReserveBounds(newBaseReserve, newQuoteReserve);
 
 		// Ensure new reserves meet minimum requirements
 		require(minReserveBase <= newBaseReserve * MAX_FLOOR_BPS / BPS_DENOMINATOR, "base too close to min");
@@ -885,6 +902,17 @@ contract vAMM is Initializable, UUPSUpgradeable, Ownable2StepUpgradeable, IVAMM 
 	}
 
 	// ========= Helpers =========
+	/// @dev Reserve sizes for which the swap formulas' plain products cannot overflow for any uint128
+	///      trade: Y * size * 10_000 in a sell and Y * 10_000 in a buy, and X * 10_000 + size * 10_000
+	///      in a sell's denominator.
+	function _checkReserveBounds(uint256 X, uint256 Y) internal pure {
+		require(
+			Y <= type(uint256).max / (uint256(type(uint128).max) * BPS_DENOMINATOR)
+				&& X <= type(uint256).max / BPS_DENOMINATOR - type(uint128).max,
+			"reserves too large"
+		);
+	}
+
 	/// @notice Returns the current virtual base and quote reserves used for pricing.
 	function getReserves() external view returns (uint256 base, uint256 quote) {
 		return (reserveBase, reserveQuote);

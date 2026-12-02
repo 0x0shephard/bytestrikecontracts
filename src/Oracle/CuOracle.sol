@@ -40,6 +40,9 @@ contract CuOracle is Ownable2Step {
 
     // --- Constants ---
     uint256 public constant BPS_DENOMINATOR = 10_000;
+    /// @notice Largest maxCommitAge the owner can set. A commit's expiry is commitTime + maxCommitAge,
+    ///         so the age must stay far below what would overflow that sum.
+    uint256 public constant MAX_COMMIT_AGE = 30 days;
     uint256 public constant DEFAULT_MAX_PRICE_MOVE_BPS = 300; // 3%, well inside the IMR - MMR gap
 
     // --- State Variables ---
@@ -255,6 +258,7 @@ contract CuOracle is Ownable2Step {
     function updateMaxCommitAge(uint256 _newMaxAge) external onlyOwner {
         if (_newMaxAge == 0) revert InvalidInterval();
         if (_newMaxAge <= minCommitRevealDelay) revert InvalidInterval();
+        if (_newMaxAge > MAX_COMMIT_AGE) revert InvalidInterval();
         maxCommitAge = _newMaxAge;
         emit MaxCommitAgeUpdated(_newMaxAge);
     }

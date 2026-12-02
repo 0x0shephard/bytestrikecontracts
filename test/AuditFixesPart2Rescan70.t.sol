@@ -6,6 +6,9 @@ import {MockERC20} from "script/MockERC20.sol";
 import {MockOracle} from "test/mocks/MockOracle.sol";
 import {ICollateralVault} from "src/Interfaces/ICollateralVault.sol";
 import {Oracle, Oracle_InvalidAddress, Oracle_IncompatibleFeed} from "src/Oracle/Oracle.sol";
+import {CuOracle} from "src/Oracle/CuOracle.sol";
+import {vAMM} from "src/vAMM.sol";
+import {ERC1967Proxy} from "@openzeppelin/contracts/proxy/ERC1967/ERC1967Proxy.sol";
 
 contract Rescan70Feed {
     int256 public answer = 1e8;
@@ -135,5 +138,76 @@ contract AuditFixesPart2Rescan70Test is BaseTest {
         // zero still disables the check
         o.setSequencerUptimeFeed(address(0));
         assertEq(address(o.sequencerUptimeFeed()), address(0));
+    }
+}
+
+/// @notice Finding 70: CuOracle's commit age and the vAMM's reserve depth are bounded.
+contract AuditFixesPart2Rescan70BoundsTest is BaseTest {
+    function _newVamm(uint256 priceX18, uint256 baseReserve) internal returns (vAMM) {
+        vAMM impl = new vAMM();
+        bytes memory init = abi.encodeCall(
+            vAMM.initialize,
+            (address(clearingHouse), address(oracle), priceX18, baseReserve, LIQUIDITY_INDEX, 0, 100, 1e18)
+        );
+        return vAMM(address(new ERC1967Proxy(address(impl), init)));
+    }
+
+    function test_CuOracle_MaxCommitAgeIsFinite() public {
+        CuOracle cu = new CuOracle(address(this), 1 hours);
+        vm.expectRevert(CuOracle.InvalidInterval.selector);
+        cu.updateMaxCommitAge(type(uint256).max);
+        uint256 maxAge = cu.MAX_COMMIT_AGE();
+        vm.expectRevert(CuOracle.InvalidInterval.selector);
+        cu.updateMaxCommitAge(maxAge + 1);
+        cu.updateMaxCommitAge(maxAge);
+        assertEq(cu.maxCommitAge(), maxAge);
+    }
+
+    function test_VAMM_Initialize_RejectsReservesTheSwapMathOverflowsOn() public {
+        // a depth whose quote reserve overflows a sell's plain product
+        uint256 depth = type(uint256).max / 15_000_000;
+        vAMM impl = new vAMM();
+        bytes memory init = abi.encodeCall(
+            vAMM.initialize, (address(clearingHouse), address(oracle), 1, depth, LIQUIDITY_INDEX, 0, 100, 1e18)
+        );
+        vm.expectRevert(bytes("reserves too large"));
+        new ERC1967Proxy(address(impl), init);
+    }
+
+    function test_VAMM_ResetReserves_RejectsReservesTheSwapMathOverflowsOn() public {
+        vm.warp(block.timestamp + 2 hours);
+        uint256 mark = vamm.getMarkPrice();
+        // quote reserve above type(uint256).max / (type(uint128).max * 10_000)
+        uint256 depth = (type(uint256).max / (uint256(type(uint128).max) * 10_000)) * 1e18 / mark + 1e18;
+        vm.prank(admin);
+        vm.expectRevert(bytes("reserves too large"));
+        vamm.resetReserves(mark, depth);
+    }
+
+    function test_VAMM_ResetReserves_KeepsTheMarkWithinTheStep() public {
+        // a $1 market reset to a depth of two raw units at $0.90
+        vAMM small = _newVamm(1e18, 1_000e18);
+        vm.warp(block.timestamp + 2 hours);
+        small.resetReserves(0.9e18, 2);
+        uint256 mark = small.getMarkPrice();
+        // the stored reserves give a mark within the 10% step of the old one, not $0.50
+        assertGe(mark, 0.9e18, "mark moved more than the allowed step");
+        assertLe(mark, 1e18);
+    }
+
+    function test_VAMM_ResetReserves_RejectsDepthBelowOpenInterest() public {
+        fundAndDeposit(alice, 10_000 * USDC_UNIT);
+        fundAndDeposit(bob, 10_000 * USDC_UNIT);
+        vm.prank(alice);
+        clearingHouse.openPosition(ETH_PERP, true, 1e18, 0);
+        vm.prank(bob);
+        clearingHouse.openPosition(ETH_PERP, false, 1e18, 0);
+        vm.warp(block.timestamp + 2 hours);
+        uint256 mark = vamm.getMarkPrice();
+        vm.startPrank(admin);
+        vm.expectRevert(bytes("depth below OI"));
+        vamm.resetReserves(mark, 1e18);
+        vamm.resetReserves(mark, 100e18);
+        vm.stopPrank();
     }
 }
