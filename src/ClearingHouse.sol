@@ -88,6 +88,11 @@ contract ClearingHouse is Initializable, Ownable2StepUpgradeable, UUPSUpgradeabl
     /// @dev vAMM.liveFundingSeconds at the market's last holding fee accrual (ClearingHouseLogic).
     mapping(bytes32 marketId => uint256) internal holdingFeeLiveSecondsAt; // slot 19
 
+    /// @notice What a liquidated account still owes on a quote token, in token units: the insurance
+    ///         fund's advance for it and its unpaid protocol penalty share (IClearingHouse.LiquidationDebt).
+    /// @dev Mirrored in ClearingHouseLogicBase. Recorded by liquidations, collected by _recoup.
+    mapping(address account => mapping(address quoteToken => LiquidationDebt)) public liquidationDebts; // slot 20
+
     /// @notice Band used when a market has none set: 5%.
     uint256 public constant DEFAULT_LIQUIDATION_PRICE_BAND_BPS = 500;
     /// @notice Narrowest liquidation price band a market may have, and so the smallest allowed gap
@@ -287,6 +292,8 @@ contract ClearingHouse is Initializable, Ownable2StepUpgradeable, UUPSUpgradeabl
 
         // Settle funding for all active markets to ensure margin values are current
         _settleAccountFunding(msg.sender, bytes32(0), false);
+        // What the account owes from earlier liquidations is collected from its free balance first.
+        _recoup(msg.sender, token);
 
         // Ensure the withdrawn token's remaining balance still covers all margin
         // reserved against it.
@@ -538,6 +545,8 @@ contract ClearingHouse is Initializable, Ownable2StepUpgradeable, UUPSUpgradeabl
         IMarketRegistry.Market memory m = IMarketRegistry(marketRegistry).getMarket(marketId);
         if (!(m.vamm != address(0))) revert MarketNotFound();
         if (!(size > 0)) revert SizeZero();
+        // Free balance pays what the account owes from earlier liquidations before it can fund a trade.
+        _recoup(msg.sender, m.quoteToken);
 
         // Snapshot aggregate OI only when the market has a cap (one storage read otherwise).
         OpenInterestCaps memory oiCaps = openInterestCaps[marketId];
@@ -595,6 +604,7 @@ contract ClearingHouse is Initializable, Ownable2StepUpgradeable, UUPSUpgradeabl
         if (minSize > 0 && absSize > 0) {
             if (!(absSize >= minSize)) revert BelowMinSize();
         }
+        _recoup(msg.sender, m.quoteToken);
 
         emit PositionOpened(
             msg.sender,
@@ -661,6 +671,9 @@ contract ClearingHouse is Initializable, Ownable2StepUpgradeable, UUPSUpgradeabl
         // Store realized PnL before applying trade
         int256 oldRealizedPnL = position.realizedPnL;
         _applyTrade(msg.sender, marketId, baseDelta, quoteDelta, false, 0);
+        // A realized profit and the released margin first pay what the account owes from earlier
+        // liquidations.
+        _recoup(msg.sender, m.quoteToken);
 
         emit PositionClosed(
             msg.sender,
@@ -783,6 +796,8 @@ contract ClearingHouse is Initializable, Ownable2StepUpgradeable, UUPSUpgradeabl
                     if (actualPayout > 0) {
                         try IInsuranceFund(m.insuranceFund).payout(msg.sender, actualPayout) {
                             insurancePayout = actualPayout;
+                            // The fund's advance stays owed by the liquidated account.
+                            _recordLiquidationDebt(account, m.quoteToken, marketId, actualPayout, 0);
                         } catch {
                             actualPayout = 0;
                         }
@@ -999,6 +1014,37 @@ contract ClearingHouse is Initializable, Ownable2StepUpgradeable, UUPSUpgradeabl
         _routeLiqPenalty(account, marketId, owed, IMarketRegistry(marketRegistry).getMarket(marketId));
     }
 
+    /// @notice Collects what `account` owes on `quoteToken` from earlier liquidations (the insurance
+    ///         fund's advance, then its unpaid protocol penalty share) from its free balance on that token.
+    /// @dev Callable by anyone: the tokens can only go to the recorded market's insurance fund (through
+    ///      its funding surplus) and fee router. The account's funding is settled first. Also runs before
+    ///      a withdrawal and around the account's trades (ClearingHouseViews.recoupLiquidationDebt).
+    function recoupLiquidationDebt(address account, address quoteToken) external nonReentrant {
+        _settleAccountFunding(account, bytes32(0), false);
+        _recoup(account, quoteToken);
+    }
+
+    function _recoup(address account, address quoteToken) internal {
+        LiquidationDebt storage d = liquidationDebts[account][quoteToken];
+        if (d.insurance != 0 || d.penalty != 0) {
+            _delegate(abi.encodeWithSignature("recoupLiquidationDebt(address,address)", account, quoteToken));
+        }
+    }
+
+    function _recordLiquidationDebt(
+        address account,
+        address quoteToken,
+        bytes32 marketId,
+        uint256 insuranceUnits,
+        uint256 penaltyUnits
+    ) internal {
+        LiquidationDebt storage d = liquidationDebts[account][quoteToken];
+        d.insurance += insuranceUnits;
+        d.penalty += penaltyUnits;
+        d.marketId = marketId;
+        emit LiquidationDebtRecorded(account, quoteToken, marketId, insuranceUnits, penaltyUnits);
+    }
+
     /// @dev Delegatecalls ClearingHouseLogic with `data`, bubbling up any revert; returns its return data.
     function _delegate(bytes memory data) internal returns (bytes memory ret) {
         bool ok;
@@ -1165,6 +1211,8 @@ contract ClearingHouse is Initializable, Ownable2StepUpgradeable, UUPSUpgradeabl
         if (shortfall > 0) {
             totalBadDebt += shortfall;
             emit BadDebtRecorded(account, marketId, shortfall);
+            // Stays owed by the account; a later recovery comes off totalBadDebt again.
+            _recordLiquidationDebt(account, m.quoteToken, marketId, 0, shortfall);
         }
 
         // Booked to the router's vault balance; pushed and split in one self-call, or left booked

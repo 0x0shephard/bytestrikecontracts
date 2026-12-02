@@ -39,6 +39,7 @@ abstract contract ClearingHouseLogicBase {
     mapping(address => mapping(address => uint256)) internal pendingLiqPenalties; // slot 17
     mapping(bytes32 => IClearingHouse.HoldingFee) internal holdingFees; // slot 18
     mapping(bytes32 => uint256) internal holdingFeeLiveSecondsAt; // slot 19
+    mapping(address => mapping(address => IClearingHouse.LiquidationDebt)) internal liquidationDebts; // slot 20
 
     uint256 internal constant BPS_DENOMINATOR = 10_000;
 
@@ -65,6 +66,21 @@ abstract contract ClearingHouseLogicBase {
     // =========================================================================
     // Shared helpers
     // =========================================================================
+
+    /// @dev Adds to what a liquidated account owes on `quoteToken` (IClearingHouse.LiquidationDebt).
+    function _recordLiquidationDebt(
+        address account,
+        address quoteToken,
+        bytes32 marketId,
+        uint256 insuranceUnits,
+        uint256 penaltyUnits
+    ) internal {
+        IClearingHouse.LiquidationDebt storage d = liquidationDebts[account][quoteToken];
+        d.insurance += insuranceUnits;
+        d.penalty += penaltyUnits;
+        d.marketId = marketId;
+        emit IClearingHouse.LiquidationDebtRecorded(account, quoteToken, marketId, insuranceUnits, penaltyUnits);
+    }
 
     /// @dev The market's holding fee index brought up to now at its current rate, over the funding
     ///      seconds the vAMM would have accrued by now (IVAMM.currentLiveFundingSeconds).

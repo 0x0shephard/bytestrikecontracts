@@ -753,7 +753,13 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
                     badDebt -= dropped;
                     // The winners' credits sit in the vault: back the uncovered loss with insurance
                     // tokens paid into the vault, and record only what the fund cannot pay.
-                    badDebt -= _drawInsurance(m, badDebt);
+                    // What the fund advances stays owed by the liquidated account and is collected
+                    // from its later free balance on the quote token (recoupLiquidationDebt).
+                    {
+                        uint256 drawn = _drawInsurance(m, badDebt);
+                        badDebt -= drawn;
+                        if (drawn > 0) _recordLiquidationDebt(account, m.quoteToken, marketId, drawn, 0);
+                    }
                     if (badDebt > 0) {
                         totalBadDebt += badDebt;
                         emit BadDebtRecorded(account, marketId, badDebt);

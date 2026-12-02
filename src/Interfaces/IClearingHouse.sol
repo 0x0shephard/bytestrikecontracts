@@ -59,7 +59,25 @@ interface IClearingHouse {
         uint256 updatedAt; // last time cumulativeX18 was brought up to date
     }
 
+    /// @notice What a liquidated account still owes on a quote token, in token units: `insurance` is
+    ///         what an insurance fund advanced for it (its uncovered trade loss and the keeper incentive
+    ///         its collateral could not pay), `penalty` the protocol penalty share it could not pay.
+    ///         Collected from the account's later free balance on that token before it can be
+    ///         withdrawn or traded with. `marketId` is the market whose liquidation last added to it:
+    ///         recoveries go to that market's insurance fund and fee router.
+    struct LiquidationDebt {
+        uint256 insurance;
+        uint256 penalty;
+        bytes32 marketId;
+    }
+
     // ===== Events =====
+    event LiquidationDebtRecorded(
+        address indexed account, address indexed quoteToken, bytes32 indexed marketId, uint256 insuranceUnits, uint256 penaltyUnits
+    );
+    event LiquidationDebtRecouped(
+        address indexed account, address indexed quoteToken, uint256 insuranceUnits, uint256 penaltyUnits
+    );
     event HoldingFeeRateSet(bytes32 indexed marketId, uint256 rateBpsPerYear);
     event MarginAdded(address indexed user, bytes32 indexed marketId, uint256 amount);
     event CollateralDeposited(address indexed user, address indexed token, uint256 amount);

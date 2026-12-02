@@ -120,7 +120,7 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
     ///      position on a paused market. No keeper can liquidate a skipped position until its index or
     ///      market is back, so it does not block the call.
     function hasLiquidatable(address account, address quoteToken, bytes32 skip, uint256 mode)
-        external
+        public
         view
         returns (uint256 result)
     {
@@ -690,5 +690,57 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
         uint256 k = Calculations.mulDivRoundingUp(8e18, edge, boundPx * maxBase) + 1;
         if (k > maxBase / 2 || k > edge) return 0;
         return maxBase - k;
+    }
+
+    /// @notice Collects what a liquidated account owes on `quoteToken` (IClearingHouse.LiquidationDebt)
+    ///         from its free balance: the share of the balance whose value exceeds the margin reserved
+    ///         on the token plus the protocol penalty shares its open episodes still owe.
+    /// @dev Delegatecall target of ClearingHouse._recoup, after the account's funding was settled.
+    ///      Reserved margin is never touched, and nothing is taken while a position of the account on
+    ///      the token is liquidatable, so a top-up first supports the live positions. The insurance
+    ///      advance is repaid first: the tokens leave the account's balance and are booked to the
+    ///      recorded market's funding surplus, which sweepFundingSurplus pays into its insurance fund.
+    ///      Then the unpaid penalty share goes to that market's fee router (booked for sweepFees), or to
+    ///      the funding surplus if it has none, and comes off totalBadDebt, where it was recorded.
+    function recoupLiquidationDebt(address account, address quoteToken) external {
+        IClearingHouse.LiquidationDebt storage d = liquidationDebts[account][quoteToken];
+        uint256 free = _recoupableUnits(account, quoteToken);
+        uint256 insuranceUnits = d.insurance < free ? d.insurance : free;
+        free -= insuranceUnits;
+        uint256 penaltyUnits = d.penalty < free ? d.penalty : free;
+        if (insuranceUnits + penaltyUnits == 0) return;
+        bytes32 marketId = d.marketId;
+        d.insurance -= insuranceUnits;
+        d.penalty -= penaltyUnits;
+        uint256 toSurplus = insuranceUnits;
+        if (penaltyUnits != 0) {
+            totalBadDebt -= penaltyUnits < totalBadDebt ? penaltyUnits : totalBadDebt;
+            address router = IMarketRegistry(marketRegistry).getMarket(marketId).feeRouter;
+            if (router == address(0)) {
+                toSurplus += penaltyUnits;
+            } else {
+                ICollateralVault(vault).seize(account, router, quoteToken, penaltyUnits);
+                pendingLiqPenalties[router][quoteToken] += penaltyUnits;
+            }
+        }
+        if (toSurplus != 0) {
+            ICollateralVault(vault).settlePnL(account, quoteToken, -int256(toSurplus));
+            fundingSurplus[marketId] += toSurplus;
+        }
+        emit IClearingHouse.LiquidationDebtRecouped(account, quoteToken, insuranceUnits, penaltyUnits);
+    }
+
+    /// @dev Token units of the account's balance that are free to repay a liquidation debt: all of it
+    ///      when nothing is reserved on the token, else the share whose value exceeds the reserved
+    ///      margin plus the owed penalty shares, and nothing while a position is liquidatable.
+    function _recoupableUnits(address account, address quoteToken) internal view returns (uint256 free) {
+        free = ICollateralVault(vault).balanceOf(account, quoteToken);
+        if (free == 0) return 0;
+        uint256 reserved =
+            _reservedMarginForToken(account, quoteToken) + _owedPenaltyShares(account, quoteToken, bytes32(0));
+        if (reserved == 0) return free;
+        if (hasLiquidatable(account, quoteToken, bytes32(0), 1) == 1) return 0;
+        uint256 value = _quoteValueX18(quoteToken, free);
+        return value > reserved ? Calculations.mulDiv(free, value - reserved, value) : 0;
     }
 }
