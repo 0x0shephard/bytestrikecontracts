@@ -414,7 +414,8 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
     /// @dev Delegatecall target of ClearingHouse.liquidate, after the trade. The penalty is charged on
     ///      the filled size at the pre-trade risk price, and the penalties of one liquidatable episode
     ///      are capped at penaltyCap in total (PositionView.liquidationPenaltyCharged), so a liquidation
-    ///      split over several calls pays no more than one done at once. Free collateral (which holds
+    ///      split over several calls pays no more than one done at once. Returns the keeper's share in
+    ///      token units and the protocol's share in value, which it adds to the position's owed share. Free collateral (which holds
     ///      the closed slice's released margin) pays first, except the protocol shares earlier calls
     ///      of the account's episodes left owed, which stay there until those episodes end. What it cannot cover is drawn from surplus
     ///      margin on the account's other positions, and only the rest is cut from the margin of the
@@ -426,16 +427,31 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
         address quoteToken,
         uint256 filled,
         uint256 riskPrice
-    ) external returns (uint256 notional, uint256 penalty) {
+    ) external returns (uint256 notional, uint256 penalty, uint256 keeperUnits, uint256 routeX18) {
         notional = Calculations.mulDivRoundingUp(filled, riskPrice, 1e18);
         IClearingHouse.MarketRiskParams storage rp = marketRiskParams[marketId];
         penalty = Calculations.mulDivRoundingUp(notional, rp.liquidationPenaltyBps, BPS_DENOMINATOR);
         IClearingHouse.PositionView storage position = positions[account][marketId];
+        uint256 charged = position.liquidationPenaltyCharged;
         if (rp.penaltyCap > 0) {
-            uint256 charged = position.liquidationPenaltyCharged;
             uint256 left = rp.penaltyCap > charged ? rp.penaltyCap - charged : 0;
             if (penalty > left) penalty = left;
-            position.liquidationPenaltyCharged = charged + penalty;
+        }
+        position.liquidationPenaltyCharged = charged + penalty;
+        // The capped penalty is converted to token units once, as the growth of the episode's running
+        // total in units, so the calls of an episode sum to the units of its (capped) total. Those
+        // units are then divided between the keeper and the protocol.
+        uint256 units =
+            _notionalToQuoteUnits(charged + penalty, quoteToken) - _notionalToQuoteUnits(charged, quoteToken);
+        keeperUnits = units;
+        if (IMarketRegistry(marketRegistry).getMarket(marketId).feeRouter != address(0)) {
+            keeperUnits = units - units / 2;
+            // Booked in value, rounded down, so collecting it later (rounded up) takes no more than
+            // the units allocated here.
+            ICollateralVault.CollateralConfig memory cfg = ICollateralVault(vault).getConfig(quoteToken);
+            routeX18 = Calculations.mulDiv(
+                units / 2, IOracle(ICollateralVault(vault).oracle()).getPrice(cfg.oracleSymbol), cfg.baseUnit
+            );
         }
         // The protocol's shares earlier calls left owed stay in free collateral for the episode's end.
         uint256 freeValue = _unowedFreeValue(account, quoteToken, marketId);
@@ -453,6 +469,9 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
             freeValue = _unowedFreeValue(account, quoteToken, marketId);
         }
         if (penalty > freeValue) _reduceMargin(account, position, penalty - freeValue);
+        // The protocol's share stays owed until the episode ends (ClearingHouse._endPenaltyEpisode), so
+        // while size stays open the account's collateral first covers the loss of the later calls.
+        position.liquidationPenaltyOwed += routeX18;
     }
 
     /// @notice Free quote value the account can spend or move into margin: the value of its balance

@@ -756,7 +756,10 @@ contract ClearingHouse is Initializable, Ownable2StepUpgradeable, UUPSUpgradeabl
         // Penalty on the filled size at the pre-trade risk price, capped at penaltyCap over the whole
         // liquidatable episode. Free collateral pays first, then surplus margin on the account's other
         // positions; only the part neither covers is taken from the margin of the size that stays open.
-        (uint256 notional, uint256 penalty) = abi.decode(
+        // The keeper's share comes back in token units and the protocol's (deferred) share in value:
+        // the capped penalty is converted to units once and then divided, so the two shares never
+        // collect more than it.
+        (uint256 notional, uint256 penalty, uint256 liqIncentiveInQuote, uint256 routeAmount) = abi.decode(
             _delegate(
                 abi.encodeWithSignature(
                     "chargeLiquidationPenalty(address,bytes32,address,uint256,uint256)",
@@ -767,25 +770,15 @@ contract ClearingHouse is Initializable, Ownable2StepUpgradeable, UUPSUpgradeabl
                     riskPrice
                 )
             ),
-            (uint256, uint256)
+            (uint256, uint256, uint256, uint256)
         );
         // Split penalty and process payments
-        uint256 liqIncentive;
-        uint256 routeAmount;
+        uint256 liqIncentive = penalty - routeAmount;
         uint256 insurancePayout;
         {
-            liqIncentive = penalty;
-            routeAmount = 0;
-            if (m.feeRouter != address(0)) {
-                routeAmount = penalty / 2;
-                liqIncentive = penalty - routeAmount;
-            }
-
-
             // Pay liquidator from collateral, insurance covers shortfall (up to available balance)
             insurancePayout = 0;
             uint256 uncompensatedBadDebt = 0;
-            uint256 liqIncentiveInQuote = _notionalToQuoteUnits(liqIncentive, m.quoteToken);
             (, uint256 liqShortfall) = _collectQuote(account, msg.sender, m.quoteToken, liqIncentiveInQuote);
             if (liqShortfall > 0) {
                 if (m.insuranceFund != address(0)) {
@@ -813,10 +806,6 @@ contract ClearingHouse is Initializable, Ownable2StepUpgradeable, UUPSUpgradeabl
                 totalBadDebt += uncompensatedBadDebt;
                 emit BadDebtRecorded(account, marketId, uncompensatedBadDebt);
             }
-
-            // The protocol's share stays owed until the episode ends (below), so while size stays
-            // open the account's collateral first covers the loss of the later calls.
-            position.liquidationPenaltyOwed += routeAmount;
         }
 
         // A partial liquidation must not leave the remainder with a worse margin ratio than the
