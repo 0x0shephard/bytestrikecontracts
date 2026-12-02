@@ -152,6 +152,7 @@ contract vAMM is Initializable, UUPSUpgradeable, Ownable2StepUpgradeable, IVAMM 
 		require(frMaxBpsPerHour_ > 0, "frMax=0");
 		require(frMaxBpsPerHour_ <= MAX_FR_BPS_PER_HOUR, "frMax too high");
 		require(kFundingX18_ > 0, "kFunding=0");
+		require(kFundingX18_ <= uint256(type(int256).max), "kFunding too high");
 
 		__Ownable_init(msg.sender);
 		__Ownable2Step_init();
@@ -437,16 +438,48 @@ contract vAMM is Initializable, UUPSUpgradeable, Ownable2StepUpgradeable, IVAMM 
 			timeElapsed = MAX_FUNDING_ELAPSED;
 		}
 
-		int256 premiumX18 = int256(markX18) - int256(indexPriceX18);
-		fundingRateX18 = (premiumX18 * int256(kFundingX18) * int256(timeElapsed)) / (1 days * 1e18);
+		fundingRateX18 = _fundingRateX18(markX18, indexPriceX18, timeElapsed);
+	}
 
-		uint256 maxRateAbs = (frMaxBpsPerHour * timeElapsed * indexPriceX18) / (1 hours * BPS_DENOMINATOR);
-		if (fundingRateX18 > 0 && uint256(fundingRateX18) > maxRateAbs) {
-			fundingRateX18 = int256(maxRateAbs);
+	/// @dev Signed funding per unit for `timeElapsed` seconds (positive: longs pay). The magnitude
+	///      |mark - index| * kFundingX18 * timeElapsed / (1 days * 1e18) is formed unsigned in full
+	///      precision and saturates at the hourly clamp before it is converted to int256; the premium's
+	///      sign is applied last. So no kFundingX18 can overflow the product or flip the direction.
+	function _fundingRateX18(uint256 markX18, uint256 indexPriceX18, uint256 timeElapsed) internal view returns (int256) {
+		if (markX18 == indexPriceX18) return 0;
+		bool longsPay = markX18 > indexPriceX18;
+		uint256 premiumAbs = longsPay ? markX18 - indexPriceX18 : indexPriceX18 - markX18;
+
+		// Hourly clamp; frMaxBpsPerHour <= 100 and timeElapsed <= 1 hour, so it is at most index / 100
+		uint256 maxRateAbs = Calculations.mulDiv(indexPriceX18, frMaxBpsPerHour * timeElapsed, 1 hours * BPS_DENOMINATOR);
+		if (maxRateAbs > uint256(type(int256).max)) maxRateAbs = uint256(type(int256).max);
+
+		uint256 k = kFundingX18;
+		uint256 rateAbs;
+		if (k <= type(uint256).max / timeElapsed) {
+			rateAbs = _mulDivCapped(premiumAbs, k * timeElapsed, 1 days * 1e18, maxRateAbs);
+		} else if (premiumAbs <= type(uint256).max / timeElapsed) {
+			rateAbs = _mulDivCapped(premiumAbs * timeElapsed, k, 1 days * 1e18, maxRateAbs);
+		} else {
+			// Both factors exceed 2^244: the quotient is far beyond any clamp
+			rateAbs = maxRateAbs;
 		}
-		if (fundingRateX18 < 0 && uint256(-fundingRateX18) > maxRateAbs) {
-			fundingRateX18 = -int256(maxRateAbs);
+		return longsPay ? int256(rateAbs) : -int256(rateAbs);
+	}
+
+	/// @dev min(floor(a * b / d), cap) without overflowing, whatever the size of a * b.
+	function _mulDivCapped(uint256 a, uint256 b, uint256 d, uint256 cap) internal pure returns (uint256) {
+		uint256 prod0;
+		uint256 prod1;
+		assembly {
+			let mm := mulmod(a, b, not(0))
+			prod0 := mul(a, b)
+			prod1 := sub(sub(mm, prod0), lt(mm, prod0))
 		}
+		// High word >= d: the quotient does not fit 256 bits, so it is above the cap
+		if (prod1 >= d) return cap;
+		uint256 r = Calculations.mulDiv(a, b, d);
+		return r > cap ? cap : r;
 	}
 
 	/// @notice liveFundingSeconds including the time the next accrual would add now.
@@ -518,7 +551,7 @@ contract vAMM is Initializable, UUPSUpgradeable, Ownable2StepUpgradeable, IVAMM 
 	/// @param feeBps_ Swap fee in basis points; must be 0 (kept in the signature and storage layout).
 	///        Setting it to 0 also clears a fee left on a vAMM initialized before this rule.
 	/// @param frMaxBpsPerHour_ Maximum allowed funding rate drift per hour in basis points.
-	/// @param kFundingX18_ Funding sensitivity scaling factor.
+	/// @param kFundingX18_ Funding sensitivity scaling factor; positive and within int256.
 	function setParams(
 		uint16 feeBps_,
 		uint256 frMaxBpsPerHour_,
@@ -530,6 +563,7 @@ contract vAMM is Initializable, UUPSUpgradeable, Ownable2StepUpgradeable, IVAMM 
 		require(frMaxBpsPerHour_ > 0, "frMax=0");
 		require(frMaxBpsPerHour_ <= MAX_FR_BPS_PER_HOUR, "frMax too high");
 		require(kFundingX18_ > 0, "kFunding=0");
+		require(kFundingX18_ <= uint256(type(int256).max), "kFunding too high");
 		feeBps = feeBps_;
 		frMaxBpsPerHour = frMaxBpsPerHour_;
 		kFundingX18 = kFundingX18_;
@@ -689,16 +723,7 @@ contract vAMM is Initializable, UUPSUpgradeable, Ownable2StepUpgradeable, IVAMM 
 			timeElapsed = MAX_FUNDING_ELAPSED;
 		}
 
-		int256 premiumX18 = int256(markX18) - int256(indexPriceX18);
-		int256 fundingRateX18 = (premiumX18 * int256(kFundingX18) * int256(timeElapsed)) / (1 days * 1e18);
-
-		uint256 maxRateAbs = (frMaxBpsPerHour * timeElapsed * indexPriceX18) / (1 hours * BPS_DENOMINATOR);
-		if (fundingRateX18 > 0 && uint256(fundingRateX18) > maxRateAbs) {
-			fundingRateX18 = int256(maxRateAbs);
-		}
-		if (fundingRateX18 < 0 && uint256(-fundingRateX18) > maxRateAbs) {
-			fundingRateX18 = -int256(maxRateAbs);
-		}
+		int256 fundingRateX18 = _fundingRateX18(markX18, indexPriceX18, timeElapsed);
 
 		if (fundingRateX18 > 0) {
 			// Longs pay shorts
