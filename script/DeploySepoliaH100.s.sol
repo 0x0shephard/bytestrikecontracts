@@ -255,6 +255,7 @@ contract DeploySepoliaH100 is Script {
         // 4.1 wire mutual references
         d.vault.setClearinghouse(address(d.ch));            // one-shot
         d.vamm.setRegistry(address(d.registry));            // enables pauseSwaps
+        d.registry.setClearingHouse(address(d.ch));         // one-shot; addMarket checks the vAMM against it
         d.insuranceFund.setFeeRouter(address(d.feeRouter), true);
         // setAuthorized(ch, true) already happened in IF constructor
 

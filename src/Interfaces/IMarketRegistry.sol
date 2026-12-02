@@ -44,6 +44,11 @@ interface IMarketRegistry {
     event MarketParamsUpdated(bytes32 indexed marketId, uint16 feeBps, address feeRouter, address insuranceFund);
     event OracleUpdated(bytes32 indexed marketId, address indexed oldOracle, address indexed newOracle);
 
+    event ClearingHouseSet(address indexed clearingHouse);
+
+    /// @notice The ClearingHouse proxy that trades this registry's markets (zero until set).
+    function clearingHouse() external view returns (address);
+
     function addMarket(AddMarketConfig calldata config) external;
 
     function setMarketParams(

@@ -5,6 +5,7 @@ import {IMarketRegistry} from "./Interfaces/IMarketRegistry.sol";
 import {IVAMM} from "./Interfaces/IVAMM.sol";
 import {IInsuranceFund} from "./Interfaces/IInsuranceFund.sol";
 import {IFeeRouter} from "./Interfaces/IFeeRouter.sol";
+import {IClearingHouse} from "./Interfaces/IClearingHouse.sol";
 import {AccessControlDefaultAdminRules} from "@openzeppelin/contracts/access/extensions/AccessControlDefaultAdminRules.sol";
 
 
@@ -22,6 +23,9 @@ contract MarketRegistry is IMarketRegistry, AccessControlDefaultAdminRules {
     mapping(bytes32 MarketId => Market) public markets;
     /// @notice Whether a vAMM already backs a registered market (a vAMM serves exactly one market).
     mapping(address vamm => bool) public vammInUse;
+    /// @notice The ClearingHouse proxy that trades this registry's markets. Set once (setClearingHouse);
+    ///         every market's vAMM must be bound to it.
+    address public override clearingHouse;
 
     /// @notice Max trade fee in basis points that governance allows (3.00%).
     uint16 public constant MAX_FEE_BPS = 300; // 3.00% cap
@@ -54,9 +58,23 @@ contract MarketRegistry is IMarketRegistry, AccessControlDefaultAdminRules {
     constructor() AccessControlDefaultAdminRules(INITIAL_DEFAULT_ADMIN_DELAY, msg.sender) {}
 
 
+    /// @notice Names the ClearingHouse proxy that trades this registry's markets. Set once: the proxy
+    ///         is upgraded in place, so the registry's markets never move to another ClearingHouse.
+    /// @dev The ClearingHouse must already read this registry. addMarket reverts until this is set.
+    function setClearingHouse(address clearingHouse_) external onlyRole(DEFAULT_ADMIN_ROLE) {
+        require(clearingHouse == address(0), "CH already set");
+        require(clearingHouse_ != address(0), "CH addr(0)");
+        require(IClearingHouse(clearingHouse_).marketRegistry() == address(this), "CH registry mismatch");
+        clearingHouse = clearingHouse_;
+        emit ClearingHouseSet(clearingHouse_);
+    }
+
     /// @notice Register a new perpetual market with its vAMM, oracle, fee router, insurance fund and metadata.
     /// @dev The vAMM must already name this registry (vAMM.setRegistry), and its funding oracle is set to
     ///      `config.oracle` if it differs, so risk and funding read the same index from the start.
+    ///      The vAMM must be bound to this registry's ClearingHouse: a vAMM takes trades only from the
+    ///      ClearingHouse it was initialized with and cannot be rebound, so a market registered with
+    ///      another one could never trade and its ID could not be reused.
     /// @param config Packed market configuration including routing and metadata.
     function addMarket(AddMarketConfig calldata config) external override onlyAllowed {
         // Uniqueness and basic sanity checks
@@ -65,6 +83,8 @@ contract MarketRegistry is IMarketRegistry, AccessControlDefaultAdminRules {
         _storeMarket(config, market);
         IVAMM vamm = IVAMM(config.vamm);
         require(vamm.registry() == address(this), "vAMM registry mismatch");
+        require(clearingHouse != address(0), "CH not set");
+        require(vamm.clearinghouse() == clearingHouse, "vAMM CH mismatch");
         if (vamm.oracle() != config.oracle) vamm.setOracle(config.oracle);
         emit MarketAdded(config.marketId, config.vamm);
     }

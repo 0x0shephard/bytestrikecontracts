@@ -199,6 +199,7 @@ contract DeployWithMocks is Script {
             insuranceFund: address(insuranceFund)
         });
         vamm.setRegistry(address(marketRegistry)); // addMarket requires the vAMM to name the registry
+        marketRegistry.setClearingHouse(address(clearingHouse)); // one-shot; addMarket checks the vAMM against it
         marketRegistry.addMarket(marketConfig);
         console.log("ETH-PERP market registered");
         console.log("");

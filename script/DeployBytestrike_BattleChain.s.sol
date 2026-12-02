@@ -214,6 +214,8 @@ contract DeployBytestrike_BattleChain is BCScript {
         // registry is address(0) after initialize; addMarket requires the vAMM to name the registry,
         // which also lets it call pauseSwaps and setOracle.
         vamm.setRegistry(address(marketRegistry));
+        // One-shot: addMarket only lists vAMMs bound to this ClearingHouse
+        marketRegistry.setClearingHouse(address(clearingHouse));
         console.log("vAMM registry set to MarketRegistry");
         marketRegistry.addMarket(IMarketRegistry.AddMarketConfig({
             marketId: CU_PERP,
