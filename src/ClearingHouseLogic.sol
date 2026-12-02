@@ -32,7 +32,7 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
         _views = address(new ClearingHouseViews());
     }
 
-    /// @dev Forwards the views that live in ClearingHouseViews (pendingFunding, carriesFundingDebt,
+    /// @dev Forwards the views that live in ClearingHouseViews (pendingFunding, settledMargin,
     ///      checkOpenInterestCaps). Reached only through ClearingHouse's delegatecall, so the second
     ///      delegatecall keeps ClearingHouse's storage, msg.sender and address(this).
     fallback() external {

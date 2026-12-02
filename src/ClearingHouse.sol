@@ -436,20 +436,21 @@ contract ClearingHouse is Initializable, Ownable2StepUpgradeable, UUPSUpgradeabl
     }
 
     /// @dev A position is liquidatable below maintenance margin, and also whenever it carries funding
-    ///      debt the vault balance cannot pay, counting funding not yet settled.
+    ///      debt the vault balance cannot pay, counting funding not yet settled. Both read the account's
+    ///      funding settlement as ClearingHouseViews.settledMargin replays it.
     function _isLiquidatable(address account, bytes32 marketId) internal view returns (bool) {
         if (positions[account][marketId].size == 0) return false;
-        (int256 effectiveMargin, uint256 maintenanceMargin) = _marginState(account, marketId);
-        return effectiveMargin < int256(maintenanceMargin) || _carriesFundingDebt(account, marketId);
+        (bool debtLeft, int256 margin) = _settledMargin(account, marketId);
+        return margin + _getUnrealizedPnLAtOracle(account, marketId) < int256(_getMaintenanceMargin(account, marketId))
+            || debtLeft;
     }
 
-    /// @dev True if settling funding now would leave the position with funding debt: each funding
-    ///      debit is paid only up to the paying position's margin plus the account's free collateral
-    ///      value, so funding above that is carried as debt. Replays the account's settlement in
-    ///      ClearingHouseLogic.carriesFundingDebt (a delegatecall inside a static self-call).
-    function _carriesFundingDebt(address account, bytes32 marketId) internal view returns (bool) {
+    /// @dev The position's backed margin as settling the account's funding now would leave it, net of
+    ///      the funding debt left, and whether any is left (ClearingHouseViews.settledMargin, a
+    ///      delegatecall inside a static self-call).
+    function _settledMargin(address account, bytes32 marketId) internal view returns (bool, int256) {
         return abi.decode(
-            _logicView(abi.encodeWithSignature("carriesFundingDebt(address,bytes32)", account, marketId)), (bool)
+            _logicView(abi.encodeWithSignature("settledMargin(address,bytes32)", account, marketId)), (bool, int256)
         );
     }
 
@@ -467,40 +468,18 @@ contract ClearingHouse is Initializable, Ownable2StepUpgradeable, UUPSUpgradeabl
         return _delegate(data);
     }
 
-    /// @dev Effective margin (margin valued at the backing collateral, plus pending funding and
-    ///      unrealized PnL at the index, minus carried funding debt) and maintenance margin of an
-    ///      open position.
+    /// @dev Effective margin (margin valued at the backing collateral as settling the account's
+    ///      funding now would leave it, net of the funding debt left, plus unrealized PnL at the index)
+    ///      and maintenance margin of an open position. Pending funding is counted as the settlement
+    ///      pays it, so keepers and UIs see the liquidation status without a prior settleFunding, and a
+    ///      depeg of the quote token lowers the margin's value.
     function _marginState(address account, bytes32 marketId)
         internal
         view
         returns (int256 effectiveMargin, uint256 maintenanceMargin)
     {
-        PositionView storage position = positions[account][marketId];
-
-        // Include unsettled funding in effective margin so off-chain callers
-        // (keepers, UIs) see accurate liquidation status without requiring
-        // a prior settleFunding transaction.
-        int256 pendingFunding = _getPendingFunding(account, marketId);
-
-        // Use real-time collateral value for the margin component so that a
-        // depeg of the quote token triggers liquidation instead of being masked
-        // by a stale nominal position.margin value.
-        IMarketRegistry.Market memory m = IMarketRegistry(marketRegistry).getMarket(marketId);
-        uint256 marginValue = position.margin;
-        {
-            uint256 reserved = _reservedMarginForToken(account, m.quoteToken);
-            if (reserved > 0) {
-                uint256 vaultBal = ICollateralVault(vault).balanceOf(account, m.quoteToken);
-                uint256 vaultValX18 = _quoteValueX18(m.quoteToken, vaultBal);
-                if (vaultValX18 < reserved) {
-                    marginValue = Calculations.mulDiv(position.margin, vaultValX18, reserved);
-                }
-            }
-        }
-
-        // Calculate effective margin including unrealized PnL at oracle (risk) price
-        int256 unrealizedPnL = _getUnrealizedPnLAtOracle(account, marketId);
-        effectiveMargin = int256(marginValue) + pendingFunding + unrealizedPnL - int256(position.fundingDebt);
+        (, int256 margin) = _settledMargin(account, marketId);
+        effectiveMargin = margin + _getUnrealizedPnLAtOracle(account, marketId);
         maintenanceMargin = _getMaintenanceMargin(account, marketId);
     }
 
@@ -560,14 +539,6 @@ contract ClearingHouse is Initializable, Ownable2StepUpgradeable, UUPSUpgradeabl
 
         uint256 riskPrice = _getRiskPrice(m);
         return _computeUnrealizedPnL(position, riskPrice);
-    }
-
-    /// @notice View-safe helper to compute unsettled funding for a position, net of the holding fee
-    ///         accrued since its last settlement (ClearingHouseLogic.pendingFunding).
-    function _getPendingFunding(address account, bytes32 marketId) internal view returns (int256) {
-        return abi.decode(
-            _logicView(abi.encodeWithSignature("pendingFunding(address,bytes32)", account, marketId)), (int256)
-        );
     }
 
     /// @notice Shared helper to compute unrealized PnL from a provided price.
