@@ -701,6 +701,37 @@ forge script script/<Script>.s.sol:<Contract> \
 Inside scripts, the signer address is `msg.sender`. Seed-trade scripts still read the
 non-privileged seed wallets (`SEED_LONG_PK`, `SEED_SHORT_PK`) from the environment.
 
+### Deployment and Operations Notes
+
+- **Registry binding.** After deploying the ClearingHouse proxy, the registry's default admin calls
+  `MarketRegistry.setClearingHouse(proxy)` once, before the first `addMarket`. The proxy must already
+  read that registry, the value cannot be changed afterwards, and every market's vAMM must be
+  initialized with the same proxy.
+- **Insurance fund and fee router.** Construct each `InsuranceFund` with the ClearingHouse proxy
+  (this records it and authorizes it for payouts), and call `fund.setFeeRouter(router, true)` before
+  `addMarket` or `setMarketParams` names the pair; the router permission is required whenever the
+  router sends a share of trade fees or liquidation penalties to the fund. The router's
+  `insuranceFund` must be the market's fund, and the router must be bound to the same ClearingHouse
+  as the market's vAMM.
+- **Rotating a fund or router.** The fund's ClearingHouse authorization cannot be revoked while a
+  registered market (paused ones included) uses the fund, and a router's permission cannot be revoked
+  while a market pairs it with the fund and it sends the fund a share, or while the ClearingHouse
+  still holds fees booked for it. To rotate: deploy a new fund and a new router that names it, wire
+  them, switch the market's pair with `setMarketParams`, drain the old router's fees with
+  `ClearingHouse.sweepFees`, then revoke. `FeeRouter.setInsuranceFund` is refused while any
+  registered market uses the router.
+- **CuOracle cadence.** Before a `CuOracleAdapter` with a non-zero `maxAge` is listed (`addMarket` or
+  `setOracle`), the oracle owner calls `CuOracle.setMarketRegistry(registry)`.
+  `minTimeInterval + minCommitRevealDelay` must stay at or below the smallest such `maxAge` among the
+  registry's markets; the registry checks it on listing and the oracle's cadence setters keep it.
+- **Key cutover.** `MultisigKeyCutover` revokes `OLD_ORACLE_PUBLISHER` (default `OLD_ADMIN`) and every
+  address in `OLD_ORACLE_PUBLISHERS` (comma-separated). List every retiring publisher there: on a
+  CuOracle that reports `publisherCount`, the run reverts unless the new publisher is the only one
+  left.
+- **Sender-surcharge collateral.** For a collateral token that takes an extra amount from the sender
+  on transfer, a withdrawal also debits that surcharge from the withdrawing account's vault balance,
+  and reverts when the remaining balance cannot cover it.
+
 ---
 
 ## Deployed Contracts (Sepolia Testnet)
