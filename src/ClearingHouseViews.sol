@@ -253,9 +253,17 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
             r.bal = ICollateralVault(vault).balanceOf(account, r.quote);
             r.reserved = _reservedMarginForToken(account, r.quote);
             bool noDebit = targetFee == 0 && targetFunding - int256(pos.fundingDebt) >= 0;
+            // The account's only position, with nothing to settle: the stored margin stands.
+            if (
+                targetFee == 0 && targetFunding == int256(pos.fundingDebt)
+                    && _userActiveMarkets[account].length <= 1
+            ) {
+                return (false, int256(_backedMargin(r, pos.margin)));
+            }
             // Funding is not settled while the quote oracle or the position's own index oracle is
-            // down: the carried debt stays as it is.
-            if (noDebit || !_quoteOracleLive(r.quote) || !_indexReadable(own.oracle)) {
+            // down: the carried debt stays as it is. A pending credit is replayed like a debit, since
+            // the settlement books it at its haircut value, not at par.
+            if (!_quoteOracleLive(r.quote) || !_indexReadable(own.oracle)) {
                 return (
                     !noDebit && pos.fundingDebt != 0,
                     int256(_backedMargin(r, pos.margin)) + targetFunding - int256(targetFee) - int256(pos.fundingDebt)
