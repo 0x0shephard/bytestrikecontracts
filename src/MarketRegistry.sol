@@ -39,6 +39,9 @@ contract MarketRegistry is IMarketRegistry, AccessControlDefaultAdminRules {
     /// @notice Registered markets per (insurance fund, fee router) pair. The fund reads it and keeps
     ///         the router authorized while the pair routes a fund share (InsuranceFund.setFeeRouter).
     mapping(address fund => mapping(address router => uint256)) public override fundRouterMarketCount;
+    /// @notice Registered markets per fee router. The router reads it and refuses to change its
+    ///         insurance fund while it is non-zero (FeeRouter.setInsuranceFund).
+    mapping(address router => uint256) public override routerMarketCount;
 
     /// @notice Max trade fee in basis points that governance allows (3.00%).
     uint16 public constant MAX_FEE_BPS = 300; // 3.00% cap
@@ -132,6 +135,8 @@ contract MarketRegistry is IMarketRegistry, AccessControlDefaultAdminRules {
     ///      market's dependency record from the old pair (none on addMarket) to the new one:
     ///      - the fund names this registry's ClearingHouse and authorizes it for payouts, so uncovered
     ///        losses and keeper incentives can be drawn from its reserves;
+    ///      - the router's own fund is the market's fund, so the fees a market pays build the same
+    ///        reserve its losses are drawn from;
     ///      - while the router sends a share of fees to the fund, the fund accepts pushes from it.
     ///      The fund reads the records in its revocation setters, so neither permission can be
     ///      withdrawn while a market still depends on it.
@@ -141,6 +146,7 @@ contract MarketRegistry is IMarketRegistry, AccessControlDefaultAdminRules {
         IInsuranceFund fund = IInsuranceFund(insuranceFund);
         require(fund.clearinghouse() == clearingHouse, "IF: CH record mismatch");
         require(fund.isAuthorized(clearingHouse), "IF: CH not authorized");
+        require(IFeeRouterSplits(feeRouter).insuranceFund() == insuranceFund, "FeeRouter fund mismatch");
         if (IFeeRouterSplits(feeRouter).tradeToFundBps() > 0 || IFeeRouterSplits(feeRouter).liqToFundBps() > 0) {
             require(fund.isRouter(feeRouter), "IF: router not authorized");
         }
@@ -148,9 +154,11 @@ contract MarketRegistry is IMarketRegistry, AccessControlDefaultAdminRules {
         if (oldInsuranceFund != address(0)) {
             fundMarketCount[oldInsuranceFund]--;
             fundRouterMarketCount[oldInsuranceFund][oldFeeRouter]--;
+            routerMarketCount[oldFeeRouter]--;
         }
         fundMarketCount[insuranceFund]++;
         fundRouterMarketCount[insuranceFund][feeRouter]++;
+        routerMarketCount[feeRouter]++;
     }
 
     function _storeMarket(
@@ -170,6 +178,11 @@ contract MarketRegistry is IMarketRegistry, AccessControlDefaultAdminRules {
     }
 
     /// @notice Update fee params and routing for an existing market.
+    /// @dev The router and the fund move together: the router's fund must be `insuranceFund`. To rotate
+    ///      a live market's fee destination, deploy a new fund and a new router that names it, wire
+    ///      them (fund.setAuthorized / fund.setFeeRouter), then switch the pair here in one call. Keep
+    ///      the old router authorized in the old fund until ClearingHouse.sweepFees has drained the
+    ///      fees still booked for it.
     function setMarketParams(
         bytes32 marketId,
         uint16 feeBps,

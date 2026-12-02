@@ -56,6 +56,10 @@ interface IMarketRegistry {
     /// @notice Number of registered markets that pair `fund` with fee router `router`.
     function fundRouterMarketCount(address fund, address router) external view returns (uint256);
 
+    /// @notice Number of registered markets that route their fees through `router`. While it is
+    ///         non-zero the router's insurance fund cannot be changed (FeeRouter.setInsuranceFund).
+    function routerMarketCount(address router) external view returns (uint256);
+
     function addMarket(AddMarketConfig calldata config) external;
 
     function setMarketParams(
