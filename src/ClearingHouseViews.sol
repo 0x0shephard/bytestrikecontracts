@@ -209,7 +209,8 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
     ///         carrying funding debt.
     /// @dev View behind ClearingHouse._isLiquidatable (reached through ClearingHouse.delegateView).
     ///      Replays settleAccountFunding over the account's markets on the same quote token, in the
-    ///      same order and with the same rules. For each market, its funding net of carried debt: a
+    ///      same order and with the same rules, leaving out the markets whose index oracle cannot be
+    ///      read, which the settlement skips. For each market, its funding net of carried debt: a
     ///      credit adds its tokens to the balance and their value to that market's margin; a debit is
     ///      paid up to the backed part of the paying market's margin plus the free collateral value net
     ///      of the protocol penalty shares still owed on the quote token (_unowedBacking) and the
@@ -225,9 +226,13 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
             return false;
         }
         FundingReplay memory r;
-        r.quote = IMarketRegistry(marketRegistry).getMarket(marketId).quoteToken;
-        // Funding is not settled while the quote oracle is down: the carried debt stays as it is.
-        if (!_quoteOracleLive(r.quote)) return positions[account][marketId].fundingDebt != 0;
+        IMarketRegistry.Market memory own = IMarketRegistry(marketRegistry).getMarket(marketId);
+        r.quote = own.quoteToken;
+        // Funding is not settled while the quote oracle or the position's own index oracle is down:
+        // the carried debt stays as it is.
+        if (!_quoteOracleLive(r.quote) || !_indexReadable(own.oracle)) {
+            return positions[account][marketId].fundingDebt != 0;
+        }
 
         bytes32[] memory markets = _userActiveMarkets[account];
         uint256 n = markets.length;
@@ -237,7 +242,10 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
         bool[] memory sameQuote = new bool[](n);
         uint256 target;
         for (uint256 i = 0; i < n; i++) {
-            if (IMarketRegistry(marketRegistry).getMarket(markets[i]).quoteToken != r.quote) continue;
+            IMarketRegistry.Market memory mk = IMarketRegistry(marketRegistry).getMarket(markets[i]);
+            // A market whose index cannot be read is skipped by the settlement (finding 61): its margin
+            // stays in the reserved total, and neither its debt is paid nor its credit applied.
+            if (mk.quoteToken != r.quote || !_indexReadable(mk.oracle)) continue;
             sameQuote[i] = true;
             IClearingHouse.PositionView storage p = positions[account][markets[i]];
             (int256 funding, uint256 f) = _pendingFundingAndFee(account, markets[i]);
