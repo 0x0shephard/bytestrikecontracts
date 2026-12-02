@@ -71,6 +71,15 @@ interface IClearingHouse {
         bytes32 marketId;
     }
 
+    /// @notice Margin a position received through depositMargin, which bypasses the vault's deposit
+    ///         pause and caps: `amount` (1e18 quote value) added while the position had `size` base.
+    ///         It scales down with the position's size, is cleared when the position closes, and does
+    ///         not count towards the initial margin removeMargin must leave.
+    struct MarginLock {
+        uint256 amount;
+        uint256 size;
+    }
+
     // ===== Events =====
     event LiquidationDebtRecorded(
         address indexed account, address indexed quoteToken, bytes32 indexed marketId, uint256 insuranceUnits, uint256 penaltyUnits

@@ -616,6 +616,8 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
                 }
             }
             _isMarketActive[user][marketId] = false;
+            // The closed position's depositMargin lock ends with it.
+            delete marginLocks[user][marketId];
         }
     }
 

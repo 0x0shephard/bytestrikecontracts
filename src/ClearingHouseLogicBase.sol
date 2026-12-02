@@ -41,6 +41,8 @@ abstract contract ClearingHouseLogicBase {
     mapping(bytes32 => uint256) internal holdingFeeLiveSecondsAt; // slot 19
     mapping(address => mapping(address => IClearingHouse.LiquidationDebt)) internal liquidationDebts; // slot 20
 
+    mapping(address => mapping(bytes32 => IClearingHouse.MarginLock)) internal marginLocks; // slot 21
+
     uint256 internal constant BPS_DENOMINATOR = 10_000;
 
     // =========================================================================

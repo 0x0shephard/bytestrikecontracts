@@ -33,6 +33,8 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
     error InsufficientMargin();
     error WouldBeLiquidatable();
     error MarginBelowPenalty();
+    error MarginTopUpLocked();
+    error ExceedsMarginTopUp();
 
     event FundingSurplusSwept(bytes32 indexed marketId, address indexed insuranceFund, uint256 amount);
 
@@ -237,7 +239,7 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
     ///      token is worth less than par as margin, so the debits are replayed one by one as the
     ///      settlement charges them. Pending funding and the holding fee are read from the vAMMs'
     ///      current indices.
-    function settledMargin(address account, bytes32 marketId) external view returns (bool debtLeft, int256 margin) {
+    function settledMargin(address account, bytes32 marketId) public view returns (bool debtLeft, int256 margin) {
         FundingReplay memory r;
         {
             IClearingHouse.PositionView storage pos = positions[account][marketId];
@@ -588,6 +590,11 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
             );
             int256 imrEquity = int256(marginValueAfter) + (unrealizedPnL < 0 ? unrealizedPnL : int256(0)) - debt;
             if (!(imrEquity >= int256(requiredMargin))) revert IMRBreach();
+            // Margin that came in through depositMargin stays on top of the initial margin until the
+            // position is reduced or closed.
+            if (!(imrEquity - int256(_lockedMargin(marginLocks[msg.sender][marketId], absSize)) >= int256(requiredMargin))) {
+                revert MarginTopUpLocked();
+            }
         }
 
         position.margin -= amount;
@@ -742,5 +749,36 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
         if (hasLiquidatable(account, quoteToken, bytes32(0), 1) == 1) return 0;
         uint256 value = _quoteValueX18(quoteToken, free);
         return value > reserved ? Calculations.mulDiv(free, value - reserved, value) : 0;
+    }
+
+    /// @dev Locked depositMargin amount of a position of `absSize` base: the recorded amount, scaled
+    ///      down when the position is smaller than it was at the last top-up.
+    function _lockedMargin(IClearingHouse.MarginLock storage lock, uint256 absSize) internal view returns (uint256) {
+        uint256 lockSize = lock.size;
+        if (lockSize == 0) return 0;
+        return absSize >= lockSize ? lock.amount : Calculations.mulDiv(lock.amount, absSize, lockSize);
+    }
+
+    /// @notice Bounds and locks a depositMargin top-up of `valueX18` already added to the position.
+    /// @dev Delegatecall target of ClearingHouse.depositMargin. The position's equity after the top-up
+    ///      (margin as funding settlement leaves it, plus min(unrealized PnL at the index, 0)) may not
+    ///      exceed its initial margin at the index. The index is used alone: the vAMM mark can be
+    ///      pushed up for one block by a second account, which would enlarge the shortfall of every
+    ///      holder and let them deposit past the vault's pause and caps. The amount is then added to
+    ///      the position's MarginLock.
+    function lockMarginTopUp(address account, bytes32 marketId, uint256 valueX18) external {
+        IClearingHouse.PositionView storage position = positions[account][marketId];
+        uint256 riskPrice = _getRiskPrice(IMarketRegistry(marketRegistry).getMarket(marketId));
+        (, int256 equityAfter) = settledMargin(account, marketId);
+        int256 unrealizedPnL = _computeUnrealizedPnL(position, riskPrice);
+        if (unrealizedPnL < 0) equityAfter += unrealizedPnL;
+        uint256 absSize = uint256(position.size > 0 ? position.size : -position.size);
+        uint256 imrMargin = Calculations.mulDiv(
+            Calculations.mulDiv(absSize, riskPrice, 1e18), marketRiskParams[marketId].imrBps, BPS_DENOMINATOR
+        );
+        if (equityAfter > int256(imrMargin)) revert ExceedsMarginTopUp();
+        IClearingHouse.MarginLock storage lock = marginLocks[account][marketId];
+        lock.amount = _lockedMargin(lock, absSize) + valueX18;
+        lock.size = absSize;
     }
 }

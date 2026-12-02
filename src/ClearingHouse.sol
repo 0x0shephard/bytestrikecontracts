@@ -93,6 +93,11 @@ contract ClearingHouse is Initializable, Ownable2StepUpgradeable, UUPSUpgradeabl
     /// @dev Mirrored in ClearingHouseLogicBase. Recorded by liquidations, collected by _recoup.
     mapping(address account => mapping(address quoteToken => LiquidationDebt)) public liquidationDebts; // slot 20
 
+    /// @notice Margin each position received through depositMargin and may not take out again with
+    ///         removeMargin (IClearingHouse.MarginLock).
+    /// @dev Mirrored in ClearingHouseLogicBase; written by ClearingHouseViews.lockMarginTopUp.
+    mapping(address account => mapping(bytes32 marketId => MarginLock)) public marginLocks; // slot 21
+
     /// @notice Band used when a market has none set: 5%.
     uint256 public constant DEFAULT_LIQUIDATION_PRICE_BAND_BPS = 500;
     /// @notice Narrowest liquidation price band a market may have, and so the smallest allowed gap
@@ -140,6 +145,7 @@ contract ClearingHouse is Initializable, Ownable2StepUpgradeable, UUPSUpgradeabl
     error LiquidationReactionWindow();
     error MMRZero();
     error MarginBelowPenalty();
+    error MarginTopUpLocked();
     error MarketNotActive();
     error MarketNotFound();
     error MinExceedsMax();
@@ -248,9 +254,12 @@ contract ClearingHouse is Initializable, Ownable2StepUpgradeable, UUPSUpgradeabl
     /// @dev Stays open while the vault's deposits are paused or its caps are full, so a fully allocated
     ///      trader can always defend a position. Bounded: the position's equity after the top-up (margin
     ///      valued at the backing collateral, plus min(unrealized PnL at the index, 0), minus funding
-    ///      debt, as removeMargin measures it) may not exceed its initial margin at max(mark, index), so
-    ///      a top-up only restores what the position needs. Profit does not count, so a position in
-    ///      profit but carrying funding debt it cannot pay can still be cured. removeMargin keeps that margin locked while the position is below it.
+    ///      debt, as removeMargin measures it) may not exceed its initial margin at the index, so a
+    ///      top-up only restores what the position needs and a mark pushed up for one block cannot
+    ///      enlarge it. Profit does not count, so a position in profit but carrying funding debt it
+    ///      cannot pay can still be cured. The amount stays locked in the position (marginLocks):
+    ///      removeMargin does not count it towards the initial margin it must leave, so it is released
+    ///      only as the position is reduced or closed.
     /// @param marketId The market of the position.
     /// @param amount The amount of the market's quote token to deposit, in token units.
     function depositMargin(bytes32 marketId, uint256 amount) external override nonReentrant {
@@ -265,18 +274,11 @@ contract ClearingHouse is Initializable, Ownable2StepUpgradeable, UUPSUpgradeabl
             _quoteValueX18(m.quoteToken, ICollateralVault(vault).depositForMargin(m.quoteToken, amount, msg.sender));
         position.margin += valueX18;
         _totalReservedMargin[msg.sender] += valueX18;
-        (int256 equityAfter,) = _marginState(msg.sender, marketId);
-        uint256 markPrice = IVAMM(m.vamm).getMarkPrice();
-        uint256 riskPrice = _getRiskPrice(m);
-        {
-            // Unrealized profit does not count, as in removeMargin: min(unrealized PnL at the index, 0).
-            int256 unrealizedPnL = _computeUnrealizedPnL(position, riskPrice);
-            if (unrealizedPnL > 0) equityAfter -= unrealizedPnL;
-        }
-        uint256 imrMargin = uint256(position.size > 0 ? position.size : -position.size).mulDiv(
-            markPrice > riskPrice ? markPrice : riskPrice, 1e18
-        ).mulDiv(marketRiskParams[marketId].imrBps, BPS_DENOMINATOR);
-        if (equityAfter > int256(imrMargin)) revert ExceedsMarginTopUp();
+        // Bounds the top-up by the position's shortfall from its initial margin at the index and locks
+        // it against removeMargin (ClearingHouseViews.lockMarginTopUp).
+        _delegate(
+            abi.encodeWithSignature("lockMarginTopUp(address,bytes32,uint256)", msg.sender, marketId, valueX18)
+        );
         _endPenaltyEpisode(msg.sender, marketId);
         emit CollateralDeposited(msg.sender, m.quoteToken, amount);
         emit MarginAdded(msg.sender, marketId, valueX18);
@@ -367,7 +369,8 @@ contract ClearingHouse is Initializable, Ownable2StepUpgradeable, UUPSUpgradeabl
     /// @notice Removes margin from a specific position, making it available for withdrawal or use in other positions.
     /// @dev The margin left plus min(unrealized PnL at the index, 0) must meet the initial margin of the
     ///      whole position at the higher of mark and index, the margin left must stay above maintenance
-    ///      (PnL at the index) and cover the liquidation penalty. Unrealized profit never counts.
+    ///      (PnL at the index) and cover the liquidation penalty. Unrealized profit never counts, and
+    ///      neither does margin the position received through depositMargin (marginLocks).
     /// @param marketId The ID of the market for the position.
     /// @param amount The amount of margin to remove (in quote currency value, 1e18).
     function removeMargin(bytes32 marketId, uint256 amount) external override {
