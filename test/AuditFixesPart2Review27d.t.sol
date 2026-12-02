@@ -97,6 +97,7 @@ contract AuditFixesPart2Review27dTest is BaseTest {
             FEE_TO_INSURANCE_BPS,
             FEE_TO_INSURANCE_BPS
         );
+        insuranceFund.setFeeRouter(address(usdcRouter), true); // the fund must accept the router (audit finding 68)
         marketRegistry.setMarketParams(ETH_PERP, TRADE_FEE_BPS, address(usdcRouter), address(insuranceFund));
         vm.stopPrank();
         assertEq(marketRegistry.getMarket(ETH_PERP).feeRouter, address(usdcRouter), "router not set");

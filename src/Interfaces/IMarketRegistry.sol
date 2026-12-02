@@ -49,6 +49,13 @@ interface IMarketRegistry {
     /// @notice The ClearingHouse proxy that trades this registry's markets (zero until set).
     function clearingHouse() external view returns (address);
 
+    /// @notice Number of registered markets whose insurance fund is `fund`. While it is non-zero the
+    ///         fund keeps the ClearingHouse authorized for payouts.
+    function fundMarketCount(address fund) external view returns (uint256);
+
+    /// @notice Number of registered markets that pair `fund` with fee router `router`.
+    function fundRouterMarketCount(address fund, address router) external view returns (uint256);
+
     function addMarket(AddMarketConfig calldata config) external;
 
     function setMarketParams(

@@ -6,6 +6,7 @@ import {MockOracle} from "./mocks/MockOracle.sol";
 import {MockERC20} from "../script/MockERC20.sol";
 import {vAMM} from "../src/vAMM.sol";
 import {InsuranceFund} from "../src/InsuranceFund.sol";
+import {FeeRouter} from "../src/FeeRouter.sol";
 import {IMarketRegistry} from "../src/Interfaces/IMarketRegistry.sol";
 import {ERC1967Proxy} from "@openzeppelin/contracts/proxy/ERC1967/ERC1967Proxy.sol";
 
@@ -76,7 +77,12 @@ contract AuditFixesPart2Review27Test is BaseTest {
     function test_SetMarketParams_AcceptsFundWithSameQuoteToken() public {
         vm.startPrank(admin);
         InsuranceFund usdcFund = new InsuranceFund(address(usdc), address(clearingHouse));
-        marketRegistry.setMarketParams(ETH_PERP, TRADE_FEE_BPS, address(feeRouter), address(usdcFund));
+        // The fund comes with a router that feeds it and that it accepts (audit findings 68 and 69)
+        FeeRouter usdcRouter = new FeeRouter(
+            address(usdc), address(usdcFund), treasury, address(clearingHouse), FEE_TO_INSURANCE_BPS, FEE_TO_INSURANCE_BPS
+        );
+        usdcFund.setFeeRouter(address(usdcRouter), true);
+        marketRegistry.setMarketParams(ETH_PERP, TRADE_FEE_BPS, address(usdcRouter), address(usdcFund));
         vm.stopPrank();
         assertEq(marketRegistry.getMarket(ETH_PERP).insuranceFund, address(usdcFund), "fund not set");
     }

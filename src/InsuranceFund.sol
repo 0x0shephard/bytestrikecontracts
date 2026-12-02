@@ -6,6 +6,25 @@ import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
 import {Ownable2Step, Ownable} from "@openzeppelin/contracts/access/Ownable2Step.sol";
 
+/// @dev MarketRegistry dependency records the fund reads before revoking a permission.
+interface IFundDependencies {
+    function fundMarketCount(address fund) external view returns (uint256);
+    function fundRouterMarketCount(address fund, address router) external view returns (uint256);
+}
+
+/// @dev ClearingHouse getters the fund reads: its registry and the fees still booked for a router.
+interface IFundClearingHouse {
+    function marketRegistry() external view returns (address);
+    function pendingTradeFees(address feeRouter, address token) external view returns (uint256);
+    function pendingLiqPenalties(address feeRouter, address token) external view returns (uint256);
+}
+
+/// @dev FeeRouter split getters.
+interface IFundRouterSplits {
+    function tradeToFundBps() external view returns (uint16);
+    function liqToFundBps() external view returns (uint16);
+}
+
 /// @title InsuranceFund
 /// @notice Minimal ERC20-based fund that holds quote reserves, receives fee share, and pays out bad debt.
 /// @dev Caller auth is intentionally simple: owner sets router and authorized modules (e.g., Clearinghouse).
@@ -80,15 +99,31 @@ contract InsuranceFund is IInsuranceFund, Ownable2Step {
     }
 
     /// @inheritdoc IInsuranceFund
+    /// @dev The fund's ClearingHouse cannot lose its payout authorization while a registered market
+    ///      uses this fund (MarketRegistry.fundMarketCount): the market's uncovered losses and keeper
+    ///      incentives would then be refused although the reserves are here. Move every such market to
+    ///      a funded, authorized replacement fund (MarketRegistry.setMarketParams) first.
     function setAuthorized(address caller, bool allowed) external override onlyOwner {
+        if (!allowed && caller == _clearinghouse) {
+            address registry = _marketRegistry();
+            require(
+                registry == address(0) || IFundDependencies(registry).fundMarketCount(address(this)) == 0,
+                "IF: fund in use"
+            );
+        }
         _authorized[caller] = allowed;
         emit AuthorizedUpdated(caller, allowed);
     }
 
     /// @inheritdoc IInsuranceFund
     /// @notice Enables or disables a fee router address. Only callable by the owner.
+    /// @dev A router cannot be disabled while a registered market pairs it with this fund and it
+    ///      sends a share of fees here, nor while the ClearingHouse still holds fees booked for it
+    ///      (sweep them first with ClearingHouse.sweepFees): its pushes would be refused and the fees
+    ///      left pending. Move the markets to another router and fund, sweep, then disable.
     function setFeeRouter(address router_, bool allowed) external override onlyOwner {
         require(router_ != address(0), "IF: router=0");
+        if (!allowed && _routers[router_]) require(!_routerInUse(router_), "IF: router in use");
         _routers[router_] = allowed;
         emit RouterUpdated(router_, allowed);
     }
@@ -112,6 +147,26 @@ contract InsuranceFund is IInsuranceFund, Ownable2Step {
         require(to != address(0), "IF: to=0");
         IERC20(token).safeTransfer(to, amount);
         emit TokenRescued(token, to, amount);
+    }
+
+    /// @dev The registry read by the fund's ClearingHouse, or zero when the fund has none.
+    function _marketRegistry() internal view returns (address) {
+        address ch = _clearinghouse;
+        if (ch == address(0) || ch.code.length == 0) return address(0);
+        return IFundClearingHouse(ch).marketRegistry();
+    }
+
+    /// @dev Whether a market still pushes a fund share through `router_`, or fees booked for it are
+    ///      still waiting in the ClearingHouse.
+    function _routerInUse(address router_) internal view returns (bool) {
+        address registry = _marketRegistry();
+        if (registry == address(0)) return false;
+        IFundClearingHouse ch = IFundClearingHouse(_clearinghouse);
+        if (ch.pendingTradeFees(router_, _quoteToken) != 0 || ch.pendingLiqPenalties(router_, _quoteToken) != 0) {
+            return true;
+        }
+        if (IFundDependencies(registry).fundRouterMarketCount(address(this), router_) == 0) return false;
+        return IFundRouterSplits(router_).tradeToFundBps() != 0 || IFundRouterSplits(router_).liqToFundBps() != 0;
     }
 
     // ========= Views =========

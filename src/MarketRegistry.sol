@@ -14,6 +14,13 @@ interface IClearinghouseBound {
     function clearinghouse() external view returns (address);
 }
 
+/// @dev FeeRouter getters the registry reads when it pairs a router with a fund.
+interface IFeeRouterSplits {
+    function insuranceFund() external view returns (address);
+    function tradeToFundBps() external view returns (uint16);
+    function liqToFundBps() external view returns (uint16);
+}
+
 /// @title MarketRegistry
 /// @notice Registers, updates, and pauses perpetual markets (vAMM + Oracle + params) keyed by marketId.
 /// @dev Uses AccessControlDefaultAdminRules for role-separated permissions with a two-step, delayed
@@ -26,6 +33,12 @@ contract MarketRegistry is IMarketRegistry, AccessControlDefaultAdminRules {
     /// @notice The ClearingHouse proxy that trades this registry's markets. Set once (setClearingHouse);
     ///         every market's vAMM must be bound to it.
     address public override clearingHouse;
+    /// @notice Registered markets per insurance fund. The fund reads it and keeps the ClearingHouse
+    ///         authorized for payouts while it is non-zero (InsuranceFund.setAuthorized).
+    mapping(address fund => uint256) public override fundMarketCount;
+    /// @notice Registered markets per (insurance fund, fee router) pair. The fund reads it and keeps
+    ///         the router authorized while the pair routes a fund share (InsuranceFund.setFeeRouter).
+    mapping(address fund => mapping(address router => uint256)) public override fundRouterMarketCount;
 
     /// @notice Max trade fee in basis points that governance allows (3.00%).
     uint16 public constant MAX_FEE_BPS = 300; // 3.00% cap
@@ -85,6 +98,7 @@ contract MarketRegistry is IMarketRegistry, AccessControlDefaultAdminRules {
         require(vamm.registry() == address(this), "vAMM registry mismatch");
         require(clearingHouse != address(0), "CH not set");
         require(vamm.clearinghouse() == clearingHouse, "vAMM CH mismatch");
+        _bindRouting(address(0), address(0), config.feeRouter, config.insuranceFund);
         if (vamm.oracle() != config.oracle) vamm.setOracle(config.oracle);
         emit MarketAdded(config.marketId, config.vamm);
     }
@@ -114,6 +128,31 @@ contract MarketRegistry is IMarketRegistry, AccessControlDefaultAdminRules {
         require(config.feeBps <= MAX_FEE_BPS, "Fee too high");
     }
 
+    /// @dev Checks that the market's fund can actually be used by the pair being set, then moves the
+    ///      market's dependency record from the old pair (none on addMarket) to the new one:
+    ///      - the fund names this registry's ClearingHouse and authorizes it for payouts, so uncovered
+    ///        losses and keeper incentives can be drawn from its reserves;
+    ///      - while the router sends a share of fees to the fund, the fund accepts pushes from it.
+    ///      The fund reads the records in its revocation setters, so neither permission can be
+    ///      withdrawn while a market still depends on it.
+    function _bindRouting(address oldFeeRouter, address oldInsuranceFund, address feeRouter, address insuranceFund)
+        private
+    {
+        IInsuranceFund fund = IInsuranceFund(insuranceFund);
+        require(fund.clearinghouse() == clearingHouse, "IF: CH record mismatch");
+        require(fund.isAuthorized(clearingHouse), "IF: CH not authorized");
+        if (IFeeRouterSplits(feeRouter).tradeToFundBps() > 0 || IFeeRouterSplits(feeRouter).liqToFundBps() > 0) {
+            require(fund.isRouter(feeRouter), "IF: router not authorized");
+        }
+
+        if (oldInsuranceFund != address(0)) {
+            fundMarketCount[oldInsuranceFund]--;
+            fundRouterMarketCount[oldInsuranceFund][oldFeeRouter]--;
+        }
+        fundMarketCount[insuranceFund]++;
+        fundRouterMarketCount[insuranceFund][feeRouter]++;
+    }
+
     function _storeMarket(
         AddMarketConfig calldata config,
         Market storage market
@@ -139,6 +178,8 @@ contract MarketRegistry is IMarketRegistry, AccessControlDefaultAdminRules {
     ) external override onlyRole(PARAM_ADMIN_ROLE) {
         Market storage market = markets[marketId];
         require(market.vamm != address(0), "No such market");
+        address oldFeeRouter = market.feeRouter;
+        address oldInsuranceFund = market.insuranceFund;
         require(feeBps <= MAX_FEE_BPS, "Fee too high");
         require(feeRouter != address(0), "FeeRouter addr(0)");
         require(insuranceFund != address(0), "IF addr(0)");
@@ -156,6 +197,7 @@ contract MarketRegistry is IMarketRegistry, AccessControlDefaultAdminRules {
         market.feeBps = feeBps;
         market.feeRouter = feeRouter;
         market.insuranceFund = insuranceFund;
+        _bindRouting(oldFeeRouter, oldInsuranceFund, feeRouter, insuranceFund);
         emit MarketParamsUpdated(marketId, feeBps, feeRouter, insuranceFund);
     }
 

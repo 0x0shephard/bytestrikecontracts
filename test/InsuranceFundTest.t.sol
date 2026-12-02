@@ -196,10 +196,14 @@ contract InsuranceFundTest is BaseTest {
     }
 
     function test_RemoveAuthorized() public {
-        vm.prank(admin);
-        insuranceFund.setAuthorized(address(clearingHouse), false);
+        // The ClearingHouse itself cannot be removed while ETH_PERP uses the fund (audit finding 68)
+        address module = makeAddr("module");
+        vm.startPrank(admin);
+        insuranceFund.setAuthorized(module, true);
+        insuranceFund.setAuthorized(module, false);
+        vm.stopPrank();
 
-        assertFalse(insuranceFund.isAuthorized(address(clearingHouse)), "Caller still authorized");
+        assertFalse(insuranceFund.isAuthorized(module), "Caller still authorized");
     }
 
     function test_RevertWhen_SetAuthorized_NotOwner() public {
@@ -218,10 +222,14 @@ contract InsuranceFundTest is BaseTest {
     }
 
     function test_RemoveFeeRouter() public {
-        vm.prank(admin);
-        insuranceFund.setFeeRouter(address(feeRouter), false);
+        // The market's own router cannot be removed while it routes a fund share (audit finding 68)
+        address spareRouter = makeAddr("spareRouter");
+        vm.startPrank(admin);
+        insuranceFund.setFeeRouter(spareRouter, true);
+        insuranceFund.setFeeRouter(spareRouter, false);
+        vm.stopPrank();
 
-        assertFalse(insuranceFund.isRouter(address(feeRouter)), "Fee router still authorized");
+        assertFalse(insuranceFund.isRouter(spareRouter), "Fee router still authorized");
     }
 
     function test_RevertWhen_SetFeeRouter_NotOwner() public {

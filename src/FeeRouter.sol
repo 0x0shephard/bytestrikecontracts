@@ -117,8 +117,11 @@ contract FeeRouter is IFeeRouter, Ownable2Step {
 	// ===== Admin =====
 
 	/// @inheritdoc IFeeRouter
+	/// @dev While a share of fees goes to the fund, the new fund must already accept this router
+	///      (InsuranceFund.setFeeRouter), or every push would be refused and the fees left pending.
 	function setInsuranceFund(address fund) external override onlyOwner {
 		require(fund != address(0), "FR: fund=0");
+		_requireFundAcceptsRouter(fund, tradeToFundBps, liqToFundBps);
 		insuranceFund = fund;
 		emit InsuranceFundSet(fund);
 	}
@@ -140,11 +143,20 @@ contract FeeRouter is IFeeRouter, Ownable2Step {
 	}
 
 	/// @inheritdoc IFeeRouter
+	/// @dev A positive fund share needs the fund to accept this router first (InsuranceFund.setFeeRouter).
 	function setSplits(uint16 _tradeToFundBps, uint16 _liqToFundBps) external override onlyOwner {
 		require(_tradeToFundBps <= BPS_DENOMINATOR && _liqToFundBps <= BPS_DENOMINATOR, "FR: bps>1e4");
+		_requireFundAcceptsRouter(insuranceFund, _tradeToFundBps, _liqToFundBps);
 		tradeToFundBps = _tradeToFundBps;
 		liqToFundBps = _liqToFundBps;
 		emit SplitsSet(_tradeToFundBps, _liqToFundBps);
+	}
+
+	/// @dev With a positive fund share, `fund` must list this router as a fee router.
+	function _requireFundAcceptsRouter(address fund, uint16 tradeBps, uint16 liqBps) internal view {
+		if (tradeBps > 0 || liqBps > 0) {
+			require(IInsuranceFund(fund).isRouter(address(this)), "FR: fund does not accept router");
+		}
 	}
 
 	/// @notice Disabled: renouncing would permanently remove split, insurance fund and treasury-admin authority.
