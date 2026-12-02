@@ -58,6 +58,10 @@ contract CuOracle is Ownable2Step {
     uint256 public minTimeInterval; // Minimum time between commits for same asset
     uint256 public minCommitRevealDelay; // Minimum time between commit and reveal
     uint256 public maxCommitAge; // Maximum time a commit is valid
+    /// @notice Number of addresses currently holding the publisher role (the owner is not counted).
+    ///         allowedRoles cannot be enumerated, so a key cutover checks this to prove no publisher
+    ///         outside its roster is left.
+    uint256 public publisherCount;
     /// @notice MarketRegistry whose markets read this oracle through CuOracleAdapters. The cadence
     ///         setters keep minTimeInterval + minCommitRevealDelay within its minActiveMaxAge.
     address public marketRegistry;
@@ -226,6 +230,7 @@ contract CuOracle is Ownable2Step {
         if (allowedRoles[_role]) revert RoleAlreadyGranted();
 
         allowedRoles[_role] = true;
+        publisherCount += 1;
         emit RoleGranted(_role);
     }
 
@@ -237,6 +242,7 @@ contract CuOracle is Ownable2Step {
         if (!allowedRoles[_role]) revert RoleNotGranted();
 
         allowedRoles[_role] = false;
+        publisherCount -= 1;
         emit RoleRevoked(_role);
     }
 
