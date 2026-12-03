@@ -5,6 +5,7 @@ import {IInsuranceFund} from "./Interfaces/IInsuranceFund.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
 import {Ownable2Step, Ownable} from "@openzeppelin/contracts/access/Ownable2Step.sol";
+import {BudgetedTransfer} from "./Libraries/BudgetedTransfer.sol";
 
 /// @dev MarketRegistry dependency records the fund reads before revoking a permission.
 interface IFundDependencies {
@@ -72,14 +73,24 @@ contract InsuranceFund is IInsuranceFund, Ownable2Step {
     }
 
     /// @inheritdoc IInsuranceFund
-    function payout(address to, uint256 amount) external override {
+    /// @dev Books what the fund actually lost. A quote token that takes a surcharge from the sender
+    ///      costs the fund more than it pays out, so the payout is sized for the payout and its
+    ///      surcharge together to fit the tracked balance and the tokens held
+    ///      (BudgetedTransfer.sendWithin): the fund then pays what it can instead of reverting, and
+    ///      the tracked balance never exceeds the tokens behind it.
+    function payout(address to, uint256 amount) external override returns (uint256 paid) {
         require(_authorized[msg.sender], "IF: not authorized");
         require(to != address(0), "IF: to=0");
         require(amount > 0, "IF: amount=0");
-        require(amount <= _totalReceived - _totalPaid, "IF: payout exceeds tracked");
-        IERC20(_quoteToken).safeTransfer(to, amount);
-        _totalPaid += amount;
-        emit Payout(to, amount);
+        uint256 budget = _totalReceived - _totalPaid;
+        require(amount <= budget, "IF: payout exceeds tracked");
+        uint256 held = IERC20(_quoteToken).balanceOf(address(this));
+        if (held < budget) budget = held;
+        require(budget > 0, "IF: no balance");
+        uint256 loss;
+        (paid, loss) = BudgetedTransfer.sendWithin(IERC20(_quoteToken), to, amount, budget);
+        _totalPaid += loss;
+        emit Payout(to, paid);
     }
 
     /// @inheritdoc IInsuranceFund
@@ -126,6 +137,23 @@ contract InsuranceFund is IInsuranceFund, Ownable2Step {
         if (!allowed && _routers[router_]) require(!_routerInUse(router_), "IF: router in use");
         _routers[router_] = allowed;
         emit RouterUpdated(router_, allowed);
+    }
+
+    /// @inheritdoc IInsuranceFund
+    /// @dev The ClearingHouse pays a market's funding surplus straight from the vault into the fund
+    ///      and books it with this call (ClearingHouse.sweepFundingSurplus), so the tokens move once.
+    ///      Only tokens that are in the fund and not yet tracked can be booked, and no more than
+    ///      `amount`: other plain transfers stay untracked until the owner's `sync`.
+    function onSurplusReceived(uint256 amount) external override returns (uint256 booked) {
+        require(_authorized[msg.sender], "IF: not authorized");
+        uint256 tokenBalance = IERC20(_quoteToken).balanceOf(address(this));
+        uint256 tracked = _totalReceived - _totalPaid;
+        if (tokenBalance > tracked) {
+            booked = tokenBalance - tracked;
+            if (booked > amount) booked = amount;
+            _totalReceived += booked;
+            emit Donated(msg.sender, booked);
+        }
     }
 
     /// @inheritdoc IInsuranceFund

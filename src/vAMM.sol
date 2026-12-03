@@ -3,7 +3,7 @@ pragma solidity 0.8.28;
 
 import {IVAMM} from "./Interfaces/IVAMM.sol";
 import {Calculations} from "./Libraries/Calculations.sol";
-import {IOracle, IOracleAvailability} from "./Interfaces/IOracle.sol";
+import {IOracle, IOracleAvailability, IOracleLiveTime, IOracleOutage} from "./Interfaces/IOracle.sol";
 import {ICollateralVault} from "./Interfaces/ICollateralVault.sol";
 import {IClearingHouse} from "./Interfaces/IClearingHouse.sol";
 import {Initializable} from "@openzeppelin/contracts/proxy/utils/Initializable.sol";
@@ -11,12 +11,7 @@ import {UUPSUpgradeable} from "@openzeppelin/contracts/proxy/utils/UUPSUpgradeab
 import {Ownable2StepUpgradeable} from "@openzeppelin/contracts-upgradeable/access/Ownable2StepUpgradeable.sol";
 
 
-/// @dev ClearingHouse's vault getter, read by the funding flushes to value the quote token.
-/// @dev Optional extension of the quote oracle: unreadable periods ended by a change of its settings.
-interface IOracleOutageHistory {
-	function restoredOutageSince(string memory symbol, uint256 afterTime) external view returns (uint256);
-}
-
+/// @dev ClearingHouse's vault getter, read by the funding accruals to value the quote token.
 interface IVaultHolder {
 	function vault() external view returns (address);
 }
@@ -440,10 +435,12 @@ contract vAMM is Initializable, UUPSUpgradeable, Ownable2StepUpgradeable, IVAMM 
 		uint256 markX18 = getMarkPrice();
 		uint256 indexPriceX18 = _cachedIndexPriceX18;
 
-		uint256 timeElapsed = nowTs - lastTs;
+		// Only the time the next accrual would count: outage time is left out, as it will be then
+		uint256 timeElapsed = _liveElapsed(_indexPrice() > 0);
 		if (timeElapsed > MAX_FUNDING_ELAPSED) {
 			timeElapsed = MAX_FUNDING_ELAPSED;
 		}
+		if (timeElapsed == 0) return 0;
 
 		fundingRateX18 = _fundingRateX18(markX18, indexPriceX18, timeElapsed);
 	}
@@ -494,7 +491,8 @@ contract vAMM is Initializable, UUPSUpgradeable, Ownable2StepUpgradeable, IVAMM 
 		if (swapsPaused || _cachedIndexPriceX18 == 0 || block.timestamp <= lastFundingTimestamp) {
 			return liveFundingSeconds;
 		}
-		return liveFundingSeconds + _cappedElapsed(lastFundingTimestamp, uint64(block.timestamp));
+		uint256 live = _liveElapsed(_indexPrice() > 0);
+		return liveFundingSeconds + (live > MAX_FUNDING_ELAPSED ? MAX_FUNDING_ELAPSED : live);
 	}
 
 	function _cappedElapsed(uint64 fromTs, uint64 toTs) internal pure returns (uint256) {
@@ -579,12 +577,13 @@ contract vAMM is Initializable, UUPSUpgradeable, Ownable2StepUpgradeable, IVAMM 
 
 	/// @notice Updates the cumulative funding index using the current mark price and oracle index price.
 	/// @dev Funding rate is clamped by frMaxBpsPerHour and accumulated into the long/short cumulative indices.
-	/// @dev Reads the index oracle before accruing. If the oracle reverts or returns zero, the funding
-	///      timestamp is advanced without accruing, so time during an index outage is never charged.
-	/// @dev Caps timeElapsed to 1 hour so a single update never covers more than one funding interval.
-	/// @dev ClearingHouse-only: funding may only accrue when ClearingHouse can also settle it, so the
-	///      ClearingHouse checks the quote-token oracle first and calls skipFunding instead when it is down.
-	///      Keepers advance funding through ClearingHouse.settleFunding.
+	/// @dev Funding accrues only over the time in which ClearingHouse could settle it: the seconds
+	///      since the last accrual in which both the index and the quote token's price were readable
+	///      (_liveElapsed). The rest of the interval is skipped, wherever in it the outage lay and
+	///      whether or not it is over, so payers are never charged for time in which they could not
+	///      close, add margin or withdraw, and readable time is not dropped.
+	/// @dev Caps the accrued time to 1 hour so a single update never covers more than one funding interval.
+	/// @dev ClearingHouse-only. Keepers advance funding through ClearingHouse.settleFunding.
 	/// @dev Funding for a gap past the cap is not charged, so a keeper must settle every market at least
 	///      every 30 minutes (script/FundingKeeper.s.sol). The cap stays: it bounds what the first
 	///      settlement after an outage that no settlement observed can charge.
@@ -602,13 +601,9 @@ contract vAMM is Initializable, UUPSUpgradeable, Ownable2StepUpgradeable, IVAMM 
 
 	/// @notice Accrues funding up to `liveUntil`, then advances the funding clock to now without
 	///         accruing the rest.
-	/// @dev ClearingHouse-only. Called instead of pokeFunding while funding cannot be settled
-	///      (the quote-token oracle is unavailable), so payers are never charged for time in which
-	///      they cannot close, add margin or withdraw. `liveUntil` is when settlement stopped being
-	///      possible (e.g. the moment the quote feed went stale or the sequencer went down): the time
-	///      before it was live and is still accrued. Pass 0 when that moment is unknown, which skips
-	///      the whole interval since the last accrual.
-	/// @param liveUntil Last timestamp at which funding could be settled, or 0 if unknown.
+	/// @dev ClearingHouse-only. ClearingHouse calls it with 0 for a market that is not active, whose
+	///      traders cannot act; outage time is left out by pokeFunding itself.
+	/// @param liveUntil Timestamp up to which funding is accrued, or 0 for none of the interval.
 	function skipFunding(uint64 liveUntil) external onlyCH {
 		_skipFunding(liveUntil);
 	}
@@ -627,56 +622,83 @@ contract vAMM is Initializable, UUPSUpgradeable, Ownable2StepUpgradeable, IVAMM 
 	}
 
 	/// @dev Funding flush for the paths ClearingHouse does not drive (pause, oracle change, parameter
-	///      change, reserve reset). Accrues like a ClearingHouse settlement: in full while the quote token
-	///      can be valued (and the index read), otherwise only up to the moment the quote price (or the
-	///      index) became unreadable, skipping the rest, so payers are never charged for time in which
-	///      they could not add margin, close or withdraw.
+	///      change, reserve reset). Accrues like a ClearingHouse settlement: over the time in which
+	///      the quote token could be valued and the index read, skipping the rest.
 	function _flushFunding() internal {
-		uint256 liveUntil = _quoteLiveUntil();
-		if (liveUntil == type(uint256).max) {
-			_pokeFundingInternal();
-			return;
-		}
-		uint256 indexLiveUntil = _indexLiveUntil();
-		_skipFunding(uint64(indexLiveUntil < liveUntil ? indexLiveUntil : liveUntil));
+		_pokeFundingInternal();
 	}
 
-	/// @dev type(uint256).max while the vault oracle prices the quote token (or none is bound yet),
-	///      otherwise when that price became unreadable (0 if unknown).
-	function _quoteLiveUntil() internal view returns (uint256) {
+	/// @dev The index oracle's price, 0 when it reverts.
+	function _indexPrice() internal view returns (uint256 price) {
+		uint256 g = gasleft();
+		try IOracle(oracle).getPrice() returns (uint256 p) {
+			price = p;
+		} catch {
+			_probeGas(g);
+		}
+	}
+
+	/// @dev Seconds since the last accrual in which funding could be settled: the index and the quote
+	///      token's price were both readable. `indexLive` tells whether the index is readable now.
+	///      The index was readable over (last, liveTo] and (liveFrom, now]: all of the interval, the
+	///      part before its current outage, or the parts around the outage its latest price ended
+	///      (IOracleOutage; an index oracle without it only reports a current outage, through
+	///      IOracleAvailability, and an outage whose start is unknown leaves nothing before it).
+	///      Within those, the quote oracle counts the seconds its price was readable.
+	function _liveElapsed(bool indexLive) internal view returns (uint256) {
+		uint256 last = lastFundingTimestamp;
+		uint256 nowTs = block.timestamp;
+		if (nowTs <= last) return 0;
+		uint256 liveTo = indexLive ? nowTs : last;
+		uint256 liveFrom = nowTs;
+		uint256 g = gasleft();
+		try IOracleOutage(oracle).lastPriceOutage() returns (uint256 since, uint256 until) {
+			if (since > nowTs) since = nowTs;
+			if (indexLive) {
+				// An outage that ended inside the interval
+				if (until > last && until <= nowTs) {
+					liveFrom = until;
+					liveTo = since > last ? (since < until ? since : until) : last;
+				}
+			} else if (until > nowTs && since > last) {
+				liveTo = since;
+			}
+		} catch {
+			_probeGas(g);
+			if (!indexLive) {
+				uint256 since = _unavailableSince(oracle, "");
+				if (since > last) liveTo = since;
+			}
+		}
+		return _quoteLiveSeconds(last, liveTo) + _quoteLiveSeconds(liveFrom, nowTs);
+	}
+
+	/// @dev Seconds of (from, to] in which the vault oracle priced the quote token (all of them while
+	///      no quote token is bound yet). An oracle that keeps no history of its price's readability
+	///      (IOracleLiveTime) counts as readable throughout while it prices the token now, and
+	///      otherwise up to the moment it reports the price became unreadable (none if unknown).
+	function _quoteLiveSeconds(uint256 from, uint256 to) internal view returns (uint256) {
+		if (to <= from) return 0;
 		address quote = quoteToken;
-		if (quote == address(0)) return type(uint256).max;
+		if (quote == address(0)) return to - from;
 		ICollateralVault vault = ICollateralVault(IVaultHolder(clearinghouse).vault());
 		address quoteOracle = vault.oracle();
 		string memory sym = vault.getConfig(quote).oracleSymbol;
 		uint256 g = gasleft();
+		try IOracleLiveTime(quoteOracle).priceLiveSeconds(sym, from, to, MAX_FUNDING_ELAPSED) returns (uint256 live) {
+			return live < to - from ? live : to - from;
+		} catch {
+			_probeGas(g);
+		}
+		g = gasleft();
 		try IOracle(quoteOracle).getPrice(sym) returns (uint256 price) {
-			if (price > 0) {
-				// Readable now: an outage that an owner change of the oracle ended since the last
-				// accrual still is not charged.
-				g = gasleft();
-				try IOracleOutageHistory(quoteOracle).restoredOutageSince(sym, lastFundingTimestamp) returns (uint256 since) {
-					return since;
-				} catch {
-					_probeGas(g);
-					return type(uint256).max;
-				}
-			}
+			if (price > 0) return to - from;
 		} catch {
 			_probeGas(g);
 		}
-		return _unavailableSince(quoteOracle, sym);
-	}
-
-	/// @dev type(uint256).max while the index oracle returns a price, otherwise when it became unreadable.
-	function _indexLiveUntil() internal view returns (uint256) {
-		uint256 g = gasleft();
-		try IOracle(oracle).getPrice() returns (uint256 price) {
-			if (price > 0) return type(uint256).max;
-		} catch {
-			_probeGas(g);
-		}
-		return _unavailableSince(oracle, "");
+		uint256 since = _unavailableSince(quoteOracle, sym);
+		if (since <= from) return 0;
+		return since < to ? since - from : to - from;
 	}
 
 	/// @dev When the oracle's price for `sym` became unreadable (IOracleAvailability), 0 if unknown.
@@ -759,7 +781,8 @@ contract vAMM is Initializable, UUPSUpgradeable, Ownable2StepUpgradeable, IVAMM 
 		lastFundingTimestamp = nowTs;
 	}
 
-	/// @dev Accrue funding at the current cached oracle price, then refresh the oracle cache.
+	/// @dev Accrue funding at the current cached oracle price over the time it could be settled in,
+	///      then refresh the oracle cache.
 	function _pokeFundingInternal() internal {
 		if (swapsPaused) return;
 
@@ -767,24 +790,21 @@ contract vAMM is Initializable, UUPSUpgradeable, Ownable2StepUpgradeable, IVAMM 
 		uint256 longPayBefore = _cumulativeLongPayPerUnitX18;
 
 		// Read the index first: funding accrues only while the index oracle is live.
-		uint256 price;
-		uint256 g = gasleft();
-		try IOracle(oracle).getPrice() returns (uint256 p) {
-			price = p;
-		} catch {
-			_probeGas(g);
-		}
+		uint256 price = _indexPrice();
 
-		if (price > 0) {
-			// Accrue pending funding at the cached price, then refresh the cache
-			_accrueFunding();
-			_cachedIndexPriceX18 = price;
-		} else {
-			// Index outage (revert or zero): accrue up to the moment the index became unreadable when
-			// its oracle reports it, then advance the clock without accruing, so outage time is never
-			// charged to payers and the live time before it is not dropped.
-			_skipFunding(uint64(_unavailableSince(oracle, "")));
+		uint64 lastTs = lastFundingTimestamp;
+		if (uint64(block.timestamp) > lastTs) {
+			uint256 live = _liveElapsed(price > 0);
+			if (live < block.timestamp - lastTs) {
+				// Part of the interval was an index or quote outage (over or not): accrue the live
+				// seconds and advance the clock past the rest, so outage time is never charged to
+				// payers and the live time around it is not dropped.
+				_skipFunding(lastTs + uint64(live));
+			} else {
+				_accrueFunding();
+			}
 		}
+		if (price > 0) _cachedIndexPriceX18 = price;
 
 		// Derive the signed funding rate delta from the long pay index change
 		int256 fundingRateDelta = int256(_cumulativeLongPayPerUnitX18 - longPayBefore);

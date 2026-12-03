@@ -302,21 +302,33 @@ contract AuditFixesPart2FundingTest is BaseTest {
         assertEq(vamm.lastFundingTimestamp(), _now, "clock not advanced past the outage");
     }
 
-    /// @notice Finding 45 (follow-up): when the start of the outage cannot be read, the whole interval
-    /// is still skipped (no charge for time that may have been an outage).
-    function test_Finding45_unknownOutageStartSkipsWholeInterval() public {
+    /// @notice Finding 45 (follow-up): an unreadable round (zero price) does not hide when the price
+    /// stopped being readable. The round before it was readable until it went stale, so that time is
+    /// accrued and everything after it is skipped.
+    function test_Finding45_unreadableRoundKeepsLiveTimeBeforeIt() public {
         _openPayingLong();
         _accrueHours(2);
         _useChainlinkQuoteOracle();
         settleFunding(carol);
+        uint256 t0 = _now;
         uint256 payBefore = vamm.cumulativeLongPayPerUnitX18();
 
+        // The round of t0 goes stale at t0 + 600; a zero-price round lands at t0 + 20 minutes.
+        uint256 expected = _longPayIndexAt(t0 + 600);
+        assertGt(expected, payBefore, "no funding owed");
+        _now = t0 + 20 minutes;
+        vm.warp(_now);
+        usdcFeed.push(0, _now, _now);
+        settleFunding(carol);
+        assertEq(vamm.cumulativeLongPayPerUnitX18(), expected, "live time dropped or outage time accrued");
+        assertEq(vamm.lastFundingTimestamp(), _now, "clock not advanced");
+
+        // With no readable round at all nothing is accrued.
         _now += 20 minutes;
         vm.warp(_now);
-        usdcFeed.push(0, _now, _now); // zero price: unreadable, start unknown
+        usdcFeed.push(0, _now, _now);
         settleFunding(carol);
-        assertEq(vamm.cumulativeLongPayPerUnitX18(), payBefore, "accrued with unknown outage start");
-        assertEq(vamm.lastFundingTimestamp(), _now, "clock not advanced");
+        assertEq(vamm.cumulativeLongPayPerUnitX18(), expected, "accrued without a readable round");
     }
 
     /// @notice Finding 45 with the finding 26 holding fee: a settle while the quote feed is stale

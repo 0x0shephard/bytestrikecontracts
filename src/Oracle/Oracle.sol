@@ -53,30 +53,31 @@ contract Oracle is Ownable2Step {
     ///         that itself made prices readable.
     uint256 public sequencerRestoredAt;
 
-    /// @dev Readability of a price at the last owner change that could alter it (`at`): whether it
-    ///      was unreadable just before the change and, if so, since when (0 if unknown).
-    struct PolicyMark {
-        uint64 at;
-        uint64 since;
-        bool wasUnreadable;
+    /// @dev The feed and stale period a token's price was read with from `from` until the next entry.
+    struct FeedEpoch {
+        AggregatorV3Interface feed;
+        uint64 from;
+        uint256 stalePeriod;
     }
 
-    /// @dev An unreadable period that an owner change ended at `until`; it began at `since` (0 if
-    ///      unknown).
-    struct RestoredOutage {
-        uint64 since;
-        uint64 until;
+    /// @dev The sequencer uptime feed (zero: none) prices were read with from `from` until the next entry.
+    struct UptimeEpoch {
+        AggregatorV3Interface feed;
+        uint64 from;
     }
 
-    /// @notice Per token: readability at the last change of its feed or stale period. Time before
-    ///         the change keeps the classification it had under the settings of that time.
-    mapping(string => PolicyMark) public policyMarks;
-    /// @notice Per token: the last unreadable period that a change of its feed or stale period ended.
-    mapping(string => RestoredOutage) public restoredOutages;
-    /// @notice Readability under the sequencer uptime feed at its last change.
-    PolicyMark public sequencerMark;
-    /// @notice The last sequencer-blocked period that an uptime feed change ended.
-    RestoredOutage public sequencerOutage;
+    /// @notice Per token: every setting (feed, stale period) its price was read with and since when.
+    ///         A past moment is classified as readable or not under the settings of that moment, so a
+    ///         change never reclassifies the time before it. No entry covers the time before the token
+    ///         was first set up, which counts as unreadable; so does an entry without a feed or with a
+    ///         zero stale period.
+    mapping(string => FeedEpoch[]) public feedEpochs;
+    /// @notice Every sequencer uptime feed setting and since when. Before the first entry there was
+    ///         no uptime feed.
+    UptimeEpoch[] public uptimeEpochs;
+    /// @notice Whether the token has had both a feed and a stale period at some point. A change that
+    ///         makes the price of such a token readable is a recovery (priceRestoredAt).
+    mapping(string => bool) public priceConfigured;
 
     // --- Events ---
     event PriceFeedSet(string indexed tokenSymbol, address indexed priceFeedAddress);
@@ -167,7 +168,7 @@ contract Oracle is Ownable2Step {
         uint256 stalePeriod = priceStalePeriods[_tokenSymbol];
         AggregatorV3Interface priceFeed = priceFeeds[_tokenSymbol];
         if (stalePeriod == 0 || address(priceFeed) == address(0)) return 0;
-        (bool bounded, int256 minAnswer, int256 maxAnswer) = _answerBounds(priceFeed);
+        (bool bounded, int256 minAnswer, int256 maxAnswer, ) = _answerBounds(priceFeed);
         uint80 roundId;
         uint256 updatedAt;
         uint256 g1 = gasleft();
@@ -221,19 +222,22 @@ contract Oracle is Ownable2Step {
     }
 
     /// @dev The feed's aggregator answer bounds, when it exposes them (as _getLatestPrice reads them).
+    ///      `broken` tells that the feed names an aggregator whose bounds cannot be read, which makes
+    ///      getPrice revert.
     function _answerBounds(AggregatorV3Interface priceFeed)
         internal
         view
-        returns (bool bounded, int256 minAnswer, int256 maxAnswer)
+        returns (bool bounded, int256 minAnswer, int256 maxAnswer, bool broken)
     {
         uint256 g3 = gasleft();
         try priceFeed.aggregator() returns (address aggregatorAddr) {
             if (aggregatorAddr != address(0)) {
+                broken = true;
                 uint256 g4 = gasleft();
                 try AggregatorInterface(aggregatorAddr).minAnswer() returns (int192 lo) {
                     uint256 g5 = gasleft();
                     try AggregatorInterface(aggregatorAddr).maxAnswer() returns (int192 hi) {
-                        return (true, int256(lo), int256(hi));
+                        return (true, int256(lo), int256(hi), false);
                     } catch { _requireGas(g5); }
                 } catch { _requireGas(g4); }
             }
@@ -265,24 +269,30 @@ contract Oracle is Ownable2Step {
         }
     }
 
-    /// @dev Keeps a token's recovery time across an owner change of its feed or stale period: the
-    ///      recovery the old configuration shows is recorded first, and if the change itself makes an
-    ///      unreadable price readable, the change is the recovery. A symbol being configured for the
-    ///      first time has nothing to recover from.
+    /// @dev Keeps a token's recovery time and its readability history across an owner change of its
+    ///      feed or stale period: the recovery the old configuration shows is recorded first, and if
+    ///      the change itself makes an unreadable price readable, the change is the recovery (also
+    ///      when it re-enables a token whose stale period was set to zero). A symbol being configured
+    ///      for the first time has nothing to recover from. The new settings start a FeedEpoch, so the
+    ///      time before the change stays classified under the settings it was read with.
     modifier keepsPriceRecovery(string memory _tokenSymbol) {
-        bool configured = priceStalePeriods[_tokenSymbol] != 0 && address(priceFeeds[_tokenSymbol]) != address(0);
         uint256 restoredAt = _scanResume(_tokenSymbol, RESUME_RETENTION);
         bool readableBefore = _priceReadable(_tokenSymbol);
-        uint256 sinceBefore = readableBefore ? 0 : priceUnavailableSince(_tokenSymbol);
         _;
-        if (configured) {
-            // Time before the change keeps its classification: an outage the change ends is kept as
-            // an outage, and a price the change makes unreadable was live until the change.
-            if (!readableBefore && _priceReadable(_tokenSymbol)) {
-                restoredAt = block.timestamp;
-                restoredOutages[_tokenSymbol] = RestoredOutage(uint64(sinceBefore), uint64(block.timestamp));
-            }
-            policyMarks[_tokenSymbol] = PolicyMark(uint64(block.timestamp), uint64(sinceBefore), !readableBefore);
+        if (!readableBefore && priceConfigured[_tokenSymbol] && _priceReadable(_tokenSymbol)) {
+            restoredAt = block.timestamp;
+        }
+        AggregatorV3Interface feed = priceFeeds[_tokenSymbol];
+        uint256 stalePeriod = priceStalePeriods[_tokenSymbol];
+        if (stalePeriod != 0 && address(feed) != address(0)) priceConfigured[_tokenSymbol] = true;
+        FeedEpoch[] storage epochs = feedEpochs[_tokenSymbol];
+        uint256 n = epochs.length;
+        // Several changes in one block leave one entry: only the last settings are ever read with
+        if (n != 0 && epochs[n - 1].from == block.timestamp) {
+            epochs[n - 1].feed = feed;
+            epochs[n - 1].stalePeriod = stalePeriod;
+        } else {
+            epochs.push(FeedEpoch(feed, uint64(block.timestamp), stalePeriod));
         }
         _recordRestored(_tokenSymbol, restoredAt);
     }
@@ -321,121 +331,242 @@ contract Oracle is Ownable2Step {
     }
 
     /**
-     * @notice Returns the moment from which getPrice(symbol) has been unreadable, so funding can be
-     *         accrued for the time before it and skipped only for the outage itself.
-     * @dev Covers the outages whose start can be read from the feeds: a stale price round (stale from
-     *      updatedAt + stale period), a sequencer that is down (since the status round started) and a
-     *      sequencer inside its grace period after a restart (since the previous, down, status round
-     *      started). Returns 0 when the price is readable, or when the start of the outage cannot be
-     *      determined (zero or out-of-bounds price, incomplete round, missing previous status round).
+     * @notice Returns the moment from which getPrice(symbol) has been unreadable: the last moment at
+     *         which it could be read.
+     * @dev Read from the same history as priceLiveSeconds, so it is the start of the current
+     *      unreadable period only: a round that went stale, was restored by a longer stale period and
+     *      went stale again is unreadable since the second time, and a price disabled by a zero stale
+     *      period is unreadable since it was disabled (or since it went stale before that). Returns 0
+     *      when the price is readable, or when no readable moment is found (never set up, or the
+     *      rounds that would show one cannot be fetched).
      * @param _tokenSymbol The symbol of the token (e.g., "USDC").
      * @return since Timestamp from which the price has been unreadable, or 0.
      */
     function priceUnavailableSince(string memory _tokenSymbol) public view returns (uint256 since) {
-        uint256 roundAt;
-        (since, roundAt) = _priceUnavailableSince(_tokenSymbol);
-        // An outage that an owner change left in place (no round has landed since) keeps the start
-        // it had before the change, or stays unknown.
-        PolicyMark memory mark = policyMarks[_tokenSymbol];
-        if (since != 0 && mark.wasUnreadable && roundAt <= mark.at && mark.since < since) since = mark.since;
+        if (_priceReadable(_tokenSymbol)) return 0;
+        (, since) = _liveBetween(_tokenSymbol, 0, block.timestamp, 1);
     }
 
     /**
-     * @notice Start of an unreadable period that an owner change (feed, stale period or uptime feed)
-     *         ended after `_after`, so a caller that accrued up to `_after` can leave it out.
-     * @dev ClearingHouse and vAMM call it with the market's last funding time when the price is
-     *      readable: a change that makes an unreadable price readable must not turn the time it was
-     *      unreadable into chargeable time.
-     * @return since Start of the earliest such period (0 if its start is unknown), or
-     *         type(uint256).max when there is none.
+     * @notice Seconds of (`_from`, `_to`] in which getPrice(symbol) could be read.
+     * @dev ClearingHouse markets accrue funding and the holding fee over these seconds only, so every
+     *      readable interval since a market's last accrual is charged and every unreadable one is
+     *      left out, however many of each there were and whether the price is readable now or not.
+     *      Each moment is classified under the settings it was read with (feedEpochs, uptimeEpochs):
+     *      - the token's feed round current at that moment had a positive answer inside the
+     *        aggregator's bounds, was complete, and was at most the stale period old;
+     *      - the sequencer uptime feed, when one was set, reported the sequencer up for more than
+     *        the grace period.
+     *      Rounds are walked back from the latest one, at most RESUME_LOOKBACK_ROUNDS per setting;
+     *      time the walk does not reach within that limit counts as unreadable. Where a previous
+     *      round cannot be fetched (e.g. the first round of a new aggregator phase), the time before
+     *      the oldest round seen counts as readable when that round is readable and as unreadable
+     *      otherwise; for the uptime feed, the time before a "down" round whose predecessor cannot
+     *      be fetched counts as up. The count stops once it reaches `_cap`, so a caller that uses at
+     *      most `_cap` seconds does not pay for a longer walk; the result can exceed `_cap`.
+     * @param _tokenSymbol The symbol of the token (e.g., "USDC").
+     * @param _from Start of the interval (exclusive).
+     * @param _to End of the interval; taken as now when later.
+     * @param _cap Seconds after which the count may stop.
+     * @return live Readable seconds found in the interval.
      */
-    function restoredOutageSince(string memory _tokenSymbol, uint256 _after) external view returns (uint256 since) {
-        since = type(uint256).max;
-        RestoredOutage memory outage = restoredOutages[_tokenSymbol];
-        if (outage.until > _after) since = outage.since;
-        outage = sequencerOutage;
-        if (outage.until > _after && outage.since < since) since = outage.since;
+    function priceLiveSeconds(string memory _tokenSymbol, uint256 _from, uint256 _to, uint256 _cap)
+        external
+        view
+        returns (uint256 live)
+    {
+        if (_to > block.timestamp) _to = block.timestamp;
+        (live, ) = _liveBetween(_tokenSymbol, _from, _to, _cap);
     }
 
-    /// @dev priceUnavailableSince under the current settings, with the latest round's updatedAt.
-    function _priceUnavailableSince(string memory _tokenSymbol) internal view returns (uint256 since, uint256 roundAt) {
-        uint256 stalePeriod = priceStalePeriods[_tokenSymbol];
-        AggregatorV3Interface priceFeed = priceFeeds[_tokenSymbol];
-        if (stalePeriod == 0 || address(priceFeed) == address(0)) return (0, 0);
-        since = type(uint256).max;
+    /// @dev Readable seconds of (`from`, `to`] and the last readable moment in it (0 if none), going
+    ///      back through the token's settings from the latest. Stops once `cap` seconds are found.
+    function _liveBetween(string memory _tokenSymbol, uint256 from, uint256 to, uint256 cap)
+        internal
+        view
+        returns (uint256 live, uint256 lastLive)
+    {
+        FeedEpoch[] storage epochs = feedEpochs[_tokenSymbol];
+        for (uint256 k = epochs.length; k > 0 && to > from && live < cap; k--) {
+            FeedEpoch memory epoch = epochs[k - 1];
+            if (epoch.from >= to) continue;
+            uint256 lo = epoch.from > from ? epoch.from : from;
+            (uint256 found, uint256 last) = _feedLive(epoch, lo, to, cap - live);
+            live += found;
+            if (lastLive == 0) lastLive = last;
+            to = lo;
+        }
+    }
 
-        since = _sequencerBlockedSince();
-        if (since == 0) return (0, 0);
+    /// @dev A feed round as latestRoundData and getRoundData return it.
+    struct Round {
+        uint80 id;
+        int256 answer;
+        uint256 startedAt;
+        uint256 updatedAt;
+        uint80 answeredInRound;
+    }
 
-        uint256 g8 = gasleft();
-        try priceFeed.latestRoundData() returns (
-            uint80 roundId, int256 price, uint256 startedAt, uint256 updatedAt, uint80 answeredInRound
+    /// @dev _liveBetween for (`lo`, `hi`] inside one FeedEpoch. A round is current from its updatedAt
+    ///      until the next round's, and readable for the stale period at most.
+    function _feedLive(FeedEpoch memory epoch, uint256 lo, uint256 hi, uint256 cap)
+        internal
+        view
+        returns (uint256 live, uint256 lastLive)
+    {
+        AggregatorV3Interface feed = epoch.feed;
+        if (epoch.stalePeriod == 0 || address(feed) == address(0)) return (0, 0);
+        // getPrice also needs the feed's decimals and, when the feed names an aggregator, its bounds
+        uint256 g18 = gasleft();
+        try feed.decimals() returns (uint8) {} catch {
+            _requireGas(g18);
+            return (0, 0);
+        }
+        (bool bounded, int256 minAnswer, int256 maxAnswer, bool broken) = _answerBounds(feed);
+        if (broken) return (0, 0);
+
+        Round memory round;
+        uint256 g19 = gasleft();
+        try feed.latestRoundData() returns (
+            uint80 id, int256 answer, uint256 startedAt, uint256 updatedAt, uint80 answeredInRound
         ) {
-            if (price <= 0 || startedAt == 0 || answeredInRound < roundId || updatedAt > block.timestamp) return (0, 0);
-            // A round at or outside the aggregator's bounds is unreadable (getPrice reverts
-            // PriceOutOfBounds) from the moment it landed, which this round does not tell: unknown.
-            uint256 g9 = gasleft();
-            try priceFeed.aggregator() returns (address aggregatorAddr) {
-                if (aggregatorAddr != address(0)) {
-                    AggregatorInterface aggregator = AggregatorInterface(aggregatorAddr);
-                    if (price <= int256(aggregator.minAnswer()) || price >= int256(aggregator.maxAnswer())) return (0, 0);
-                }
-            } catch { _requireGas(g9); }
-            roundAt = updatedAt;
-            uint256 staleFrom = updatedAt + stalePeriod;
-            if (staleFrom < block.timestamp) {
-                // Readable at the last owner change: live through it, whatever the new settings say
-                PolicyMark memory mark = policyMarks[_tokenSymbol];
-                if (!mark.wasUnreadable && mark.at > staleFrom) staleFrom = mark.at;
-                if (staleFrom < since) since = staleFrom;
-            }
+            round = Round(id, answer, startedAt, updatedAt, answeredInRound);
         } catch {
-            _requireGas(g8);
+            _requireGas(g19);
             return (0, 0);
         }
 
-        // Nothing found that makes the price unreadable now: it is readable, or the cause is unknown
-        if (since > block.timestamp) return (0, 0);
-    }
-
-    /// @dev Since when the uptime feed blocks getPrice: type(uint256).max when it does not (or none is
-    ///      set), 0 when it does and the start cannot be determined. A feed that was not blocking at
-    ///      the last uptime feed change was live through that change.
-    function _sequencerBlockedSince() internal view returns (uint256 since) {
-        since = type(uint256).max;
-        if (address(sequencerUptimeFeed) != address(0)) {
-            uint256 g10 = gasleft();
-            try sequencerUptimeFeed.latestRoundData() returns (
-                uint80 roundId, int256 answer, uint256 statusStartedAt, uint256, uint80
-            ) {
-                if (statusStartedAt == 0 || statusStartedAt > block.timestamp) return 0;
-                if (answer != 0) {
-                    // Down since the current status round started
-                    since = statusStartedAt;
-                } else if (block.timestamp - statusStartedAt <= SEQUENCER_GRACE_PERIOD) {
-                    // Back up but inside the grace period: unreadable since the outage began, which is
-                    // when the previous (down) status round started
-                    if (roundId == 0) return 0;
-                    uint256 g11 = gasleft();
-                    try sequencerUptimeFeed.getRoundData(roundId - 1) returns (
-                        uint80, int256 prevAnswer, uint256 prevStartedAt, uint256, uint80
-                    ) {
-                        if (prevAnswer == 0 || prevStartedAt == 0 || prevStartedAt > statusStartedAt) return 0;
-                        since = prevStartedAt;
-                    } catch {
-                        _requireGas(g11);
-                        return 0;
+        // (cursor, hi] is classified; `readable` is the readability of the oldest round seen and
+        // `noEarlier` tells that the walk ended because the round before it cannot be had
+        uint256 cursor = hi;
+        bool readable;
+        bool noEarlier = true;
+        for (uint256 i = 0; ; i++) {
+            if (i == RESUME_LOOKBACK_ROUNDS) {
+                noEarlier = false;
+                break;
+            }
+            if (round.updatedAt == 0 || round.updatedAt > block.timestamp) break;
+            readable = _roundReadable(
+                round.id, round.answer, round.startedAt, round.answeredInRound, bounded, minAnswer, maxAnswer
+            );
+            if (round.updatedAt < cursor) {
+                if (readable) {
+                    uint256 segLo = round.updatedAt > lo ? round.updatedAt : lo;
+                    if (round.startedAt > segLo) segLo = round.startedAt;
+                    uint256 segHi = epoch.stalePeriod > type(uint256).max - round.updatedAt
+                        ? type(uint256).max
+                        : round.updatedAt + epoch.stalePeriod;
+                    if (segHi > cursor) segHi = cursor;
+                    if (segHi > segLo) {
+                        (uint256 found, uint256 last) = _uptimeLive(segLo, segHi);
+                        live += found;
+                        if (lastLive == 0) lastLive = last;
+                        if (live >= cap) return (live, lastLive);
                     }
                 }
+                cursor = round.updatedAt;
+            }
+            if (cursor <= lo) return (live, lastLive);
+            if (round.id == 0) break;
+            uint256 g20 = gasleft();
+            try feed.getRoundData(round.id - 1) returns (
+                uint80, int256 answer, uint256 startedAt, uint256 updatedAt, uint80 answeredInRound
+            ) {
+                round = Round(round.id - 1, answer, startedAt, updatedAt, answeredInRound);
             } catch {
-                _requireGas(g10);
-                return 0;
+                _requireGas(g20);
+                break;
             }
         }
+        // No round shows what was read in (lo, cursor]
+        if (noEarlier && readable && cursor > lo) {
+            (uint256 found, uint256 last) = _uptimeLive(lo, cursor);
+            live += found;
+            if (lastLive == 0) lastLive = last;
+        }
+    }
 
-        if (since != type(uint256).max) {
-            PolicyMark memory mark = sequencerMark;
-            if (!mark.wasUnreadable && mark.at > since) since = mark.at;
+    /// @dev Seconds of (`lo`, `hi`] in which no sequencer uptime feed blocked getPrice, and the last
+    ///      such moment (0 if none), going back through the uptime feed settings from the latest.
+    function _uptimeLive(uint256 lo, uint256 hi) internal view returns (uint256 live, uint256 lastLive) {
+        for (uint256 k = uptimeEpochs.length; k > 0 && hi > lo; k--) {
+            UptimeEpoch memory epoch = uptimeEpochs[k - 1];
+            if (epoch.from >= hi) continue;
+            uint256 from = epoch.from > lo ? epoch.from : lo;
+            if (address(epoch.feed) == address(0)) {
+                live += hi - from;
+                if (lastLive == 0) lastLive = hi;
+            } else {
+                (uint256 found, uint256 last) = _uptimeFeedLive(epoch.feed, from, hi);
+                live += found;
+                if (lastLive == 0) lastLive = last;
+            }
+            hi = from;
+        }
+        // Before the first setting there was no uptime feed
+        if (hi > lo) {
+            live += hi - lo;
+            if (lastLive == 0) lastLive = hi;
+        }
+    }
+
+    /// @dev _uptimeLive for (`lo`, `hi`] under one uptime feed. A status round holds from its
+    ///      startedAt until the next round's: "down" blocks getPrice throughout, "up" for the grace
+    ///      period after it started.
+    function _uptimeFeedLive(AggregatorV3Interface feed, uint256 lo, uint256 hi)
+        internal
+        view
+        returns (uint256 live, uint256 lastLive)
+    {
+        uint80 roundId;
+        int256 status;
+        uint256 since;
+        uint256 g21 = gasleft();
+        try feed.latestRoundData() returns (uint80 id, int256 answer, uint256 startedAt, uint256, uint80) {
+            (roundId, status, since) = (id, answer, startedAt);
+        } catch {
+            _requireGas(g21);
+            return (0, 0);
+        }
+
+        // (cursor, hi] is classified; `down` is the status of the oldest round seen and `noEarlier`
+        // tells that the walk ended because the round before it cannot be had
+        uint256 cursor = hi;
+        bool down;
+        bool noEarlier = true;
+        for (uint256 i = 0; ; i++) {
+            if (i == RESUME_LOOKBACK_ROUNDS) {
+                noEarlier = false;
+                break;
+            }
+            if (since == 0 || since > block.timestamp) break;
+            down = status != 0;
+            if (since < cursor) {
+                if (!down) {
+                    uint256 upFrom = since + SEQUENCER_GRACE_PERIOD;
+                    if (upFrom < lo) upFrom = lo;
+                    if (upFrom < cursor) {
+                        live += cursor - upFrom;
+                        if (lastLive == 0) lastLive = cursor;
+                    }
+                }
+                cursor = since;
+            }
+            if (cursor <= lo) return (live, lastLive);
+            if (roundId == 0) break;
+            uint256 g22 = gasleft();
+            try feed.getRoundData(roundId - 1) returns (uint80, int256 answer, uint256 startedAt, uint256, uint80) {
+                (roundId, status, since) = (roundId - 1, answer, startedAt);
+            } catch {
+                _requireGas(g22);
+                break;
+            }
+        }
+        // No round shows the status in (lo, cursor]: the sequencer was up before it went down
+        if (noEarlier && down && cursor > lo) {
+            live += cursor - lo;
+            if (lastLive == 0) lastLive = cursor;
         }
     }
 
@@ -513,17 +644,18 @@ contract Oracle is Ownable2Step {
         // The grace end the replaced feed shows is kept; if the old feed blocked prices and the new
         // one does not, prices are restored by this change and the reaction window starts now.
         (bool blockedBefore, uint256 restoredAt) = _sequencerState();
-        uint256 sinceBefore = blockedBefore ? _sequencerBlockedSince() : 0;
-        if (sinceBefore == type(uint256).max) sinceBefore = 0;
         sequencerUptimeFeed = AggregatorV3Interface(_uptimeFeedAddress);
         if (blockedBefore) {
             (bool blockedAfter, ) = _sequencerState();
-            if (!blockedAfter) {
-                restoredAt = block.timestamp;
-                sequencerOutage = RestoredOutage(uint64(sinceBefore), uint64(block.timestamp));
-            }
+            if (!blockedAfter) restoredAt = block.timestamp;
         }
-        sequencerMark = PolicyMark(uint64(block.timestamp), uint64(sinceBefore), blockedBefore);
+        // The time before the change stays classified under the uptime feed it was read with
+        uint256 n = uptimeEpochs.length;
+        if (n != 0 && uptimeEpochs[n - 1].from == block.timestamp) {
+            uptimeEpochs[n - 1].feed = AggregatorV3Interface(_uptimeFeedAddress);
+        } else {
+            uptimeEpochs.push(UptimeEpoch(AggregatorV3Interface(_uptimeFeedAddress), uint64(block.timestamp)));
+        }
         if (restoredAt > sequencerRestoredAt) {
             sequencerRestoredAt = restoredAt;
             emit SequencerRestoredAtRecorded(restoredAt);

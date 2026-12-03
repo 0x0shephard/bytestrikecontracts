@@ -98,6 +98,15 @@ contract ClearingHouse is Initializable, Ownable2StepUpgradeable, UUPSUpgradeabl
     /// @dev Mirrored in ClearingHouseLogicBase; written by ClearingHouseViews.lockMarginTopUp.
     mapping(address account => mapping(bytes32 marketId => MarginLock)) public marginLocks; // slot 21
 
+    /// @notice The part of liquidationDebts an account owes for one market, in units of the market's
+    ///         quote token (IClearingHouse.MarketLiquidationDebt): repaid to that market's insurance
+    ///         fund and fee router.
+    /// @dev Mirrored in ClearingHouseLogicBase.
+    mapping(address account => mapping(bytes32 marketId => MarketLiquidationDebt)) public marketLiquidationDebts; // slot 22
+    /// @notice The markets an account owes liquidation debt for on a quote token, oldest first.
+    /// @dev Mirrored in ClearingHouseLogicBase. A market leaves the list once it is repaid in full.
+    mapping(address account => mapping(address quoteToken => bytes32[] marketIds)) public liquidationDebtMarkets; // slot 23
+
     /// @notice Band used when a market has none set: 5%.
     uint256 public constant DEFAULT_LIQUIDATION_PRICE_BAND_BPS = 500;
     /// @notice Narrowest liquidation price band a market may have, and so the smallest allowed gap
@@ -138,6 +147,8 @@ contract ClearingHouse is Initializable, Ownable2StepUpgradeable, UUPSUpgradeabl
     error BackingRatioLowered();
     error InvalidLiquidationPriceBand();
     error InvalidLogic();
+    error LiquidationDebtOutstanding();
+    error SurplusNotBooked();
     error InvalidOpenInterestCaps();
     error InvalidRegistry();
     error InvalidSize();
@@ -631,6 +642,10 @@ contract ClearingHouse is Initializable, Ownable2StepUpgradeable, UUPSUpgradeabl
     ///      block the close, since no keeper can liquidate it either; while one is skipped, the
     ///      close's average fill must stay inside the liquidation price band around the index
     ///      (LiquidationPriceOutOfBand otherwise), so a pushed mark cannot move collateral out.
+    ///      While the account owes liquidation debt on the quote token (liquidationDebts), the vAMM
+    ///      mark before the close must be inside that band, as before a liquidation, so a second
+    ///      account cannot push the mark, let the debtor close near its entry and realize the profit
+    ///      that would have repaid the debt itself. The close's own price impact is not limited.
     /// @param marketId The ID of the perpetual market.
     /// @param size The amount of base asset to trade for closing the position.
     /// @param amountLimit For closing longs (selling base): min quote to receive. For closing shorts (buying base): max quote to spend. 0 = no limit.
@@ -659,6 +674,12 @@ contract ClearingHouse is Initializable, Ownable2StepUpgradeable, UUPSUpgradeabl
             if (minSize > 0 && remainingSize > 0) {
                 if (!(remainingSize >= minSize)) revert RemainingBelowMinCloseFull();
             }
+        }
+
+        // An account that owes liquidation debt closes only while the mark is inside the liquidation
+        // price band (ClearingHouseViews.checkDebtorMark).
+        if (_owesLiquidationDebt(msg.sender, m.quoteToken)) {
+            _delegate(abi.encodeWithSignature("checkDebtorMark(bytes32,bool)", marketId, position.size > 0));
         }
 
         IVAMM vamm = IVAMM(m.vamm);
@@ -793,10 +814,13 @@ contract ClearingHouse is Initializable, Ownable2StepUpgradeable, UUPSUpgradeabl
                     // Sized by the fund's tracked balance, which is what payout enforces. If the
                     // payout still reverts, record the shortfall as bad debt and finish.
                     if (actualPayout > 0) {
-                        try IInsuranceFund(m.insuranceFund).payout(msg.sender, actualPayout) {
-                            insurancePayout = actualPayout;
+                        try IInsuranceFund(m.insuranceFund).payout(msg.sender, actualPayout) returns (uint256 paid) {
+                            // The fund pays less than asked when a sender-side surcharge of the token
+                            // has to fit its balance too.
+                            actualPayout = paid;
+                            insurancePayout = paid;
                             // The fund's advance stays owed by the liquidated account.
-                            _recordLiquidationDebt(account, m.quoteToken, marketId, actualPayout, 0);
+                            if (paid != 0) _recordLiquidationDebt(account, m.quoteToken, marketId, paid, 0);
                         } catch {
                             actualPayout = 0;
                         }
@@ -1011,19 +1035,25 @@ contract ClearingHouse is Initializable, Ownable2StepUpgradeable, UUPSUpgradeabl
 
     /// @notice Collects what `account` owes on `quoteToken` from earlier liquidations (the insurance
     ///         fund's advance, then its unpaid protocol penalty share) from its free balance on that token.
-    /// @dev Callable by anyone: the tokens can only go to the recorded market's insurance fund (through
-    ///      its funding surplus) and fee router. The account's funding is settled first. Also runs before
-    ///      a withdrawal and around the account's trades (ClearingHouseViews.recoupLiquidationDebt).
+    /// @dev Callable by anyone: the tokens can only go to the insurance fund (through its funding
+    ///      surplus) and the fee router of each market the debt was recorded for. The account's funding
+    ///      is settled first. Also runs before a withdrawal and around the account's trades
+    ///      (ClearingHouseViews.recoupLiquidationDebt). While debt is left the account can only reduce
+    ///      its positions on the token, and only while the mark is inside the liquidation price band.
     function recoupLiquidationDebt(address account, address quoteToken) external nonReentrant {
         _settleAccountFunding(account, bytes32(0), false);
         _recoup(account, quoteToken);
     }
 
     function _recoup(address account, address quoteToken) internal {
-        LiquidationDebt storage d = liquidationDebts[account][quoteToken];
-        if (d.insurance != 0 || d.penalty != 0) {
+        if (_owesLiquidationDebt(account, quoteToken)) {
             _delegate(abi.encodeWithSignature("recoupLiquidationDebt(address,address)", account, quoteToken));
         }
+    }
+
+    function _owesLiquidationDebt(address account, address quoteToken) internal view returns (bool) {
+        LiquidationDebt storage d = liquidationDebts[account][quoteToken];
+        return d.insurance != 0 || d.penalty != 0;
     }
 
     function _recordLiquidationDebt(
@@ -1037,6 +1067,10 @@ contract ClearingHouse is Initializable, Ownable2StepUpgradeable, UUPSUpgradeabl
         d.insurance += insuranceUnits;
         d.penalty += penaltyUnits;
         d.marketId = marketId;
+        MarketLiquidationDebt storage md = marketLiquidationDebts[account][marketId];
+        if (md.insurance == 0 && md.penalty == 0) liquidationDebtMarkets[account][quoteToken].push(marketId);
+        md.insurance += insuranceUnits;
+        md.penalty += penaltyUnits;
         emit LiquidationDebtRecorded(account, quoteToken, marketId, insuranceUnits, penaltyUnits);
     }
 
@@ -1221,14 +1255,17 @@ contract ClearingHouse is Initializable, Ownable2StepUpgradeable, UUPSUpgradeabl
     /// @notice Pushes trade fees and liquidation penalty shares that stayed booked in the vault to
     ///         their fee router, which splits them.
     /// @dev Callable by anyone: the amounts can only go to the router. Reverts, keeping them booked,
-    ///      while the push still fails (e.g. withdrawals of the token paused).
+    ///      while the push still fails (e.g. withdrawals of the token paused). With a quote token
+    ///      that takes a surcharge from the sender, the part of the booked amount the surcharge did
+    ///      not leave room to send stays booked (_sendFee); the event carries what left the vault
+    ///      balance.
     function sweepFees(address feeRouter, address token) external nonReentrant {
         uint256 tradeFees = pendingTradeFees[feeRouter][token];
         uint256 liqPenalties = pendingLiqPenalties[feeRouter][token];
         delete pendingTradeFees[feeRouter][token];
         delete pendingLiqPenalties[feeRouter][token];
-        if (tradeFees > 0) _sendFee(feeRouter, token, tradeFees, false);
-        if (liqPenalties > 0) _sendFee(feeRouter, token, liqPenalties, true);
+        if (tradeFees > 0) tradeFees = _sendFee(feeRouter, token, tradeFees, false);
+        if (liqPenalties > 0) liqPenalties = _sendFee(feeRouter, token, liqPenalties, true);
         emit FeesSwept(feeRouter, token, tradeFees, liqPenalties);
     }
 
@@ -1247,8 +1284,21 @@ contract ClearingHouse is Initializable, Ownable2StepUpgradeable, UUPSUpgradeabl
         _sendFee(feeRouter, token, amount, isLiquidationPenalty);
     }
 
-    function _sendFee(address feeRouter, address token, uint256 amount, bool isLiquidationPenalty) internal {
-        uint256 received = ICollateralVault(vault).withdrawFor(feeRouter, token, amount, feeRouter);
+    /// @dev Withdraws `amount` booked on the router's vault balance within that amount: with a quote
+    ///      token that takes a surcharge from the sender, less is sent so that the vault's whole debit
+    ///      fits (CollateralVault.withdrawWithin). What was not debited stays on the router's vault
+    ///      balance and is booked as pending, so pending fees always have their balance behind them.
+    ///      Returns the amount debited.
+    function _sendFee(address feeRouter, address token, uint256 amount, bool isLiquidationPenalty)
+        internal
+        returns (uint256 debited)
+    {
+        uint256 received;
+        (received, debited) = ICollateralVault(vault).withdrawWithin(feeRouter, token, amount, feeRouter);
+        if (debited < amount) {
+            if (isLiquidationPenalty) pendingLiqPenalties[feeRouter][token] += amount - debited;
+            else pendingTradeFees[feeRouter][token] += amount - debited;
+        }
         if (isLiquidationPenalty) IFeeRouter(feeRouter).onLiquidationPenalty(received);
         else IFeeRouter(feeRouter).onTradeFee(received);
     }

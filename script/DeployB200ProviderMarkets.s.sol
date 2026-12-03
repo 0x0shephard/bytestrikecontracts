@@ -38,7 +38,8 @@ abstract contract B200ProviderBase is Script {
     uint256 constant K_FUNDING_X18 = 1e18;
     // NOTE (CuOracle cadence): on a MarketRegistry deployed from the current sources, a CuOracleAdapter
     // with a non-zero maxAge is only accepted when its CuOracle names that registry
-    // (CuOracle.setMarketRegistry, oracle owner) and minTimeInterval + minCommitRevealDelay <= maxAge.
+    // (CuOracle.setMarketRegistry, oracle owner) and
+    // max(minTimeInterval, minCommitRevealDelay) + minCommitRevealDelay <= maxAge.
     // Run that wiring before this script; the registry call below reverts otherwise.
     uint256 constant CU_ORACLE_MAX_AGE = 12 hours;
 

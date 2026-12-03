@@ -85,14 +85,8 @@ contract FeeRouter is IFeeRouter, Ownable2Step {
 			return;
 		}
 
-		uint256 toFund = (actualAmount * tradeToFundBps) / BPS_DENOMINATOR;
+		uint256 toFund = _payFund((actualAmount * tradeToFundBps) / BPS_DENOMINATOR);
 		uint256 toTreasury = actualAmount - toFund;
-
-		if (toFund > 0) {
-			// Approve and let InsuranceFund pull tokens (pull-pattern)
-			IERC20(quoteToken).safeIncreaseAllowance(insuranceFund, toFund);
-			IInsuranceFund(insuranceFund).onFeeReceived(toFund);
-		}
 
 		emit TradeFeeRouted(actualAmount, toFund, toTreasury);
 	}
@@ -112,16 +106,40 @@ contract FeeRouter is IFeeRouter, Ownable2Step {
 			return;
 		}
 
-		uint256 toFund = (actualAmount * liqToFundBps) / BPS_DENOMINATOR;
+		uint256 toFund = _payFund((actualAmount * liqToFundBps) / BPS_DENOMINATOR);
 		uint256 toTreasury = actualAmount - toFund;
 
-		if (toFund > 0) {
-			// Approve and let InsuranceFund pull tokens (pull-pattern)
-			IERC20(quoteToken).safeIncreaseAllowance(insuranceFund, toFund);
-			IInsuranceFund(insuranceFund).onFeeReceived(toFund);
-		}
-
 		emit LiquidationPenaltyRouted(actualAmount, toFund, toTreasury);
+	}
+
+	/// @dev Lets the insurance fund pull its share of a fee (pull pattern) and returns what it pulled.
+	///      A quote token that takes a surcharge from the sender on top of the amount costs the router
+	///      more than the fund pulls. The treasury's share normally absorbs it; when the fund's share
+	///      leaves too little for that (a split close to 100%), the pull of the whole share fails. It
+	///      is then pulled half first, which shows the surcharge, and then what still fits, so the fee
+	///      is routed instead of staying booked in the ClearingHouse. Any other failure of the fund
+	///      repeats on the first half and reverts as before.
+	function _payFund(uint256 share) internal returns (uint256 pulled) {
+		if (share == 0) return 0;
+		IERC20 token = IERC20(quoteToken);
+		token.forceApprove(insuranceFund, share);
+		try IInsuranceFund(insuranceFund).onFeeReceived(share) {
+			return share;
+		} catch {}
+		uint256 budget = token.balanceOf(address(this));
+		pulled = share - share / 2;
+		IInsuranceFund(insuranceFund).onFeeReceived(pulled);
+		uint256 loss = budget - token.balanceOf(address(this));
+		uint256 room = budget - loss;
+		uint256 surcharge = loss > pulled ? loss - pulled : 0;
+		room = room > surcharge ? room - surcharge : 0;
+		uint256 second = share - pulled;
+		if (second > room) second = room;
+		if (second > 0) {
+			IInsuranceFund(insuranceFund).onFeeReceived(second);
+			pulled += second;
+		}
+		token.forceApprove(insuranceFund, 0);
 	}
 
 	// ===== Admin =====
