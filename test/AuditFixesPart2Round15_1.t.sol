@@ -453,6 +453,13 @@ contract AuditFixesPart2Round15DebtPerMarketTest is BaseTest {
         clearingHouse.openPosition(marketId, xTarget < x, uint128(xTarget < x ? x - xTarget : xTarget - x), 0);
     }
 
+    // what dave owes for a market's liquidation: the advance to its fund, the penalty share to its router
+    function _owedFor(bytes32 marketId) internal view returns (uint256 advance, uint256 penalty) {
+        bool isA = marketId == ETH_PERP;
+        (advance,) = clearingHouse.liquidationDebtsOwedTo(dave, isA ? address(insuranceFund) : address(fundC));
+        (, penalty) = clearingHouse.liquidationDebtsOwedTo(dave, isA ? address(feeRouter) : address(routerC));
+    }
+
     function _tracked(InsuranceFund fund) internal view returns (uint256) {
         return fund.totalReceived() - fund.totalPaid();
     }
@@ -476,27 +483,35 @@ contract AuditFixesPart2Round15DebtPerMarketTest is BaseTest {
     function test_DebtIsRecordedPerMarket() public {
         (uint256 advanceA, uint256 advanceC) = _liquidateBoth();
         (uint256 owed, uint256 owedPenalty, bytes32 lastMarket) = clearingHouse.liquidationDebts(dave, address(usdc));
-        (uint256 owedA, uint256 penaltyA) = clearingHouse.marketLiquidationDebts(dave, ETH_PERP);
-        (uint256 owedC, uint256 penaltyC) = clearingHouse.marketLiquidationDebts(dave, MARKET_C);
+        (uint256 owedA, uint256 penaltyA) = _owedFor(ETH_PERP);
+        (uint256 owedC, uint256 penaltyC) = _owedFor(MARKET_C);
         assertEq(owedA, advanceA, "A's advance");
         assertEq(owedC, advanceC, "C's advance");
         assertEq(owed, advanceA + advanceC, "total advance");
         assertEq(owedPenalty, penaltyA + penaltyC, "total penalty share");
         assertEq(lastMarket, MARKET_C);
-        assertEq(clearingHouse.liquidationDebtMarkets(dave, address(usdc), 0), ETH_PERP);
-        assertEq(clearingHouse.liquidationDebtMarkets(dave, address(usdc), 1), MARKET_C);
+        // the recipients are listed oldest first: A's fund and router, then C's
+        address r0 = clearingHouse.liquidationDebtRecipients(dave, address(usdc), 0);
+        address r1 = clearingHouse.liquidationDebtRecipients(dave, address(usdc), 1);
+        address r2 = clearingHouse.liquidationDebtRecipients(dave, address(usdc), 2);
+        address r3 = clearingHouse.liquidationDebtRecipients(dave, address(usdc), 3);
+        assertTrue(r0 == address(insuranceFund) || r0 == address(feeRouter), "first recipient");
+        assertTrue(r1 == address(insuranceFund) || r1 == address(feeRouter), "second recipient");
+        assertTrue(r2 == address(fundC) || r2 == address(routerC), "third recipient");
+        assertTrue(r3 == address(fundC) || r3 == address(routerC), "fourth recipient");
+        assertTrue(r0 != r1 && r2 != r3, "recipient listed twice");
     }
 
     function test_AdvanceIsRepaidToItsOwnMarketsFund() public {
         uint256 trackedA0 = _tracked(insuranceFund);
         uint256 trackedC0 = _tracked(fundC);
         (uint256 advanceA, uint256 advanceC) = _liquidateBoth();
-        (, uint256 penaltyA) = clearingHouse.marketLiquidationDebts(dave, ETH_PERP);
-        (, uint256 penaltyC) = clearingHouse.marketLiquidationDebts(dave, MARKET_C);
+        (, uint256 penaltyA) = _owedFor(ETH_PERP);
+        (, uint256 penaltyC) = _owedFor(MARKET_C);
 
         // dave later deposits enough to repay everything, which is collected before his withdrawal
-        uint256 surplusA0 = clearingHouse.fundingSurplus(ETH_PERP);
-        uint256 surplusC0 = clearingHouse.fundingSurplus(MARKET_C);
+        uint256 surplusA0 = clearingHouse.recoveredAdvances(address(insuranceFund), address(usdc));
+        uint256 surplusC0 = clearingHouse.recoveredAdvances(address(fundC), address(usdc));
         uint256 pendingA0 = clearingHouse.pendingLiqPenalties(address(feeRouter), address(usdc));
         uint256 pendingC0 = clearingHouse.pendingLiqPenalties(address(routerC), address(usdc));
         uint256 badDebt0 = clearingHouse.totalBadDebt();
@@ -505,42 +520,42 @@ contract AuditFixesPart2Round15DebtPerMarketTest is BaseTest {
         clearingHouse.withdraw(address(usdc), 100e18);
         (uint256 leftInsurance, uint256 leftPenalty,) = clearingHouse.liquidationDebts(dave, address(usdc));
         assertEq(leftInsurance + leftPenalty, 0, "debt left");
-        (leftInsurance, leftPenalty) = clearingHouse.marketLiquidationDebts(dave, ETH_PERP);
+        (leftInsurance, leftPenalty) = _owedFor(ETH_PERP);
         assertEq(leftInsurance + leftPenalty, 0, "A's debt left");
-        (leftInsurance, leftPenalty) = clearingHouse.marketLiquidationDebts(dave, MARKET_C);
+        (leftInsurance, leftPenalty) = _owedFor(MARKET_C);
         assertEq(leftInsurance + leftPenalty, 0, "C's debt left");
         vm.expectRevert();
-        clearingHouse.liquidationDebtMarkets(dave, address(usdc), 0);
+        clearingHouse.liquidationDebtRecipients(dave, address(usdc), 0);
 
         // each market's advance is booked for its own fund and each penalty share for its own router
-        assertEq(clearingHouse.fundingSurplus(ETH_PERP) - surplusA0, advanceA, "A's booking");
-        assertEq(clearingHouse.fundingSurplus(MARKET_C) - surplusC0, advanceC, "C's booking");
+        assertEq(clearingHouse.recoveredAdvances(address(insuranceFund), address(usdc)) - surplusA0, advanceA, "A's booking");
+        assertEq(clearingHouse.recoveredAdvances(address(fundC), address(usdc)) - surplusC0, advanceC, "C's booking");
         assertEq(clearingHouse.pendingLiqPenalties(address(feeRouter), address(usdc)) - pendingA0, penaltyA, "A's router");
         assertEq(clearingHouse.pendingLiqPenalties(address(routerC), address(usdc)) - pendingC0, penaltyC, "C's router");
         assertEq(badDebt0 - clearingHouse.totalBadDebt(), penaltyA + penaltyC, "recovered shares still bad debt");
 
         // after both sweeps each fund holds at least what it held before it advanced anything
-        clearingHouse.sweepFundingSurplus(ETH_PERP);
-        clearingHouse.sweepFundingSurplus(MARKET_C);
+        clearingHouse.sweepRecoveredAdvances(address(insuranceFund), address(usdc));
+        clearingHouse.sweepRecoveredAdvances(address(fundC), address(usdc));
         assertGe(_tracked(insuranceFund), trackedA0, "A's fund not repaid");
         assertGe(_tracked(fundC), trackedC0, "C's fund not repaid");
     }
 
     function test_PartialRepaymentPaysAdvancesFirstOldestMarketFirst() public {
         (uint256 advanceA, uint256 advanceC) = _liquidateBoth();
-        (, uint256 penaltyA) = clearingHouse.marketLiquidationDebts(dave, ETH_PERP);
-        (, uint256 penaltyC) = clearingHouse.marketLiquidationDebts(dave, MARKET_C);
-        uint256 surplusA0 = clearingHouse.fundingSurplus(ETH_PERP);
-        uint256 surplusC0 = clearingHouse.fundingSurplus(MARKET_C);
+        (, uint256 penaltyA) = _owedFor(ETH_PERP);
+        (, uint256 penaltyC) = _owedFor(MARKET_C);
+        uint256 surplusA0 = clearingHouse.recoveredAdvances(address(insuranceFund), address(usdc));
+        uint256 surplusC0 = clearingHouse.recoveredAdvances(address(fundC), address(usdc));
 
         // a deposit that covers A's advance and half of C's
         fundAndDeposit(dave, advanceA + advanceC / 2);
         clearingHouse.recoupLiquidationDebt(dave, address(usdc));
         assertEq(getCollateralBalance(dave), 0, "balance left");
-        assertEq(clearingHouse.fundingSurplus(ETH_PERP) - surplusA0, advanceA, "A's advance not repaid first");
-        assertEq(clearingHouse.fundingSurplus(MARKET_C) - surplusC0, advanceC / 2, "C's booking");
-        (uint256 leftA, uint256 leftPenaltyA) = clearingHouse.marketLiquidationDebts(dave, ETH_PERP);
-        (uint256 leftC, uint256 leftPenaltyC) = clearingHouse.marketLiquidationDebts(dave, MARKET_C);
+        assertEq(clearingHouse.recoveredAdvances(address(insuranceFund), address(usdc)) - surplusA0, advanceA, "A's advance not repaid first");
+        assertEq(clearingHouse.recoveredAdvances(address(fundC), address(usdc)) - surplusC0, advanceC / 2, "C's booking");
+        (uint256 leftA, uint256 leftPenaltyA) = _owedFor(ETH_PERP);
+        (uint256 leftC, uint256 leftPenaltyC) = _owedFor(MARKET_C);
         assertEq(leftA, 0);
         assertEq(leftC, advanceC - advanceC / 2);
         assertEq(leftPenaltyA, penaltyA, "penalty share paid before the advances");
@@ -554,13 +569,13 @@ contract AuditFixesPart2Round15DebtPerMarketTest is BaseTest {
         uint256 pendingC0 = clearingHouse.pendingLiqPenalties(address(routerC), address(usdc));
         fundAndDeposit(dave, leftC + penaltyA + penaltyC);
         clearingHouse.recoupLiquidationDebt(dave, address(usdc));
-        assertEq(clearingHouse.fundingSurplus(ETH_PERP) - surplusA0, advanceA, "A booked C's advance");
-        assertEq(clearingHouse.fundingSurplus(MARKET_C) - surplusC0, advanceC, "C's advance");
+        assertEq(clearingHouse.recoveredAdvances(address(insuranceFund), address(usdc)) - surplusA0, advanceA, "A booked C's advance");
+        assertEq(clearingHouse.recoveredAdvances(address(fundC), address(usdc)) - surplusC0, advanceC, "C's advance");
         assertEq(clearingHouse.pendingLiqPenalties(address(feeRouter), address(usdc)) - pendingA0, penaltyA, "A's router");
         assertEq(clearingHouse.pendingLiqPenalties(address(routerC), address(usdc)) - pendingC0, penaltyC, "C's router");
         (owed, owedPenalty,) = clearingHouse.liquidationDebts(dave, address(usdc));
         assertEq(owed + owedPenalty, 0, "debt left");
         vm.expectRevert();
-        clearingHouse.liquidationDebtMarkets(dave, address(usdc), 0);
+        clearingHouse.liquidationDebtRecipients(dave, address(usdc), 0);
     }
 }

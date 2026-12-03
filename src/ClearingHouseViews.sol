@@ -29,7 +29,6 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
     error LiquidationReactionWindow();
     error LiquidationPriceOutOfBand(uint256 markPriceX18, uint256 indexPriceX18);
     error MarketNotActive();
-    error InvalidFeeRoute();
     error InsufficientMargin();
     error WouldBeLiquidatable();
     error MarginBelowPenalty();
@@ -789,52 +788,47 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
     /// @dev Delegatecall target of ClearingHouse._recoup, after the account's funding was settled.
     ///      Reserved margin is never touched, and nothing is taken while a position of the account on
     ///      the token is liquidatable, so a top-up first supports the live positions. The debt is kept
-    ///      per market (IClearingHouse.MarketLiquidationDebt) and each unit recovered goes to the market
-    ///      it is owed for. The insurance advances are repaid first, oldest market first: the tokens
-    ///      leave the account's balance and are booked to that market's funding surplus, which
-    ///      sweepFundingSurplus pays into its insurance fund. Then the unpaid penalty shares, oldest
-    ///      market first, go to that market's fee router (booked for sweepFees), or to its funding
-    ///      surplus if it has none, and come off totalBadDebt, where they were recorded.
+    ///      per recipient (IClearingHouse.OwedLiquidationDebt): the insurance fund that made an advance
+    ///      and the fee router owed a penalty share, as the liquidated market had them when the debt
+    ///      arose. Each unit recovered goes to its recipient, not to the fund or router the market has
+    ///      now. The advances are repaid first, oldest recipient first, then the penalty shares, which
+    ///      come off totalBadDebt, where they were recorded. The units only move inside the vault, to
+    ///      the recipient's balance, and are booked for sweepRecoveredAdvances (a fund) or sweepFees
+    ///      (a router), so a recipient that cannot be paid never blocks the account's own call.
     function recoupLiquidationDebt(address account, address quoteToken) external {
         uint256 free = _recoupableUnits(account, quoteToken);
         IClearingHouse.LiquidationDebt storage total = liquidationDebts[account][quoteToken];
-        bytes32[] storage owing = liquidationDebtMarkets[account][quoteToken];
+        address[] storage owing = liquidationDebtRecipients[account][quoteToken];
         uint256 n = owing.length;
         for (uint256 pass = 0; pass < 2; pass++) {
             for (uint256 i = 0; i < n && free != 0; i++) {
-                bytes32 marketId = owing[i];
-                IClearingHouse.MarketLiquidationDebt storage d = marketLiquidationDebts[account][marketId];
+                address to = owing[i];
+                IClearingHouse.OwedLiquidationDebt storage d = liquidationDebtsOwedTo[account][to];
                 uint256 units = pass == 0 ? d.insurance : d.penalty;
                 if (units > free) units = free;
                 if (units == 0) continue;
                 free -= units;
-                address router;
                 if (pass == 0) {
                     d.insurance -= units;
                     total.insurance -= units;
-                    emit IClearingHouse.LiquidationDebtRecouped(account, quoteToken, marketId, units, 0);
+                    recoveredAdvances[to][quoteToken] += units;
+                    emit IClearingHouse.LiquidationDebtRecouped(account, quoteToken, to, units, 0);
                 } else {
                     d.penalty -= units;
                     total.penalty -= units;
                     totalBadDebt -= units < totalBadDebt ? units : totalBadDebt;
-                    router = IMarketRegistry(marketRegistry).getMarket(marketId).feeRouter;
-                    emit IClearingHouse.LiquidationDebtRecouped(account, quoteToken, marketId, 0, units);
+                    pendingLiqPenalties[to][quoteToken] += units;
+                    emit IClearingHouse.LiquidationDebtRecouped(account, quoteToken, to, 0, units);
                 }
-                if (router == address(0)) {
-                    ICollateralVault(vault).settlePnL(account, quoteToken, -int256(units));
-                    fundingSurplus[marketId] += units;
-                } else {
-                    ICollateralVault(vault).seize(account, router, quoteToken, units);
-                    pendingLiqPenalties[router][quoteToken] += units;
-                }
+                ICollateralVault(vault).seize(account, to, quoteToken, units);
             }
         }
-        // The markets repaid in full leave the list; the rest keep their order.
+        // The recipients repaid in full leave the list; the rest keep their order.
         uint256 kept;
         for (uint256 i = 0; i < n; i++) {
-            bytes32 marketId = owing[i];
-            IClearingHouse.MarketLiquidationDebt storage d = marketLiquidationDebts[account][marketId];
-            if (d.insurance != 0 || d.penalty != 0) owing[kept++] = marketId;
+            address to = owing[i];
+            IClearingHouse.OwedLiquidationDebt storage d = liquidationDebtsOwedTo[account][to];
+            if (d.insurance != 0 || d.penalty != 0) owing[kept++] = to;
         }
         for (; n > kept; n--) owing.pop();
     }

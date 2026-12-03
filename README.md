@@ -284,6 +284,7 @@ mapping(address => bool) public isAuthorized;
 **Responsibilities**:
 - Receive fees from FeeRouter (`onFeeReceived`) and donations (`donate`); fund it with `donate`, not a plain transfer (owner `sync()` books plain transfers)
 - Receive each market's funding surplus: `ClearingHouse.sweepFundingSurplus` pays it from the vault straight into the fund and books it with `onSurplusReceived`
+- Receive back the advances it made for liquidated accounts once they repay: `ClearingHouse.sweepRecoveredAdvances` pays them from the vault into the fund that advanced them, also booked with `onSurplusReceived`
 - Cover bad debt: when a liquidation realizes a loss (including funding debt carried on the position) beyond the trader's vault balance, ClearingHouse pays the uncovered part from the fund into the CollateralVault, which holds the winners' credits
 - Pay the liquidator incentive when it cannot be collected from the liquidated account
 - Track `totalReceived` / `totalPaid`; payouts are limited to the tracked balance `totalReceived - totalPaid`. `totalPaid` counts what the fund lost (a payout plus any surcharge the token takes from the sender), and `payout` returns the amount it sent, which is less than asked when the surcharge has to fit the balance too
@@ -729,6 +730,16 @@ non-privileged seed wallets (`SEED_LONG_PK`, `SEED_SHORT_PK`) from the environme
   them, switch the market's pair with `setMarketParams`, drain the old router's fees with
   `ClearingHouse.sweepFees`, then revoke. `FeeRouter.setInsuranceFund` is refused while any
   registered market uses the router.
+- **Liquidation debt and rotations.** What a liquidated account still owes is recorded for the fund
+  that made the advance and the router owed the penalty share at the time
+  (`liquidationDebtsOwedTo`), and is repaid to them after the market's pair is switched. A repaid
+  advance is booked in `recoveredAdvances[fund][token]` and paid into that fund by the
+  permissionless `ClearingHouse.sweepRecoveredAdvances(fund, token)`; a repaid penalty share is
+  booked for its router and goes out with `sweepFees`. Keep the old fund's ClearingHouse
+  authorization until its recovered advances are swept, and run both sweeps for an old pair as part
+  of the rotation and again whenever a debtor repays later. For a fund that can no longer take the
+  amount, the owner moves the booking to another fund of the token with
+  `rerouteRecoveredAdvances(fromFund, toFund, token)`, as `reroutePendingFees` does for a router.
 - **CuOracle cadence.** Before a `CuOracleAdapter` with a non-zero `maxAge` is listed (`addMarket` or
   `setOracle`), the oracle owner calls `CuOracle.setMarketRegistry(registry)`.
   `max(minTimeInterval, minCommitRevealDelay) + minCommitRevealDelay` must stay at or below the

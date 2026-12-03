@@ -42,8 +42,9 @@ abstract contract ClearingHouseLogicBase {
     mapping(address => mapping(address => IClearingHouse.LiquidationDebt)) internal liquidationDebts; // slot 20
 
     mapping(address => mapping(bytes32 => IClearingHouse.MarginLock)) internal marginLocks; // slot 21
-    mapping(address => mapping(bytes32 => IClearingHouse.MarketLiquidationDebt)) internal marketLiquidationDebts; // slot 22
-    mapping(address => mapping(address => bytes32[])) internal liquidationDebtMarkets; // slot 23
+    mapping(address => mapping(address => IClearingHouse.OwedLiquidationDebt)) internal liquidationDebtsOwedTo; // slot 22
+    mapping(address => mapping(address => address[])) internal liquidationDebtRecipients; // slot 23
+    mapping(address => mapping(address => uint256)) internal recoveredAdvances; // slot 24
 
     uint256 internal constant BPS_DENOMINATOR = 10_000;
 
@@ -69,6 +70,7 @@ abstract contract ClearingHouseLogicBase {
     error BackingRatioLowered();
     error LiquidationDebtOutstanding();
     error SurplusNotBooked();
+    error InvalidFeeRoute();
 
     // =========================================================================
     // Shared helpers
@@ -81,6 +83,7 @@ abstract contract ClearingHouseLogicBase {
         address account,
         address quoteToken,
         bytes32 marketId,
+        address recipient,
         uint256 insuranceUnits,
         uint256 penaltyUnits
     ) internal {
@@ -88,10 +91,10 @@ abstract contract ClearingHouseLogicBase {
         d.insurance += insuranceUnits;
         d.penalty += penaltyUnits;
         d.marketId = marketId;
-        IClearingHouse.MarketLiquidationDebt storage md = marketLiquidationDebts[account][marketId];
-        if (md.insurance == 0 && md.penalty == 0) liquidationDebtMarkets[account][quoteToken].push(marketId);
-        md.insurance += insuranceUnits;
-        md.penalty += penaltyUnits;
+        IClearingHouse.OwedLiquidationDebt storage od = liquidationDebtsOwedTo[account][recipient];
+        if (od.insurance == 0 && od.penalty == 0) liquidationDebtRecipients[account][quoteToken].push(recipient);
+        od.insurance += insuranceUnits;
+        od.penalty += penaltyUnits;
         emit IClearingHouse.LiquidationDebtRecorded(account, quoteToken, marketId, insuranceUnits, penaltyUnits);
     }
 

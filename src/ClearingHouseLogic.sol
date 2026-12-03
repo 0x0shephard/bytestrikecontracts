@@ -78,6 +78,34 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
     // External entry points (delegatecall targets from ClearingHouse)
     // =========================================================================
 
+    /// @notice Pays the recovered advances booked for `fund` in `token` out of the vault into the fund.
+    /// @dev Delegatecall target of ClearingHouse.sweepRecoveredAdvances. The withdrawal stays within
+    ///      the booked amount (CollateralVault.withdrawWithin): with a token that takes a surcharge
+    ///      from the sender less is sent, and what the vault did not debit stays booked. The fund must
+    ///      book all that arrived, or the sweep reverts and the amount stays booked.
+    function sweepRecoveredAdvances(address fund, address token) external {
+        uint256 amount = recoveredAdvances[fund][token];
+        if (amount == 0) revert AmountZero();
+        (uint256 received, uint256 debited) = ICollateralVault(vault).withdrawWithin(fund, token, amount, fund);
+        recoveredAdvances[fund][token] = amount - debited;
+        if (IInsuranceFund(fund).onSurplusReceived(received) != received) revert SurplusNotBooked();
+        emit IClearingHouse.RecoveredAdvancesSwept(fund, token, received);
+    }
+
+    /// @notice Moves the recovered advances booked for `fromFund` in `token`, and the vault balance
+    ///         that holds them, to `toFund`.
+    /// @dev Delegatecall target of ClearingHouse.rerouteRecoveredAdvances (owner only). The new fund
+    ///      must hold `token`.
+    function rerouteRecoveredAdvances(address fromFund, address toFund, address token) external {
+        uint256 amount = recoveredAdvances[fromFund][token];
+        if (amount == 0) revert AmountZero();
+        if (toFund == fromFund || IInsuranceFund(toFund).quoteToken() != token) revert InvalidFeeRoute();
+        delete recoveredAdvances[fromFund][token];
+        recoveredAdvances[toFund][token] += amount;
+        ICollateralVault(vault).seize(fromFund, toFund, token, amount);
+        emit IClearingHouse.RecoveredAdvancesRerouted(fromFund, toFund, token, amount);
+    }
+
     function applyTrade(
         address account,
         bytes32 marketId,
@@ -762,7 +790,7 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
                     {
                         uint256 drawn = _drawInsurance(m, badDebt);
                         badDebt -= drawn;
-                        if (drawn > 0) _recordLiquidationDebt(account, m.quoteToken, marketId, drawn, 0);
+                        if (drawn > 0) _recordLiquidationDebt(account, m.quoteToken, marketId, m.insuranceFund, drawn, 0);
                     }
                     if (badDebt > 0) {
                         totalBadDebt += badDebt;
