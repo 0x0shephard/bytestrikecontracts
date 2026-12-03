@@ -479,22 +479,36 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
                 units / 2, IOracle(ICollateralVault(vault).oracle()).getPrice(cfg.oracleSymbol), cfg.baseUnit
             );
         }
-        // The protocol's shares earlier calls left owed stay in free collateral for the episode's end.
-        uint256 freeValue = _unowedFreeValue(account, quoteToken, marketId);
-        if (penalty > freeValue) {
-            // The siblings' backing is measured on the whole live balance: _drawSurplusMargin applies the
-            // haircut and caps the backed value at the reserved margin itself, so a balance cut to the
-            // reserved margin's units first would be haircut twice and hide surplus that is there.
-            _drawSurplusMargin(
-                account,
-                quoteToken,
-                _notionalToQuoteUnits(penalty - freeValue, quoteToken),
-                ICollateralVault(vault).balanceOf(account, quoteToken),
-                marketId
-            );
-            freeValue = _unowedFreeValue(account, quoteToken, marketId);
+        // The protocol's shares earlier calls left owed stay in free collateral for the episode's end,
+        // so the penalty is covered when the balance is worth the reserved margin, those shares and
+        // the penalty. What it is short of that is released from the siblings' surplus margin.
+        if (penalty != 0) {
+            (uint256 value, uint256 reserved) = _quoteBacking(account, quoteToken);
+            uint256 shortX18 = penalty + _owedPenaltyShares(account, quoteToken, marketId) + reserved;
+            if (shortX18 > value) {
+                shortX18 -= value;
+                // _drawSurplusMargin takes token units of the live balance and releases margin for
+                // them: their haircut, par-capped value (value / balance per unit) while the balance
+                // covers the reserved margin, and reserved / balance of nominal margin per unit while
+                // it does not. The units are sized at that rate, not at the quote price, so the draw
+                // is not short under a haircut or with the quote token above par.
+                // While size stays open the whole shortfall is released, which includes what the
+                // balance is worth less than the reserved margin: only then does the free value reach
+                // the penalty and the remainder keep its margin. A full close has no remainder to
+                // protect and draws the penalty's value, as before.
+                bool open = position.size != 0;
+                if (!open && shortX18 > penalty) shortX18 = penalty;
+                uint256 perBalance = open && reserved > value ? reserved : value;
+                if (perBalance != 0) {
+                    uint256 balance = ICollateralVault(vault).balanceOf(account, quoteToken);
+                    _drawSurplusMargin(
+                        account, quoteToken, Calculations.mulDivRoundingUp(shortX18, balance, perBalance), balance, marketId
+                    );
+                }
+                uint256 freeValue = _unowedFreeValue(account, quoteToken, marketId);
+                if (penalty > freeValue) _reduceMargin(account, position, penalty - freeValue);
+            }
         }
-        if (penalty > freeValue) _reduceMargin(account, position, penalty - freeValue);
         // The protocol's share stays owed until the episode ends (ClearingHouse._endPenaltyEpisode), so
         // while size stays open the account's collateral first covers the loss of the later calls.
         position.liquidationPenaltyOwed += routeX18;
