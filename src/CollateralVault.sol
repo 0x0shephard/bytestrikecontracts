@@ -6,6 +6,7 @@ import {ICollateralVault} from "./Interfaces/ICollateralVault.sol";
 import {Oracle} from "./Oracle/Oracle.sol";
 import {AccessControlDefaultAdminRules} from "@openzeppelin/contracts/access/extensions/AccessControlDefaultAdminRules.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
+import {IERC20Metadata} from "@openzeppelin/contracts/token/ERC20/extensions/IERC20Metadata.sol";
 import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
 import {Calculations} from "./Libraries/Calculations.sol";
 
@@ -57,8 +58,21 @@ contract CollateralVault is ICollateralVault, AccessControlDefaultAdminRules {
     constructor() AccessControlDefaultAdminRules(INITIAL_DEFAULT_ADMIN_DELAY, msg.sender) {}
 
     /// @notice Set the global Oracle contract used for valuation.
+    /// @dev The oracle cannot be zero, and it must return a non-zero price now for the symbol of every
+    ///      registered token the vault holds: valuing a held balance through an oracle that cannot
+    ///      price it reverts top-ups, closes, liquidations and withdrawals for its holders.
     /// @param _oracle Oracle address implementing getPrice(symbol) returning 1e18 price.
     function setOracle(address _oracle) external onlyAllowed override {
+        require(_oracle != address(0), "CV: oracle=0");
+        address[] memory tokens = registeredTokens;
+        for (uint256 i = 0; i < tokens.length; i++) {
+            if (IERC20(tokens[i]).balanceOf(address(this)) == 0) continue;
+            try Oracle(_oracle).getPrice(collateralConfigs[tokens[i]].oracleSymbol) returns (uint256 pxX18) {
+                require(pxX18 > 0, "CV: oracle price 0");
+            } catch {
+                revert("CV: oracle cannot price");
+            }
+        }
         oracle = _oracle;
         emit OracleSet(_oracle);
     }
@@ -74,7 +88,8 @@ contract CollateralVault is ICollateralVault, AccessControlDefaultAdminRules {
 
     /// @notice Register a new collateral token with full params.
     /// @dev If the token already exists, config is updated but not re-added to array.
-    /// Be mindful that changing baseUnit or oracleSymbol affects valuation.
+    /// baseUnit must be 10**decimals of the token and cannot change once the token is registered.
+    /// Be mindful that changing oracleSymbol affects valuation.
     function registerCollateral(CollateralConfig calldata cfg) external onlyAllowed override {
         require(cfg.token != address(0), "CV: token=0");
         _validateConfig(cfg);
@@ -182,10 +197,14 @@ contract CollateralVault is ICollateralVault, AccessControlDefaultAdminRules {
     }
 
     /// @notice Withdraw collateral on behalf of a user to a destination address. CH only.
-    /// @dev Uses balance delta to support fee-on-transfer tokens. Returns actual amount received.
+    /// @dev Uses balance deltas on both sides. `received` is what the destination actually got (less
+    /// than `amount` for a recipient-side transfer fee). If the token takes more than `amount` from
+    /// the vault (a sender-side surcharge), the extra is debited from the same user's balance too, so
+    /// the vault never holds less than the remaining claims; the withdrawal reverts when the user's
+    /// balance cannot cover it (withdraw less, leaving room for the surcharge).
     /// @param user Account whose balance is decreased.
     /// @param token ERC20 token to withdraw.
-    /// @param amount Amount to withdraw from user's balance.
+    /// @param amount Amount to transfer out of the vault.
     /// @param to Destination address receiving the tokens.
     /// @return received Actual amount received by destination (may be less due to transfer fees).
     function withdrawFor(address user, address token, uint256 amount, address to) external onlyClearingHouse override returns (uint256 received) {
@@ -197,10 +216,20 @@ contract CollateralVault is ICollateralVault, AccessControlDefaultAdminRules {
 
         userBalances[user][token] -= amount;
 
-        // Use balance delta for fee-on-transfer support
+        // Balance deltas: what the destination received and what the vault actually lost
         uint256 balanceBefore = IERC20(token).balanceOf(to);
+        uint256 vaultBefore = IERC20(token).balanceOf(address(this));
         IERC20(token).safeTransfer(to, amount);
         received = IERC20(token).balanceOf(to) - balanceBefore;
+        uint256 vaultAfter = IERC20(token).balanceOf(address(this));
+
+        // Sender-side surcharge: the vault lost more than `amount`; the withdrawing account pays it
+        if (vaultAfter + amount < vaultBefore) {
+            uint256 surcharge = vaultBefore - vaultAfter - amount;
+            require(userBalances[user][token] >= surcharge, "CV: surcharge exceeds balance");
+            userBalances[user][token] -= surcharge;
+            emit WithdrawSurcharge(user, token, surcharge);
+        }
 
         emit Withdraw(msg.sender, user, token, amount, to, received);
     }
@@ -237,8 +266,16 @@ contract CollateralVault is ICollateralVault, AccessControlDefaultAdminRules {
 
     /// @dev Validate collateral config parameters to prevent division-by-zero
     /// and underflow in valuation helpers.
-    function _validateConfig(CollateralConfig calldata cfg) internal pure {
+    function _validateConfig(CollateralConfig calldata cfg) internal view {
         require(cfg.baseUnit > 0, "CV: baseUnit zero");
+        // The unit every raw balance is read in: set from the token's decimals at first registration
+        // and fixed from then on, so live balances are never reinterpreted.
+        uint256 registeredUnit = collateralConfigs[cfg.token].baseUnit;
+        if (registeredUnit == 0) {
+            require(cfg.baseUnit == 10 ** uint256(IERC20Metadata(cfg.token).decimals()), "CV: baseUnit != decimals");
+        } else {
+            require(cfg.baseUnit == registeredUnit, "CV: baseUnit change");
+        }
         // A 100% haircut would value every balance at 0 and freeze positions quoted in the token
         require(cfg.haircutBps < BPS_DENOMINATOR, "CV: haircutBps exceeds max");
         require(cfg.liqIncentiveBps <= BPS_DENOMINATOR, "CV: liqIncentiveBps exceeds max");
@@ -278,7 +315,10 @@ contract CollateralVault is ICollateralVault, AccessControlDefaultAdminRules {
     }
 
     /// @notice Sum haircut-adjusted USD value across all enabled collaterals for a user.
-    /// @dev Skips tokens whose oracle fails to prevent blocking critical operations.
+    /// @dev Skips a token whose oracle price cannot be read (the call reverts or returns 0), so one
+    ///      failed feed does not make the whole view revert. The sum is then a lower bound: it leaves
+    ///      out the balance held in that token. Use getTokenValueX18 for a per-token value that
+    ///      reverts on a failed feed.
     function getAccountCollateralValueX18(address user) external view override returns (uint256 usdX18) {
         address[] memory tokens = registeredTokens;
         for (uint256 i = 0; i < tokens.length; i++) {
@@ -287,7 +327,12 @@ contract CollateralVault is ICollateralVault, AccessControlDefaultAdminRules {
             uint256 bal = userBalances[user][tokens[i]];
             if (bal == 0) continue;
 
-            uint256 pxX18 = Oracle(oracle).getPrice(cfg.oracleSymbol);
+            uint256 pxX18;
+            try Oracle(oracle).getPrice(cfg.oracleSymbol) returns (uint256 px) {
+                pxX18 = px;
+            } catch {
+                continue;
+            }
             if (pxX18 == 0) continue;
 
             uint256 v = Calculations.mulDiv(pxX18, bal, cfg.baseUnit);

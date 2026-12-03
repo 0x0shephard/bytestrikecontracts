@@ -22,6 +22,16 @@ interface IPenaltyEpisode {
 /// @dev Storage layout comes from ClearingHouseLogicBase and MUST mirror ClearingHouse exactly.
 ///      Selectors not implemented here (views moved out for size) are forwarded by the fallback to
 ///      ClearingHouseViews, which runs in the same storage context.
+/// @dev Optional extension of the quote oracle: unreadable periods ended by a change of its settings.
+interface IOracleOutageHistory {
+    function restoredOutageSince(string memory symbol, uint256 afterTime) external view returns (uint256);
+}
+
+/// @dev The vAMM's last funding accrual time.
+interface IFundingClock {
+    function lastFundingTimestamp() external view returns (uint64);
+}
+
 contract ClearingHouseLogic is ClearingHouseLogicBase {
     using Calculations for uint256;
 
@@ -32,8 +42,8 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
         _views = address(new ClearingHouseViews());
     }
 
-    /// @dev Forwards the views that live in ClearingHouseViews (pendingFunding, settledMargin,
-    ///      checkOpenInterestCaps). Reached only through ClearingHouse's delegatecall, so the second
+    /// @dev Forwards the functions that live in ClearingHouseViews (the views, the admin setters,
+    ///      fillOpen, sweepFundingSurplus, removeMargin and the liquidation steps). Reached only through ClearingHouse's delegatecall, so the second
     ///      delegatecall keeps ClearingHouse's storage, msg.sender and address(this).
     fallback() external {
         address target = _views;
@@ -72,7 +82,6 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
     );
     event FundingSettled(bytes32 indexed marketId, address indexed account, int256 fundingPayment);
     event BadDebtRecorded(address indexed account, bytes32 indexed marketId, uint256 shortfall);
-    event FundingSurplusSwept(bytes32 indexed marketId, address indexed insuranceFund, uint256 amount);
     event HoldingFeeRateSet(bytes32 indexed marketId, uint256 rateBpsPerYear);
 
     // =========================================================================
@@ -88,53 +97,6 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
         uint256 closeQuote
     ) external {
         _applyTrade(account, marketId, baseDelta, quoteDelta, isLiquidation, closeQuote);
-    }
-
-    /// @notice Fills an openPosition trade on the vAMM; ClearingHouse then applies it with applyTrade.
-    /// @dev Delegatecall target of ClearingHouse.openPosition. A flip (an opposite-side trade larger
-    ///      than the position) is filled as two swaps, the closing size first and then the rest, so
-    ///      the closed position is realized at the closing swap's price and the new position entered
-    ///      at the opening swap's price, as closePosition followed by openPosition would. The caller's
-    ///      amountLimit applies to the summed quote (scaled to the filled size if a reserve floor
-    ///      clamps a leg); if the closing swap is clamped, the opening one is skipped.
-    ///      Returns the trade deltas, the closing swap quote of a flip (else 0) and the average price.
-    function fillOpen(address account, bytes32 marketId, bool isLong, uint128 size, uint256 amountLimit)
-        external
-        returns (int256 baseDelta, int256 quoteDelta, uint256 closeQuote, uint256 avgPriceX18)
-    {
-        IVAMM vamm = IVAMM(IMarketRegistry(marketRegistry).getMarket(marketId).vamm);
-        int256 s0 = positions[account][marketId].size;
-        uint256 absS0 = uint256(s0 >= 0 ? s0 : -s0);
-        if (s0 == 0 || (s0 > 0) == isLong || uint256(size) <= absS0) {
-            (baseDelta, quoteDelta, avgPriceX18) = _swap(vamm, isLong, size, amountLimit);
-        } else {
-            (baseDelta, quoteDelta,) = _swap(vamm, isLong, uint128(absS0), 0);
-            closeQuote = uint256(quoteDelta >= 0 ? quoteDelta : -quoteDelta);
-            if (uint256(baseDelta >= 0 ? baseDelta : -baseDelta) == absS0) {
-                (int256 b2, int256 q2,) = _swap(vamm, isLong, size - uint128(absS0), 0);
-                baseDelta += b2;
-                quoteDelta += q2;
-            }
-            uint256 filled = uint256(baseDelta >= 0 ? baseDelta : -baseDelta);
-            uint256 totalQuote = uint256(quoteDelta >= 0 ? quoteDelta : -quoteDelta);
-            if (amountLimit != 0) {
-                // Same rule as the vAMM: a total for `size`, scaled to the filled size.
-                require(
-                    isLong
-                        ? totalQuote <= Calculations.mulDiv(amountLimit, filled, size)
-                        : totalQuote >= Calculations.mulDivRoundingUp(amountLimit, filled, size),
-                    "slippage"
-                );
-            }
-            avgPriceX18 = Calculations.mulDiv(totalQuote, 1e18, filled);
-        }
-    }
-
-    function _swap(IVAMM vamm, bool isLong, uint128 size, uint256 limit)
-        internal
-        returns (int256, int256, uint256)
-    {
-        return isLong ? vamm.buyBase(size, limit) : vamm.sellBase(size, limit);
     }
 
     /// @notice Sets a market's holding fee rate, in bps of notional per year.
@@ -194,27 +156,6 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
         }
     }
 
-    /// @notice Moves a market's booked funding surplus out of the vault to the market's insurance fund.
-    /// @dev Delegatecall target of ClearingHouse.sweepFundingSurplus (which holds the reentrancy guard).
-    function sweepFundingSurplus(bytes32 marketId) external {
-        IMarketRegistry.Market memory m = IMarketRegistry(marketRegistry).getMarket(marketId);
-        if (!(m.vamm != address(0))) revert MarketNotFound();
-        uint256 amount = fundingSurplus[marketId];
-        if (amount == 0) revert AmountZero();
-        if (m.insuranceFund == address(0)) revert ZeroAddress();
-        fundingSurplus[marketId] = 0;
-
-        // The payers' excess debits sit in the vault with no owner: book them to the clearing house,
-        // withdraw them, and donate them to the fund (pull pattern).
-        ICollateralVault(vault).settlePnL(address(this), m.quoteToken, int256(amount));
-        uint256 received = ICollateralVault(vault).withdrawFor(address(this), m.quoteToken, amount, address(this));
-        SafeERC20.forceApprove(IERC20(m.quoteToken), m.insuranceFund, received);
-        IInsuranceFund(m.insuranceFund).donate(received);
-        emit FundingSurplusSwept(marketId, m.insuranceFund, received);
-    }
-
-
-
     /// @dev Brings the market's holding fee index up to the vAMM's funding clock: the current rate is
     ///      accrued over the seconds funding has accrued since the last call (vAMM.liveFundingSeconds),
     ///      so time funding skips (market paused, quote or index oracle down, gaps past the 1 hour
@@ -231,8 +172,8 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
     }
 
     /// @dev Charges a position's holding fee like a funding debit: paid up to its margin plus the free
-    ///      collateral, the paid part credited to the market's fee router (booked for sweepFees) or,
-    ///      without a router, to the funding surplus for the insurance fund. The unpaid part is carried
+    ///      collateral, the units debited credited to the market's fee router (booked for sweepFees)
+    ///      or, without a router, to the funding surplus for the insurance fund. The unpaid part is carried
     ///      as funding debt with a surplus share, so once paid it goes to the insurance fund.
     function _chargeHoldingFee(
         address account,
@@ -241,10 +182,11 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
         IMarketRegistry.Market memory m,
         uint256 feeX18
     ) internal {
-        (uint256 paidX18, uint256 unpaidX18) = _chargeFunding(account, marketId, position, m.quoteToken, feeX18);
+        // The fee's destination is credited the token units the payer was debited (rounded up, and
+        // clamped to its balance), so no unit leaves the payer without reaching the destination.
+        (uint256 units, uint256 unpaidX18) = _chargeFunding(account, marketId, position, m.quoteToken, feeX18);
         position.fundingDebt += unpaidX18;
         position.fundingDebtSurplus += unpaidX18;
-        uint256 units = _pnlToQuoteUnits(paidX18, m.quoteToken, false);
         if (units == 0) return;
         if (m.feeRouter == address(0)) {
             fundingSurplus[marketId] += units;
@@ -474,8 +416,9 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
 
         if (!isLiquidation && absBaseDelta > 0) {
             if (m.feeBps > 0) {
-                uint256 notional2 = Calculations.mulDivRoundingUp(absBaseDelta, execPxX18, 1e18);
-                tradeFee = Calculations.mulDivRoundingUp(notional2, m.feeBps, BPS_DENOMINATOR);
+                // On the quote the vAMM actually exchanged: a notional rebuilt from the truncated
+                // execution price can be smaller.
+                tradeFee = Calculations.mulDivRoundingUp(absQuote, m.feeBps, BPS_DENOMINATOR);
             }
             // Every voluntary trade that opens, increases or flips must leave the quote collateral
             // value at or above reserved margin plus fee, even on a zero-fee market. A pure
@@ -568,15 +511,19 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
         // it when that moment is unknown. The holding fee index follows the same clock.
         {
             uint64 liveUntil = type(uint64).max;
-            if (!_indexOracleLive(m.oracle)) liveUntil = _unavailableSince(m.oracle, "");
-            if (!_quoteOracleLive(m.quoteToken)) {
-                uint64 quoteLiveUntil = _quoteUnavailableSince(m.quoteToken);
-                if (quoteLiveUntil < liveUntil) liveUntil = quoteLiveUntil;
-            }
+            bool down = !_indexOracleLive(m.oracle);
+            if (down) liveUntil = _unavailableSince(m.oracle, "");
+            (uint64 quoteLiveUntil, bool quoteDown) = _quoteLiveUntil(m.quoteToken, m.vamm);
+            if (quoteLiveUntil < liveUntil) liveUntil = quoteLiveUntil;
             if (liveUntil != type(uint64).max) {
                 vamm.skipFunding(liveUntil);
-                _accrueHoldingFee(marketId, m.vamm);
-                return;
+                // While a price is down nothing can be settled. After an outage that an oracle
+                // setting change ended, both are readable: the clock has been moved past the outage
+                // and the account is settled below as usual.
+                if (down || quoteDown) {
+                    _accrueHoldingFee(marketId, m.vamm);
+                    return;
+                }
             }
         }
         // The vAMM's own funding flushes use the quote token to skip quote outages too.
@@ -685,6 +632,8 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
                 }
             }
             _isMarketActive[user][marketId] = false;
+            // The closed position's depositMargin lock ends with it.
+            delete marginLocks[user][marketId];
         }
     }
 
@@ -695,18 +644,18 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
     /// the account's other positions, nor an owed share that its episode's end must collect. The paying margin is cut by
     /// the nominal margin the payment used: the value paid, or paid * R / V when the balance value V
     /// is below the reserved margin R, so the other margins keep their backing ratio. Returns the
-    /// value paid and the value left unpaid, which the caller carries as funding debt.
+    /// token units debited and the value left unpaid, which the caller carries as funding debt.
     function _chargeFunding(
         address account,
         bytes32 marketId,
         IClearingHouse.PositionView storage position,
         address quoteToken,
         uint256 debitX18
-    ) internal returns (uint256 paidX18, uint256 unpaidX18) {
+    ) internal returns (uint256 paid, uint256 unpaidX18) {
         (uint256 value, uint256 reserved) = _unowedBacking(account, quoteToken, marketId);
         uint256 cap = _capX18(position.margin, value, reserved);
-        paidX18 = debitX18 < cap ? debitX18 : cap;
-        uint256 paid = _pnlToQuoteUnits(paidX18, quoteToken, true);
+        uint256 paidX18 = debitX18 < cap ? debitX18 : cap;
+        paid = _pnlToQuoteUnits(paidX18, quoteToken, true);
         uint256 available = ICollateralVault(vault).balanceOf(account, quoteToken);
         if (paid > available) {
             paid = available;
@@ -822,7 +771,13 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
                     badDebt -= dropped;
                     // The winners' credits sit in the vault: back the uncovered loss with insurance
                     // tokens paid into the vault, and record only what the fund cannot pay.
-                    badDebt -= _drawInsurance(m, badDebt);
+                    // What the fund advances stays owed by the liquidated account and is collected
+                    // from its later free balance on the quote token (recoupLiquidationDebt).
+                    {
+                        uint256 drawn = _drawInsurance(m, badDebt);
+                        badDebt -= drawn;
+                        if (drawn > 0) _recordLiquidationDebt(account, m.quoteToken, marketId, drawn, 0);
+                    }
                     if (badDebt > 0) {
                         totalBadDebt += badDebt;
                         emit BadDebtRecorded(account, marketId, badDebt);
@@ -930,19 +885,32 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
     }
 
 
-    /// @dev When the vault oracle's quote-token price became unreadable (0 if unknown or unsupported).
-    function _quoteUnavailableSince(address quoteToken) internal view returns (uint64) {
-        return _unavailableSince(
-            ICollateralVault(vault).oracle(), ICollateralVault(vault).getConfig(quoteToken).oracleSymbol
-        );
+    /// @dev Until when funding could be settled in the quote token since the market's last accrual:
+    ///      type(uint64).max while the vault oracle prices it and reports no outage that an owner
+    ///      change of the oracle ended since then (IOracleOutageHistory); otherwise when the price
+    ///      became unreadable (0 if unknown or unsupported). `down` tells whether it is unreadable now.
+    function _quoteLiveUntil(address quoteToken, address vamm) internal view returns (uint64, bool down) {
+        address quoteOracle = ICollateralVault(vault).oracle();
+        string memory sym = ICollateralVault(vault).getConfig(quoteToken).oracleSymbol;
+        if (!_quoteOracleLive(quoteToken)) return (_unavailableSince(quoteOracle, sym), true);
+        uint256 g = gasleft();
+        try IOracleOutageHistory(quoteOracle).restoredOutageSince(sym, IFundingClock(vamm).lastFundingTimestamp())
+        returns (uint256 since) {
+            if (since < type(uint64).max) return (uint64(since), false);
+        } catch {
+            _probeGas(g);
+        }
+        return (type(uint64).max, false);
     }
 
     /// @dev When the oracle's price for `sym` became unreadable (IOracleAvailability; 0 if unknown or
     ///      unsupported).
     function _unavailableSince(address priceOracle, string memory sym) internal view returns (uint64) {
+        uint256 g = gasleft();
         try IOracleAvailability(priceOracle).priceUnavailableSince(sym) returns (uint256 t) {
             return t > block.timestamp ? 0 : uint64(t);
         } catch {
+            _probeGas(g);
             return 0;
         }
     }
@@ -950,9 +918,11 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
     /// @dev True when the market's index oracle is set and returns a non-zero price.
     function _indexOracleLive(address oracle) internal view returns (bool) {
         if (oracle == address(0)) return false;
+        uint256 g = gasleft();
         try IOracle(oracle).getPrice() returns (uint256 priceX18) {
             return priceX18 > 0;
         } catch {
+            _probeGas(g);
             return false;
         }
     }

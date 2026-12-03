@@ -7,6 +7,16 @@ import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
 import {Ownable2Step, Ownable} from "@openzeppelin/contracts/access/Ownable2Step.sol";
 
+/// @dev The ClearingHouse's registry getter.
+interface IRouterClearingHouse {
+	function marketRegistry() external view returns (address);
+}
+
+/// @dev MarketRegistry's count of markets routing through a router.
+interface IRouterDependencies {
+	function routerMarketCount(address router) external view returns (uint256);
+}
+
 /// @title FeeRouter
 /// @notice Token-specific router that receives fees and routes to InsuranceFund.
 /// @dev Deploy one instance per quote token. Clearinghouse should transfer tokens here first, then call hooks.
@@ -117,8 +127,16 @@ contract FeeRouter is IFeeRouter, Ownable2Step {
 	// ===== Admin =====
 
 	/// @inheritdoc IFeeRouter
+	/// @dev While a share of fees goes to the fund, the new fund must already accept this router
+	///      (InsuranceFund.setFeeRouter), or every push would be refused and the fees left pending.
+	/// @dev Refused while a registered market routes through this router (the count kept by the
+	///      registry of this router's ClearingHouse): retargeting would send the market's fees to a
+	///      fund other than the one its losses are drawn from. To rotate a live destination, deploy a
+	///      new router for the new fund and switch the market's pair with MarketRegistry.setMarketParams.
 	function setInsuranceFund(address fund) external override onlyOwner {
 		require(fund != address(0), "FR: fund=0");
+		require(liveMarketCount() == 0, "FR: router in use");
+		_requireFundAcceptsRouter(fund, tradeToFundBps, liqToFundBps);
 		insuranceFund = fund;
 		emit InsuranceFundSet(fund);
 	}
@@ -140,11 +158,28 @@ contract FeeRouter is IFeeRouter, Ownable2Step {
 	}
 
 	/// @inheritdoc IFeeRouter
+	/// @dev A positive fund share needs the fund to accept this router first (InsuranceFund.setFeeRouter).
 	function setSplits(uint16 _tradeToFundBps, uint16 _liqToFundBps) external override onlyOwner {
 		require(_tradeToFundBps <= BPS_DENOMINATOR && _liqToFundBps <= BPS_DENOMINATOR, "FR: bps>1e4");
+		_requireFundAcceptsRouter(insuranceFund, _tradeToFundBps, _liqToFundBps);
 		tradeToFundBps = _tradeToFundBps;
 		liqToFundBps = _liqToFundBps;
 		emit SplitsSet(_tradeToFundBps, _liqToFundBps);
+	}
+
+	/// @notice Registered markets that route their fees through this router, read from the registry
+	///         of this router's ClearingHouse.
+	function liveMarketCount() public view returns (uint256) {
+		if (clearinghouse.code.length == 0) return 0;
+		address registry = IRouterClearingHouse(clearinghouse).marketRegistry();
+		return IRouterDependencies(registry).routerMarketCount(address(this));
+	}
+
+	/// @dev With a positive fund share, `fund` must list this router as a fee router.
+	function _requireFundAcceptsRouter(address fund, uint16 tradeBps, uint16 liqBps) internal view {
+		if (tradeBps > 0 || liqBps > 0) {
+			require(IInsuranceFund(fund).isRouter(address(this)), "FR: fund does not accept router");
+		}
 	}
 
 	/// @notice Disabled: renouncing would permanently remove split, insurance fund and treasury-admin authority.

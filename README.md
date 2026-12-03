@@ -409,13 +409,17 @@ clearingHouse.addMargin(marketId, amount)
 // Deposit quote tokens straight into a position's margin (top-up)
 clearingHouse.depositMargin(marketId, tokenAmount)
 // Works while vault deposits are paused, the caps are full or the quote token is disabled
-// (being retired); reverts if the position's equity
-// after it (margin + unrealizedPnL at the index - funding debt) exceeds IMR * size * max(mark, index)
+// (being retired); reverts if the position's equity after it
+// (margin + min(unrealizedPnL at the index, 0) - funding debt) exceeds IMR * size * index.
+// The index alone bounds it: a mark pushed up for one block cannot enlarge the top-up.
+// The amount is locked in the position (marginLocks): removeMargin does not count it towards
+// the initial margin it must leave, so it is released only as the position is reduced or closed.
 
 // Remove margin from position to collateral
 clearingHouse.removeMargin(marketId, amount)
 // Checked (unrealizedPnL at the index, funding debt deducted):
-//          remaining margin + min(unrealizedPnL, 0) >= IMR * size * max(mark, index)
+//          remaining margin + min(unrealizedPnL, 0) - locked depositMargin amount
+//              >= IMR * size * max(mark, index)
 //          remaining margin + unrealizedPnL >= MMR, and remaining margin >= liquidation penalty
 // Transfers from position.margin back to vault balance
 ```
@@ -529,6 +533,8 @@ position.lastFundingIndex = cumulativeFundingPerUnitX18
 ```
 
 **Funding debt**: a funding debit larger than the trader's vault balance is not written off. The part the balance cannot pay is kept on the position as `fundingDebt`, netted against later funding, retried against the balance at every settlement (and after the account's other markets on the same quote token are settled, so their credits pay it), and subtracted from equity in every margin check. A position carrying funding debt, or whose pending funding would leave it with debt, is liquidatable. The debt is settled when the position closes or flips: a voluntary close that cannot pay it reverts, a liquidation writes off the rest (insurance fund first, then `totalBadDebt`).
+
+**Quote oracle outages and setting changes**: funding and the holding fee accrue only for time in which the quote price was readable. A change of the quote oracle's settings (stale period, price feed, sequencer uptime feed) does not reclassify time that already passed: a price the change makes unreadable counts as live until the change (`Oracle.policyMarks`), and an unreadable period the change ends stays uncharged (`Oracle.restoredOutageSince`, read by ClearingHouse and the vAMM with the market's last funding time). The first settlement after such a recovery accrues up to the start of the outage and skips the rest up to that settlement, so settle every market (`settleFunding(marketId, address(0))`) in the transaction that changes the setting. An oracle read that fails because the caller supplied too little gas is not taken for an outage: the call reverts (`OracleProbeOutOfGas`).
 
 ---
 
@@ -718,6 +724,37 @@ forge script script/<Script>.s.sol:<Contract> \
 
 Inside scripts, the signer address is `msg.sender`. Seed-trade scripts still read the
 non-privileged seed wallets (`SEED_LONG_PK`, `SEED_SHORT_PK`) from the environment.
+
+### Deployment and Operations Notes
+
+- **Registry binding.** After deploying the ClearingHouse proxy, the registry's default admin calls
+  `MarketRegistry.setClearingHouse(proxy)` once, before the first `addMarket`. The proxy must already
+  read that registry, the value cannot be changed afterwards, and every market's vAMM must be
+  initialized with the same proxy.
+- **Insurance fund and fee router.** Construct each `InsuranceFund` with the ClearingHouse proxy
+  (this records it and authorizes it for payouts), and call `fund.setFeeRouter(router, true)` before
+  `addMarket` or `setMarketParams` names the pair; the router permission is required whenever the
+  router sends a share of trade fees or liquidation penalties to the fund. The router's
+  `insuranceFund` must be the market's fund, and the router must be bound to the same ClearingHouse
+  as the market's vAMM.
+- **Rotating a fund or router.** The fund's ClearingHouse authorization cannot be revoked while a
+  registered market (paused ones included) uses the fund, and a router's permission cannot be revoked
+  while a market pairs it with the fund and it sends the fund a share, or while the ClearingHouse
+  still holds fees booked for it. To rotate: deploy a new fund and a new router that names it, wire
+  them, switch the market's pair with `setMarketParams`, drain the old router's fees with
+  `ClearingHouse.sweepFees`, then revoke. `FeeRouter.setInsuranceFund` is refused while any
+  registered market uses the router.
+- **CuOracle cadence.** Before a `CuOracleAdapter` with a non-zero `maxAge` is listed (`addMarket` or
+  `setOracle`), the oracle owner calls `CuOracle.setMarketRegistry(registry)`.
+  `minTimeInterval + minCommitRevealDelay` must stay at or below the smallest such `maxAge` among the
+  registry's markets; the registry checks it on listing and the oracle's cadence setters keep it.
+- **Key cutover.** `MultisigKeyCutover` revokes `OLD_ORACLE_PUBLISHER` (default `OLD_ADMIN`) and every
+  address in `OLD_ORACLE_PUBLISHERS` (comma-separated). List every retiring publisher there: on a
+  CuOracle that reports `publisherCount`, the run reverts unless the new publisher is the only one
+  left.
+- **Sender-surcharge collateral.** For a collateral token that takes an extra amount from the sender
+  on transfer, a withdrawal also debits that surcharge from the withdrawing account's vault balance,
+  and reverts when the remaining balance cannot cover it.
 
 ---
 

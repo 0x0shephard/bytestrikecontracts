@@ -88,6 +88,16 @@ contract ClearingHouse is Initializable, Ownable2StepUpgradeable, UUPSUpgradeabl
     /// @dev vAMM.liveFundingSeconds at the market's last holding fee accrual (ClearingHouseLogic).
     mapping(bytes32 marketId => uint256) internal holdingFeeLiveSecondsAt; // slot 19
 
+    /// @notice What a liquidated account still owes on a quote token, in token units: the insurance
+    ///         fund's advance for it and its unpaid protocol penalty share (IClearingHouse.LiquidationDebt).
+    /// @dev Mirrored in ClearingHouseLogicBase. Recorded by liquidations, collected by _recoup.
+    mapping(address account => mapping(address quoteToken => LiquidationDebt)) public liquidationDebts; // slot 20
+
+    /// @notice Margin each position received through depositMargin and may not take out again with
+    ///         removeMargin (IClearingHouse.MarginLock).
+    /// @dev Mirrored in ClearingHouseLogicBase; written by ClearingHouseViews.lockMarginTopUp.
+    mapping(address account => mapping(bytes32 marketId => MarginLock)) public marginLocks; // slot 21
+
     /// @notice Band used when a market has none set: 5%.
     uint256 public constant DEFAULT_LIQUIDATION_PRICE_BAND_BPS = 500;
     /// @notice Narrowest liquidation price band a market may have, and so the smallest allowed gap
@@ -123,6 +133,7 @@ contract ClearingHouse is Initializable, Ownable2StepUpgradeable, UUPSUpgradeabl
     error InsufficientQuoteCollateral();
     error InsufficientQuoteForFee();
     error InvalidAdmin();
+    error InvalidFeeRoute();
     error InvalidHoldingFeeRate();
     error BackingRatioLowered();
     error InvalidLiquidationPriceBand();
@@ -135,8 +146,10 @@ contract ClearingHouse is Initializable, Ownable2StepUpgradeable, UUPSUpgradeabl
     error LiquidationReactionWindow();
     error MMRZero();
     error MarginBelowPenalty();
+    error MarginTopUpLocked();
     error MarketNotActive();
     error MarketNotFound();
+    error OracleProbeOutOfGas();
     error MinExceedsMax();
     error MustLiquidateMore();
     error NoPosition();
@@ -243,13 +256,18 @@ contract ClearingHouse is Initializable, Ownable2StepUpgradeable, UUPSUpgradeabl
     /// @dev Stays open while the vault's deposits are paused or its caps are full, so a fully allocated
     ///      trader can always defend a position. Bounded: the position's equity after the top-up (margin
     ///      valued at the backing collateral, plus min(unrealized PnL at the index, 0), minus funding
-    ///      debt, as removeMargin measures it) may not exceed its initial margin at max(mark, index), so
-    ///      a top-up only restores what the position needs. Profit does not count, so a position in
-    ///      profit but carrying funding debt it cannot pay can still be cured. removeMargin keeps that margin locked while the position is below it.
+    ///      debt, as removeMargin measures it) may not exceed its initial margin at the index, so a
+    ///      top-up only restores what the position needs and a mark pushed up for one block cannot
+    ///      enlarge it. Profit does not count, so a position in profit but carrying funding debt it
+    ///      cannot pay can still be cured. The amount stays locked in the position (marginLocks):
+    ///      removeMargin does not count it towards the initial margin it must leave, so it is released
+    ///      only as the position is reduced or closed.
     /// @param marketId The market of the position.
     /// @param amount The amount of the market's quote token to deposit, in token units.
     function depositMargin(bytes32 marketId, uint256 amount) external override nonReentrant {
-        _settleFundingInternal(marketId, msg.sender);
+        // Every position on the market's quote token is settled first, so the penalty episode this
+        // top-up may close collects its owed share against the backing their funding leaves.
+        _settleAccountFunding(msg.sender, marketId, true);
         if (!(amount > 0)) revert AmountZero();
         PositionView storage position = positions[msg.sender][marketId];
         if (position.size == 0) revert NoPosition();
@@ -258,18 +276,11 @@ contract ClearingHouse is Initializable, Ownable2StepUpgradeable, UUPSUpgradeabl
             _quoteValueX18(m.quoteToken, ICollateralVault(vault).depositForMargin(m.quoteToken, amount, msg.sender));
         position.margin += valueX18;
         _totalReservedMargin[msg.sender] += valueX18;
-        (int256 equityAfter,) = _marginState(msg.sender, marketId);
-        uint256 markPrice = IVAMM(m.vamm).getMarkPrice();
-        uint256 riskPrice = _getRiskPrice(m);
-        {
-            // Unrealized profit does not count, as in removeMargin: min(unrealized PnL at the index, 0).
-            int256 unrealizedPnL = _computeUnrealizedPnL(position, riskPrice);
-            if (unrealizedPnL > 0) equityAfter -= unrealizedPnL;
-        }
-        uint256 imrMargin = uint256(position.size > 0 ? position.size : -position.size).mulDiv(
-            markPrice > riskPrice ? markPrice : riskPrice, 1e18
-        ).mulDiv(marketRiskParams[marketId].imrBps, BPS_DENOMINATOR);
-        if (equityAfter > int256(imrMargin)) revert ExceedsMarginTopUp();
+        // Bounds the top-up by the position's shortfall from its initial margin at the index and locks
+        // it against removeMargin (ClearingHouseViews.lockMarginTopUp).
+        _delegate(
+            abi.encodeWithSignature("lockMarginTopUp(address,bytes32,uint256)", msg.sender, marketId, valueX18)
+        );
         _endPenaltyEpisode(msg.sender, marketId);
         emit CollateralDeposited(msg.sender, m.quoteToken, amount);
         emit MarginAdded(msg.sender, marketId, valueX18);
@@ -285,19 +296,26 @@ contract ClearingHouse is Initializable, Ownable2StepUpgradeable, UUPSUpgradeabl
 
         // Settle funding for all active markets to ensure margin values are current
         _settleAccountFunding(msg.sender, bytes32(0), false);
+        // What the account owes from earlier liquidations is collected from its free balance first.
+        _recoup(msg.sender, token);
 
-        // Ensure the withdrawn token's remaining balance still covers all margin
-        // reserved against it.
+        // The withdrawn token's remaining balance must still cover all margin reserved against it
+        // (checked after the vault call, below).
         uint256 reservedForToken = _reservedMarginForToken(msg.sender, token);
         if (reservedForToken > 0) {
             uint256 balAfter = ICollateralVault(vault).balanceOf(msg.sender, token);
             if (!(balAfter >= amount)) revert InsufficientBalance();
-            uint256 valueAfter = _quoteValueX18(token, balAfter - amount);
-            if (!(valueAfter >= reservedForToken)) revert InsufficientQuoteCollateral();
         }
 
         // withdrawFor returns actual received amount (fee-on-transfer support)
         uint256 received = ICollateralVault(vault).withdrawFor(msg.sender, token, amount, msg.sender);
+
+        // Checked on the balance the vault left, not on balance - amount: the vault debits what it
+        // actually lost, which for a token with a sender-side surcharge is more than `amount`.
+        if (
+            reservedForToken > 0
+                && _quoteValueX18(token, ICollateralVault(vault).balanceOf(msg.sender, token)) < reservedForToken
+        ) revert InsufficientQuoteCollateral();
 
         // Post-withdrawal check: no position backed by the withdrawn token may become liquidatable.
         // Positions on other quote tokens are unaffected, so their feeds cannot block the withdrawal.
@@ -314,10 +332,14 @@ contract ClearingHouse is Initializable, Ownable2StepUpgradeable, UUPSUpgradeabl
     ///      index cannot be read (the topped-up one or another) counts as not liquidatable for this
     ///      check, so one stale feed does not block top-ups. The protocol penalty shares the account's
     ///      positions still owe cannot be moved, so they stay collectable when their episode ends.
+    ///      Funding is settled for every position of the account on the market's quote token first.
     /// @param marketId The ID of the market for the position.
     /// @param amount The amount of margin to add (in quote currency value, 1e18).
     function addMargin(bytes32 marketId, uint256 amount) external override {
-        _settleFundingInternal(marketId, msg.sender);
+        // Every position on the market's quote token is settled first: a sibling's pending funding
+        // debit lowers its reserved margin by more than it lowers the haircut value of the balance,
+        // so the sibling check and the free collateral below are read after it.
+        _settleAccountFunding(msg.sender, marketId, true);
         if (!(amount > 0)) revert AmountZero();
         if (positions[msg.sender][marketId].size == 0) revert NoPosition();
         IMarketRegistry.Market memory m = IMarketRegistry(marketRegistry).getMarket(marketId);
@@ -350,62 +372,15 @@ contract ClearingHouse is Initializable, Ownable2StepUpgradeable, UUPSUpgradeabl
     /// @notice Removes margin from a specific position, making it available for withdrawal or use in other positions.
     /// @dev The margin left plus min(unrealized PnL at the index, 0) must meet the initial margin of the
     ///      whole position at the higher of mark and index, the margin left must stay above maintenance
-    ///      (PnL at the index) and cover the liquidation penalty. Unrealized profit never counts.
+    ///      (PnL at the index) and cover the liquidation penalty. Unrealized profit never counts, and
+    ///      neither does margin the position received through depositMargin (marginLocks).
     /// @param marketId The ID of the market for the position.
     /// @param amount The amount of margin to remove (in quote currency value, 1e18).
     function removeMargin(bytes32 marketId, uint256 amount) external override {
+        amount;
         _settleFundingInternal(marketId, msg.sender);
-        if (!(amount > 0)) revert AmountZero();
-        if (!(IMarketRegistry(marketRegistry).isActive(marketId))) revert MarketNotActive();
-        PositionView storage position = positions[msg.sender][marketId];
-        if (!(position.margin >= amount)) revert InsufficientMargin();
-        // Unrealized PnL is taken at the index only: the vAMM mark can be moved for one call by a
-        // second account, so it must not decide how much margin leaves. Profit never counts towards
-        // the initial margin below.
-        IMarketRegistry.Market memory m = IMarketRegistry(marketRegistry).getMarket(marketId);
-        uint256 riskPrice = _getRiskPrice(m);
-        int256 unrealizedPnL = _computeUnrealizedPnL(position, riskPrice);
-        uint256 maintenanceMargin = _getMaintenanceMargin(msg.sender, marketId);
-        // Use real-time collateral value for the margin component
-        uint256 nominalAfter = position.margin - amount;
-        uint256 marginValueAfter = nominalAfter;
-        {
-            // Value the post-removal state: `amount` leaves the reserved sum together with the margin.
-            uint256 reserved = _reservedMarginForToken(msg.sender, m.quoteToken);
-            if (_isMarketActive[msg.sender][marketId]) reserved -= amount;
-            if (reserved > 0) {
-                uint256 vaultBal = ICollateralVault(vault).balanceOf(msg.sender, m.quoteToken);
-                uint256 vaultValX18 = _quoteValueX18(m.quoteToken, vaultBal);
-                if (vaultValX18 < reserved) {
-                    marginValueAfter = Calculations.mulDiv(nominalAfter, vaultValX18, reserved);
-                }
-            }
-        }
-        // Funding debt the position carries counts against the margin left.
-        int256 debt = int256(position.fundingDebt);
-        int256 effectiveMarginAfter = int256(marginValueAfter) + unrealizedPnL - debt;
-        if (!(effectiveMarginAfter >= int256(maintenanceMargin))) revert WouldBeLiquidatable();
-
-        if (position.size != 0) {
-            // Enforce minimum margin floor: position margin must always cover the liquidation penalty
-            uint256 minMargin = _getLiquidationPenalty(msg.sender, marketId);
-            if (!(nominalAfter >= minMargin)) revert MarginBelowPenalty();
-
-            // The margin left plus min(unrealized PnL at the index, 0), net of funding debt, must meet
-            // the initial margin of the whole position at max(mark, index), the price and rate of an
-            // open or increase. Moving the mark can only raise this requirement.
-            uint256 markPrice = IVAMM(m.vamm).getMarkPrice();
-            uint256 imrPrice = markPrice > riskPrice ? markPrice : riskPrice;
-            uint256 absSize = uint256(position.size > 0 ? position.size : -position.size);
-            uint256 requiredMargin =
-                absSize.mulDiv(imrPrice, 1e18).mulDiv(marketRiskParams[marketId].imrBps, BPS_DENOMINATOR);
-            int256 imrEquity = int256(marginValueAfter) + (unrealizedPnL < 0 ? unrealizedPnL : int256(0)) - debt;
-            if (!(imrEquity >= int256(requiredMargin))) revert IMRBreach();
-        }
-
-        position.margin -= amount;
-        _totalReservedMargin[msg.sender] -= amount;
-        emit MarginRemoved(msg.sender, marketId, amount);
+        // The checks and the margin change run in ClearingHouseViews.removeMargin.
+        _delegate(msg.data);
     }
 
 
@@ -510,23 +485,6 @@ contract ClearingHouse is Initializable, Ownable2StepUpgradeable, UUPSUpgradeabl
         return Calculations.mulDivRoundingUp(notionalValue, mmrBps, BPS_DENOMINATOR);
     }
 
-    /// @notice Computes the liquidation penalty for a position using the same formula as liquidate().
-    function _getLiquidationPenalty(address account, bytes32 marketId) internal view returns (uint256) {
-        PositionView storage position = positions[account][marketId];
-        if (position.size == 0) return 0;
-
-        IMarketRegistry.Market memory m = IMarketRegistry(marketRegistry).getMarket(marketId);
-        uint256 riskPrice = _getRiskPrice(m);
-        uint256 absSize = uint256(position.size > 0 ? position.size : -position.size);
-        uint256 notional = Calculations.mulDivRoundingUp(absSize, riskPrice, 1e18);
-        uint256 penalty = Calculations.mulDivRoundingUp(notional, marketRiskParams[marketId].liquidationPenaltyBps, BPS_DENOMINATOR);
-        uint256 cap = marketRiskParams[marketId].penaltyCap;
-        if (cap > 0 && penalty > cap) {
-            penalty = cap;
-        }
-        return penalty;
-    }
-
     /// @notice Internal function to calculate unrealized PnL for liquidation risk using oracle (index) price.
     function _getUnrealizedPnLAtOracle(address account, bytes32 marketId) internal view returns (int256) {
         PositionView storage position = positions[account][marketId];
@@ -593,6 +551,8 @@ contract ClearingHouse is Initializable, Ownable2StepUpgradeable, UUPSUpgradeabl
         IMarketRegistry.Market memory m = IMarketRegistry(marketRegistry).getMarket(marketId);
         if (!(m.vamm != address(0))) revert MarketNotFound();
         if (!(size > 0)) revert SizeZero();
+        // Free balance pays what the account owes from earlier liquidations before it can fund a trade.
+        _recoup(msg.sender, m.quoteToken);
 
         // Snapshot aggregate OI only when the market has a cap (one storage read otherwise).
         OpenInterestCaps memory oiCaps = openInterestCaps[marketId];
@@ -650,6 +610,7 @@ contract ClearingHouse is Initializable, Ownable2StepUpgradeable, UUPSUpgradeabl
         if (minSize > 0 && absSize > 0) {
             if (!(absSize >= minSize)) revert BelowMinSize();
         }
+        _recoup(msg.sender, m.quoteToken);
 
         emit PositionOpened(
             msg.sender,
@@ -716,6 +677,9 @@ contract ClearingHouse is Initializable, Ownable2StepUpgradeable, UUPSUpgradeabl
         // Store realized PnL before applying trade
         int256 oldRealizedPnL = position.realizedPnL;
         _applyTrade(msg.sender, marketId, baseDelta, quoteDelta, false, 0);
+        // A realized profit and the released margin first pay what the account owes from earlier
+        // liquidations.
+        _recoup(msg.sender, m.quoteToken);
 
         emit PositionClosed(
             msg.sender,
@@ -730,7 +694,7 @@ contract ClearingHouse is Initializable, Ownable2StepUpgradeable, UUPSUpgradeabl
     /// @dev Can only be called by a whitelisted liquidator. Reverts if the vAMM mark before the close
     ///      is outside the market's band around the index (on the side that hurts the position). The
     ///      fill is capped at the size whose average price stays within mmrBps - liquidationPenaltyBps
-    ///      of the index (see _maxLiquidationBase), with amountLimit scaled to the capped size. The
+    ///      of the index (see ClearingHouseViews.liquidationFill), with amountLimit scaled to the capped size. The
     ///      penalty is charged on the filled size. A partial liquidation must leave the remainder with
     ///      a margin ratio no worse than before, unless the fill was capped. The close trades through
     ///      the vAMM reserve floors (vAMM.liquidationSwap), so a parked reserve cannot block it.
@@ -774,19 +738,23 @@ contract ClearingHouse is Initializable, Ownable2StepUpgradeable, UUPSUpgradeabl
         uint256 filled;
         bool capped;
         {
-            IVAMM vamm = IVAMM(m.vamm);
             bool closingLong = position.size > 0;
-            _checkLiquidationMark(marketId, closingLong, vamm.getMarkPrice(), riskPrice);
-            uint256 maxBase = _maxLiquidationBase(vamm, rp, closingLong, riskPrice);
-            if (maxBase == 0) revert LiquidationPriceOutOfBand(vamm.getMarkPrice(), riskPrice);
-            uint128 tradeSize = size;
-            if (uint256(size) >= maxBase) {
-                capped = true;
-                tradeSize = uint128(maxBase);
-                // Scale the quote limit with the size so it keeps the same average price.
-                amountLimit = Calculations.mulDiv(amountLimit, maxBase, size);
-            }
-            (int256 baseDelta, int256 quoteDelta, ) = vamm.liquidationSwap(!closingLong, tradeSize, amountLimit);
+            uint128 tradeSize;
+            (tradeSize, amountLimit, capped) = abi.decode(
+                _delegate(
+                    abi.encodeWithSignature(
+                        "liquidationFill(bytes32,bool,uint128,uint256,uint256)",
+                        marketId,
+                        closingLong,
+                        size,
+                        amountLimit,
+                        riskPrice
+                    )
+                ),
+                (uint128, uint256, bool)
+            );
+            (int256 baseDelta, int256 quoteDelta, ) =
+                IVAMM(m.vamm).liquidationSwap(!closingLong, tradeSize, amountLimit);
             _applyTrade(account, marketId, baseDelta, quoteDelta, true, 0);
             filled = uint256(baseDelta >= 0 ? baseDelta : -baseDelta);
         }
@@ -794,7 +762,10 @@ contract ClearingHouse is Initializable, Ownable2StepUpgradeable, UUPSUpgradeabl
         // Penalty on the filled size at the pre-trade risk price, capped at penaltyCap over the whole
         // liquidatable episode. Free collateral pays first, then surplus margin on the account's other
         // positions; only the part neither covers is taken from the margin of the size that stays open.
-        (uint256 notional, uint256 penalty) = abi.decode(
+        // The keeper's share comes back in token units and the protocol's (deferred) share in value:
+        // the capped penalty is converted to units once and then divided, so the two shares never
+        // collect more than it.
+        (uint256 notional, uint256 penalty, uint256 liqIncentiveInQuote, uint256 routeAmount) = abi.decode(
             _delegate(
                 abi.encodeWithSignature(
                     "chargeLiquidationPenalty(address,bytes32,address,uint256,uint256)",
@@ -805,25 +776,15 @@ contract ClearingHouse is Initializable, Ownable2StepUpgradeable, UUPSUpgradeabl
                     riskPrice
                 )
             ),
-            (uint256, uint256)
+            (uint256, uint256, uint256, uint256)
         );
         // Split penalty and process payments
-        uint256 liqIncentive;
-        uint256 routeAmount;
+        uint256 liqIncentive = penalty - routeAmount;
         uint256 insurancePayout;
         {
-            liqIncentive = penalty;
-            routeAmount = 0;
-            if (m.feeRouter != address(0)) {
-                routeAmount = penalty / 2;
-                liqIncentive = penalty - routeAmount;
-            }
-
-
             // Pay liquidator from collateral, insurance covers shortfall (up to available balance)
             insurancePayout = 0;
             uint256 uncompensatedBadDebt = 0;
-            uint256 liqIncentiveInQuote = _notionalToQuoteUnits(liqIncentive, m.quoteToken);
             (, uint256 liqShortfall) = _collectQuote(account, msg.sender, m.quoteToken, liqIncentiveInQuote);
             if (liqShortfall > 0) {
                 if (m.insuranceFund != address(0)) {
@@ -834,6 +795,8 @@ contract ClearingHouse is Initializable, Ownable2StepUpgradeable, UUPSUpgradeabl
                     if (actualPayout > 0) {
                         try IInsuranceFund(m.insuranceFund).payout(msg.sender, actualPayout) {
                             insurancePayout = actualPayout;
+                            // The fund's advance stays owed by the liquidated account.
+                            _recordLiquidationDebt(account, m.quoteToken, marketId, actualPayout, 0);
                         } catch {
                             actualPayout = 0;
                         }
@@ -849,10 +812,6 @@ contract ClearingHouse is Initializable, Ownable2StepUpgradeable, UUPSUpgradeabl
                 totalBadDebt += uncompensatedBadDebt;
                 emit BadDebtRecorded(account, marketId, uncompensatedBadDebt);
             }
-
-            // The protocol's share stays owed until the episode ends (below), so while size stays
-            // open the account's collateral first covers the loss of the later calls.
-            position.liquidationPenaltyOwed += routeAmount;
         }
 
         // A partial liquidation must not leave the remainder with a worse margin ratio than the
@@ -901,54 +860,6 @@ contract ClearingHouse is Initializable, Ownable2StepUpgradeable, UUPSUpgradeabl
     /// @dev Runs in ClearingHouseViews.setLiquidationPriceBand (through ClearingHouseLogic's fallback).
     function setLiquidationPriceBand(bytes32, uint256) external onlyAdmin {
         _delegate(msg.data);
-    }
-
-    /// @notice Reverts if the vAMM mark before a liquidation is worse than the index by more than the
-    ///         market's band.
-    /// @dev Stops an attacker from pushing the vAMM price just before a liquidation to turn the
-    ///      victim's loss into bad debt. Only the side that hurts the protocol is checked: a mark below
-    ///      the index when closing a long, or above it when closing a short. The close's own price
-    ///      impact is bounded separately by capping the filled size (_maxLiquidationBase).
-    function _checkLiquidationMark(
-        bytes32 marketId,
-        bool closingLong,
-        uint256 markPriceX18,
-        uint256 indexPriceX18
-    ) internal view {
-        uint256 band = liquidationPriceBandBps(marketId);
-
-        if (closingLong) {
-            uint256 floorPx = Calculations.mulDiv(indexPriceX18, BPS_DENOMINATOR - band, BPS_DENOMINATOR);
-            if (markPriceX18 < floorPx) revert LiquidationPriceOutOfBand(markPriceX18, indexPriceX18);
-        } else {
-            uint256 ceilPx = Calculations.mulDiv(indexPriceX18, BPS_DENOMINATOR + band, BPS_DENOMINATOR);
-            if (markPriceX18 > ceilPx) revert LiquidationPriceOutOfBand(markPriceX18, indexPriceX18);
-        }
-    }
-
-    /// @notice Largest base size a liquidation can close from the current vAMM reserves with its
-    ///         average fill no worse than index * (1 - d) closing a long, or index * (1 + d) closing
-    ///         a short, where d = mmrBps - liquidationPenaltyBps.
-    /// @dev Bounds the close's own price impact, so a position at the maintenance edge always keeps
-    ///      enough margin for its loss and the penalty. Constant product with no swap fee (the vAMM
-    ///      fee is fixed at 0): selling dx fills at y / (x + dx), buying dx at y / (x - dx).
-    function _maxLiquidationBase(IVAMM vamm, MarketRiskParams memory rp, bool closingLong, uint256 indexPriceX18)
-        internal
-        view
-        returns (uint256)
-    {
-        uint256 d = rp.mmrBps > rp.liquidationPenaltyBps ? rp.mmrBps - rp.liquidationPenaltyBps : 0;
-        (uint256 x, uint256 y) = vamm.getReserves();
-        if (closingLong) {
-            uint256 xMax = Calculations.mulDiv(
-                y, 1e18, Calculations.mulDivRoundingUp(indexPriceX18, BPS_DENOMINATOR - d, BPS_DENOMINATOR)
-            );
-            return xMax > x ? xMax - x : 0;
-        }
-        uint256 xMin = Calculations.mulDivRoundingUp(
-            y, 1e18, Calculations.mulDiv(indexPriceX18, BPS_DENOMINATOR + d, BPS_DENOMINATOR)
-        );
-        return x > xMin ? x - xMin : 0;
     }
 
     /// @notice Internal function to get market information from the registry.
@@ -1096,6 +1007,37 @@ contract ClearingHouse is Initializable, Ownable2StepUpgradeable, UUPSUpgradeabl
         uint256 owed = position.liquidationPenaltyOwed;
         position.liquidationPenaltyOwed = 0;
         _routeLiqPenalty(account, marketId, owed, IMarketRegistry(marketRegistry).getMarket(marketId));
+    }
+
+    /// @notice Collects what `account` owes on `quoteToken` from earlier liquidations (the insurance
+    ///         fund's advance, then its unpaid protocol penalty share) from its free balance on that token.
+    /// @dev Callable by anyone: the tokens can only go to the recorded market's insurance fund (through
+    ///      its funding surplus) and fee router. The account's funding is settled first. Also runs before
+    ///      a withdrawal and around the account's trades (ClearingHouseViews.recoupLiquidationDebt).
+    function recoupLiquidationDebt(address account, address quoteToken) external nonReentrant {
+        _settleAccountFunding(account, bytes32(0), false);
+        _recoup(account, quoteToken);
+    }
+
+    function _recoup(address account, address quoteToken) internal {
+        LiquidationDebt storage d = liquidationDebts[account][quoteToken];
+        if (d.insurance != 0 || d.penalty != 0) {
+            _delegate(abi.encodeWithSignature("recoupLiquidationDebt(address,address)", account, quoteToken));
+        }
+    }
+
+    function _recordLiquidationDebt(
+        address account,
+        address quoteToken,
+        bytes32 marketId,
+        uint256 insuranceUnits,
+        uint256 penaltyUnits
+    ) internal {
+        LiquidationDebt storage d = liquidationDebts[account][quoteToken];
+        d.insurance += insuranceUnits;
+        d.penalty += penaltyUnits;
+        d.marketId = marketId;
+        emit LiquidationDebtRecorded(account, quoteToken, marketId, insuranceUnits, penaltyUnits);
     }
 
     /// @dev Delegatecalls ClearingHouseLogic with `data`, bubbling up any revert; returns its return data.
@@ -1264,6 +1206,8 @@ contract ClearingHouse is Initializable, Ownable2StepUpgradeable, UUPSUpgradeabl
         if (shortfall > 0) {
             totalBadDebt += shortfall;
             emit BadDebtRecorded(account, marketId, shortfall);
+            // Stays owed by the account; a later recovery comes off totalBadDebt again.
+            _recordLiquidationDebt(account, m.quoteToken, marketId, 0, shortfall);
         }
 
         // Booked to the router's vault balance; pushed and split in one self-call, or left booked
@@ -1286,6 +1230,14 @@ contract ClearingHouse is Initializable, Ownable2StepUpgradeable, UUPSUpgradeabl
         if (tradeFees > 0) _sendFee(feeRouter, token, tradeFees, false);
         if (liqPenalties > 0) _sendFee(feeRouter, token, liqPenalties, true);
         emit FeesSwept(feeRouter, token, tradeFees, liqPenalties);
+    }
+
+    /// @notice Moves the trade fees and penalty shares pending for one fee router, with the vault
+    ///         balance that holds them, to another router, so fees stranded on a route that cannot be
+    ///         pushed (e.g. a router bound to another clearing house) can be swept through a valid one.
+    /// @dev Owner only. Runs in ClearingHouseViews.reroutePendingFees.
+    function reroutePendingFees(address, address, address) external onlyAdmin nonReentrant {
+        _delegate(msg.data);
     }
 
     /// @notice Withdraws a fee booked on a fee router's vault balance to the router and runs its split.

@@ -188,7 +188,9 @@ contract AuditFixesPart2LiquidationImpactTest is BaseTest {
         assertLt(maxBase, sizeBefore);
         vm.prank(liquidator);
         clearingHouse.liquidate(longAcct, ETH_PERP, uint128(maxBase), 0);
-        assertEq(_absSize(longAcct), sizeBefore - maxBase);
+        // The on-chain cap gives up a few wei of base to allow for the vAMM's rounding of the quote.
+        assertApproxEqAbs(_absSize(longAcct), sizeBefore - maxBase, 16);
+        assertGe(_absSize(longAcct), sizeBefore - maxBase);
     }
 
     /// @dev Off-chain sizing for closing a long: largest dx with y / (x + dx) >= index * (1 - d).

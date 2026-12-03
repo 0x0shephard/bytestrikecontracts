@@ -154,7 +154,9 @@ contract AuditFixesPart2Review59dTest is BaseTest {
         assertFalse(clearingHouse.isLiquidatable(alice, MARKET_Z), "Z long liquidatable");
         assertGe(clearingHouse.getMarginRatio(alice, ETH_PERP), MMR_BPS * 1e14, "margin ratio below maintenance");
 
-        // alice tops up her healthy Z long without anyone settling the ETH market first
+        // alice tops up her healthy Z long without anyone settling the ETH market first; the top-up
+        // itself settles her positions on the quote token, so the debit is measured from here
+        balance = getCollateralBalance(alice);
         uint256 zMargin = clearingHouse.getPosition(alice, MARKET_Z).margin;
         uint256 topUp = (ethMargin + free - debit) / 2;
         assertGt(topUp, 0, "no collateral left free after settlement");
@@ -168,7 +170,6 @@ contract AuditFixesPart2Review59dTest is BaseTest {
         clearingHouse.liquidate(alice, ETH_PERP, ALICE_SIZE, 0);
 
         // settling pays the whole debit, floors the ETH margin at zero and leaves no funding debt
-        balance = getCollateralBalance(alice);
         clearingHouse.settleFunding(ETH_PERP, alice);
         assertEq(balance - getCollateralBalance(alice), debit, "debit not paid in full");
         assertEq(getPosition(alice).margin, 0, "ETH margin not floored at zero");

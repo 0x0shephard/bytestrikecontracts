@@ -178,8 +178,10 @@ contract AuditFixesPart2Review61bTest is BaseTest {
         assertFalse(clearingHouse.isLiquidatable(alice, ETH_PERP), "ETH long liquidatable");
 
         // a top-up of the healthy C long goes through before anyone settles the ETH long
+        // (the top-up itself settles her positions on the quote token, so the debit is measured from here)
         uint256 topUp = 1e18;
         uint256 mC = _margin(MARKET_C);
+        uint256 balBefore = getCollateralBalance(alice);
         vm.prank(alice);
         clearingHouse.addMargin(MARKET_C, topUp);
         assertEq(_margin(MARKET_C), mC + topUp, "top-up not added");
@@ -191,7 +193,6 @@ contract AuditFixesPart2Review61bTest is BaseTest {
 
         // settling now skips S and pays the whole ETH debit, leaving no funding debt, as the view replayed
         IClearingHouse.PositionView memory sBefore = clearingHouse.getPosition(alice, MARKET_S);
-        uint256 balBefore = getCollateralBalance(alice);
         vm.prank(keeper);
         clearingHouse.settleFunding(ETH_PERP, alice);
         assertEq(balBefore - getCollateralBalance(alice), dT, "ETH debit not paid in full");

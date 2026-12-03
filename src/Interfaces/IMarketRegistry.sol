@@ -44,6 +44,26 @@ interface IMarketRegistry {
     event MarketParamsUpdated(bytes32 indexed marketId, uint16 feeBps, address feeRouter, address insuranceFund);
     event OracleUpdated(bytes32 indexed marketId, address indexed oldOracle, address indexed newOracle);
 
+    event ClearingHouseSet(address indexed clearingHouse);
+
+    /// @notice The ClearingHouse proxy that trades this registry's markets (zero until set).
+    function clearingHouse() external view returns (address);
+
+    /// @notice Number of registered markets whose insurance fund is `fund`. While it is non-zero the
+    ///         fund keeps the ClearingHouse authorized for payouts.
+    function fundMarketCount(address fund) external view returns (uint256);
+
+    /// @notice Number of registered markets that pair `fund` with fee router `router`.
+    function fundRouterMarketCount(address fund, address router) external view returns (uint256);
+
+    /// @notice Number of registered markets that route their fees through `router`. While it is
+    ///         non-zero the router's insurance fund cannot be changed (FeeRouter.setInsuranceFund).
+    function routerMarketCount(address router) external view returns (uint256);
+
+    /// @notice Smallest positive maxAge among the registered markets' CuOracleAdapter oracles that
+    ///         read `cuOracle`, or 0 when there is none. CuOracle keeps its commit cadence within it.
+    function minActiveMaxAge(address cuOracle) external view returns (uint256);
+
     function addMarket(AddMarketConfig calldata config) external;
 
     function setMarketParams(

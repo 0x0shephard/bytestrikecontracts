@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.28;
 
-import {IOracle} from "../Interfaces/IOracle.sol";
+import {IOracle, IOracleAvailability} from "../Interfaces/IOracle.sol";
 import {MultiAssetOracle} from "./MultiAssetOracle.sol";
 
 /**
@@ -10,7 +10,7 @@ import {MultiAssetOracle} from "./MultiAssetOracle.sol";
  * @dev Each vAMM requires an IOracle that returns a single price. This adapter wraps the
  *      MultiAssetOracle for a specific assetId, allowing multiple markets to share one oracle contract.
  */
-contract MultiAssetOracleAdapter is IOracle {
+contract MultiAssetOracleAdapter is IOracle, IOracleAvailability {
     // --- Errors ---
     error MultiAssetOracleAdapter_OracleZeroAddress();
     error MultiAssetOracleAdapter_AssetIdZero();
@@ -62,6 +62,19 @@ contract MultiAssetOracleAdapter is IOracle {
     /// @inheritdoc IOracle
     function getPrice(string memory) external view override returns (uint256) {
         return getPrice();
+    }
+
+    /// @notice When getPrice stopped being readable: lastUpdated + maxAge once the price is stale,
+    ///         0 while it is readable, without a staleness bound, or when the asset has no price
+    ///         (not registered or removed).
+    /// @dev Lets funding settlement accrue the live time before an index outage and skip only the
+    ///      outage itself, as CuOracleAdapter does. The symbol is ignored, as in getPrice(string).
+    function priceUnavailableSince(string memory) external view override returns (uint256) {
+        if (maxAge == 0) return 0;
+        uint256 updatedAt = oracle.lastUpdated(assetId);
+        if (updatedAt == 0 || oracle.prices(assetId) == 0) return 0;
+        uint256 staleFrom = updatedAt + maxAge;
+        return staleFrom < block.timestamp ? staleFrom : 0;
     }
 
     // --- View Functions ---

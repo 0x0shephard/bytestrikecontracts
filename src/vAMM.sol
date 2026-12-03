@@ -12,6 +12,11 @@ import {Ownable2StepUpgradeable} from "@openzeppelin/contracts-upgradeable/acces
 
 
 /// @dev ClearingHouse's vault getter, read by the funding flushes to value the quote token.
+/// @dev Optional extension of the quote oracle: unreadable periods ended by a change of its settings.
+interface IOracleOutageHistory {
+	function restoredOutageSince(string memory symbol, uint256 afterTime) external view returns (uint256);
+}
+
 interface IVaultHolder {
 	function vault() external view returns (address);
 }
@@ -147,6 +152,7 @@ contract vAMM is Initializable, UUPSUpgradeable, Ownable2StepUpgradeable, IVAMM 
 		require(frMaxBpsPerHour_ > 0, "frMax=0");
 		require(frMaxBpsPerHour_ <= MAX_FR_BPS_PER_HOUR, "frMax too high");
 		require(kFundingX18_ > 0, "kFunding=0");
+		require(kFundingX18_ <= uint256(type(int256).max), "kFunding too high");
 
 		__Ownable_init(msg.sender);
 		__Ownable2Step_init();
@@ -156,6 +162,7 @@ contract vAMM is Initializable, UUPSUpgradeable, Ownable2StepUpgradeable, IVAMM 
 		reserveBase = initialBaseReserve;
 		reserveQuote = Calculations.mulDiv(initialBaseReserve, initialPriceX18, 1e18);
 		require(reserveQuote > 0, "quote=0");
+		_checkReserveBounds(initialBaseReserve, reserveQuote);
 		require(getMarkPrice() > 0, "mark price=0");
 
 		_liquidity = liquidity_;
@@ -265,6 +272,7 @@ contract vAMM is Initializable, UUPSUpgradeable, Ownable2StepUpgradeable, IVAMM 
 		_accrueFunding();
 
 		// Update reserves (v2 style: reserves add gross input, subtract output)
+		_checkReserveBounds(X, Y + grossQuoteIn);
 		reserveQuote = Y + grossQuoteIn;
 		reserveBase = X - uint256(baseAmount);
 
@@ -305,14 +313,21 @@ contract vAMM is Initializable, UUPSUpgradeable, Ownable2StepUpgradeable, IVAMM 
 			if (newReserveQuote < minReserveQuote) {
 				uint256 maxQuoteOut = Y > minReserveQuote ? Y - minReserveQuote : 0;
 				require(maxQuoteOut > 0, "Reserve quote depleted");
-				quoteOut = maxQuoteOut;
-				// Reverse-solve for the actual base consumed:
-				// quoteOut = Y*dx*f / (X*10000 + dx*f)
-				//   → dx = quoteOut * X * 10000 / (f * (Y - quoteOut))
+				// Largest base input whose forward output stays within the capacity:
+				// floor(Y*dx*f / (X*10000 + dx*f)) <= maxQuoteOut
+				//   <=> dx * f * (minReserveQuote - 1) < (maxQuoteOut + 1) * X * 10000
+				// (always true when minReserveQuote == 1, but then the full order fits and this
+				// branch is not reached). It is below the offered base, whose output exceeds the capacity.
 				uint256 f = BPS_DENOMINATOR - fee_;
-				grossBaseIn = Calculations.mulDivRoundingUp(maxQuoteOut, X * BPS_DENOMINATOR, f * minReserveQuote);
-				// Safety: never consume more base than the caller offered
-				if (grossBaseIn > uint256(baseAmount)) grossBaseIn = uint256(baseAmount);
+				if (minReserveQuote > 1) {
+					uint256 maxBaseIn = Calculations.mulDivRoundingUp(
+						maxQuoteOut + 1, X * BPS_DENOMINATOR, f * (minReserveQuote - 1)
+					) - 1;
+					if (maxBaseIn < grossBaseIn) grossBaseIn = maxBaseIn;
+				}
+				require(grossBaseIn > 0, "Reserve quote depleted");
+				// The fill is paid what the curve gives for the base actually consumed
+				quoteOut = (Y * grossBaseIn * f) / (X * BPS_DENOMINATOR + grossBaseIn * f);
 			}
 		}
 
@@ -330,6 +345,7 @@ contract vAMM is Initializable, UUPSUpgradeable, Ownable2StepUpgradeable, IVAMM 
 		_accrueFunding();
 
 		// Update reserves
+		_checkReserveBounds(X + grossBaseIn, Y);
 		reserveBase = X + grossBaseIn;
 		reserveQuote = Y - quoteOut;
 
@@ -429,16 +445,48 @@ contract vAMM is Initializable, UUPSUpgradeable, Ownable2StepUpgradeable, IVAMM 
 			timeElapsed = MAX_FUNDING_ELAPSED;
 		}
 
-		int256 premiumX18 = int256(markX18) - int256(indexPriceX18);
-		fundingRateX18 = (premiumX18 * int256(kFundingX18) * int256(timeElapsed)) / (1 days * 1e18);
+		fundingRateX18 = _fundingRateX18(markX18, indexPriceX18, timeElapsed);
+	}
 
-		uint256 maxRateAbs = (frMaxBpsPerHour * timeElapsed * indexPriceX18) / (1 hours * BPS_DENOMINATOR);
-		if (fundingRateX18 > 0 && uint256(fundingRateX18) > maxRateAbs) {
-			fundingRateX18 = int256(maxRateAbs);
+	/// @dev Signed funding per unit for `timeElapsed` seconds (positive: longs pay). The magnitude
+	///      |mark - index| * kFundingX18 * timeElapsed / (1 days * 1e18) is formed unsigned in full
+	///      precision and saturates at the hourly clamp before it is converted to int256; the premium's
+	///      sign is applied last. So no kFundingX18 can overflow the product or flip the direction.
+	function _fundingRateX18(uint256 markX18, uint256 indexPriceX18, uint256 timeElapsed) internal view returns (int256) {
+		if (markX18 == indexPriceX18) return 0;
+		bool longsPay = markX18 > indexPriceX18;
+		uint256 premiumAbs = longsPay ? markX18 - indexPriceX18 : indexPriceX18 - markX18;
+
+		// Hourly clamp; frMaxBpsPerHour <= 100 and timeElapsed <= 1 hour, so it is at most index / 100
+		uint256 maxRateAbs = Calculations.mulDiv(indexPriceX18, frMaxBpsPerHour * timeElapsed, 1 hours * BPS_DENOMINATOR);
+		if (maxRateAbs > uint256(type(int256).max)) maxRateAbs = uint256(type(int256).max);
+
+		uint256 k = kFundingX18;
+		uint256 rateAbs;
+		if (k <= type(uint256).max / timeElapsed) {
+			rateAbs = _mulDivCapped(premiumAbs, k * timeElapsed, 1 days * 1e18, maxRateAbs);
+		} else if (premiumAbs <= type(uint256).max / timeElapsed) {
+			rateAbs = _mulDivCapped(premiumAbs * timeElapsed, k, 1 days * 1e18, maxRateAbs);
+		} else {
+			// Both factors exceed 2^244: the quotient is far beyond any clamp
+			rateAbs = maxRateAbs;
 		}
-		if (fundingRateX18 < 0 && uint256(-fundingRateX18) > maxRateAbs) {
-			fundingRateX18 = -int256(maxRateAbs);
+		return longsPay ? int256(rateAbs) : -int256(rateAbs);
+	}
+
+	/// @dev min(floor(a * b / d), cap) without overflowing, whatever the size of a * b.
+	function _mulDivCapped(uint256 a, uint256 b, uint256 d, uint256 cap) internal pure returns (uint256) {
+		uint256 prod0;
+		uint256 prod1;
+		assembly {
+			let mm := mulmod(a, b, not(0))
+			prod0 := mul(a, b)
+			prod1 := sub(sub(mm, prod0), lt(mm, prod0))
 		}
+		// High word >= d: the quotient does not fit 256 bits, so it is above the cap
+		if (prod1 >= d) return cap;
+		uint256 r = Calculations.mulDiv(a, b, d);
+		return r > cap ? cap : r;
 	}
 
 	/// @notice liveFundingSeconds including the time the next accrual would add now.
@@ -510,7 +558,7 @@ contract vAMM is Initializable, UUPSUpgradeable, Ownable2StepUpgradeable, IVAMM 
 	/// @param feeBps_ Swap fee in basis points; must be 0 (kept in the signature and storage layout).
 	///        Setting it to 0 also clears a fee left on a vAMM initialized before this rule.
 	/// @param frMaxBpsPerHour_ Maximum allowed funding rate drift per hour in basis points.
-	/// @param kFundingX18_ Funding sensitivity scaling factor.
+	/// @param kFundingX18_ Funding sensitivity scaling factor; positive and within int256.
 	function setParams(
 		uint16 feeBps_,
 		uint256 frMaxBpsPerHour_,
@@ -522,6 +570,7 @@ contract vAMM is Initializable, UUPSUpgradeable, Ownable2StepUpgradeable, IVAMM 
 		require(frMaxBpsPerHour_ > 0, "frMax=0");
 		require(frMaxBpsPerHour_ <= MAX_FR_BPS_PER_HOUR, "frMax too high");
 		require(kFundingX18_ > 0, "kFunding=0");
+		require(kFundingX18_ <= uint256(type(int256).max), "kFunding too high");
 		feeBps = feeBps_;
 		frMaxBpsPerHour = frMaxBpsPerHour_;
 		kFundingX18 = kFundingX18_;
@@ -600,27 +649,52 @@ contract vAMM is Initializable, UUPSUpgradeable, Ownable2StepUpgradeable, IVAMM 
 		ICollateralVault vault = ICollateralVault(IVaultHolder(clearinghouse).vault());
 		address quoteOracle = vault.oracle();
 		string memory sym = vault.getConfig(quote).oracleSymbol;
+		uint256 g = gasleft();
 		try IOracle(quoteOracle).getPrice(sym) returns (uint256 price) {
-			if (price > 0) return type(uint256).max;
-		} catch {}
+			if (price > 0) {
+				// Readable now: an outage that an owner change of the oracle ended since the last
+				// accrual still is not charged.
+				g = gasleft();
+				try IOracleOutageHistory(quoteOracle).restoredOutageSince(sym, lastFundingTimestamp) returns (uint256 since) {
+					return since;
+				} catch {
+					_probeGas(g);
+					return type(uint256).max;
+				}
+			}
+		} catch {
+			_probeGas(g);
+		}
 		return _unavailableSince(quoteOracle, sym);
 	}
 
 	/// @dev type(uint256).max while the index oracle returns a price, otherwise when it became unreadable.
 	function _indexLiveUntil() internal view returns (uint256) {
+		uint256 g = gasleft();
 		try IOracle(oracle).getPrice() returns (uint256 price) {
 			if (price > 0) return type(uint256).max;
-		} catch {}
+		} catch {
+			_probeGas(g);
+		}
 		return _unavailableSince(oracle, "");
 	}
 
 	/// @dev When the oracle's price for `sym` became unreadable (IOracleAvailability), 0 if unknown.
 	function _unavailableSince(address priceOracle, string memory sym) internal view returns (uint256) {
+		uint256 g = gasleft();
 		try IOracleAvailability(priceOracle).priceUnavailableSince(sym) returns (uint256 t) {
 			return t > block.timestamp ? 0 : t;
 		} catch {
+			_probeGas(g);
 			return 0;
 		}
+	}
+
+	/// @dev Called first in the catch block of an oracle probe, with the gas left before the call. A
+	///      probe that fails because the caller gave too little gas leaves almost none of it; taking
+	///      that for an oracle outage would let a caller skip funding through its gas limit.
+	function _probeGas(uint256 gasBefore) internal view {
+		require(gasleft() >= gasBefore / 2, "probe out of gas");
 	}
 
 	/// @dev Accrue funding for the elapsed period using current mark price and cached oracle price.
@@ -656,16 +730,7 @@ contract vAMM is Initializable, UUPSUpgradeable, Ownable2StepUpgradeable, IVAMM 
 			timeElapsed = MAX_FUNDING_ELAPSED;
 		}
 
-		int256 premiumX18 = int256(markX18) - int256(indexPriceX18);
-		int256 fundingRateX18 = (premiumX18 * int256(kFundingX18) * int256(timeElapsed)) / (1 days * 1e18);
-
-		uint256 maxRateAbs = (frMaxBpsPerHour * timeElapsed * indexPriceX18) / (1 hours * BPS_DENOMINATOR);
-		if (fundingRateX18 > 0 && uint256(fundingRateX18) > maxRateAbs) {
-			fundingRateX18 = int256(maxRateAbs);
-		}
-		if (fundingRateX18 < 0 && uint256(-fundingRateX18) > maxRateAbs) {
-			fundingRateX18 = -int256(maxRateAbs);
-		}
+		int256 fundingRateX18 = _fundingRateX18(markX18, indexPriceX18, timeElapsed);
 
 		if (fundingRateX18 > 0) {
 			// Longs pay shorts
@@ -703,9 +768,12 @@ contract vAMM is Initializable, UUPSUpgradeable, Ownable2StepUpgradeable, IVAMM 
 
 		// Read the index first: funding accrues only while the index oracle is live.
 		uint256 price;
+		uint256 g = gasleft();
 		try IOracle(oracle).getPrice() returns (uint256 p) {
 			price = p;
-		} catch {}
+		} catch {
+			_probeGas(g);
+		}
 
 		if (price > 0) {
 			// Accrue pending funding at the cached price, then refresh the cache
@@ -832,10 +900,24 @@ contract vAMM is Initializable, UUPSUpgradeable, Ownable2StepUpgradeable, IVAMM 
 				: currentPrice - maxAllowedChange;
 		}
 
-		// Calculate new quote reserve: Y = X * Price
-		uint256 newQuoteReserve = Calculations.mulDiv(newBaseReserve, newPriceX18, 1e18);
+		// Calculate new quote reserve: Y = X * Price, rounded toward the current mark so the rounding
+		// cannot carry the new mark past the target
+		uint256 newQuoteReserve = newPriceX18 < currentPrice
+			? Calculations.mulDivRoundingUp(newBaseReserve, newPriceX18, 1e18)
+			: Calculations.mulDiv(newBaseReserve, newPriceX18, 1e18);
 		require(newQuoteReserve > 0, "quote=0");
-		require(Calculations.mulDiv(newQuoteReserve, 1e18, newBaseReserve) > 0, "mark price=0");
+		// The mark the stored reserves give, not only the requested price, must be within the step
+		{
+			uint256 newMark = Calculations.mulDiv(newQuoteReserve, 1e18, newBaseReserve);
+			require(newMark > 0, "mark price=0");
+			require(
+				(newMark > currentPrice ? newMark - currentPrice : currentPrice - newMark) <= maxAllowedChange,
+				"mark step too large"
+			);
+		}
+		// Deep enough for every open short to buy back (OI is balanced here, so for every long too)
+		require(newBaseReserve > totalShortOI, "depth below OI");
+		_checkReserveBounds(newBaseReserve, newQuoteReserve);
 
 		// Ensure new reserves meet minimum requirements
 		require(minReserveBase <= newBaseReserve * MAX_FLOOR_BPS / BPS_DENOMINATOR, "base too close to min");
@@ -852,6 +934,17 @@ contract vAMM is Initializable, UUPSUpgradeable, Ownable2StepUpgradeable, IVAMM 
 	}
 
 	// ========= Helpers =========
+	/// @dev Reserve sizes for which the swap formulas' plain products cannot overflow for any uint128
+	///      trade: Y * size * 10_000 in a sell and Y * 10_000 in a buy, and X * 10_000 + size * 10_000
+	///      in a sell's denominator.
+	function _checkReserveBounds(uint256 X, uint256 Y) internal pure {
+		require(
+			Y <= type(uint256).max / (uint256(type(uint128).max) * BPS_DENOMINATOR)
+				&& X <= type(uint256).max / BPS_DENOMINATOR - type(uint128).max,
+			"reserves too large"
+		);
+	}
+
 	/// @notice Returns the current virtual base and quote reserves used for pricing.
 	function getReserves() external view returns (uint256 base, uint256 quote) {
 		return (reserveBase, reserveQuote);

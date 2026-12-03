@@ -84,8 +84,13 @@ contract AuditFixesPart2SequencerWindowTest is BaseTest {
 
     /// @notice An oracle without an uptime feed leaves liquidation unchanged.
     function test_Finding25_NoUptimeFeedNoWindow() public {
-        vm.prank(admin);
-        quoteOracle.setSequencerUptimeFeed(address(0));
+        // An oracle that never had an uptime feed (removing one that blocks prices starts the window).
+        vm.startPrank(admin);
+        quoteOracle = new Oracle();
+        quoteOracle.setPriceFeed("USDC", address(new SequencerTestFeed(1e8)));
+        quoteOracle.setPriceStalePeriodForToken("USDC", 1 days);
+        vault.setOracle(address(quoteOracle));
+        vm.stopPrank();
         assertEq(quoteOracle.sequencerGraceEndsAt(), 0);
         vm.prank(liquidator);
         clearingHouse.liquidate(alice, ETH_PERP, 10e18, 0);

@@ -132,12 +132,17 @@ contract FeeRouterTest is BaseTest {
     }
 
     function test_SetInsuranceFund() public {
-        address newInsuranceFund = makeAddr("newInsuranceFund");
+        // A router no market uses, pointed at a fund that accepts it (audit findings 68 and 69)
+        vm.startPrank(admin);
+        FeeRouter spareRouter = new FeeRouter(
+            address(usdc), address(insuranceFund), treasury, address(clearingHouse), FEE_TO_INSURANCE_BPS, FEE_TO_INSURANCE_BPS
+        );
+        InsuranceFund newInsuranceFund = new InsuranceFund(address(usdc), address(clearingHouse));
+        newInsuranceFund.setFeeRouter(address(spareRouter), true);
+        spareRouter.setInsuranceFund(address(newInsuranceFund));
+        vm.stopPrank();
 
-        vm.prank(admin);
-        feeRouter.setInsuranceFund(newInsuranceFund);
-
-        assertEq(feeRouter.insuranceFund(), newInsuranceFund, "Insurance fund not updated");
+        assertEq(spareRouter.insuranceFund(), address(newInsuranceFund), "Insurance fund not updated");
     }
 
     function test_RevertWhen_SetInsuranceFund_NotOwner() public {

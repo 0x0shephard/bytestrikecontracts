@@ -24,7 +24,11 @@ contract AuditFixesPart2LiquidationFloorTest is BaseTest {
         vm.prank(bob);
         clearingHouse.openPosition(ETH_PERP, false, 10 ether, 0);
         (, y) = getReserves();
-        assertEq(y, vamm.minReserveQuote(), "quote reserve parked on its floor");
+        // The clamped fill takes the largest base amount the curve prices within the capacity (audit
+        // finding 75), so the reserve stops less than one base wei's worth (about 2,000 quote wei)
+        // above the floor instead of exactly on it.
+        assertGe(y, vamm.minReserveQuote(), "quote reserve below its floor");
+        assertLt(y - vamm.minReserveQuote(), 2_000, "quote reserve parked on its floor");
 
         // Ordinary trades on that side still hit the floor.
         vm.prank(bob);

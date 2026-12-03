@@ -52,6 +52,11 @@ interface ICuOracleAdmin {
     function transferOwnership(address newOwner) external;
 }
 
+/// @dev CuOracle deployed from the current sources; earlier deployments do not implement it.
+interface ICuOraclePublisherCount {
+    function publisherCount() external view returns (uint256);
+}
+
 interface IClearingHouseAdmin is IOwnableDirect {
     function whitelistedLiquidators(address liquidator) external view returns (bool);
     function setWhitelistedLiquidator(address liquidator, bool allowed) external;
@@ -83,6 +88,13 @@ interface IClearingHouseAdmin is IOwnableDirect {
 /// - RISK_PARAM_MULTISIG defaults to MAIN_ADMIN_MULTISIG
 /// - OLD_ADMIN defaults to broadcaster
 /// - OLD_ORACLE_PUBLISHER defaults to OLD_ADMIN
+/// - OLD_ORACLE_PUBLISHERS: comma-separated roster of EVERY other CuOracle publisher that must retire.
+///   CuOracle.allowedRoles is not enumerable on-chain, so build the roster from the oracle's
+///   RoleGranted / RoleRevoked events (every address granted and not since revoked) or from the
+///   deployment records, and list every key except ORACLE_PUBLISHER. Each roster address is revoked
+///   before ownership is handed over, and the run reverts unless all of them are unauthorized
+///   afterwards. A CuOracle that reports publisherCount must end with ORACLE_PUBLISHER as its only
+///   publisher, so a key missing from the roster fails the run there.
 /// - OLD_LIQUIDATOR, NEW_LIQUIDATOR
 /// - TRANSFER_COLLATERAL_ORACLE defaults to true (Oracle.sol is Ownable2Step); set false only for a legacy
 ///   deployment whose collateral Oracle cannot transfer ownership
@@ -148,7 +160,8 @@ contract MultisigKeyCutover is Script {
         _cutoverClearingHouse(clearingHouse, mainAdmin, oldLiquidator, newLiquidator);
         _cutoverFeeRouter(feeRouter, mainAdmin, treasury);
         _cutoverInsuranceFund(insuranceFund, mainAdmin);
-        _cutoverCuOracle(cuOracle, oracleAdmin, oraclePublisher, oldOraclePublisher);
+        address[] memory retiringPublishers = _retiringPublishers(oldOraclePublisher);
+        _cutoverCuOracle(cuOracle, oracleAdmin, oraclePublisher, retiringPublishers);
         _cutoverVamms(registry, mainAdmin);
 
         if (transferCollateralOracle) {
@@ -165,6 +178,7 @@ contract MultisigKeyCutover is Script {
         _requireHandedOff(feeRouter, mainAdmin, "FeeRouter not handed off");
         _requireHandedOff(insuranceFund, mainAdmin, "InsuranceFund not handed off");
         _requireHandedOff(cuOracle, oracleAdmin, "CuOracle not handed off");
+        _requirePublishersRetired(cuOracle, oraclePublisher, retiringPublishers);
         if (transferCollateralOracle) {
             _requireHandedOff(collateralOracle, oracleAdmin, "Collateral Oracle not handed off");
         }
@@ -255,24 +269,64 @@ contract MultisigKeyCutover is Script {
         _transferDirectOwner("InsuranceFund pending owner", insuranceFund, mainAdmin);
     }
 
+    /// @dev The roster of CuOracle publishers to retire: OLD_ORACLE_PUBLISHERS, plus the single
+    ///      OLD_ORACLE_PUBLISHER (default OLD_ADMIN) kept for existing runbooks.
+    function _retiringPublishers(address oldOraclePublisher) internal view returns (address[] memory roster) {
+        address[] memory listed = vm.envOr("OLD_ORACLE_PUBLISHERS", ",", new address[](0));
+        roster = new address[](listed.length + 1);
+        for (uint256 i = 0; i < listed.length; i++) {
+            require(listed[i] != address(0), "OLD_ORACLE_PUBLISHERS: zero address");
+            roster[i] = listed[i];
+        }
+        roster[listed.length] = oldOraclePublisher;
+    }
+
+    /// @dev Grants the new publisher, revokes every roster address, then starts the ownership
+    ///      transfer. Every revocation happens before the handoff, while the old owner can still do it.
     function _cutoverCuOracle(
         address cuOracle,
         address oracleAdmin,
         address oraclePublisher,
-        address oldOraclePublisher
+        address[] memory retiringPublishers
     ) internal {
         ICuOracleAdmin oracle = ICuOracleAdmin(cuOracle);
         if (!oracle.allowedRoles(oraclePublisher)) {
             oracle.grantRole(oraclePublisher);
             console.log("CuOracle publisher granted:", oraclePublisher);
         }
-        if (oldOraclePublisher != address(0) && oldOraclePublisher != oraclePublisher && oracle.allowedRoles(oldOraclePublisher)) {
-            oracle.revokeRole(oldOraclePublisher);
-            console.log("CuOracle old publisher revoked:", oldOraclePublisher);
+        for (uint256 i = 0; i < retiringPublishers.length; i++) {
+            address retiring = retiringPublishers[i];
+            if (retiring == address(0) || retiring == oraclePublisher) continue;
+            if (oracle.allowedRoles(retiring)) {
+                oracle.revokeRole(retiring);
+                console.log("CuOracle old publisher revoked:", retiring);
+            }
         }
         if (oracle.owner() != oracleAdmin) {
             oracle.transferOwnership(oracleAdmin);
             console.log("CuOracle owner transfer started:", oracleAdmin);
+        }
+    }
+
+    /// @dev Post-cutover check: the new publisher is authorized and no roster address still is. On a
+    ///      CuOracle that counts its publishers the new publisher must be the only one left, which
+    ///      also catches a retired key that was left off the roster.
+    function _requirePublishersRetired(
+        address cuOracle,
+        address oraclePublisher,
+        address[] memory retiringPublishers
+    ) internal view {
+        ICuOracleAdmin oracle = ICuOracleAdmin(cuOracle);
+        require(oracle.allowedRoles(oraclePublisher), "CuOracle: new publisher not authorized");
+        for (uint256 i = 0; i < retiringPublishers.length; i++) {
+            address retiring = retiringPublishers[i];
+            if (retiring == address(0) || retiring == oraclePublisher) continue;
+            require(!oracle.allowedRoles(retiring), "CuOracle: retired publisher still authorized");
+        }
+        try ICuOraclePublisherCount(cuOracle).publisherCount() returns (uint256 count) {
+            require(count == 1, "CuOracle: publisher missing from OLD_ORACLE_PUBLISHERS");
+        } catch {
+            console.log("NOTE: this CuOracle does not count publishers; the roster must be complete.");
         }
     }
 

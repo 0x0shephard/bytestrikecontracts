@@ -39,6 +39,9 @@ abstract contract ClearingHouseLogicBase {
     mapping(address => mapping(address => uint256)) internal pendingLiqPenalties; // slot 17
     mapping(bytes32 => IClearingHouse.HoldingFee) internal holdingFees; // slot 18
     mapping(bytes32 => uint256) internal holdingFeeLiveSecondsAt; // slot 19
+    mapping(address => mapping(address => IClearingHouse.LiquidationDebt)) internal liquidationDebts; // slot 20
+
+    mapping(address => mapping(bytes32 => IClearingHouse.MarginLock)) internal marginLocks; // slot 21
 
     uint256 internal constant BPS_DENOMINATOR = 10_000;
 
@@ -47,6 +50,7 @@ abstract contract ClearingHouseLogicBase {
     // =========================================================================
 
     error OracleNotSet();
+    error OracleProbeOutOfGas();
     error OraclePriceZero();
     error MarketNotFound();
     error QuoteTokenValuationUnavailable();
@@ -65,6 +69,21 @@ abstract contract ClearingHouseLogicBase {
     // =========================================================================
     // Shared helpers
     // =========================================================================
+
+    /// @dev Adds to what a liquidated account owes on `quoteToken` (IClearingHouse.LiquidationDebt).
+    function _recordLiquidationDebt(
+        address account,
+        address quoteToken,
+        bytes32 marketId,
+        uint256 insuranceUnits,
+        uint256 penaltyUnits
+    ) internal {
+        IClearingHouse.LiquidationDebt storage d = liquidationDebts[account][quoteToken];
+        d.insurance += insuranceUnits;
+        d.penalty += penaltyUnits;
+        d.marketId = marketId;
+        emit IClearingHouse.LiquidationDebtRecorded(account, quoteToken, marketId, insuranceUnits, penaltyUnits);
+    }
 
     /// @dev The market's holding fee index brought up to now at its current rate, over the funding
     ///      seconds the vAMM would have accrued by now (IVAMM.currentLiveFundingSeconds).
@@ -85,9 +104,11 @@ abstract contract ClearingHouseLogicBase {
     {
         if (feeIndex == position.lastHoldingFeeIndexX18 || position.size == 0) return 0;
         uint256 indexPrice;
+        uint256 g = gasleft();
         try IOracle(oracle).getPrice() returns (uint256 p) {
             indexPrice = p;
         } catch {
+            _probeGas(g);
             return 0;
         }
         uint256 notional = Calculations.mulDivRoundingUp(
@@ -133,11 +154,21 @@ abstract contract ClearingHouseLogicBase {
     /// @dev True when the vault's oracle returns a non-zero price for the quote token.
     function _quoteOracleLive(address quoteToken) internal view returns (bool) {
         ICollateralVault.CollateralConfig memory cfg = ICollateralVault(vault).getConfig(quoteToken);
+        uint256 g = gasleft();
         try IOracle(ICollateralVault(vault).oracle()).getPrice(cfg.oracleSymbol) returns (uint256 priceX18) {
             return priceX18 > 0;
         } catch {
+            _probeGas(g);
             return false;
         }
+    }
+
+    /// @dev Called first in the catch block of an oracle probe, with the gas left before the call. A
+    ///      probe that fails because the caller gave too little gas leaves almost none of it; taking
+    ///      that for an oracle outage would let a caller pick the outcome through its gas limit, so
+    ///      the transaction reverts instead.
+    function _probeGas(uint256 gasBefore) internal view {
+        if (gasleft() < gasBefore / 2) revert OracleProbeOutOfGas();
     }
 
     /// @dev Value of a quote-token amount as margin: the vault's haircut oracle value, with the token
@@ -290,9 +321,11 @@ abstract contract ClearingHouseLogicBase {
             IClearingHouse.PositionView storage p = positions[account][markets[i]];
             if (p.size == 0 || p.margin == 0) continue;
             uint256 riskPrice;
+            uint256 g = gasleft();
             try IOracle(mkt.oracle).getPrice() returns (uint256 price) {
                 riskPrice = price;
             } catch {
+                _probeGas(g);
                 continue;
             }
             if (riskPrice == 0) continue;

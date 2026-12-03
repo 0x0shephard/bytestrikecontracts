@@ -184,6 +184,7 @@ contract DeployBytestrike is Script, DeployConfig {
         console.log("2. Deploy ClearingHouse contract (currently not implemented)");
         console.log("3. Set clearinghouse in CollateralVault, FeeRouter, and vAMM; call");
         console.log("   InsuranceFund.setAuthorized(clearingHouse, true) so it can cover bad debt");
+        console.log("   MarketRegistry.setClearingHouse(clearingHouse) (one-shot) so markets can be added");
         console.log("4. Register collateral tokens in CollateralVault");
         console.log("5. Add markets to MarketRegistry");
         console.log("6. Transfer admin roles if needed");

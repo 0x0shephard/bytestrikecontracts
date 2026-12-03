@@ -125,6 +125,9 @@ interface IVAMM {
     /// @notice Index oracle read for funding.
     function oracle() external view returns (address);
 
+    /// @notice ClearingHouse this vAMM takes trades from; fixed at initialization.
+    function clearinghouse() external view returns (address);
+
     /// @notice Market registry allowed to pause swaps and set the oracle.
     function registry() external view returns (address);
 }

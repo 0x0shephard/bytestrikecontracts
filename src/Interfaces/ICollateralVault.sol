@@ -55,6 +55,10 @@ interface ICollateralVault {
         uint256 received
     );
 
+    /// @notice Extra amount the token took from the vault on a withdrawal (sender-side surcharge),
+    ///         debited from the withdrawing user's balance on top of the withdrawn amount.
+    event WithdrawSurcharge(address indexed user, address indexed token, uint256 surcharge);
+
     event Withdraw(
         address indexed operator,
         address indexed user,

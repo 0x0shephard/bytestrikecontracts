@@ -34,6 +34,8 @@ interface IVerifyCuOracle {
     function minTimeInterval() external view returns (uint256);
     function minCommitRevealDelay() external view returns (uint256);
     function maxCommitAge() external view returns (uint256);
+    /// @dev CuOracle deployed from the current sources only; call it in a try.
+    function publisherCount() external view returns (uint256);
 }
 
 interface IVerifyClearingHouse is IVerifyOwnable {
@@ -92,6 +94,7 @@ contract VerifyProtocolKeyState is Script {
 
         _requireOwnership(clearingHouse, feeRouter, insuranceFund, cuOracle, collateralOracle, mainAdmin, oracleAdmin);
         _requireRoles(registry, vault, oldAdmin, mainAdmin);
+        _requirePublishersRetired(cuOracle, oraclePublisher, oldAdmin);
         console.log("Cutover end state verified.");
     }
 
@@ -109,6 +112,32 @@ contract VerifyProtocolKeyState is Script {
         require(IVerifyOwnable(insuranceFund).owner() == mainAdmin, "InsuranceFund owner != main admin");
         require(IVerifyCuOracle(cuOracle).owner() == oracleAdmin, "CuOracle owner != oracle admin");
         require(IVerifyOwnable(collateralOracle).owner() == oracleAdmin, "Collateral Oracle owner != oracle admin");
+    }
+
+    /// @dev No retired CuOracle publisher may still be authorized: OLD_ADMIN, OLD_ORACLE_PUBLISHER and
+    ///      every address in OLD_ORACLE_PUBLISHERS (the same roster MultisigKeyCutover revoked; build it
+    ///      from the oracle's RoleGranted / RoleRevoked events, since allowedRoles is not enumerable).
+    ///      When ORACLE_PUBLISHER is given, a CuOracle that counts its publishers must have only it.
+    function _requirePublishersRetired(address cuOracle, address oraclePublisher, address oldAdmin) internal view {
+        IVerifyCuOracle oracle = IVerifyCuOracle(cuOracle);
+        address[] memory listed = vm.envOr("OLD_ORACLE_PUBLISHERS", ",", new address[](0));
+        for (uint256 i = 0; i < listed.length; i++) {
+            if (listed[i] == oraclePublisher) continue;
+            require(!oracle.allowedRoles(listed[i]), "CuOracle: retired publisher still authorized");
+        }
+        address single = vm.envOr("OLD_ORACLE_PUBLISHER", oldAdmin);
+        if (single != oraclePublisher) {
+            require(!oracle.allowedRoles(single), "CuOracle: retired publisher still authorized");
+        }
+        if (oldAdmin != oraclePublisher) {
+            require(!oracle.allowedRoles(oldAdmin), "CuOracle: old admin still a publisher");
+        }
+        if (oraclePublisher != address(0)) {
+            require(oracle.allowedRoles(oraclePublisher), "CuOracle: new publisher not authorized");
+            try oracle.publisherCount() returns (uint256 count) {
+                require(count == 1, "CuOracle: unexpected extra publisher");
+            } catch {}
+        }
     }
 
     function _requireRoles(address registry, address vault, address oldAdmin, address mainAdmin) internal view {
