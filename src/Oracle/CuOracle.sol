@@ -63,7 +63,8 @@ contract CuOracle is Ownable2Step {
     ///         outside its roster is left.
     uint256 public publisherCount;
     /// @notice MarketRegistry whose markets read this oracle through CuOracleAdapters. The cadence
-    ///         setters keep minTimeInterval + minCommitRevealDelay within its minActiveMaxAge.
+    ///         setters keep max(minTimeInterval, minCommitRevealDelay) + minCommitRevealDelay within
+    ///         its minActiveMaxAge.
     address public marketRegistry;
 
     // --- Events ---
@@ -275,9 +276,9 @@ contract CuOracle is Ownable2Step {
      * @dev Names the MarketRegistry whose markets read this oracle. MarketRegistry only accepts a
      * CuOracleAdapter with a staleness bound when its CuOracle names that registry, and from then on
      * updateMinTimeInterval and updateCommitRevealDelay keep
-     * minTimeInterval + minCommitRevealDelay <= the smallest such bound, so the earliest next reveal
-     * can always land before the current price goes stale. The registry cannot be replaced while one
-     * of its markets still reads this oracle through a bounded adapter.
+     * max(minTimeInterval, minCommitRevealDelay) + minCommitRevealDelay <= the smallest such bound,
+     * so the earliest next reveal can always land before the current price goes stale. The registry
+     * cannot be replaced while one of its markets still reads this oracle through a bounded adapter.
      * @param _marketRegistry The registry; its current freshness limit must already hold.
      */
     function setMarketRegistry(address _marketRegistry) external onlyOwner {
@@ -366,16 +367,20 @@ contract CuOracle is Ownable2Step {
     // --- Internal Functions ---
 
     /**
-     * @dev Rejects a commit cadence (interval between commits plus the commit-reveal delay) longer
-     * than the smallest staleness bound of the live-market adapters reading this oracle: the price
-     * would go stale before the next one could be revealed. Adapters without a bound do not count.
+     * @dev Rejects a commit cadence longer than the smallest staleness bound of the live-market
+     * adapters reading this oracle: the price would go stale before the next one could be revealed.
+     * An asset has one pending commitment, and committing again before it is revealed overwrites it,
+     * so the next commit follows the current one by the longer of the interval and the commit-reveal
+     * delay, and its reveal follows it by the delay: the cadence is max(interval, delay) + delay from
+     * the commit that stamps the current price. Adapters without a bound do not count.
      */
     function _checkCadence(uint256 _interval, uint256 _delay) internal view {
         address registry = marketRegistry;
         if (registry == address(0)) return;
         uint256 smallestMaxAge = ICuOracleFreshness(registry).minActiveMaxAge(address(this));
-        if (smallestMaxAge != 0 && _interval + _delay > smallestMaxAge) {
-            revert CadenceExceedsFreshness(_interval + _delay, smallestMaxAge);
+        uint256 cadence = (_interval > _delay ? _interval : _delay) + _delay;
+        if (smallestMaxAge != 0 && cadence > smallestMaxAge) {
+            revert CadenceExceedsFreshness(cadence, smallestMaxAge);
         }
     }
 

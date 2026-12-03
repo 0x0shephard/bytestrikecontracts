@@ -725,8 +725,11 @@ non-privileged seed wallets (`SEED_LONG_PK`, `SEED_SHORT_PK`) from the environme
   registered market uses the router.
 - **CuOracle cadence.** Before a `CuOracleAdapter` with a non-zero `maxAge` is listed (`addMarket` or
   `setOracle`), the oracle owner calls `CuOracle.setMarketRegistry(registry)`.
-  `minTimeInterval + minCommitRevealDelay` must stay at or below the smallest such `maxAge` among the
-  registry's markets; the registry checks it on listing and the oracle's cadence setters keep it.
+  `max(minTimeInterval, minCommitRevealDelay) + minCommitRevealDelay` must stay at or below the
+  smallest such `maxAge` among the registry's markets; the registry checks it on listing and the
+  oracle's cadence setters keep it. A CuOracle holds one pending commitment per asset, so the next
+  price can be committed only once the current commitment is revealed: with a reveal delay longer
+  than the interval, the delay counts twice.
 - **Key cutover.** `MultisigKeyCutover` revokes `OLD_ORACLE_PUBLISHER` (default `OLD_ADMIN`) and every
   address in `OLD_ORACLE_PUBLISHERS` (comma-separated). List every retiring publisher there: on a
   CuOracle that reports `publisherCount`, the run reverts unless the new publisher is the only one

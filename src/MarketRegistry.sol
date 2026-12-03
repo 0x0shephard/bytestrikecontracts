@@ -172,19 +172,23 @@ contract MarketRegistry is IMarketRegistry, AccessControlDefaultAdminRules {
         routerMarketCount[feeRouter]++;
     }
 
-    /// @dev A CuOracleAdapter's freshness clock starts at the commit, and the next commit can only be
-    ///      made minTimeInterval later and revealed minCommitRevealDelay after that. An adapter with a
-    ///      staleness bound is therefore only accepted when
-    ///      minTimeInterval + minCommitRevealDelay <= maxAge, so the earliest next reveal can land
-    ///      before the current price goes stale, and when its CuOracle reads this registry, so the
-    ///      oracle's cadence setters keep that bound afterwards (minActiveMaxAge). Oracles that are
-    ///      not CuOracleAdapters, and adapters with maxAge 0, are not bounded.
+    /// @dev A CuOracleAdapter's freshness clock starts at the commit. A CuOracle holds one pending
+    ///      commitment per asset, so the next commit can only be made once the current one is
+    ///      revealed (minCommitRevealDelay after it) and minTimeInterval has passed, and is revealed
+    ///      minCommitRevealDelay after that. An adapter with a staleness bound is therefore only
+    ///      accepted when max(minTimeInterval, minCommitRevealDelay) + minCommitRevealDelay <= maxAge,
+    ///      so the earliest next reveal can land before the current price goes stale, and when its
+    ///      CuOracle reads this registry, so the oracle's cadence setters keep that bound afterwards
+    ///      (minActiveMaxAge). Oracles that are not CuOracleAdapters, and adapters with maxAge 0, are
+    ///      not bounded.
     function _checkOracleCadence(address oracle) private view {
         (address cuOracle, uint256 maxAge) = _cuOracleAdapter(oracle);
         if (maxAge == 0) return;
         ICuOracleCadence cu = ICuOracleCadence(cuOracle);
         require(cu.marketRegistry() == address(this), "CuOracle registry mismatch");
-        require(cu.minTimeInterval() + cu.minCommitRevealDelay() <= maxAge, "Oracle cadence exceeds maxAge");
+        uint256 interval = cu.minTimeInterval();
+        uint256 delay = cu.minCommitRevealDelay();
+        require((interval > delay ? interval : delay) + delay <= maxAge, "Oracle cadence exceeds maxAge");
     }
 
     /// @dev The CuOracle and maxAge of `oracle` when it is a CuOracleAdapter, else (0, 0).
