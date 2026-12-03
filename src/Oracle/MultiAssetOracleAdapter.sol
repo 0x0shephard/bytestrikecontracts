@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.28;
 
-import {IOracle, IOracleAvailability} from "../Interfaces/IOracle.sol";
+import {IOracle, IOracleAvailability, IOracleOutage} from "../Interfaces/IOracle.sol";
 import {MultiAssetOracle} from "./MultiAssetOracle.sol";
 
 /**
@@ -10,7 +10,7 @@ import {MultiAssetOracle} from "./MultiAssetOracle.sol";
  * @dev Each vAMM requires an IOracle that returns a single price. This adapter wraps the
  *      MultiAssetOracle for a specific assetId, allowing multiple markets to share one oracle contract.
  */
-contract MultiAssetOracleAdapter is IOracle, IOracleAvailability {
+contract MultiAssetOracleAdapter is IOracle, IOracleAvailability, IOracleOutage {
     // --- Errors ---
     error MultiAssetOracleAdapter_OracleZeroAddress();
     error MultiAssetOracleAdapter_AssetIdZero();
@@ -75,6 +75,24 @@ contract MultiAssetOracleAdapter is IOracle, IOracleAvailability {
         if (updatedAt == 0 || oracle.prices(assetId) == 0) return 0;
         uint256 staleFrom = updatedAt + maxAge;
         return staleFrom < block.timestamp ? staleFrom : 0;
+    }
+
+    /// @notice The latest period in which getPrice was unreadable.
+    /// @dev Lets funding settlement leave out an index outage that a price update has already
+    ///      ended: the previous price went stale at its lastUpdated + maxAge and the current one
+    ///      arrived at its own lastUpdated. Reverts on a MultiAssetOracle that does not record the
+    ///      previous update; callers then fall back to priceUnavailableSince.
+    /// @return since Start of the period (0 when unknown).
+    /// @return until When the price became readable again, type(uint256).max while it is unreadable,
+    ///         0 when no outage is known (also without a staleness bound).
+    function lastPriceOutage() external view override returns (uint256 since, uint256 until) {
+        if (maxAge == 0) return (0, 0);
+        uint256 updatedAt = oracle.lastUpdated(assetId);
+        if (updatedAt == 0 || oracle.prices(assetId) == 0) return (0, type(uint256).max);
+        if (updatedAt + maxAge < block.timestamp) return (updatedAt + maxAge, type(uint256).max);
+        uint256 previous = oracle.previousUpdated(assetId);
+        if (previous != 0 && previous + maxAge < updatedAt) return (previous + maxAge, updatedAt);
+        return (0, 0);
     }
 
     // --- View Functions ---

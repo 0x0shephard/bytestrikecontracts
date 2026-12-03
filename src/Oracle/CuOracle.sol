@@ -100,6 +100,13 @@ contract CuOracle is Ownable2Step {
     mapping(bytes32 => address) public commitOwners; // Who made each asset's pending commit
     mapping(bytes32 => uint256) public ownerAnchorPrices; // Owner's last revealed price per asset
     mapping(bytes32 => uint256) public slotTimestamps; // When each asset's pending commit slot was first taken by its maker
+    /// @notice When each asset's latest price was revealed. A price is stamped with its commit time,
+    ///         so this is when it replaced the previous one for readers.
+    mapping(bytes32 => uint256) public revealedAt;
+    /// @notice lastUpdatedAt of the price the latest reveal replaced (0 if there was none). With
+    ///         revealedAt it lets an adapter with a staleness bound tell whether, and since when, the
+    ///         previous price was stale when the latest one arrived.
+    mapping(bytes32 => uint256) public previousUpdatedAt;
 
     // --- Modifiers ---
     modifier onlyAllowedRole() {
@@ -212,6 +219,11 @@ contract CuOracle is Ownable2Step {
         delete commitOwners[_assetId];
         delete commitTimestamps[_assetId];
         delete slotTimestamps[_assetId];
+
+        // Keep when the replaced price was stamped and when this one arrives, for the adapters'
+        // outage history
+        previousUpdatedAt[_assetId] = latestPrices[_assetId].price != 0 ? latestPrices[_assetId].lastUpdatedAt : 0;
+        revealedAt[_assetId] = block.timestamp;
 
         // Update the price using commit time (when price was observed, not reveal time)
         latestPrices[_assetId] = PriceData({
@@ -360,6 +372,8 @@ contract CuOracle is Ownable2Step {
         delete lastCommitTimestamp[_assetId];
         delete latestPrices[_assetId];
         delete ownerAnchorPrices[_assetId];
+        delete revealedAt[_assetId];
+        delete previousUpdatedAt[_assetId];
 
         emit AssetRemoved(_assetId);
     }

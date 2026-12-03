@@ -5,7 +5,7 @@ import {IClearingHouse} from "./Interfaces/IClearingHouse.sol";
 import {ICollateralVault} from "./Interfaces/ICollateralVault.sol";
 import {IMarketRegistry} from "./Interfaces/IMarketRegistry.sol";
 import {IVAMM} from "./Interfaces/IVAMM.sol";
-import {IOracle, IOracleAvailability} from "./Interfaces/IOracle.sol";
+import {IOracle} from "./Interfaces/IOracle.sol";
 import {IInsuranceFund} from "./Interfaces/IInsuranceFund.sol";
 import {IFeeRouter} from "./Interfaces/IFeeRouter.sol";
 import {Calculations} from "./Libraries/Calculations.sol";
@@ -22,16 +22,6 @@ interface IPenaltyEpisode {
 /// @dev Storage layout comes from ClearingHouseLogicBase and MUST mirror ClearingHouse exactly.
 ///      Selectors not implemented here (views moved out for size) are forwarded by the fallback to
 ///      ClearingHouseViews, which runs in the same storage context.
-/// @dev Optional extension of the quote oracle: unreadable periods ended by a change of its settings.
-interface IOracleOutageHistory {
-    function restoredOutageSince(string memory symbol, uint256 afterTime) external view returns (uint256);
-}
-
-/// @dev The vAMM's last funding accrual time.
-interface IFundingClock {
-    function lastFundingTimestamp() external view returns (uint64);
-}
-
 contract ClearingHouseLogic is ClearingHouseLogicBase {
     using Calculations for uint256;
 
@@ -513,36 +503,20 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
             _accrueHoldingFee(marketId, m.vamm);
         }
 
-        // Funding only accrues while it can be settled in the quote token. If the quote oracle is
-        // unavailable (stale round, sequencer down or in grace period), funding is accrued up to the
-        // moment it became unavailable and the clock is then advanced without accruing, so payers are
-        // not charged for time in which they cannot act and the live time before it is not dropped.
-        // The same holds while the market's index oracle (the risk price) is down, since positions can
-        // then be neither closed nor liquidated: up to the moment the index oracle reports it became
-        // unreadable (IOracleAvailability, e.g. CuOracleAdapter's lastUpdatedAt + maxAge), or none of
-        // it when that moment is unknown. The holding fee index follows the same clock.
-        {
-            uint64 liveUntil = type(uint64).max;
-            bool down = !_indexOracleLive(m.oracle);
-            if (down) liveUntil = _unavailableSince(m.oracle, "");
-            (uint64 quoteLiveUntil, bool quoteDown) = _quoteLiveUntil(m.quoteToken, m.vamm);
-            if (quoteLiveUntil < liveUntil) liveUntil = quoteLiveUntil;
-            if (liveUntil != type(uint64).max) {
-                vamm.skipFunding(liveUntil);
-                // While a price is down nothing can be settled. After an outage that an oracle
-                // setting change ended, both are readable: the clock has been moved past the outage
-                // and the account is settled below as usual.
-                if (down || quoteDown) {
-                    _accrueHoldingFee(marketId, m.vamm);
-                    return;
-                }
-            }
-        }
-        // The vAMM's own funding flushes use the quote token to skip quote outages too.
+        // Funding only accrues over time in which it could be settled: the quote token's price
+        // (stale round, sequencer down or in its grace period) and the market's index (the risk
+        // price, without which positions can be neither closed nor liquidated) were both readable.
+        // The vAMM counts those seconds since its last accrual from the oracles' own history, accrues
+        // them and moves its clock past the rest, wherever the outage lay in the interval and whether
+        // or not it is over; it reads the market's quote token for that. The holding fee index
+        // follows the same clock.
         if (vamm.quoteToken() == address(0)) vamm.bindQuoteToken(m.quoteToken);
+        // While a price is down nothing can be settled
+        bool down = !_indexOracleLive(m.oracle) || !_quoteOracleLive(m.quoteToken);
 
         (uint256 longPay, uint256 longReceive, uint256 shortPay, uint256 shortReceive) = vamm.pokeFunding();
         uint256 feeIndex = _accrueHoldingFee(marketId, m.vamm);
+        if (down) return;
 
         IClearingHouse.PositionView storage position = positions[account][marketId];
 
@@ -896,36 +870,6 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
         shortfall = amount - seized;
     }
 
-
-    /// @dev Until when funding could be settled in the quote token since the market's last accrual:
-    ///      type(uint64).max while the vault oracle prices it and reports no outage that an owner
-    ///      change of the oracle ended since then (IOracleOutageHistory); otherwise when the price
-    ///      became unreadable (0 if unknown or unsupported). `down` tells whether it is unreadable now.
-    function _quoteLiveUntil(address quoteToken, address vamm) internal view returns (uint64, bool down) {
-        address quoteOracle = ICollateralVault(vault).oracle();
-        string memory sym = ICollateralVault(vault).getConfig(quoteToken).oracleSymbol;
-        if (!_quoteOracleLive(quoteToken)) return (_unavailableSince(quoteOracle, sym), true);
-        uint256 g = gasleft();
-        try IOracleOutageHistory(quoteOracle).restoredOutageSince(sym, IFundingClock(vamm).lastFundingTimestamp())
-        returns (uint256 since) {
-            if (since < type(uint64).max) return (uint64(since), false);
-        } catch {
-            _probeGas(g);
-        }
-        return (type(uint64).max, false);
-    }
-
-    /// @dev When the oracle's price for `sym` became unreadable (IOracleAvailability; 0 if unknown or
-    ///      unsupported).
-    function _unavailableSince(address priceOracle, string memory sym) internal view returns (uint64) {
-        uint256 g = gasleft();
-        try IOracleAvailability(priceOracle).priceUnavailableSince(sym) returns (uint256 t) {
-            return t > block.timestamp ? 0 : uint64(t);
-        } catch {
-            _probeGas(g);
-            return 0;
-        }
-    }
 
     /// @dev True when the market's index oracle is set and returns a non-zero price.
     function _indexOracleLive(address oracle) internal view returns (bool) {

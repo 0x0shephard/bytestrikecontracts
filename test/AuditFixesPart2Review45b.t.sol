@@ -186,7 +186,8 @@ contract BoundedRoundFeed {
     }
 }
 
-/// @notice Finding 45: a quote round at the aggregator bounds counts as an unknown outage start.
+/// @notice Finding 45: a quote round at the aggregator bounds is unreadable from the moment it lands,
+/// not from its updatedAt plus the stale period.
 contract AuditFixesPart2Review45bBoundsTest is BaseTest {
     // USDC/USD feed bounds (8 decimals): the aggregator clamps its answer to minAnswer when the price falls to it
     int192 internal constant MIN_ANSWER = 1e6;
@@ -245,7 +246,7 @@ contract AuditFixesPart2Review45bBoundsTest is BaseTest {
         vm.warp(_now);
     }
 
-    function test_OutOfBoundsQuoteRoundSkipsWholeInterval() public {
+    function test_OutOfBoundsQuoteRoundIsUnreadableFromItsLanding() public {
         // t0: last healthy settlement, funding and holding fee clocks both at t0
         uint256 t0 = _now;
         assertEq(vamm.lastFundingTimestamp(), t0, "funding clock not at t0");
@@ -260,17 +261,23 @@ contract AuditFixesPart2Review45bBoundsTest is BaseTest {
         vm.expectRevert(PriceOutOfBounds.selector);
         chainlink.getPrice("USDC");
 
-        // the out-of-bounds round is not a known outage start, fresh or stale
-        assertEq(chainlink.priceUnavailableSince("USDC"), 0, "fresh out-of-bounds round reported");
+        // the price is unreadable since the out-of-bounds round landed (the round before it was
+        // readable until then), whether that round is fresh or stale; never since t1 + stale period
+        assertEq(chainlink.priceUnavailableSince("USDC"), t1, "fresh out-of-bounds round");
+        uint256 payAtLanding = vamm.currentCumulativeLongPayPerUnitX18();
         _now = t0 + 28 minutes;
         vm.warp(_now);
-        assertEq(chainlink.priceUnavailableSince("USDC"), 0, "stale out-of-bounds round reported");
+        assertEq(chainlink.priceUnavailableSince("USDC"), t1, "stale out-of-bounds round");
 
-        // the keeper's settlement skips the whole interval: nothing after getPrice stopped working is charged
+        // the keeper's settlement accrues the five readable minutes before the round landed and
+        // nothing after getPrice stopped working
+        uint256 liveBefore = vamm.liveFundingSeconds();
         settleFunding(carol);
-        assertEq(vamm.cumulativeLongPayPerUnitX18(), payBefore, "outage time charged");
+        assertEq(vamm.liveFundingSeconds() - liveBefore, 5 minutes, "live time before the round");
+        assertEq(vamm.cumulativeLongPayPerUnitX18(), payAtLanding, "outage time charged");
+        assertGt(payAtLanding, payBefore);
         assertEq(vamm.lastFundingTimestamp(), _now, "clock not advanced");
         (, uint256 feeCum,) = clearingHouse.holdingFees(ETH_PERP);
-        assertEq(feeCum, feeCumBefore, "outage holding fee charged");
+        assertEq(feeCum - feeCumBefore, uint256(1_000) * 1e14 * 5 minutes / 365 days, "outage holding fee charged");
     }
 }

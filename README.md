@@ -498,7 +498,7 @@ cumulativeFundingPerUnitX18 += fundingRatePerHour * elapsedHours
 lastFundingTime = block.timestamp
 ```
 
-**Accrual cap and funding keeper**: one accrual covers at most `MAX_FUNDING_ELAPSED` (1 hour); the funding clock still moves to the current time, so the part of a gap past the first hour is never charged. The cap is kept because it bounds what the first settlement after an oracle outage that no settlement observed can charge. A keeper must therefore call `ClearingHouse.settleFunding(marketId, address(0))` on every market at least every 30 minutes (`script/FundingKeeper.s.sol`, run with `CLEARING_HOUSE` and a comma-separated `MARKET_IDS`). While the quote-token oracle is down, settlement accrues funding up to the moment the feed went down (stale round, sequencer outage) and skips only the outage itself.
+**Accrual cap and funding keeper**: one accrual covers at most `MAX_FUNDING_ELAPSED` (1 hour); the funding clock still moves to the current time, so the part of a gap past the first hour is never charged. The cap is kept because it bounds what the first settlement after an oracle outage that no settlement observed can charge. A keeper must therefore call `ClearingHouse.settleFunding(marketId, address(0))` on every market at least every 30 minutes (`script/FundingKeeper.s.sol`, run with `CLEARING_HOUSE` and a comma-separated `MARKET_IDS`). While the quote-token oracle or the index is down, settlement accrues funding for the time before the outage and skips only the outage itself; an outage that ended before any settlement saw it is skipped the same way (see "Oracle outages and setting changes").
 
 **Settlement for User**:
 ```solidity
@@ -513,7 +513,13 @@ position.lastFundingIndex = cumulativeFundingPerUnitX18
 
 **Funding debt**: a funding debit larger than the trader's vault balance is not written off. The part the balance cannot pay is kept on the position as `fundingDebt`, netted against later funding, retried against the balance at every settlement (and after the account's other markets on the same quote token are settled, so their credits pay it), and subtracted from equity in every margin check. A position carrying funding debt, or whose pending funding would leave it with debt, is liquidatable. The debt is settled when the position closes or flips: a voluntary close that cannot pay it reverts, a liquidation writes off the rest (insurance fund first, then `totalBadDebt`).
 
-**Quote oracle outages and setting changes**: funding and the holding fee accrue only for time in which the quote price was readable. A change of the quote oracle's settings (stale period, price feed, sequencer uptime feed) does not reclassify time that already passed: a price the change makes unreadable counts as live until the change (`Oracle.policyMarks`), and an unreadable period the change ends stays uncharged (`Oracle.restoredOutageSince`, read by ClearingHouse and the vAMM with the market's last funding time). The first settlement after such a recovery accrues up to the start of the outage and skips the rest up to that settlement, so settle every market (`settleFunding(marketId, address(0))`) in the transaction that changes the setting. An oracle read that fails because the caller supplied too little gas is not taken for an outage: the call reverts (`OracleProbeOutOfGas`).
+**Oracle outages and setting changes**: funding and the holding fee accrue only over time in which the quote token's price and the market's index were both readable. At each accrual the vAMM counts those seconds since its last accrual, accrues them (one hour at most) and moves its clock past the rest, so it does not matter where in the interval an outage lay, how many there were, or whether the last one is over: a settlement during an outage accrues the readable time before it, and the first settlement after a recovery accrues only the time since the price came back. The vAMM's `current*` views count the same seconds.
+
+- *Quote price.* `Oracle.priceLiveSeconds(symbol, from, to, cap)` reads the history from the feeds: it walks the price feed's rounds back from the latest (a round is readable from its `updatedAt` for the stale period at most, until the next round lands, unless its answer is non-positive, incomplete or at the aggregator's bounds) and the sequencer uptime feed's status rounds (down, or up for less than the grace period, blocks the price). Each moment is classified under the settings in force at that moment: every change of a symbol's feed or stale period (zero included) and of the uptime feed is recorded with its time (`Oracle.feedEpochs`, `Oracle.uptimeEpochs`), so a change never reclassifies the time before it and no settlement is needed in the transaction that makes it. `Oracle.priceUnavailableSince` reports the start of the current unreadable period from the same history. Where a feed's previous round cannot be fetched (the first round of a new aggregator phase), the time before the oldest round seen counts as readable when that round is readable and as unreadable otherwise; time further back than 256 rounds of one feed setting counts as unreadable. Time before a symbol was first given a feed and a stale period counts as unreadable.
+- *Index.* A `CuOracleAdapter` or `MultiAssetOracleAdapter` with a `maxAge` reports its latest unreadable period (`lastPriceOutage`): from the previous price's `maxAge` until the next price arrived (for a `CuOracle`, its reveal, which the oracle now records in `revealedAt`). Only that latest period is known; an index that went stale twice between two settlements has the earlier period counted as readable, within the one-hour cap. An adapter in front of a `CuOracle` or `MultiAssetOracle` deployed before these records existed only reports an outage while it lasts.
+- *Replacing the vault's oracle.* `CollateralVault.setOracle` points the vault at another oracle contract, and a change of the quote token's oracle symbol points it at another symbol; neither history includes what the old one showed. Settle every market (`settleFunding(marketId, address(0))`) in the transaction that makes such a change.
+
+An oracle read that fails because the caller supplied too little gas is not taken for an outage: the call reverts (`OracleProbeOutOfGas`).
 
 ---
 
@@ -730,6 +736,15 @@ non-privileged seed wallets (`SEED_LONG_PK`, `SEED_SHORT_PK`) from the environme
   oracle's cadence setters keep it. A CuOracle holds one pending commitment per asset, so the next
   price can be committed only once the current commitment is revealed: with a reveal delay longer
   than the interval, the delay counts twice.
+- **Quote oracle changes.** Changing a symbol's stale period or feed, or the sequencer uptime feed,
+  on `Oracle` needs no settlement: the oracle keeps the time of each change and classifies earlier
+  time under the earlier settings. Replacing the vault's oracle contract
+  (`CollateralVault.setOracle`) or the quote token's oracle symbol does: settle every market in the
+  same transaction (see "Oracle outages and setting changes"). The funding clock reads
+  `Oracle.priceLiveSeconds`, `CuOracle.revealedAt` / `previousUpdatedAt` and
+  `MultiAssetOracle.previousUpdated`, so these oracles and their adapters are redeployed with the
+  vAMM and ClearingHouseLogic upgrade; in front of an older oracle the clock only sees an outage
+  while it lasts.
 - **Key cutover.** `MultisigKeyCutover` revokes `OLD_ORACLE_PUBLISHER` (default `OLD_ADMIN`) and every
   address in `OLD_ORACLE_PUBLISHERS` (comma-separated). List every retiring publisher there: on a
   CuOracle that reports `publisherCount`, the run reverts unless the new publisher is the only one

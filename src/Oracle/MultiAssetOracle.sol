@@ -23,6 +23,10 @@ contract MultiAssetOracle is Ownable2Step {
 
     /// @notice Mapping from assetId to last update timestamp
     mapping(bytes32 => uint256) public lastUpdated;
+    /// @notice lastUpdated of the price the latest update replaced (0 right after registration). Lets
+    ///         an adapter with a staleness bound tell whether, and since when, the previous price was
+    ///         stale when the latest one arrived.
+    mapping(bytes32 => uint256) public previousUpdated;
 
     /// @notice Mapping to track registered assets
     mapping(bytes32 => bool) public registeredAssets;
@@ -65,6 +69,7 @@ contract MultiAssetOracle is Ownable2Step {
         delete registeredAssets[assetId];
         delete prices[assetId];
         delete lastUpdated[assetId];
+        delete previousUpdated[assetId];
 
         emit AssetRemoved(assetId);
     }
@@ -78,6 +83,7 @@ contract MultiAssetOracle is Ownable2Step {
         if (newPrice == 0) revert InvalidPrice();
 
         prices[assetId] = newPrice;
+        previousUpdated[assetId] = lastUpdated[assetId];
         lastUpdated[assetId] = block.timestamp;
 
         emit PriceUpdated(assetId, newPrice, block.timestamp);
@@ -97,6 +103,7 @@ contract MultiAssetOracle is Ownable2Step {
             if (newPrice == 0) revert InvalidPrice();
 
             prices[assetId] = newPrice;
+            previousUpdated[assetId] = lastUpdated[assetId];
             lastUpdated[assetId] = block.timestamp;
 
             emit PriceUpdated(assetId, newPrice, block.timestamp);
