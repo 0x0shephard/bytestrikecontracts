@@ -390,6 +390,8 @@ clearingHouse.depositMargin(marketId, tokenAmount)
 // The index alone bounds it: a mark pushed up for one block cannot enlarge the top-up.
 // The amount is locked in the position (marginLocks): removeMargin does not count it towards
 // the initial margin it must leave, so it is released only as the position is reduced or closed.
+// Each reduction scales the lock down with the size that stays open (growing back does not raise
+// it again), and a close or a flip ends it.
 
 // Remove margin from position to collateral
 clearingHouse.removeMargin(marketId, amount)

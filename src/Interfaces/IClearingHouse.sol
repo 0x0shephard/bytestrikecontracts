@@ -80,9 +80,13 @@ interface IClearingHouse {
     }
 
     /// @notice Margin a position received through depositMargin, which bypasses the vault's deposit
-    ///         pause and caps: `amount` (1e18 quote value) added while the position had `size` base.
-    ///         It scales down with the position's size, is cleared when the position closes, and does
-    ///         not count towards the initial margin removeMargin must leave.
+    ///         pause and caps, and that is still in the position: `amount` (1e18 quote value), and the
+    ///         position's `size` in base when the lock was last written (a top-up or a reduction).
+    ///         Each reduction of the position scales `amount` down with the size that stays open, as
+    ///         it releases that share of the margin; growing the position back does not raise it
+    ///         again. It is cleared when the position closes or flips, and does not count towards
+    ///         the initial margin removeMargin must leave. Losses, funding and penalties charged to
+    ///         the position's margin do not lower it: they come out of the margin above the lock.
     struct MarginLock {
         uint256 amount;
         uint256 size;

@@ -671,7 +671,7 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
             if (!(imrEquity >= int256(requiredMargin))) revert IMRBreach();
             // Margin that came in through depositMargin stays on top of the initial margin until the
             // position is reduced or closed.
-            if (!(imrEquity - int256(_lockedMargin(marginLocks[msg.sender][marketId], absSize)) >= int256(requiredMargin))) {
+            if (!(imrEquity - int256(marginLocks[msg.sender][marketId].amount) >= int256(requiredMargin))) {
                 revert MarginTopUpLocked();
             }
         }
@@ -848,21 +848,14 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
         return value > reserved ? Calculations.mulDiv(free, value - reserved, value) : 0;
     }
 
-    /// @dev Locked depositMargin amount of a position of `absSize` base: the recorded amount, scaled
-    ///      down when the position is smaller than it was at the last top-up.
-    function _lockedMargin(IClearingHouse.MarginLock storage lock, uint256 absSize) internal view returns (uint256) {
-        uint256 lockSize = lock.size;
-        if (lockSize == 0) return 0;
-        return absSize >= lockSize ? lock.amount : Calculations.mulDiv(lock.amount, absSize, lockSize);
-    }
-
     /// @notice Bounds and locks a depositMargin top-up of `valueX18` already added to the position.
     /// @dev Delegatecall target of ClearingHouse.depositMargin. The position's equity after the top-up
     ///      (margin as funding settlement leaves it, plus min(unrealized PnL at the index, 0)) may not
     ///      exceed its initial margin at the index. The index is used alone: the vAMM mark can be
     ///      pushed up for one block by a second account, which would enlarge the shortfall of every
     ///      holder and let them deposit past the vault's pause and caps. The amount is then added to
-    ///      the position's MarginLock.
+    ///      the position's MarginLock, which every later reduction of the position scales down with
+    ///      its size (ClearingHouseLogic._applyTrade).
     function lockMarginTopUp(address account, bytes32 marketId, uint256 valueX18) external {
         IClearingHouse.PositionView storage position = positions[account][marketId];
         uint256 riskPrice = _getRiskPrice(IMarketRegistry(marketRegistry).getMarket(marketId));
@@ -875,7 +868,7 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
         );
         if (equityAfter > int256(imrMargin)) revert ExceedsMarginTopUp();
         IClearingHouse.MarginLock storage lock = marginLocks[account][marketId];
-        lock.amount = _lockedMargin(lock, absSize) + valueX18;
+        lock.amount += valueX18;
         lock.size = absSize;
     }
 

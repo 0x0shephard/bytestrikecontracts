@@ -323,6 +323,18 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
             uint256 reduceAmt = absBaseDelta <= absS0 ? absBaseDelta : absS0;
             sliceMargin = (position.margin * reduceAmt) / absS0;
         }
+        // The depositMargin lock follows the position down: a reduction releases the same share of
+        // the locked top-up as of the margin, so the stored lock is scaled to the size that stays
+        // open and growing back cannot lock the released share again. A flip closes the position
+        // that was topped up, so its lock ends (a full close ended it in _removeActiveMarket).
+        if (reducing) {
+            IClearingHouse.MarginLock storage lock = marginLocks[account][marketId];
+            uint256 locked = lock.amount;
+            if (locked != 0) {
+                lock.amount = flip ? 0 : Calculations.mulDivRoundingUp(locked, absS1, absS0);
+                lock.size = flip ? 0 : absS1;
+            }
+        }
 
         if (realized > 0) {
             position.margin += creditValue;
