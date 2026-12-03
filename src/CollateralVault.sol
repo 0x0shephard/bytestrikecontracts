@@ -9,6 +9,7 @@ import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {IERC20Metadata} from "@openzeppelin/contracts/token/ERC20/extensions/IERC20Metadata.sol";
 import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
 import {Calculations} from "./Libraries/Calculations.sol";
+import {BudgetedTransfer} from "./Libraries/BudgetedTransfer.sol";
 
 
 /// @title CollateralVault
@@ -232,6 +233,50 @@ contract CollateralVault is ICollateralVault, AccessControlDefaultAdminRules {
         }
 
         emit Withdraw(msg.sender, user, token, amount, to, received);
+    }
+
+    /// @inheritdoc ICollateralVault
+    /// @dev withdrawFor sends `amount` and charges a sender-side surcharge to the rest of the user's
+    ///      balance, which suits a trader. The protocol's own withdrawals (a fee router's booked fees,
+    ///      a market's funding surplus) hold exactly the amount they send, so here the surcharge comes
+    ///      out of `budget` itself: less is sent (BudgetedTransfer.sendWithin) and the caller keeps
+    ///      what was not debited booked.
+    function withdrawWithin(address user, address token, uint256 budget, address to)
+        external
+        onlyClearingHouse
+        override
+        returns (uint256 received, uint256 debited)
+    {
+        require(!collateralConfigs[token].withdrawPaused, "CV: withdrawals paused");
+        require(budget > 0, "CV: amount=0");
+        require(user != address(0), "CV: zero address");
+        require(to != address(0), "CV: to zero address");
+        require(userBalances[user][token] >= budget, "CV: insufficient balance");
+
+        uint256 balanceBefore = IERC20(token).balanceOf(to);
+        // A token without a surcharge goes out whole in one transfer. sendWhole reverts when the
+        // vault would lose more than `budget`; the amount is then sent in two parts, sized to fit.
+        uint256 sent = budget;
+        try this.sendWhole(token, to, budget) returns (uint256 loss) {
+            debited = loss;
+        } catch {
+            (sent, debited) = BudgetedTransfer.sendWithin(IERC20(token), to, budget, budget);
+        }
+        received = IERC20(token).balanceOf(to) - balanceBefore;
+        // The ledger never keeps more than the vault kept.
+        if (debited < sent) debited = sent;
+        userBalances[user][token] -= debited;
+
+        if (debited > sent) emit WithdrawSurcharge(user, token, debited - sent);
+        emit Withdraw(msg.sender, user, token, sent, to, received);
+    }
+
+    /// @dev Self-call of withdrawWithin: transfers `amount` and reverts, undoing the transfer, when
+    ///      the vault's balance fell by more than `amount`. Returns by how much it fell.
+    function sendWhole(address token, address to, uint256 amount) external returns (uint256 loss) {
+        require(msg.sender == address(this), "CV: self only");
+        loss = BudgetedTransfer.send(IERC20(token), to, amount);
+        require(loss <= amount, "BT: over budget");
     }
 
     /// @notice Move collateral internally between users (e.g., liquidation). CH only.

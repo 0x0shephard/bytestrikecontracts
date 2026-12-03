@@ -111,6 +111,15 @@ interface ICollateralVault {
     /// @return received Actual amount received by destination (may be less due to transfer fees).
     function withdrawFor(address user, address token, uint256 amount, address to) external returns (uint256 received);
 
+    /// @notice Withdraw up to `budget` of a user's collateral to a destination so that the user's
+    ///         balance is debited at most `budget`, a sender-side surcharge of the token included
+    ///         (CH only). Used for the protocol's own withdrawals, which hold exactly what they send.
+    /// @return received Actual amount received by destination.
+    /// @return debited What the user's balance was debited: the amount sent plus any surcharge.
+    function withdrawWithin(address user, address token, uint256 budget, address to)
+        external
+        returns (uint256 received, uint256 debited);
+
     /// @notice Seize collateral from a user to a recipient (e.g., liquidator) (CH only).
     function seize(address from, address to, address token, uint256 amount) external;
 

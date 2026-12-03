@@ -283,9 +283,10 @@ mapping(address => bool) public isAuthorized;
 
 **Responsibilities**:
 - Receive fees from FeeRouter (`onFeeReceived`) and donations (`donate`); fund it with `donate`, not a plain transfer (owner `sync()` books plain transfers)
+- Receive each market's funding surplus: `ClearingHouse.sweepFundingSurplus` pays it from the vault straight into the fund and books it with `onSurplusReceived`
 - Cover bad debt: when a liquidation realizes a loss (including funding debt carried on the position) beyond the trader's vault balance, ClearingHouse pays the uncovered part from the fund into the CollateralVault, which holds the winners' credits
 - Pay the liquidator incentive when it cannot be collected from the liquidated account
-- Track `totalReceived` / `totalPaid`; payouts are limited to the tracked balance `totalReceived - totalPaid`
+- Track `totalReceived` / `totalPaid`; payouts are limited to the tracked balance `totalReceived - totalPaid`. `totalPaid` counts what the fund lost (a payout plus any surcharge the token takes from the sender), and `payout` returns the amount it sent, which is less than asked when the surcharge has to fit the balance too
 
 **Graceful Degradation**: ClearingHouse sizes every payout by the fund's tracked balance, so an underfunded fund pays what it can rather than reverting. Only the part it cannot pay is added to `totalBadDebt` (`BadDebtRecorded`). A voluntary trade whose realized loss exceeds the trader's vault balance reverts instead of creating bad debt.
 
@@ -732,7 +733,18 @@ non-privileged seed wallets (`SEED_LONG_PK`, `SEED_SHORT_PK`) from the environme
   left.
 - **Sender-surcharge collateral.** For a collateral token that takes an extra amount from the sender
   on transfer, a withdrawal also debits that surcharge from the withdrawing account's vault balance,
-  and reverts when the remaining balance cannot cover it.
+  and reverts when the remaining balance cannot cover it. The protocol's own transfers of such a
+  token stay within what they hold for it: fee pushes, `sweepFees` and `sweepFundingSurplus` withdraw
+  through `CollateralVault.withdrawWithin`, which sends less so that the vault's whole debit fits the
+  booked amount (what was not debited stays booked and backed, and goes out with a later sweep);
+  `InsuranceFund.payout` books what the fund actually lost and pays what fits its balance; and the
+  fee router pulls the fund's share in two parts when the treasury's share cannot absorb the surcharge.
+- **Versions that go together.** The ClearingHouse calls `CollateralVault.withdrawWithin`,
+  `InsuranceFund.onSurplusReceived` (the funding surplus is paid from the vault straight into the
+  fund) and reads the amount `InsuranceFund.payout` returns. Run a ClearingHouse implementation of
+  this revision only against a vault and insurance funds of this revision: against older ones fee
+  pushes stay booked, surplus sweeps revert and keeper incentive draws from the fund fail. Each fund
+  must authorize the ClearingHouse (constructing the fund with the proxy does it).
 
 ---
 

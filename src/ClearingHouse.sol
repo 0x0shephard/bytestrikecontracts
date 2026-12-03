@@ -148,6 +148,7 @@ contract ClearingHouse is Initializable, Ownable2StepUpgradeable, UUPSUpgradeabl
     error InvalidLiquidationPriceBand();
     error InvalidLogic();
     error LiquidationDebtOutstanding();
+    error SurplusNotBooked();
     error InvalidOpenInterestCaps();
     error InvalidRegistry();
     error InvalidSize();
@@ -813,10 +814,13 @@ contract ClearingHouse is Initializable, Ownable2StepUpgradeable, UUPSUpgradeabl
                     // Sized by the fund's tracked balance, which is what payout enforces. If the
                     // payout still reverts, record the shortfall as bad debt and finish.
                     if (actualPayout > 0) {
-                        try IInsuranceFund(m.insuranceFund).payout(msg.sender, actualPayout) {
-                            insurancePayout = actualPayout;
+                        try IInsuranceFund(m.insuranceFund).payout(msg.sender, actualPayout) returns (uint256 paid) {
+                            // The fund pays less than asked when a sender-side surcharge of the token
+                            // has to fit its balance too.
+                            actualPayout = paid;
+                            insurancePayout = paid;
                             // The fund's advance stays owed by the liquidated account.
-                            _recordLiquidationDebt(account, m.quoteToken, marketId, actualPayout, 0);
+                            if (paid != 0) _recordLiquidationDebt(account, m.quoteToken, marketId, paid, 0);
                         } catch {
                             actualPayout = 0;
                         }
@@ -1251,14 +1255,17 @@ contract ClearingHouse is Initializable, Ownable2StepUpgradeable, UUPSUpgradeabl
     /// @notice Pushes trade fees and liquidation penalty shares that stayed booked in the vault to
     ///         their fee router, which splits them.
     /// @dev Callable by anyone: the amounts can only go to the router. Reverts, keeping them booked,
-    ///      while the push still fails (e.g. withdrawals of the token paused).
+    ///      while the push still fails (e.g. withdrawals of the token paused). With a quote token
+    ///      that takes a surcharge from the sender, the part of the booked amount the surcharge did
+    ///      not leave room to send stays booked (_sendFee); the event carries what left the vault
+    ///      balance.
     function sweepFees(address feeRouter, address token) external nonReentrant {
         uint256 tradeFees = pendingTradeFees[feeRouter][token];
         uint256 liqPenalties = pendingLiqPenalties[feeRouter][token];
         delete pendingTradeFees[feeRouter][token];
         delete pendingLiqPenalties[feeRouter][token];
-        if (tradeFees > 0) _sendFee(feeRouter, token, tradeFees, false);
-        if (liqPenalties > 0) _sendFee(feeRouter, token, liqPenalties, true);
+        if (tradeFees > 0) tradeFees = _sendFee(feeRouter, token, tradeFees, false);
+        if (liqPenalties > 0) liqPenalties = _sendFee(feeRouter, token, liqPenalties, true);
         emit FeesSwept(feeRouter, token, tradeFees, liqPenalties);
     }
 
@@ -1277,8 +1284,21 @@ contract ClearingHouse is Initializable, Ownable2StepUpgradeable, UUPSUpgradeabl
         _sendFee(feeRouter, token, amount, isLiquidationPenalty);
     }
 
-    function _sendFee(address feeRouter, address token, uint256 amount, bool isLiquidationPenalty) internal {
-        uint256 received = ICollateralVault(vault).withdrawFor(feeRouter, token, amount, feeRouter);
+    /// @dev Withdraws `amount` booked on the router's vault balance within that amount: with a quote
+    ///      token that takes a surcharge from the sender, less is sent so that the vault's whole debit
+    ///      fits (CollateralVault.withdrawWithin). What was not debited stays on the router's vault
+    ///      balance and is booked as pending, so pending fees always have their balance behind them.
+    ///      Returns the amount debited.
+    function _sendFee(address feeRouter, address token, uint256 amount, bool isLiquidationPenalty)
+        internal
+        returns (uint256 debited)
+    {
+        uint256 received;
+        (received, debited) = ICollateralVault(vault).withdrawWithin(feeRouter, token, amount, feeRouter);
+        if (debited < amount) {
+            if (isLiquidationPenalty) pendingLiqPenalties[feeRouter][token] += amount - debited;
+            else pendingTradeFees[feeRouter][token] += amount - debited;
+        }
         if (isLiquidationPenalty) IFeeRouter(feeRouter).onLiquidationPenalty(received);
         else IFeeRouter(feeRouter).onTradeFee(received);
     }

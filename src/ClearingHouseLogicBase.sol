@@ -68,6 +68,7 @@ abstract contract ClearingHouseLogicBase {
     error InvalidHoldingFeeRate();
     error BackingRatioLowered();
     error LiquidationDebtOutstanding();
+    error SurplusNotBooked();
 
     // =========================================================================
     // Shared helpers

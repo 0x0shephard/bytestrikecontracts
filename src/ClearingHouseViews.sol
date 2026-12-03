@@ -9,8 +9,6 @@ import {IOracle} from "./Interfaces/IOracle.sol";
 import {IInsuranceFund} from "./Interfaces/IInsuranceFund.sol";
 import {IFeeRouter} from "./Interfaces/IFeeRouter.sol";
 import {Calculations} from "./Libraries/Calculations.sol";
-import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
-import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
 import {ClearingHouseLogicBase} from "./ClearingHouseLogicBase.sol";
 
 /// @notice ClearingHouse views moved out of ClearingHouseLogic for contract size.
@@ -607,12 +605,19 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
         if (m.insuranceFund == address(0)) revert ZeroAddress();
         fundingSurplus[marketId] = 0;
 
-        // The payers' excess debits sit in the vault with no owner: book them to the clearing house,
-        // withdraw them, and donate them to the fund (pull pattern).
+        // The payers' excess debits sit in the vault with no owner: book them to the clearing house
+        // and withdraw them straight to the fund, which books what arrived (onSurplusReceived). The
+        // withdrawal stays within the booked amount: with a quote token that takes a surcharge from
+        // the sender less is sent, and what the vault did not debit stays booked as surplus.
         ICollateralVault(vault).settlePnL(address(this), m.quoteToken, int256(amount));
-        uint256 received = ICollateralVault(vault).withdrawFor(address(this), m.quoteToken, amount, address(this));
-        SafeERC20.forceApprove(IERC20(m.quoteToken), m.insuranceFund, received);
-        IInsuranceFund(m.insuranceFund).donate(received);
+        (uint256 received, uint256 debited) =
+            ICollateralVault(vault).withdrawWithin(address(this), m.quoteToken, amount, m.insuranceFund);
+        fundingSurplus[marketId] = amount - debited;
+        if (debited < amount) {
+            ICollateralVault(vault).settlePnL(address(this), m.quoteToken, -int256(amount - debited));
+        }
+        // The fund must book all of it: one that cannot (it holds another token) is not paid.
+        if (IInsuranceFund(m.insuranceFund).onSurplusReceived(received) != received) revert SurplusNotBooked();
         emit FundingSurplusSwept(marketId, m.insuranceFund, received);
     }
 

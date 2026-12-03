@@ -36,7 +36,13 @@ interface IInsuranceFund {
 
     /// @notice Transfer funds out to a target, e.g., to cover bad debt or pay incentives.
     /// @dev Implementations should restrict caller to an authorized module (e.g., Clearinghouse) and ensure sufficient balance.
-    function payout(address to, uint256 amount) external;
+    /// @return paid The amount sent to `to`: `amount`, or less when the fund's balance cannot also
+    ///         cover what the token takes from the sender on top of it.
+    function payout(address to, uint256 amount) external returns (uint256 paid);
+
+    /// @notice Books up to `amount` quote tokens an authorized module transferred straight to the fund.
+    /// @return booked The amount added to the tracked balance.
+    function onSurplusReceived(uint256 amount) external returns (uint256 booked);
 
     /// @notice Optional convenience to donate to the fund with prior approval and transferFrom in implementation.
     /// @dev Implementation may ignore or use this purely for accounting; tokens should already be transferred.
