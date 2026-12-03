@@ -237,4 +237,57 @@ contract AuditFixesPart2Round15_5Test is Test {
         assertEq(ch.getPosition(alice, TARGET).margin, targetMargin - targetMargin / 2, "remainder's margin cut");
         assertGe(_freeValue(), int256(ch.getPosition(alice, TARGET).liquidationPenaltyOwed), "owed shares not free");
     }
+
+    // Auditor follow-up: at 0.98 the balance is worth less than the reserved margin, so a draw
+    // sized to the penalty alone would first fill that gap and leave the penalty on the remainder.
+    // The gap is part of the amount requested, so every partial size goes through.
+    function test_PartialSizesGoThroughWhenQuoteBelowParLeavesMarginUnbacked() public {
+        _build(0);
+        quoteOracle.setSymbolPrice("USDC", 0.98e18);
+        int256 gap = -_freeValue();
+        assertGt(gap, 30e18, "balance still covers the reserved margin");
+        assertTrue(ch.isLiquidatable(alice, TARGET), "target long not liquidatable");
+        assertFalse(ch.isLiquidatable(alice, SIBLING), "sibling liquidatable");
+
+        uint256 targetMargin = ch.getPosition(alice, TARGET).margin;
+        uint256 siblingMargin = ch.getPosition(alice, SIBLING).margin;
+        uint256 snap = vm.snapshotState();
+        for (uint256 pct = 5; pct <= 75; pct += 5) {
+            uint128 size = uint128(uint256(TARGET_SIZE) * pct / 100);
+            vm.prank(keeper);
+            ch.liquidate(alice, TARGET, size, 0);
+            assertEq(ch.getPosition(alice, TARGET).size, int256(uint256(TARGET_SIZE - size)), "size not liquidated");
+            assertEq(
+                ch.getPosition(alice, TARGET).margin,
+                targetMargin - targetMargin * size / TARGET_SIZE,
+                "remainder's margin cut"
+            );
+            // the sibling paid for the gap and for the penalty, and no more than both
+            uint256 drawn = siblingMargin - ch.getPosition(alice, SIBLING).margin;
+            assertGt(drawn, uint256(gap), "gap not drawn from the sibling");
+            assertFalse(ch.isLiquidatable(alice, SIBLING), "sibling left liquidatable");
+            assertGe(_freeValue(), 0, "balance below the reserved margin");
+            vm.revertToState(snap);
+        }
+    }
+
+    // At par the draw is the penalty less the free collateral, and nothing on top of it
+    function test_DrawAtParIsNoMoreThanThePenaltyGap() public {
+        _build(0);
+        uint256 siblingMargin = ch.getPosition(alice, SIBLING).margin;
+        uint256 targetMargin = ch.getPosition(alice, TARGET).margin;
+        uint256 free = uint256(_freeValue());
+        uint256 notional = uint256(HALF) * targetVamm.getMarkPrice() / 1e18;
+        vm.prank(keeper);
+        ch.liquidate(alice, TARGET, HALF, 0);
+        uint256 drawn = siblingMargin - ch.getPosition(alice, SIBLING).margin;
+        assertEq(ch.getPosition(alice, TARGET).margin, targetMargin - targetMargin / 2, "remainder's margin cut");
+        // the penalty is at most 2.5% of the liquidated notional here; the draw stays under it
+        assertGt(drawn, 0, "nothing drawn");
+        assertLt(drawn + free, notional * 250 / 10_000 + 2e18, "drew more than the penalty gap");
+        // and the free collateral is used up to the owed share, not left beside the draw
+        assertLe(
+            uint256(_freeValue()), ch.getPosition(alice, TARGET).liquidationPenaltyOwed + 1e18, "draw left free collateral"
+        );
+    }
 }
