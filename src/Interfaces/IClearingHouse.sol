@@ -59,16 +59,24 @@ interface IClearingHouse {
         uint256 updatedAt; // last time cumulativeX18 was brought up to date
     }
 
-    /// @notice What a liquidated account still owes on a quote token, in token units: `insurance` is
-    ///         what an insurance fund advanced for it (its uncovered trade loss and the keeper incentive
-    ///         its collateral could not pay), `penalty` the protocol penalty share it could not pay.
-    ///         Collected from the account's later free balance on that token before it can be
-    ///         withdrawn or traded with. `marketId` is the market whose liquidation last added to it:
-    ///         recoveries go to that market's insurance fund and fee router.
+    /// @notice What a liquidated account still owes on a quote token, in token units, summed over the
+    ///         markets it was liquidated in: `insurance` is what their insurance funds advanced for it
+    ///         (its uncovered trade loss and the keeper incentive its collateral could not pay),
+    ///         `penalty` the protocol penalty shares it could not pay. Collected from the account's
+    ///         later free balance on that token before it can be withdrawn or traded with. `marketId`
+    ///         is the market whose liquidation last added to it. What is owed to each market is kept
+    ///         in MarketLiquidationDebt, and each recovery goes to its own market's fund and router.
     struct LiquidationDebt {
         uint256 insurance;
         uint256 penalty;
         bytes32 marketId;
+    }
+
+    /// @notice The part of an account's LiquidationDebt owed for one market, in units of the market's
+    ///         quote token: `insurance` to the market's insurance fund, `penalty` to its fee router.
+    struct MarketLiquidationDebt {
+        uint256 insurance;
+        uint256 penalty;
     }
 
     /// @notice Margin a position received through depositMargin, which bypasses the vault's deposit
@@ -88,7 +96,7 @@ interface IClearingHouse {
         address indexed fromRouter, address indexed toRouter, address indexed token, uint256 tradeFees, uint256 liqPenalties
     );
     event LiquidationDebtRecouped(
-        address indexed account, address indexed quoteToken, uint256 insuranceUnits, uint256 penaltyUnits
+        address indexed account, address indexed quoteToken, bytes32 indexed marketId, uint256 insuranceUnits, uint256 penaltyUnits
     );
     event HoldingFeeRateSet(bytes32 indexed marketId, uint256 rateBpsPerYear);
     event MarginAdded(address indexed user, bytes32 indexed marketId, uint256 amount);

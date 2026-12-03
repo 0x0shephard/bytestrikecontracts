@@ -42,6 +42,8 @@ abstract contract ClearingHouseLogicBase {
     mapping(address => mapping(address => IClearingHouse.LiquidationDebt)) internal liquidationDebts; // slot 20
 
     mapping(address => mapping(bytes32 => IClearingHouse.MarginLock)) internal marginLocks; // slot 21
+    mapping(address => mapping(bytes32 => IClearingHouse.MarketLiquidationDebt)) internal marketLiquidationDebts; // slot 22
+    mapping(address => mapping(address => bytes32[])) internal liquidationDebtMarkets; // slot 23
 
     uint256 internal constant BPS_DENOMINATOR = 10_000;
 
@@ -65,12 +67,15 @@ abstract contract ClearingHouseLogicBase {
     error ExceedsMaxNetOI();
     error InvalidHoldingFeeRate();
     error BackingRatioLowered();
+    error LiquidationDebtOutstanding();
 
     // =========================================================================
     // Shared helpers
     // =========================================================================
 
-    /// @dev Adds to what a liquidated account owes on `quoteToken` (IClearingHouse.LiquidationDebt).
+    /// @dev Adds to what a liquidated account owes on `quoteToken` (IClearingHouse.LiquidationDebt) and
+    ///      to the part of it owed for `marketId`, which joins the account's list of markets owed on
+    ///      the token with its first unit.
     function _recordLiquidationDebt(
         address account,
         address quoteToken,
@@ -82,6 +87,10 @@ abstract contract ClearingHouseLogicBase {
         d.insurance += insuranceUnits;
         d.penalty += penaltyUnits;
         d.marketId = marketId;
+        IClearingHouse.MarketLiquidationDebt storage md = marketLiquidationDebts[account][marketId];
+        if (md.insurance == 0 && md.penalty == 0) liquidationDebtMarkets[account][quoteToken].push(marketId);
+        md.insurance += insuranceUnits;
+        md.penalty += penaltyUnits;
         emit IClearingHouse.LiquidationDebtRecorded(account, quoteToken, marketId, insuranceUnits, penaltyUnits);
     }
 

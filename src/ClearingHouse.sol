@@ -98,6 +98,15 @@ contract ClearingHouse is Initializable, Ownable2StepUpgradeable, UUPSUpgradeabl
     /// @dev Mirrored in ClearingHouseLogicBase; written by ClearingHouseViews.lockMarginTopUp.
     mapping(address account => mapping(bytes32 marketId => MarginLock)) public marginLocks; // slot 21
 
+    /// @notice The part of liquidationDebts an account owes for one market, in units of the market's
+    ///         quote token (IClearingHouse.MarketLiquidationDebt): repaid to that market's insurance
+    ///         fund and fee router.
+    /// @dev Mirrored in ClearingHouseLogicBase.
+    mapping(address account => mapping(bytes32 marketId => MarketLiquidationDebt)) public marketLiquidationDebts; // slot 22
+    /// @notice The markets an account owes liquidation debt for on a quote token, oldest first.
+    /// @dev Mirrored in ClearingHouseLogicBase. A market leaves the list once it is repaid in full.
+    mapping(address account => mapping(address quoteToken => bytes32[] marketIds)) public liquidationDebtMarkets; // slot 23
+
     /// @notice Band used when a market has none set: 5%.
     uint256 public constant DEFAULT_LIQUIDATION_PRICE_BAND_BPS = 500;
     /// @notice Narrowest liquidation price band a market may have, and so the smallest allowed gap
@@ -138,6 +147,7 @@ contract ClearingHouse is Initializable, Ownable2StepUpgradeable, UUPSUpgradeabl
     error BackingRatioLowered();
     error InvalidLiquidationPriceBand();
     error InvalidLogic();
+    error LiquidationDebtOutstanding();
     error InvalidOpenInterestCaps();
     error InvalidRegistry();
     error InvalidSize();
@@ -631,6 +641,10 @@ contract ClearingHouse is Initializable, Ownable2StepUpgradeable, UUPSUpgradeabl
     ///      block the close, since no keeper can liquidate it either; while one is skipped, the
     ///      close's average fill must stay inside the liquidation price band around the index
     ///      (LiquidationPriceOutOfBand otherwise), so a pushed mark cannot move collateral out.
+    ///      While the account owes liquidation debt on the quote token (liquidationDebts), the vAMM
+    ///      mark before the close must be inside that band, as before a liquidation, so a second
+    ///      account cannot push the mark, let the debtor close near its entry and realize the profit
+    ///      that would have repaid the debt itself. The close's own price impact is not limited.
     /// @param marketId The ID of the perpetual market.
     /// @param size The amount of base asset to trade for closing the position.
     /// @param amountLimit For closing longs (selling base): min quote to receive. For closing shorts (buying base): max quote to spend. 0 = no limit.
@@ -659,6 +673,12 @@ contract ClearingHouse is Initializable, Ownable2StepUpgradeable, UUPSUpgradeabl
             if (minSize > 0 && remainingSize > 0) {
                 if (!(remainingSize >= minSize)) revert RemainingBelowMinCloseFull();
             }
+        }
+
+        // An account that owes liquidation debt closes only while the mark is inside the liquidation
+        // price band (ClearingHouseViews.checkDebtorMark).
+        if (_owesLiquidationDebt(msg.sender, m.quoteToken)) {
+            _delegate(abi.encodeWithSignature("checkDebtorMark(bytes32,bool)", marketId, position.size > 0));
         }
 
         IVAMM vamm = IVAMM(m.vamm);
@@ -1011,19 +1031,25 @@ contract ClearingHouse is Initializable, Ownable2StepUpgradeable, UUPSUpgradeabl
 
     /// @notice Collects what `account` owes on `quoteToken` from earlier liquidations (the insurance
     ///         fund's advance, then its unpaid protocol penalty share) from its free balance on that token.
-    /// @dev Callable by anyone: the tokens can only go to the recorded market's insurance fund (through
-    ///      its funding surplus) and fee router. The account's funding is settled first. Also runs before
-    ///      a withdrawal and around the account's trades (ClearingHouseViews.recoupLiquidationDebt).
+    /// @dev Callable by anyone: the tokens can only go to the insurance fund (through its funding
+    ///      surplus) and the fee router of each market the debt was recorded for. The account's funding
+    ///      is settled first. Also runs before a withdrawal and around the account's trades
+    ///      (ClearingHouseViews.recoupLiquidationDebt). While debt is left the account can only reduce
+    ///      its positions on the token, and only while the mark is inside the liquidation price band.
     function recoupLiquidationDebt(address account, address quoteToken) external nonReentrant {
         _settleAccountFunding(account, bytes32(0), false);
         _recoup(account, quoteToken);
     }
 
     function _recoup(address account, address quoteToken) internal {
-        LiquidationDebt storage d = liquidationDebts[account][quoteToken];
-        if (d.insurance != 0 || d.penalty != 0) {
+        if (_owesLiquidationDebt(account, quoteToken)) {
             _delegate(abi.encodeWithSignature("recoupLiquidationDebt(address,address)", account, quoteToken));
         }
+    }
+
+    function _owesLiquidationDebt(address account, address quoteToken) internal view returns (bool) {
+        LiquidationDebt storage d = liquidationDebts[account][quoteToken];
+        return d.insurance != 0 || d.penalty != 0;
     }
 
     function _recordLiquidationDebt(
@@ -1037,6 +1063,10 @@ contract ClearingHouse is Initializable, Ownable2StepUpgradeable, UUPSUpgradeabl
         d.insurance += insuranceUnits;
         d.penalty += penaltyUnits;
         d.marketId = marketId;
+        MarketLiquidationDebt storage md = marketLiquidationDebts[account][marketId];
+        if (md.insurance == 0 && md.penalty == 0) liquidationDebtMarkets[account][quoteToken].push(marketId);
+        md.insurance += insuranceUnits;
+        md.penalty += penaltyUnits;
         emit LiquidationDebtRecorded(account, quoteToken, marketId, insuranceUnits, penaltyUnits);
     }
 
