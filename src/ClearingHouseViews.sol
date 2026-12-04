@@ -147,10 +147,12 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
     /// @notice Reverts if a close's average fill is worse than the index by more than the market's
     ///         liquidation price band: below index * (1 - band) closing a long, above
     ///         index * (1 + band) closing a short.
-    /// @dev Delegatecall target of ClearingHouse.closePosition while it skips another position of the
-    ///      account that no keeper can liquidate yet, so a mark pushed by a second account cannot move
-    ///      the collateral that liquidation will draw on out through the close. The band is
-    ///      ClearingHouse.liquidationPriceBandBps.
+    /// @dev Delegatecall target of ClearingHouse._checkReductionFill: for a close that skips another
+    ///      position of the account that no keeper can liquidate yet, and for a close or a reduction
+    ///      through openPosition that leaves the account owing liquidation debt. In both, neither a
+    ///      mark pushed by a second account nor the trade's own price impact may move the collateral
+    ///      that the liquidation or the debt will draw on out through the fill. The band is
+    ///      ClearingHouse.liquidationPriceBandBps; a fill better than the index is never refused.
     function checkCloseFill(bytes32 marketId, bool closingLong, int256 baseDelta, int256 quoteDelta) external view {
         uint256 absBase = uint256(baseDelta >= 0 ? baseDelta : -baseDelta);
         if (absBase == 0) return;
@@ -162,20 +164,6 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
                 ? fillX18 < Calculations.mulDiv(indexX18, BPS_DENOMINATOR - band, BPS_DENOMINATOR)
                 : fillX18 > Calculations.mulDiv(indexX18, BPS_DENOMINATOR + band, BPS_DENOMINATOR)
         ) revert LiquidationPriceOutOfBand(fillX18, indexX18);
-    }
-
-    /// @notice Reverts if the vAMM mark is worse than the index by more than the market's liquidation
-    ///         price band for the side being closed: below index * (1 - band) closing a long, above
-    ///         index * (1 + band) closing a short.
-    /// @dev Delegatecall target of ClearingHouse.closePosition, before the swap, while the account
-    ///      owes liquidation debt on the market's quote token; fillOpen applies it to a reduction made
-    ///      through openPosition. The profit the close realizes repays the debt, so a second account
-    ///      must not be able to push the mark first, let the debtor close near its entry and take that
-    ///      profit itself by trading the mark back. The mark is checked before the trade, as for a
-    ///      liquidation: the close's own price impact is the market's, and is not limited.
-    function checkDebtorMark(bytes32 marketId, bool closingLong) public view {
-        IMarketRegistry.Market memory m = IMarketRegistry(marketRegistry).getMarket(marketId);
-        _checkLiquidationMark(marketId, closingLong, IVAMM(m.vamm).getMarkPrice(), _getRiskPrice(m));
     }
 
     function _indexReadable(address indexOracle) internal view returns (bool) {
@@ -538,9 +526,8 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
     ///      clamps a leg); if the closing swap is clamped, the opening one is skipped.
     ///      While the account owes liquidation debt on the market's quote token it may only reduce:
     ///      an open, an increase or a flip reverts (LiquidationDebtOutstanding), since the margin a
-    ///      flip keeps would carry a realized profit past the debt into a new position, and the mark
-    ///      before a reduction must be inside the liquidation price band, as in closePosition
-    ///      (checkDebtorMark).
+    ///      flip keeps would carry a realized profit past the debt into a new position. The fill of
+    ///      a reduction that leaves debt is checked by the caller (ClearingHouse._checkReductionFill).
     ///      Returns the trade deltas, the closing swap quote of a flip (else 0) and the average price.
     function fillOpen(address account, bytes32 marketId, bool isLong, uint128 size, uint256 amountLimit)
         external
@@ -560,7 +547,6 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
         bool adds = s0 == 0 || (s0 > 0) == isLong;
         if (owes) {
             if (adds || uint256(size) > absS0) revert LiquidationDebtOutstanding();
-            checkDebtorMark(marketId, !isLong);
         }
         if (adds || uint256(size) <= absS0) {
             (baseDelta, quoteDelta, avgPriceX18) = _swap(vamm, isLong, size, amountLimit);

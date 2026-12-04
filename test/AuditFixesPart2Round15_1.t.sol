@@ -285,9 +285,10 @@ contract AuditFixesPart2Round15DebtorCloseTest is Round15DebtorCloseBase {
         vm.prank(alice);
         vm.expectPartialRevert(ClearingHouse.LiquidationPriceOutOfBand.selector);
         clearingHouse.closePosition(MARKET_B, SIZE_B, 0);
-        // a partial close is refused as well
+        // a partial close is refused as well: at that fill what it realizes does not back the margin
+        // of the half that stays open, which is checked before the band
         vm.prank(alice);
-        vm.expectPartialRevert(ClearingHouse.LiquidationPriceOutOfBand.selector);
+        vm.expectRevert(ClearingHouse.InsufficientQuoteCollateral.selector);
         clearingHouse.closePosition(MARKET_B, SIZE_B / 2, 0);
 
         // and so is the same reduction made through openPosition
@@ -295,7 +296,7 @@ contract AuditFixesPart2Round15DebtorCloseTest is Round15DebtorCloseBase {
         vm.expectPartialRevert(ClearingHouse.LiquidationPriceOutOfBand.selector);
         clearingHouse.openPosition(MARKET_B, false, SIZE_B, 0);
         vm.prank(alice);
-        vm.expectPartialRevert(ClearingHouse.LiquidationPriceOutOfBand.selector);
+        vm.expectRevert(ClearingHouse.InsufficientQuoteCollateral.selector);
         clearingHouse.openPosition(MARKET_B, false, SIZE_B / 2, 0);
 
         (uint256 leftInsurance, uint256 leftPenalty,) = clearingHouse.liquidationDebts(alice, address(usdc));

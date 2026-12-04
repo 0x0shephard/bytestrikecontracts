@@ -626,6 +626,9 @@ contract ClearingHouse is Initializable, Ownable2StepUpgradeable, UUPSUpgradeabl
             if (!(absSize >= minSize)) revert BelowMinSize();
         }
         _recoup(msg.sender, m.quoteToken);
+        // Debt left after the trade means it was a reduction (fillOpen refuses anything else while
+        // debt is owed): its fill is held to the band like a close's.
+        _checkReductionFill(false, m.quoteToken, marketId, !isLong, baseDelta, quoteDelta);
 
         emit PositionOpened(
             msg.sender,
@@ -680,24 +683,12 @@ contract ClearingHouse is Initializable, Ownable2StepUpgradeable, UUPSUpgradeabl
             }
         }
 
-        // An account that owes liquidation debt closes only while the mark is inside the liquidation
-        // price band (ClearingHouseViews.checkDebtorMark).
-        if (_owesLiquidationDebt(msg.sender, m.quoteToken)) {
-            _delegate(abi.encodeWithSignature("checkDebtorMark(bytes32,bool)", marketId, position.size > 0));
-        }
-
         IVAMM vamm = IVAMM(m.vamm);
+        bool closingLong = position.size > 0;
         // If long, sell base to close; if short, buy base to close
-        (int256 baseDelta, int256 quoteDelta, uint256 avgPrice) = position.size > 0
+        (int256 baseDelta, int256 quoteDelta, uint256 avgPrice) = closingLong
             ? vamm.sellBase(size, amountLimit)
             : vamm.buyBase(size, amountLimit);
-        if (siblings == 2) {
-            _delegate(
-                abi.encodeWithSignature(
-                    "checkCloseFill(bytes32,bool,int256,int256)", marketId, position.size > 0, baseDelta, quoteDelta
-                )
-            );
-        }
 
         // Store realized PnL before applying trade
         int256 oldRealizedPnL = position.realizedPnL;
@@ -705,6 +696,9 @@ contract ClearingHouse is Initializable, Ownable2StepUpgradeable, UUPSUpgradeabl
         // A realized profit and the released margin first pay what the account owes from earlier
         // liquidations.
         _recoup(msg.sender, m.quoteToken);
+        // A close that leaves liquidation debt unpaid, or that skipped a sibling, must have filled
+        // inside the liquidation price band (_checkReductionFill).
+        _checkReductionFill(siblings == 2, m.quoteToken, marketId, closingLong, baseDelta, quoteDelta);
 
         emit PositionClosed(
             msg.sender,
@@ -1059,7 +1053,8 @@ contract ClearingHouse is Initializable, Ownable2StepUpgradeable, UUPSUpgradeabl
     ///      (booked for sweepRecoveredAdvances) and the fee routers owed the penalty shares (booked for
     ///      sweepFees), as recorded when the debt arose. The account's funding is settled first. Also runs before a withdrawal and around the account's trades
     ///      (ClearingHouseViews.recoupLiquidationDebt). While debt is left the account can only reduce
-    ///      its positions on the token, and only while the mark is inside the liquidation price band.
+    ///      its positions on the token, and a reduction that leaves debt unpaid must fill inside the
+    ///      liquidation price band (_checkReductionFill).
     function recoupLiquidationDebt(address account, address quoteToken) external nonReentrant {
         _settleAccountFunding(account, bytes32(0), false);
         _recoup(account, quoteToken);
@@ -1068,6 +1063,33 @@ contract ClearingHouse is Initializable, Ownable2StepUpgradeable, UUPSUpgradeabl
     function _recoup(address account, address quoteToken) internal {
         if (_owesLiquidationDebt(account, quoteToken)) {
             _delegate(abi.encodeWithSignature("recoupLiquidationDebt(address,address)", account, quoteToken));
+        }
+    }
+
+    /// @dev Holds the average fill of a reduction by msg.sender inside the market's liquidation price
+    ///      band around the index (ClearingHouseViews.checkCloseFill; only the side that hurts the
+    ///      account is bounded) when `always` is set, or when the account still owes liquidation debt
+    ///      on the quote token after the trade's proceeds were collected. The value such a reduction
+    ///      gives up to its counterparties is value the debt would have been repaid from: a second
+    ///      account could push the mark, or the reduction's own size could move it, and take that
+    ///      value on the way back. With the fill bounded, a reduction that leaves debt gives up at
+    ///      most the band on its notional, wherever the mark stood and whatever its size; one too
+    ///      large to fill inside the band is made in smaller steps. A reduction that repays the debt
+    ///      in full is not bounded: what it gives up beyond that was the account's own.
+    function _checkReductionFill(
+        bool always,
+        address quoteToken,
+        bytes32 marketId,
+        bool closingLong,
+        int256 baseDelta,
+        int256 quoteDelta
+    ) internal {
+        if (always || _owesLiquidationDebt(msg.sender, quoteToken)) {
+            _delegate(
+                abi.encodeWithSignature(
+                    "checkCloseFill(bytes32,bool,int256,int256)", marketId, closingLong, baseDelta, quoteDelta
+                )
+            );
         }
     }
 
