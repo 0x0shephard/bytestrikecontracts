@@ -714,6 +714,7 @@ contract AuditFixesPart2Rescan1Test is Rescan1Base {
     function _sweepToFund() internal returns (uint256) {
         try clearingHouse.sweepFundingSurplus(ETH_PERP) {} catch {}
         try clearingHouse.sweepFundingSurplus(MARKET_B) {} catch {}
+        try clearingHouse.sweepRecoveredAdvances(address(insuranceFund), address(usdc)) {} catch {}
         return usdc.balanceOf(address(insuranceFund));
     }
 
@@ -774,13 +775,17 @@ contract AuditFixesPart2Rescan1Test is Rescan1Base {
         vm.prank(dave);
         vm.expectRevert(bytes("CV: insufficient balance"));
         clearingHouse.withdraw(address(usdc), owed + 50e6);
-        uint256 surplusBefore = clearingHouse.fundingSurplus(ETH_PERP);
+        uint256 bookedBefore = clearingHouse.recoveredAdvances(address(insuranceFund), address(usdc));
         vm.prank(dave);
         clearingHouse.withdraw(address(usdc), 50e6);
         assertEq(getCollateralBalance(dave), 0);
         (uint256 leftInsurance, uint256 leftPenalty,) = clearingHouse.liquidationDebts(dave, address(usdc));
         assertEq(leftInsurance + leftPenalty, 0, "debt left");
-        // The advance is booked for the market's insurance fund.
-        assertEq(clearingHouse.fundingSurplus(ETH_PERP) - surplusBefore, owedInsurance, "advance not booked for the fund");
+        // The advance is booked for the insurance fund that made it.
+        assertEq(
+            clearingHouse.recoveredAdvances(address(insuranceFund), address(usdc)) - bookedBefore,
+            owedInsurance,
+            "advance not booked for the fund"
+        );
     }
 }

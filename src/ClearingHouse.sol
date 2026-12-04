@@ -98,14 +98,18 @@ contract ClearingHouse is Initializable, Ownable2StepUpgradeable, UUPSUpgradeabl
     /// @dev Mirrored in ClearingHouseLogicBase; written by ClearingHouseViews.lockMarginTopUp.
     mapping(address account => mapping(bytes32 marketId => MarginLock)) public marginLocks; // slot 21
 
-    /// @notice The part of liquidationDebts an account owes for one market, in units of the market's
-    ///         quote token (IClearingHouse.MarketLiquidationDebt): repaid to that market's insurance
-    ///         fund and fee router.
+    /// @notice The part of liquidationDebts an account owes to one recipient, in units of the quote
+    ///         token (IClearingHouse.OwedLiquidationDebt): the insurance fund that made an advance, or
+    ///         the fee router owed a penalty share, as the liquidated market had them at the time.
     /// @dev Mirrored in ClearingHouseLogicBase.
-    mapping(address account => mapping(bytes32 marketId => MarketLiquidationDebt)) public marketLiquidationDebts; // slot 22
-    /// @notice The markets an account owes liquidation debt for on a quote token, oldest first.
-    /// @dev Mirrored in ClearingHouseLogicBase. A market leaves the list once it is repaid in full.
-    mapping(address account => mapping(address quoteToken => bytes32[] marketIds)) public liquidationDebtMarkets; // slot 23
+    mapping(address account => mapping(address recipient => OwedLiquidationDebt)) public liquidationDebtsOwedTo; // slot 22
+    /// @notice The funds and routers an account owes liquidation debt to on a quote token, oldest first.
+    /// @dev Mirrored in ClearingHouseLogicBase. A recipient leaves the list once it is repaid in full.
+    mapping(address account => mapping(address quoteToken => address[] recipients)) public liquidationDebtRecipients; // slot 23
+    /// @notice Advances recovered from liquidated accounts and booked on an insurance fund's vault
+    ///         balance, in token units, until sweepRecoveredAdvances pays them into the fund.
+    /// @dev Mirrored in ClearingHouseLogicBase.
+    mapping(address insuranceFund => mapping(address token => uint256 amount)) public recoveredAdvances; // slot 24
 
     /// @notice Band used when a market has none set: 5%.
     uint256 public constant DEFAULT_LIQUIDATION_PRICE_BAND_BPS = 500;
@@ -820,7 +824,7 @@ contract ClearingHouse is Initializable, Ownable2StepUpgradeable, UUPSUpgradeabl
                             actualPayout = paid;
                             insurancePayout = paid;
                             // The fund's advance stays owed by the liquidated account.
-                            if (paid != 0) _recordLiquidationDebt(account, m.quoteToken, marketId, paid, 0);
+                            if (paid != 0) _recordLiquidationDebt(account, m.quoteToken, marketId, m.insuranceFund, paid, 0);
                         } catch {
                             actualPayout = 0;
                         }
@@ -968,6 +972,22 @@ contract ClearingHouse is Initializable, Ownable2StepUpgradeable, UUPSUpgradeabl
         _delegate(abi.encodeWithSignature("sweepFundingSurplus(bytes32)", marketId));
     }
 
+    /// @notice Pays the advances recovered for an insurance fund (recoveredAdvances) out of the vault
+    ///         into that fund.
+    /// @dev Callable by anyone: the amount can only go to the fund it is booked for, whatever market
+    ///      the fund serves now. Reverts, keeping the amount booked, while withdrawals are paused or
+    ///      the fund does not book it. Runs in ClearingHouseLogic.
+    function sweepRecoveredAdvances(address, address) external nonReentrant {
+        _delegate(msg.data);
+    }
+
+    /// @notice Moves the recovered advances booked for one insurance fund to another, for a fund that
+    ///         can no longer take them (retired, or no longer accepting this clearing house).
+    /// @dev Owner only. Runs in ClearingHouseLogic.
+    function rerouteRecoveredAdvances(address, address, address) external onlyAdmin nonReentrant {
+        _delegate(msg.data);
+    }
+
     // =========================================================================
     // Delegatecall stubs — forward to ClearingHouseLogic
     // =========================================================================
@@ -1035,9 +1055,9 @@ contract ClearingHouse is Initializable, Ownable2StepUpgradeable, UUPSUpgradeabl
 
     /// @notice Collects what `account` owes on `quoteToken` from earlier liquidations (the insurance
     ///         fund's advance, then its unpaid protocol penalty share) from its free balance on that token.
-    /// @dev Callable by anyone: the tokens can only go to the insurance fund (through its funding
-    ///      surplus) and the fee router of each market the debt was recorded for. The account's funding
-    ///      is settled first. Also runs before a withdrawal and around the account's trades
+    /// @dev Callable by anyone: the tokens can only go to the insurance funds that made the advances
+    ///      (booked for sweepRecoveredAdvances) and the fee routers owed the penalty shares (booked for
+    ///      sweepFees), as recorded when the debt arose. The account's funding is settled first. Also runs before a withdrawal and around the account's trades
     ///      (ClearingHouseViews.recoupLiquidationDebt). While debt is left the account can only reduce
     ///      its positions on the token, and only while the mark is inside the liquidation price band.
     function recoupLiquidationDebt(address account, address quoteToken) external nonReentrant {
@@ -1060,6 +1080,7 @@ contract ClearingHouse is Initializable, Ownable2StepUpgradeable, UUPSUpgradeabl
         address account,
         address quoteToken,
         bytes32 marketId,
+        address recipient,
         uint256 insuranceUnits,
         uint256 penaltyUnits
     ) internal {
@@ -1067,10 +1088,10 @@ contract ClearingHouse is Initializable, Ownable2StepUpgradeable, UUPSUpgradeabl
         d.insurance += insuranceUnits;
         d.penalty += penaltyUnits;
         d.marketId = marketId;
-        MarketLiquidationDebt storage md = marketLiquidationDebts[account][marketId];
-        if (md.insurance == 0 && md.penalty == 0) liquidationDebtMarkets[account][quoteToken].push(marketId);
-        md.insurance += insuranceUnits;
-        md.penalty += penaltyUnits;
+        OwedLiquidationDebt storage od = liquidationDebtsOwedTo[account][recipient];
+        if (od.insurance == 0 && od.penalty == 0) liquidationDebtRecipients[account][quoteToken].push(recipient);
+        od.insurance += insuranceUnits;
+        od.penalty += penaltyUnits;
         emit LiquidationDebtRecorded(account, quoteToken, marketId, insuranceUnits, penaltyUnits);
     }
 
@@ -1241,7 +1262,7 @@ contract ClearingHouse is Initializable, Ownable2StepUpgradeable, UUPSUpgradeabl
             totalBadDebt += shortfall;
             emit BadDebtRecorded(account, marketId, shortfall);
             // Stays owed by the account; a later recovery comes off totalBadDebt again.
-            _recordLiquidationDebt(account, m.quoteToken, marketId, 0, shortfall);
+            _recordLiquidationDebt(account, m.quoteToken, marketId, m.feeRouter, 0, shortfall);
         }
 
         // Booked to the router's vault balance; pushed and split in one self-call, or left booked
