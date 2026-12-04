@@ -158,6 +158,7 @@ contract ClearingHouse is Initializable, Ownable2StepUpgradeable, UUPSUpgradeabl
     error InvalidSize();
     error InvalidVault();
     error LiquidationPriceOutOfBand(uint256 markPriceX18, uint256 indexPriceX18);
+    error MarkMovedAgainstDebtor(uint256 markX18, uint256 referenceX18);
     error LiquidationReactionWindow();
     error MMRZero();
     error MarginBelowPenalty();
@@ -627,8 +628,8 @@ contract ClearingHouse is Initializable, Ownable2StepUpgradeable, UUPSUpgradeabl
         }
         _recoup(msg.sender, m.quoteToken);
         // Debt left after the trade means it was a reduction (fillOpen refuses anything else while
-        // debt is owed): its fill is held to the band like a close's.
-        _checkReductionFill(false, m.quoteToken, marketId, !isLong, baseDelta, quoteDelta);
+        // debt is owed): the mark it started from is checked like a close's.
+        _checkReduction(false, m.quoteToken, marketId, !isLong, baseDelta, quoteDelta);
 
         emit PositionOpened(
             msg.sender,
@@ -649,10 +650,13 @@ contract ClearingHouse is Initializable, Ownable2StepUpgradeable, UUPSUpgradeabl
     ///      block the close, since no keeper can liquidate it either; while one is skipped, the
     ///      close's average fill must stay inside the liquidation price band around the index
     ///      (LiquidationPriceOutOfBand otherwise), so a pushed mark cannot move collateral out.
-    ///      While the account owes liquidation debt on the quote token (liquidationDebts), the vAMM
-    ///      mark before the close must be inside that band, as before a liquidation, so a second
-    ///      account cannot push the mark, let the debtor close near its entry and realize the profit
-    ///      that would have repaid the debt itself. The close's own price impact is not limited.
+    ///      While the account owes liquidation debt on the quote token (liquidationDebts), a close
+    ///      that still leaves debt after its proceeds were collected must have started from a mark
+    ///      that was not moved against the account: for a long, not below the index and not below
+    ///      the highest mark of the vAMM's recent window (MarkMovedAgainstDebtor otherwise; mirrored
+    ///      for a short). A second account then cannot lower the mark first and take, on the way
+    ///      back, value the debt would have been repaid from. The close's own price impact is not
+    ///      limited, and a close that repays the debt in full is not checked (_checkReduction).
     /// @param marketId The ID of the perpetual market.
     /// @param size The amount of base asset to trade for closing the position.
     /// @param amountLimit For closing longs (selling base): min quote to receive. For closing shorts (buying base): max quote to spend. 0 = no limit.
@@ -696,9 +700,9 @@ contract ClearingHouse is Initializable, Ownable2StepUpgradeable, UUPSUpgradeabl
         // A realized profit and the released margin first pay what the account owes from earlier
         // liquidations.
         _recoup(msg.sender, m.quoteToken);
-        // A close that leaves liquidation debt unpaid, or that skipped a sibling, must have filled
-        // inside the liquidation price band (_checkReductionFill).
-        _checkReductionFill(siblings == 2, m.quoteToken, marketId, closingLong, baseDelta, quoteDelta);
+        // A close that skipped a sibling must have filled inside the liquidation price band, and one
+        // that leaves liquidation debt unpaid must have started from an unmoved mark (_checkReduction).
+        _checkReduction(siblings == 2, m.quoteToken, marketId, closingLong, baseDelta, quoteDelta);
 
         emit PositionClosed(
             msg.sender,
@@ -1053,8 +1057,8 @@ contract ClearingHouse is Initializable, Ownable2StepUpgradeable, UUPSUpgradeabl
     ///      (booked for sweepRecoveredAdvances) and the fee routers owed the penalty shares (booked for
     ///      sweepFees), as recorded when the debt arose. The account's funding is settled first. Also runs before a withdrawal and around the account's trades
     ///      (ClearingHouseViews.recoupLiquidationDebt). While debt is left the account can only reduce
-    ///      its positions on the token, and a reduction that leaves debt unpaid must fill inside the
-    ///      liquidation price band (_checkReductionFill).
+    ///      its positions on the token, and a reduction that leaves debt unpaid must start from a mark
+    ///      that was not moved against the account (_checkReduction).
     function recoupLiquidationDebt(address account, address quoteToken) external nonReentrant {
         _settleAccountFunding(account, bytes32(0), false);
         _recoup(account, quoteToken);
@@ -1066,28 +1070,35 @@ contract ClearingHouse is Initializable, Ownable2StepUpgradeable, UUPSUpgradeabl
         }
     }
 
-    /// @dev Holds the average fill of a reduction by msg.sender inside the market's liquidation price
-    ///      band around the index (ClearingHouseViews.checkCloseFill; only the side that hurts the
-    ///      account is bounded) when `always` is set, or when the account still owes liquidation debt
-    ///      on the quote token after the trade's proceeds were collected. The value such a reduction
-    ///      gives up to its counterparties is value the debt would have been repaid from: a second
-    ///      account could push the mark, or the reduction's own size could move it, and take that
-    ///      value on the way back. With the fill bounded, a reduction that leaves debt gives up at
-    ///      most the band on its notional, wherever the mark stood and whatever its size; one too
-    ///      large to fill inside the band is made in smaller steps. A reduction that repays the debt
-    ///      in full is not bounded: what it gives up beyond that was the account's own.
-    function _checkReductionFill(
-        bool always,
+    /// @dev Checks a reduction by msg.sender after it was applied and its proceeds were collected.
+    ///      With `inBand` (a close that skipped a sibling no keeper can liquidate) the average fill
+    ///      must be inside the market's liquidation price band (ClearingHouseViews.checkReduction).
+    ///      If the account still owes liquidation debt on the quote token, the mark the reduction
+    ///      started from must not have been moved against it
+    ///      (also checkReduction). What such a reduction gives up to a mark that
+    ///      a second account lowered first is value the debt would have been repaid from, and the
+    ///      second account takes it on the way back; what it gives up to its own price impact stays
+    ///      with the market's other side and is the price of trading its size. A reduction that
+    ///      repays the debt in full is not checked: what it gives up beyond that was the account's.
+    function _checkReduction(
+        bool inBand,
         address quoteToken,
         bytes32 marketId,
         bool closingLong,
         int256 baseDelta,
         int256 quoteDelta
     ) internal {
-        if (always || _owesLiquidationDebt(msg.sender, quoteToken)) {
+        bool owes = _owesLiquidationDebt(msg.sender, quoteToken);
+        if (inBand || owes) {
             _delegate(
                 abi.encodeWithSignature(
-                    "checkCloseFill(bytes32,bool,int256,int256)", marketId, closingLong, baseDelta, quoteDelta
+                    "checkReduction(bytes32,bool,int256,int256,bool,bool)",
+                    marketId,
+                    closingLong,
+                    baseDelta,
+                    quoteDelta,
+                    inBand,
+                    owes
                 )
             );
         }

@@ -79,6 +79,10 @@ interface IVAMM {
     /// @notice Get current virtual reserves
     function getReserves() external view returns (uint256 base, uint256 quote);
 
+    /// @notice Lowest and highest mark over the vAMM's current mark window bucket and the one before
+    ///         it (the last 15 to 30 minutes), the standing mark included.
+    function markRange() external view returns (uint256 lowX18, uint256 highX18);
+
     // ========= Admin / Keepers =========
     /// @notice Set total virtual liquidity (used if LP shares are handled externally via cuERC20).
     function setLiquidity(uint128 newLiquidity) external;

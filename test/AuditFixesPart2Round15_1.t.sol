@@ -230,9 +230,9 @@ abstract contract Round15DebtorCloseBase is Test {
 }
 
 /// @notice Finding 1, round 15, first point: while an account owes liquidation debt on a quote token
-///         it can only reduce its positions on that token, and only while the mark is inside the
-///         liquidation price band, so a second account cannot push the mark and realize the profit
-///         that repays the debt.
+///         it can only reduce its positions on that token, and a reduction that leaves debt only from
+///         a mark that was not moved against it, so a second account cannot push the mark and realize
+///         the profit that repays the debt.
 contract AuditFixesPart2Round15DebtorCloseTest is Round15DebtorCloseBase {
     uint256 internal constant DAVE_DEPOSIT = 20_000e6;
     address internal dave;
@@ -283,17 +283,17 @@ contract AuditFixesPart2Round15DebtorCloseTest is Round15DebtorCloseBase {
         // dave's sale took the mark far below the index, so that alice's close would fill near her
         // entry: it is refused, and B's gain cannot be left for dave's buy-back
         vm.prank(alice);
-        vm.expectPartialRevert(ClearingHouse.LiquidationPriceOutOfBand.selector);
+        vm.expectPartialRevert(ClearingHouse.MarkMovedAgainstDebtor.selector);
         clearingHouse.closePosition(MARKET_B, SIZE_B, 0);
         // a partial close is refused as well: at that fill what it realizes does not back the margin
-        // of the half that stays open, which is checked before the band
+        // of the half that stays open, which is checked before the mark
         vm.prank(alice);
         vm.expectRevert(ClearingHouse.InsufficientQuoteCollateral.selector);
         clearingHouse.closePosition(MARKET_B, SIZE_B / 2, 0);
 
         // and so is the same reduction made through openPosition
         vm.prank(alice);
-        vm.expectPartialRevert(ClearingHouse.LiquidationPriceOutOfBand.selector);
+        vm.expectPartialRevert(ClearingHouse.MarkMovedAgainstDebtor.selector);
         clearingHouse.openPosition(MARKET_B, false, SIZE_B, 0);
         vm.prank(alice);
         vm.expectRevert(ClearingHouse.InsufficientQuoteCollateral.selector);
@@ -346,7 +346,7 @@ contract AuditFixesPart2Round15DebtorCloseTest is Round15DebtorCloseBase {
         // gained and alice closes at the market's price, repaying as in the plain close
         (,, uint128 daveSize) = _liquidateAThenPushB();
         vm.prank(alice);
-        vm.expectPartialRevert(ClearingHouse.LiquidationPriceOutOfBand.selector);
+        vm.expectPartialRevert(ClearingHouse.MarkMovedAgainstDebtor.selector);
         clearingHouse.closePosition(MARKET_B, SIZE_B, 0);
         vm.prank(dave);
         clearingHouse.closePosition(MARKET_B, daveSize, 0);
