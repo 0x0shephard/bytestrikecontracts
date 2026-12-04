@@ -662,7 +662,7 @@ contract ClearingHouse is Initializable, Ownable2StepUpgradeable, UUPSUpgradeabl
     ///      (LiquidationDebtOutstanding): whatever a close that leaves debt gives up to the pool,
     ///      to a mark a second account moved or held or to its own price impact, is value the debt
     ///      would have been repaid from. A debtor whose close would fall short deposits the debt, or
-    ///      it or a keeper calls settleDebtFromPosition, which does not trade on the pool.
+    ///      calls settleDebtFromPosition, which does not trade on the pool.
     /// @param marketId The ID of the perpetual market.
     /// @param size The amount of base asset to trade for closing the position.
     /// @param amountLimit For closing longs (selling base): min quote to receive. For closing shorts (buying base): max quote to spend. 0 = no limit.
@@ -1110,12 +1110,14 @@ contract ClearingHouse is Initializable, Ownable2StepUpgradeable, UUPSUpgradeabl
         emit BackstopAccountSet(account);
     }
 
-    /// @notice Settles what `account` owes from earlier liquidations on `marketId`'s quote token out of
-    ///         its position in that market, without trading on the pool: the smallest part of the
+    /// @notice Settles what the caller owes from earlier liquidations on `marketId`'s quote token out
+    ///         of its position in that market, without trading on the pool: the smallest part of the
     ///         position whose profit at the index and released margin clear the debt moves to the
     ///         backstop account at exactly the index price.
-    /// @dev Callable by anyone (the debtor or a keeper); the value can only go to the funds and routers
-    ///      the debt is owed to. Both accounts' funding is settled first and the account's free
+    /// @dev Only the debtor itself can settle this way. The move prices the position at the index,
+    ///      so with the mark better than the index a close on the pool that repays the debt in full
+    ///      leaves the account more: which of the two it takes is the account's choice, and nobody
+    ///      else can make it. Both accounts' funding is settled first and the account's free
     ///      balance collected. The account realizes the moved size's PnL at the index (the risk price
     ///      liquidation uses), with no vAMM swap and no trade fee; the backstop account receives the
     ///      same side and size with its entry at the index, reserves initial margin for it like an
@@ -1125,7 +1127,8 @@ contract ClearingHouse is Initializable, Ownable2StepUpgradeable, UUPSUpgradeabl
     ///      moved it. The whole position moves when a part cannot clear the debt or would leave less
     ///      than the market's minimum size; a part that moves must clear the debt
     ///      (ClearingHouseViews.debtSettlement has the size and the conditions).
-    function settleDebtFromPosition(address account, bytes32 marketId) external nonReentrant {
+    function settleDebtFromPosition(bytes32 marketId) external nonReentrant {
+        address account = msg.sender;
         address quoteToken = IMarketRegistry(marketRegistry).getMarket(marketId).quoteToken;
         _settleAccountFunding(account, marketId, true);
         _settleAccountFunding(backstopAccount, marketId, true);

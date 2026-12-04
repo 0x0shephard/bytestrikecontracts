@@ -735,9 +735,11 @@ non-privileged seed wallets (`SEED_LONG_PK`, `SEED_SHORT_PK`) from the environme
   repay the debt in full from its proceeds: one that would still leave debt reverts with
   `LiquidationDebtOutstanding`, whatever the mark and the size. A debtor whose close would fall
   short deposits the debt first, or settles it without the pool (next point).
-- **Backstop account and `settleDebtFromPosition`.** `ClearingHouse.settleDebtFromPosition(account,
-  marketId)` can be called by anyone, the debtor or a keeper, for an account that owes liquidation
-  debt on the market's quote token and whose position there has a profit at the index. It moves the
+- **Backstop account and `settleDebtFromPosition`.** `ClearingHouse.settleDebtFromPosition(marketId)`
+  is called by the debtor itself, an account that owes liquidation debt on the market's quote token
+  and whose position there has a profit at the index; nobody can call it for another account, since
+  with the mark better than the index a close on the pool that repays the debt in full leaves the
+  account more, and that choice is the account's. It moves the
   smallest part of the position whose profit at the index and released margin clear the debt (and
   back the margin that stays open) to the backstop account at exactly the index price: no vAMM
   swap, no trade fee, open interest unchanged. The whole position moves when a part cannot clear
@@ -750,9 +752,7 @@ non-privileged seed wallets (`SEED_LONG_PK`, `SEED_SHORT_PK`) from the environme
   owner must run it as one: it needs deposited collateral for the initial margin of every position
   it receives, it pays and receives funding, it can be liquidated, and it carries the difference
   between the index it took a position at and what the pool pays when the position is unwound.
-  Unwind with `closePosition` and an `amountLimit`, in sizes the pool takes near the index; a keeper
-  should call `settleDebtFromPosition` for debtors with a profitable position as part of its
-  liquidation round. The account is exempt only from `minPositionSize`, `maxPositionSize` and the
+  Unwind with `closePosition` and an `amountLimit`, in sizes the pool takes near the index. The account is exempt only from `minPositionSize`, `maxPositionSize` and the
   open interest caps for what it receives.
 - **Liquidation debt and rotations.** What a liquidated account still owes is recorded for the fund
   that made the advance and the router owed the penalty share at the time
