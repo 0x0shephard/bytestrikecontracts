@@ -730,6 +730,13 @@ non-privileged seed wallets (`SEED_LONG_PK`, `SEED_SHORT_PK`) from the environme
   them, switch the market's pair with `setMarketParams`, drain the old router's fees with
   `ClearingHouse.sweepFees`, then revoke. `FeeRouter.setInsuranceFund` is refused while any
   registered market uses the router.
+- **Trading with liquidation debt.** While an account owes liquidation debt on a quote token it can
+  only reduce its positions on that token. A close, or a reduction through `openPosition`, that
+  still leaves debt after its proceeds were collected must have filled inside the market's
+  liquidation price band around the index (`LiquidationPriceOutOfBand` otherwise; a fill better than
+  the index is never refused). A close that repays the debt in full is not bounded. A debtor whose
+  close is refused closes a smaller size, waits for the mark to return to the index, or deposits the
+  debt first; a partial close also needs the margin that stays open to be backed, as for any account.
 - **Liquidation debt and rotations.** What a liquidated account still owes is recorded for the fund
   that made the advance and the router owed the penalty share at the time
   (`liquidationDebtsOwedTo`), and is repaid to them after the market's pair is switched. A repaid
