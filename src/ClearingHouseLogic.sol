@@ -374,9 +374,8 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
         }
 
         if (s0 == 0 || ((s0 > 0 && baseDelta > 0) || (s0 < 0 && baseDelta < 0))) {
-            uint256 markPrice = IVAMM(m.vamm).getMarkPrice();
             uint256 oraclePrice = _getRiskPrice(m);
-            uint256 imrPrice = markPrice > oraclePrice ? markPrice : oraclePrice;
+            uint256 imrPrice = _imrPrice(m.vamm, oraclePrice, closeQuote);
             // Rounded up at both steps so the slices' reserves always cover the requirement on the
             // whole position, which is rounded down once. The slice also reserves its own loss at
             // the index from its fill, so a fresh open meets the initial margin net of that loss.
@@ -412,7 +411,16 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
             // includes any profit this trade realized.
             if (position.fundingDebt != 0) {
                 uint256 debt = position.fundingDebt;
-                _settleFundingDebt(account, marketId, position, m.quoteToken, absBaseDelta >= absS0, isLiquidation);
+                // A move at the index (OFF_CURVE) also pays it from the profit it has just realized.
+                _settleFundingDebt(
+                    account,
+                    marketId,
+                    position,
+                    m.quoteToken,
+                    absBaseDelta >= absS0,
+                    isLiquidation,
+                    closeQuote == OFF_CURVE ? creditValue : 0
+                );
                 // A flip pays the whole debt (a voluntary trade reverts otherwise) from the balance
                 // backing the kept margin, so the margin drops by it.
                 if (flip) _reduceMargin(account, position, debt);
@@ -445,16 +453,22 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
         }
 
         if (!isLiquidation && absBaseDelta > 0) {
-            if (m.feeBps > 0 && closeQuote != OFF_CURVE) {
+            if (m.feeBps > 0 && closeQuote < OFF_CURVE_TAKER) {
                 // On the quote the vAMM actually exchanged: a notional rebuilt from the truncated
                 // execution price can be smaller.
                 tradeFee = Calculations.mulDivRoundingUp(absQuote, m.feeBps, BPS_DENOMINATOR);
             }
             // Every voluntary trade that opens, increases or flips must leave the quote collateral
             // value at or above reserved margin plus fee, even on a zero-fee market. A pure
-            // reduction checks only its fee, so de-risking is not blocked.
+            // reduction checks only its fee, so de-risking is not blocked; on a zero-fee market it
+            // must still leave the protocol penalty shares the account owes on the token covered,
+            // as the fee check does elsewhere, so a fill cannot give their backing away.
             bool pureReduction = (s0 > 0 && s1 >= 0 && s1 < s0) || (s0 < 0 && s1 <= 0 && s1 > s0);
-            if (tradeFee > 0 || !pureReduction) {
+            if (
+                tradeFee > 0 || !pureReduction
+                    || (m.feeBps == 0 && closeQuote < OFF_CURVE_TAKER
+                        && _owedPenaltyShares(account, m.quoteToken, marketId) != 0)
+            ) {
                 _ensureAvailableCollateral(account, tradeFee, m.quoteToken, marketId);
             }
             if (tradeFee > 0) {
@@ -463,9 +477,8 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
         }
 
         if (!isLiquidation && absS1 > 0) {
-            uint256 markPrice = IVAMM(m.vamm).getMarkPrice();
             uint256 oraclePrice = _getRiskPrice(m);
-            uint256 imrPrice = markPrice > oraclePrice ? markPrice : oraclePrice;
+            uint256 imrPrice = _imrPrice(m.vamm, oraclePrice, closeQuote);
             uint256 notional = absS1.mulDiv(imrPrice, 1e18);
             uint256 requiredMargin = notional.mulDiv(rp.imrBps, BPS_DENOMINATOR);
 
@@ -490,11 +503,21 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
             // the slice's margin takes the excess from the remaining size and is checked in full.
             bool onlyReduces = s0 != 0 && (s0 > 0) == (s1 > 0) && absS1 < absS0
                 && (realized >= 0 || uint256(-realized) <= sliceMargin);
-            if (
-                !onlyReduces
-                    && int256(marginValue) + (unrealizedPnL < 0 ? unrealizedPnL : int256(0))
-                        - int256(position.fundingDebt) < int256(requiredMargin)
-            ) revert IMRBreach();
+            // A leg of the account that takes over a position at the index (OFF_CURVE_TAKER) is
+            // not refused for a shortfall: whatever the position is short of initial margin, after
+            // this leg or from before it, is reserved from the account's free collateral.
+            int256 shortfall = int256(requiredMargin) - int256(marginValue)
+                - (unrealizedPnL < 0 ? unrealizedPnL : int256(0)) + int256(position.fundingDebt);
+            if (shortfall > 0) {
+                if (closeQuote == OFF_CURVE_TAKER) {
+                    _ensureAvailableCollateral(account, uint256(shortfall), m.quoteToken, marketId);
+                    position.margin += uint256(shortfall);
+                    _totalReservedMargin[account] += uint256(shortfall);
+                    marginValue += uint256(shortfall);
+                } else if (!onlyReduces) {
+                    revert IMRBreach();
+                }
+            }
 
             {
                 int256 effectiveMargin = int256(marginValue) + unrealizedPnL - int256(position.fundingDebt);
@@ -697,13 +720,20 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
     /// @dev Settles funding debt carried by a position that a trade reduces. A close or flip settles
     /// all of it, writing off what the balance cannot pay only in a liquidation (a voluntary trade
     /// reverts). A partial reduction pays what the balance allows and keeps the rest as debt.
+    /// @param realizedX18 Value of the profit this trade credited that may also pay a closed side's
+    /// debt, beyond the cap below. Set for a whole position moved at the index to settle a
+    /// liquidation debt: its margin is released before this runs, so while the balance is worth
+    /// less than the margin reserved for the account's other positions the cap is 0 and the move
+    /// would revert for any funding debt. The profit has only just reached the balance, so paying
+    /// the debt out of it takes nothing that backed the other positions before the trade.
     function _settleFundingDebt(
         address account,
         bytes32 marketId,
         IClearingHouse.PositionView storage position,
         address quoteToken,
         bool closesSide,
-        bool isLiquidation
+        bool isLiquidation,
+        uint256 realizedX18
     ) internal {
         uint256 debt = position.fundingDebt;
         uint256 surplusX18 = position.fundingDebtSurplus;
@@ -716,7 +746,8 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
             // counterparties are owed before the protocol's deferred share.
             (uint256 value, uint256 reserved) =
                 isLiquidation ? _quoteBacking(account, quoteToken) : _unowedBacking(account, quoteToken, marketId);
-            uint256 capUnits = _pnlToQuoteUnits(_capX18(position.margin, value, reserved), quoteToken, true);
+            uint256 capUnits =
+                _pnlToQuoteUnits(_capX18(position.margin, value, reserved) + realizedX18, quoteToken, true);
             _settlePnLInVault(account, marketId, -int256(debt), isLiquidation, surplusX18, capUnits);
         } else {
             (, uint256 unpaidX18) = _chargeFunding(account, marketId, position, quoteToken, debt);
@@ -922,6 +953,14 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
         return roundUp
             ? Calculations.mulDivRoundingUp(amountX18, baseUnit, 1e18)
             : Calculations.mulDiv(amountX18, baseUnit, 1e18);
+    }
+
+    /// @dev Price the initial margin of a trade is taken at: the higher of mark and index, or the
+    ///      index alone for the taking leg of a transfer at the index.
+    function _imrPrice(address vamm, uint256 oraclePrice, uint256 closeQuote) internal view returns (uint256) {
+        if (closeQuote == OFF_CURVE_TAKER) return oraclePrice;
+        uint256 markPrice = IVAMM(vamm).getMarkPrice();
+        return markPrice > oraclePrice ? markPrice : oraclePrice;
     }
 
     /// @dev Loss at `indexX18` of `qty` base just filled at `pxX18` on the long (`isLong`) or short

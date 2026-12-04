@@ -416,7 +416,9 @@ Flow:
    (Oracle.priceResumedAt), so traders can top up first
 2. Check isLiquidatable(user, marketId):
    - equity < requiredMaintenanceMargin (getMarginRatio < mmrBps * 1e14), or settling funding
-     would leave the position with funding debt
+     would leave the position with funding debt (for an account that owes liquidation debt on
+     the quote token, only funding debt above a tenth of maintenance margin; see "Funding a
+     debtor cannot pay")
 3. Close up to `size` of the position at market price via vAMM. The pre-trade mark must be
    within the liquidation price band of the index, and the fill is capped at the size whose
    average price stays within d = (mmrBps - liquidationPenaltyBps) / 10000 of the index (at or above
@@ -512,7 +514,7 @@ position.margin -= fundingPayment  // Can go negative, triggering liquidatabilit
 position.lastFundingIndex = cumulativeFundingPerUnitX18
 ```
 
-**Funding debt**: a funding debit larger than the trader's vault balance is not written off. The part the balance cannot pay is kept on the position as `fundingDebt`, netted against later funding, retried against the balance at every settlement (and after the account's other markets on the same quote token are settled, so their credits pay it), and subtracted from equity in every margin check. A position carrying funding debt, or whose pending funding would leave it with debt, is liquidatable. The debt is settled when the position closes or flips: a voluntary close that cannot pay it reverts, a liquidation writes off the rest (insurance fund first, then `totalBadDebt`).
+**Funding debt**: a funding debit larger than the trader's vault balance is not written off. The part the balance cannot pay is kept on the position as `fundingDebt`, netted against later funding, retried against the balance at every settlement (and after the account's other markets on the same quote token are settled, so their credits pay it), and subtracted from equity in every margin check. A position carrying funding debt, or whose pending funding would leave it with debt, is liquidatable; for an account that owes liquidation debt on the quote token, only once the funding debt exceeds a tenth of the position's maintenance margin (see "Funding a debtor cannot pay"). The debt is settled when the position closes or flips: a voluntary close that cannot pay it reverts, a liquidation writes off the rest (insurance fund first, then `totalBadDebt`).
 
 **Oracle outages and setting changes**: funding and the holding fee accrue only over time in which the quote token's price and the market's index were both readable. At each accrual the vAMM counts those seconds since its last accrual, accrues them (one hour at most) and moves its clock past the rest, so it does not matter where in the interval an outage lay, how many there were, or whether the last one is over: a settlement during an outage accrues the readable time before it, and the first settlement after a recovery accrues only the time since the price came back. The vAMM's `current*` views count the same seconds.
 
@@ -735,25 +737,120 @@ non-privileged seed wallets (`SEED_LONG_PK`, `SEED_SHORT_PK`) from the environme
   repay the debt in full from its proceeds: one that would still leave debt reverts with
   `LiquidationDebtOutstanding`, whatever the mark and the size. A debtor whose close would fall
   short deposits the debt first, or settles it without the pool (next point).
+  On a zero-fee market a reduction must also leave the protocol penalty shares the account still
+  owes from an open liquidation episode covered by its collateral (`InsufficientQuoteCollateral`
+  otherwise), as the fee check already requires on markets with a fee.
+- **Funding a debtor cannot pay.** The liquidation that leaves an account in debt takes its whole
+  balance, so the first funding (or holding fee) its other positions owe cannot be paid. For every
+  other account unpaid funding makes the position liquidatable at once. For an account that owes
+  liquidation debt on the position's quote token there is a grace amount: funding debt of up to
+  the position's maintenance margin divided by `DEBTOR_FUNDING_GRACE_DIVISOR` (10) does not make
+  the position liquidatable; within it only the maintenance check does (profit or loss at the
+  index, less the funding debt, against maintenance margin; the margin counts only as far as the
+  balance backs it). So a second account's dust trade, or a block at a premium, cannot take a
+  debtor's close and its settlement away and hand a position that can repay the debt to a keeper.
+  The funding debt is not forgiven: it comes off equity, it is the first thing paid out of what a
+  reduction, a settlement or a liquidation realizes, and a full close that cannot pay it reverts.
+  It is senior to the liquidation debt, which is why it is bounded: above the grace the position is
+  liquidatable like anyone's, so a debtor that does nothing cannot let funding eat what its
+  position would repay. At the funding clamp (1% per hour) and 5% maintenance the grace is half
+  an hour of funding; keepers should watch debtors' positions at that cadence. Monitoring should
+  expect `fundingDebt` on a debtor's position while `isLiquidatable` is false. The grace scales
+  with the position (`mmrBps` cannot be 0): for a dust position it is dust, so the first units of
+  unpaid funding send such a position to the keeper, whose call settles it at the index or, where
+  the pool pays more, liquidates it whole.
+  Whenever the debt is collected the account's funding is settled first, so a close or deposit
+  that clears the debt pays the funding debt of the account's other positions out of the same
+  balance and does not leave them liquidatable for it.
+- **Liquidating a debtor.** `liquidate` on a liquidatable position of an account that owes
+  liquidation debt on the market's quote token first compares the pool with the index: the average
+  price of the fill a liquidation of the **whole position** would make on the pool as it stands
+  (the capped fill, from the reserves), less the liquidation penalty per unit, against the index.
+  The `size` argument does not enter the comparison.
+  - Where the pool pays no more than the index (always the case with the mark at or worse than the
+    index, and for a position large against the pool also at a moderate premium, since the capped
+    fill averages down to the edge of the band): the position is settled at the index through the
+    backstop account, the same settlement the debtor can call, whatever `size` was. If the position
+    is not liquidatable afterwards the call ends there: no trade on the pool, no penalty, **no
+    keeper incentive and no `LiquidationExecuted` event** (`DebtSettledFromPosition` is emitted
+    instead), and a second call reverts `NotLiquidatable`. Keeper bots must treat that as success;
+    the call is not paid, so the protocol's own keeper has to make it.
+  - In that case, while the market's index has a commit waiting to be revealed, the call reverts
+    `IndexUpdatePending` instead of going to the pool. Retry after the reveal; the wait is bounded
+    by the oracle's `maxCommitAge`.
+  - Where the pool pays more: the liquidation runs on the pool as for any account, penalty and
+    incentive included, but only for the whole position: `size` must equal the position's size
+    (`InvalidSize` otherwise). The fill is then never capped (a capped fill averages under the
+    index and would not pay more), so one call closes the position. A debtor's position cannot be
+    liquidated on the pool in parts: a part's proceeds would pay the keeper and the position's
+    funding debt, cure it for a while and repay nothing.
+  - If the position has no profit at the index, or no backstop account is usable (none set, or
+    it owes liquidation debt itself): no settlement at the index is possible, and the
+    position is liquidated on the pool as any account's is, in parts if the keeper chooses.
+  - If the settlement cannot run for another reason (another position of the account still
+    liquidatable afterwards, backstop short of collateral): the pool, again with `size` equal to
+    the whole position (the cap may then cut the fill, and the call is repeated).
+  So a keeper's call never realizes less for the debtor and the fund than the index, nor less
+  than the pool where the pool is better.
+  **`amountLimit` binds the branch.** A nonzero `amountLimit` means the keeper expects the pool:
+  where the pool pays no more than the index the call reverts `PoolExpected` instead of settling
+  (on the pool the limit keeps its usual meaning for the fill). Keepers should pass an
+  `amountLimit` whenever the mark is at a premium for the position (over the index for a long,
+  under it for a short): a second account that sells in front of the keeper's transaction can
+  lower the pool's price enough that the comparison turns, and with a limit the call then reverts
+  and is retried instead of settling at the index. With `amountLimit` 0 the call takes whichever
+  branch the pool's state gives; what the index branch does not collect of a premium then stays
+  in the position the backstop account receives, which is the protocol's own account, not a third
+  party's, and it is the owner's to return to the fund.
 - **Backstop account and `settleDebtFromPosition`.** `ClearingHouse.settleDebtFromPosition(marketId)`
   is called by the debtor itself, an account that owes liquidation debt on the market's quote token
-  and whose position there has a profit at the index; nobody can call it for another account, since
-  with the mark better than the index a close on the pool that repays the debt in full leaves the
-  account more, and that choice is the account's. It moves the
-  smallest part of the position whose profit at the index and released margin clear the debt (and
-  back the margin that stays open) to the backstop account at exactly the index price: no vAMM
-  swap, no trade fee, open interest unchanged. The whole position moves when a part cannot clear
-  the debt or would leave less than the market's `minPositionSize`. The debt therefore recovers
-  the position's value at the index whatever the mark is or was. The call reverts while the market
-  is not active, its index cannot be read, the account or the backstop has a liquidatable position
-  on the token, or the backstop is unset, owes liquidation debt, or lacks the collateral.
-  The backstop account is set by the owner with `setBackstopAccount` (zero unsets it; until it is
-  set a debtor can only deposit or repay in full by a close). It is an ordinary account and the
-  owner must run it as one: it needs deposited collateral for the initial margin of every position
-  it receives, it pays and receives funding, it can be liquidated, and it carries the difference
-  between the index it took a position at and what the pool pays when the position is unwound.
-  Unwind with `closePosition` and an `amountLimit`, in sizes the pool takes near the index. The account is exempt only from `minPositionSize`, `maxPositionSize` and the
-  open interest caps for what it receives.
+  and whose position there has a profit at the index. Nobody can call it for another account,
+  since with the mark better than the index a close on the pool that repays the debt in full
+  leaves the account more, and that choice is the account's; the only other trigger is the
+  keeper's liquidation described above, for a position that is liquidatable anyway and only
+  where the pool would pay no more. It moves the smallest part of the position whose profit at the index and
+  released margin clear the debt (and back the margin that stays open, and pay the funding debt the
+  account's positions on the token carry, each counted in the whole token units it is paid in) to
+  the backstop account at exactly the index price: no vAMM swap, no trade fee, open interest
+  unchanged. The whole position moves only when no part clears the debt; its realized profit then
+  pays its own funding debt first. A remainder under the market's `minPositionSize` is allowed and
+  is closed whole later. The debt therefore recovers the position's value at the index whatever
+  the mark is or was. It works while the position is liquidatable (for funding debt past the
+  grace, or under maintenance with a profit at the index left), provided what stays open passes
+  the maintenance check.
+  It reverts while the market is not active or its index cannot be read, if the account owes
+  nothing (`NoLiquidationDebt`) or the position has no profit at the index (`NoProfitAtIndex`),
+  while the index oracle has a price commit that can still be revealed (`IndexUpdatePending`; the
+  debtor waits for the reveal or for `maxCommitAge`), if the backstop is unset, is the account,
+  owes liquidation debt, or lacks the free collateral, and if a position of the account on the
+  token is liquidatable after the move (`HasLiquidatablePosition`): the debt is not collected from
+  an account in that state, on a paused market too, so that position has to be topped up or
+  liquidated first.
+- **The backstop account.** Set by the owner with `setBackstopAccount` (zero unsets it; until it is
+  set a debtor can only deposit or repay in full by a close, and its liquidations run on the pool).
+  It is an ordinary account and the owner must run it as one: it needs free deposited collateral,
+  it pays and receives funding, it can be liquidated, and it carries the difference between the
+  index it took a position at and what the pool pays when the position is unwound. Each position
+  it receives reserves its initial margin at the index (the mark does not enter it), and every
+  settlement tops the backstop's position in that market up to initial margin from its free
+  collateral, so a position that lost value, paid funding or even became liquidatable does not stop
+  the next debtor as long as free collateral is there; a settlement reverts
+  `InsufficientQuoteCollateral` when it is not. Keep the account funded, and unwind with
+  `closePosition` and an `amountLimit`, in sizes the pool takes near the index. The account is
+  exempt only from `minPositionSize`, `maxPositionSize` and the open interest caps for what it
+  receives.
+  Positions reach it from debtors' own settlements and from keepers' liquidations of debtors
+  where the pool pays no more than the index, so it typically receives a position the pool pays
+  less than the index for: unwinding at once costs that difference.
+  What it takes on from the index itself: the settlement fills at the current index, so the
+  backstop carries the index's next move on the moved size. A debtor cannot settle between a
+  CuOracle commit and its reveal (the commit blocks it until revealed or until `maxCommitAge` has
+  passed), but one who knows the off-chain price before the publisher commits can settle ahead of
+  it. That is bounded by one permitted publisher step (`maxPriceMoveBps`, 3% by default) on the
+  moved notional, which is itself bounded by the debt and unbacked margin times leverage. Owner-set
+  oracles without a commit step (MultiAssetOracle, UpdatableETHOracle) give no on-chain warning of
+  an update, so there the exposure is one owner update. Publishers should not keep a commit pending
+  longer than the reveal delay requires: settlements wait for it.
 - **Liquidation debt and rotations.** What a liquidated account still owes is recorded for the fund
   that made the advance and the router owed the penalty share at the time
   (`liquidationDebtsOwedTo`), and is repaid to them after the market's pair is switched. A repaid
@@ -798,11 +895,18 @@ non-privileged seed wallets (`SEED_LONG_PK`, `SEED_SHORT_PK`) from the environme
   this revision only against a vault and insurance funds of this revision: against older ones fee
   pushes stay booked, surplus sweeps revert and keeper incentive draws from the fund fail. Each fund
   must authorize the ClearingHouse (constructing the fund with the proxy does it).
-- **Backstop upgrade.** The backstop account is a new ClearingHouse storage slot (25, after
-  `recoveredAdvances`), empty after the upgrade. Deploy a new ClearingHouseLogic (its constructor
-  deploys ClearingHouseViews) and a ClearingHouse implementation built on it, upgrade the proxy,
-  then deposit collateral from the backstop account and call `setBackstopAccount`. The vAMM is
-  unchanged.
+- **Backstop and settlement module.** The backstop account is a new ClearingHouse storage slot (25,
+  after `recoveredAdvances`), empty after the upgrade. The settlement code lives in
+  `ClearingHouseSettlement`, which the ClearingHouse implementation's constructor deploys with the
+  ClearingHouseLogic address it was given (nothing to deploy or wire by hand; the module is reached
+  only by delegatecall from the proxy and holds no state). Order: deploy a new ClearingHouseLogic
+  (its constructor deploys ClearingHouseViews), deploy a ClearingHouse implementation built on it
+  (its constructor deploys ClearingHouseSettlement), upgrade the proxy, then deposit collateral from
+  the backstop account and call `setBackstopAccount`. Logic, Views, Settlement and the
+  implementation go together; never point an implementation at a ClearingHouseLogic of another
+  revision. The vAMM and the oracles are unchanged (the pending-commit check reads the existing
+  `CuOracleAdapter.cuOracle()`/`assetId()` and `CuOracle.priceCommits`/`commitTimestamps`/
+  `maxCommitAge` getters).
 
 ---
 

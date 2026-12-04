@@ -430,26 +430,23 @@ contract AuditFixesPart2Round19_1Test is Round19DebtSettlementBase {
         assertLt(SIZE_B - _sizeB(), SIZE_B / 5, "more than the needed part moved");
     }
 
-    // the reviewer's minimum size case: alice holds exactly the market's minimum, so nothing smaller
-    // can move. The whole position goes to the backstop at the index, the debt is cleared, and what
-    // is left over, her own equity at the index, stays in her balance
-    function test_PositionAtTheMinimumSizeMovesWhole() public {
+    // the reviewer's minimum size case: alice holds exactly the market's minimum, so on the pool she
+    // can only close whole, and that close would leave debt. The settlement is her exit: the part
+    // that clears the debt moves to the backstop at the index and the rest stays hers
+    // (test/AuditFixesPart2Round20_1.t.sol has the remainder under the minimum)
+    function test_PositionAtTheMinimumSizeHasAnExit() public {
         vm.prank(admin);
         clearingHouse.setRiskParams(MARKET_B, IMR_BPS, MMR_BPS, PENALTY_BPS, PENALTY_CAP, 0, SIZE_B);
-        uint256 debt = _createDebtAt(750e18);
+        _createDebtAt(750e18);
         vm.expectPartialRevert(bytes4(keccak256("RemainingBelowMinCloseFull()")));
         _aliceCloses(1e18);
         vm.expectRevert(DEBT_OUTSTANDING);
         _aliceCloses(SIZE_B);
 
-        uint256 profit = _profitAtIndex();
-        uint256 balanceBefore = _balance(alice);
         _settle();
-        assertEq(_sizeB(), 0, "position not moved whole");
-        assertEq(_signedSize(backstop), int256(uint256(SIZE_B)));
         assertEq(_debt(), 0);
-        // the surplus of a forced whole move: the position's profit at the index less the debt
-        assertApproxEqAbs(_balance(alice), balanceBefore + profit - debt, 1, "surplus is not her equity at the index");
+        assertEq(_signedSize(backstop), _aliceLong() ? int256(SIZE_B - _sizeB()) : -int256(SIZE_B - _sizeB()));
+        assertLe(_free(alice), 2, "settlement left the debtor more than rounding");
     }
 
     // a position that cannot clear the debt moves whole and repays what it is worth at the index
@@ -606,8 +603,10 @@ contract AuditFixesPart2Round19_1Test is Round19DebtSettlementBase {
         (uint256 insurance, uint256 penalty,) = clearingHouse.liquidationDebts(erin, address(usdc));
         assertGt(insurance + penalty, 0, "no debt");
 
+        // (B is liquidatable while its margin is unbacked; that state of the settled position does
+        // not decide anything here)
         vm.prank(erin);
-        vm.expectRevert(bytes4(keccak256("HasLiquidatablePosition()")));
+        vm.expectRevert(bytes4(keccak256("NoProfitAtIndex()")));
         clearingHouse.settleDebtFromPosition(MARKET_B);
 
         _fundAndDeposit(erin, 80e6);

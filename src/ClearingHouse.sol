@@ -5,6 +5,7 @@ import {IClearingHouse} from "./Interfaces/IClearingHouse.sol";
 import {ICollateralVault} from "./Interfaces/ICollateralVault.sol";
 import {IMarketRegistry} from "./Interfaces/IMarketRegistry.sol";
 import {IVAMM} from "./Interfaces/IVAMM.sol";
+import {ClearingHouseSettlement} from "./ClearingHouseSettlement.sol";
 import {IOracle} from "./Interfaces/IOracle.sol";
 import {Calculations} from "./Libraries/Calculations.sol";
 import {Ownable2StepUpgradeable} from "@openzeppelin/contracts-upgradeable/access/Ownable2StepUpgradeable.sol";
@@ -127,12 +128,21 @@ contract ClearingHouse is Initializable, Ownable2StepUpgradeable, UUPSUpgradeabl
     ///         closed, so traders can top up first. Mirrored in ClearingHouseViews.
     uint256 public constant LIQUIDATION_REACTION_WINDOW = 30 minutes;
 
+    /// @notice A position of an account that owes liquidation debt on its quote token may carry
+    ///         unpaid funding debt of up to its maintenance margin divided by this before the
+    ///         funding debt makes it liquidatable (see _isLiquidatable).
+    uint256 public constant DEBTOR_FUNDING_GRACE_DIVISOR = 10;
+
     // =========================================================================
     // Logic contract (immutable — embedded in implementation bytecode, not proxy storage)
     // =========================================================================
 
     /// @notice Address of ClearingHouseLogic — called via delegatecall for heavy functions.
     address private immutable _logic;
+
+    /// @notice Address of ClearingHouseSettlement, deployed by this implementation's constructor and
+    ///         called via delegatecall for the settlement of liquidation debt at the index.
+    address private immutable _settlement;
 
     // Custom errors
     error AmountZero();
@@ -155,6 +165,8 @@ contract ClearingHouse is Initializable, Ownable2StepUpgradeable, UUPSUpgradeabl
     error InvalidBackstop();
     error NoLiquidationDebt();
     error NoProfitAtIndex();
+    error IndexUpdatePending();
+    error PoolExpected();
     error InvalidHoldingFeeRate();
     error BackingRatioLowered();
     error InvalidLiquidationPriceBand();
@@ -232,6 +244,7 @@ contract ClearingHouse is Initializable, Ownable2StepUpgradeable, UUPSUpgradeabl
     constructor(address logic) {
         if (logic.code.length == 0) revert InvalidLogic();
         _logic = logic;
+        _settlement = address(new ClearingHouseSettlement(logic));
         _disableInitializers();
     }
 
@@ -436,19 +449,37 @@ contract ClearingHouse is Initializable, Ownable2StepUpgradeable, UUPSUpgradeabl
     /// @dev A position is liquidatable below maintenance margin, and also whenever it carries funding
     ///      debt the vault balance cannot pay, counting funding not yet settled. Both read the account's
     ///      funding settlement as ClearingHouseViews.settledMargin replays it.
+    ///      For an account that owes liquidation debt on the position's quote token (liquidationDebts)
+    ///      the second rule has a grace amount: funding debt of up to
+    ///      maintenance margin / DEBTOR_FUNDING_GRACE_DIVISOR does not make its position liquidatable.
+    ///      The liquidation that left the account in debt took its whole balance, so the first wei of
+    ///      funding its other positions owe cannot be paid, whatever their profit: without the grace a
+    ///      block at any premium, or a second account's dust trade, would close the account's exits
+    ///      (closePosition, settleDebtFromPosition) and hand a position that can repay the debt to a
+    ///      keeper. Within the grace the position is liquidatable by the maintenance check alone,
+    ///      which already counts the unpaid funding (`margin` is net of the funding debt left, the
+    ///      PnL is at the index), and the funding debt is the first thing paid out of what a
+    ///      reduction, a settlement or a liquidation realizes (ClearingHouseLogic._settleFundingDebt).
+    ///      Above the grace the ordinary rule applies: unpaid funding is senior to the liquidation
+    ///      debt, so a position left alone at a premium may not carry more of it than this bound
+    ///      ahead of the fund before a keeper can act (liquidate). The debt slots are read only when
+    ///      funding debt is left, so every other position costs what it did.
     function _isLiquidatable(address account, bytes32 marketId) internal view returns (bool) {
         if (positions[account][marketId].size == 0) return false;
-        (bool debtLeft, int256 margin) = _settledMargin(account, marketId);
-        return margin + _getUnrealizedPnLAtOracle(account, marketId) < int256(_getMaintenanceMargin(account, marketId))
-            || debtLeft;
+        (uint256 debtLeft, int256 margin) = _settledMargin(account, marketId);
+        uint256 maintenance = _getMaintenanceMargin(account, marketId);
+        if (margin + _getUnrealizedPnLAtOracle(account, marketId) < int256(maintenance)) return true;
+        if (debtLeft == 0) return false;
+        return debtLeft > maintenance / DEBTOR_FUNDING_GRACE_DIVISOR
+            || !_owesLiquidationDebt(account, _getMarketInfo(marketId).quoteToken);
     }
 
     /// @dev The position's backed margin as settling the account's funding now would leave it, net of
-    ///      the funding debt left, and whether any is left (ClearingHouseViews.settledMargin, a
-    ///      delegatecall inside a static self-call).
-    function _settledMargin(address account, bytes32 marketId) internal view returns (bool, int256) {
+    ///      the funding debt left, and that debt (ClearingHouseViews.settledMargin, a delegatecall
+    ///      inside a static self-call).
+    function _settledMargin(address account, bytes32 marketId) internal view returns (uint256, int256) {
         return abi.decode(
-            _logicView(abi.encodeWithSignature("settledMargin(address,bytes32)", account, marketId)), (bool, int256)
+            _logicView(abi.encodeWithSignature("settledMargin(address,bytes32)", account, marketId)), (uint256, int256)
         );
     }
 
@@ -731,6 +762,32 @@ contract ClearingHouse is Initializable, Ownable2StepUpgradeable, UUPSUpgradeabl
     ///      ends, and after a quote price round that ends a stale period lands, since addMargin and
     ///      depositMargin cannot value collateral while the quote price is unreadable
     ///      (ClearingHouseViews.checkLiquidationWindow).
+    ///      A liquidatable position of an account that owes liquidation debt on the market's quote
+    ///      token is first settled at the index through the backstop account
+    ///      (ClearingHouseSettlement.settleDebt), unless the pool pays more: the average price of
+    ///      the fill a liquidation of the whole position would make, less the penalty, is better
+    ///      than the index. The whole position is judged whatever `size` is, and where the pool
+    ///      pays more it takes the whole position uncapped (a fill the cap would cut averages under
+    ///      the index and so never pays more). On the pool a debtor's position with a profit at
+    ///      the index can only be liquidated whole (`size` must be the position's size,
+    ///      InvalidSize otherwise): a part sold on the pool would pay the keeper, cure the
+    ///      position for a while and repay nothing. A position with no profit at the index, or
+    ///      any position while no backstop account is usable, is liquidated as any account's is,
+    ///      parts included. So the call never realizes less for the account and the fund than the index,
+    ///      and never less than the pool where the pool is better. If the position is not
+    ///      liquidatable after the settlement the call ends there: nothing trades on the pool, no
+    ///      penalty is charged, the keeper is paid nothing and no LiquidationExecuted is emitted
+    ///      (DebtSettledFromPosition is).
+    ///      A nonzero `amountLimit` says the keeper expects the pool: where the pool pays no more,
+    ///      the call reverts PoolExpected instead of settling, so a second account that sells in
+    ///      front of the keeper's transaction cannot switch a liquidation quoted on the pool to
+    ///      the index and leave the premium in the position the backstop receives. With
+    ///      `amountLimit` 0 the call takes whichever branch the pool's state gives.
+    ///      While the market's index has a commit waiting to be revealed the settlement would fill
+    ///      at a price about to change, and the call reverts IndexUpdatePending instead of going
+    ///      to the pool; the wait ends with the reveal or the commit's expiry. If the settlement
+    ///      cannot run for another reason (no usable backstop, no profit at the index, a position
+    ///      still liquidatable after it) the liquidation runs on the pool.
     /// @param account The address of the user whose position is being liquidated.
     /// @param marketId The ID of the market.
     /// @param size The amount of the position to liquidate.
@@ -757,6 +814,26 @@ contract ClearingHouse is Initializable, Ownable2StepUpgradeable, UUPSUpgradeabl
         IMarketRegistry.Market memory m = _getMarketInfo(marketId);
         // Closed for a reaction window after the quote price becomes readable again.
         _delegate(abi.encodeWithSignature("checkLiquidationWindow(address)", m.quoteToken));
+
+        // A debtor's position is settled at the index first where the pool pays no more, and is
+        // liquidated on the pool only whole (see the notice). The list is empty for every account
+        // that owes no liquidation debt.
+        if (liquidationDebtRecipients[account][m.quoteToken].length != 0) {
+            (bool settled, bytes memory ret) = _settleDebt(account, marketId, amountLimit == 0 ? 1 : 2);
+            if (settled) {
+                if (!_isLiquidatable(account, marketId)) return;
+            } else {
+                bytes4 reason = bytes4(ret);
+                if (reason == IndexUpdatePending.selector || reason == PoolExpected.selector) {
+                    assembly { revert(add(ret, 32), mload(ret)) }
+                }
+                // With no backstop or no profit at the index no settlement is possible, and
+                // the position is liquidated as any account's is.
+                if (size != absSizeBefore && reason != InvalidBackstop.selector && reason != NoProfitAtIndex.selector) {
+                    revert InvalidSize();
+                }
+            }
+        }
 
         // Snapshot risk price before the vAMM trade
         uint256 riskPrice = _getRiskPrice(m);
@@ -1066,12 +1143,17 @@ contract ClearingHouse is Initializable, Ownable2StepUpgradeable, UUPSUpgradeabl
     ///      its positions on the token, and only by a trade that repays the debt in full
     ///      (_checkReduction); settleDebtFromPosition settles it from a position without the pool.
     function recoupLiquidationDebt(address account, address quoteToken) external nonReentrant {
-        _settleAccountFunding(account, bytes32(0), false);
         _recoup(account, quoteToken);
     }
 
+    /// @dev Funding is senior to the liquidation debt: the account's funding is settled first, so
+    ///      what a trade or deposit has just added to the balance pays the funding debt its positions
+    ///      carry before the debt is collected. A trade that clears the debt therefore never leaves a
+    ///      position with funding debt the cleared account, back under the ordinary rule
+    ///      (_isLiquidatable), would be liquidated for.
     function _recoup(address account, address quoteToken) internal {
         if (_owesLiquidationDebt(account, quoteToken)) {
+            _settleAccountFunding(account, bytes32(0), false);
             _delegate(abi.encodeWithSignature("recoupLiquidationDebt(address,address)", account, quoteToken));
         }
     }
@@ -1114,42 +1196,34 @@ contract ClearingHouse is Initializable, Ownable2StepUpgradeable, UUPSUpgradeabl
     ///         of its position in that market, without trading on the pool: the smallest part of the
     ///         position whose profit at the index and released margin clear the debt moves to the
     ///         backstop account at exactly the index price.
-    /// @dev Only the debtor itself can settle this way. The move prices the position at the index,
-    ///      so with the mark better than the index a close on the pool that repays the debt in full
-    ///      leaves the account more: which of the two it takes is the account's choice, and nobody
-    ///      else can make it. Both accounts' funding is settled first and the account's free
-    ///      balance collected. The account realizes the moved size's PnL at the index (the risk price
-    ///      liquidation uses), with no vAMM swap and no trade fee; the backstop account receives the
-    ///      same side and size with its entry at the index, reserves initial margin for it like an
-    ///      open (it must hold the collateral), and is exempt only from the position size limits and
-    ///      the open interest caps, which the move does not change. What the debt recovers is
-    ///      therefore the position's value at the index, whatever the mark is or was and whoever
-    ///      moved it. The whole position moves when a part cannot clear the debt or would leave less
-    ///      than the market's minimum size; a part that moves must clear the debt
-    ///      (ClearingHouseViews.debtSettlement has the size and the conditions).
+    /// @dev Only the debtor itself can call this. The move prices the position at the index, so with
+    ///      the mark better than the index a close on the pool that repays the debt in full leaves
+    ///      the account more: which of the two it takes is the account's choice, and nobody else can
+    ///      make it. Funding the debtor's empty balance cannot pay does not take that choice away
+    ///      while it is within the grace amount (_isLiquidatable). The only other caller of the
+    ///      settlement is a keeper's liquidation of a position that is liquidatable anyway, and only
+    ///      where the pool would pay no more than the index for it (liquidate).
+    ///      The account realizes the moved size's PnL at the index (the risk price liquidation
+    ///      uses), with no vAMM swap and no trade fee; the backstop account receives the same side
+    ///      and size with its entry at the index, reserves initial margin for it from its free
+    ///      collateral, and is exempt only from the position size limits and the open interest caps,
+    ///      which the move does not change. What the debt recovers is therefore the position's value
+    ///      at the index, whatever the mark is or was and whoever moved it.
+    ///      ClearingHouseSettlement.settleDebt has the size and the conditions.
     function settleDebtFromPosition(bytes32 marketId) external nonReentrant {
-        address account = msg.sender;
-        address quoteToken = IMarketRegistry(marketRegistry).getMarket(marketId).quoteToken;
-        _settleAccountFunding(account, marketId, true);
-        _settleAccountFunding(backstopAccount, marketId, true);
-        _recoup(account, quoteToken);
-        (address backstop, bool isLong, uint256 size, uint256 quote, uint256 firstLeg, uint256 priceX18) = abi.decode(
-            _delegate(abi.encodeWithSignature("debtSettlement(address,bytes32)", account, marketId)),
-            (address, bool, uint256, uint256, uint256, uint256)
+        (bool ok, bytes memory ret) = _settleDebt(msg.sender, marketId, 0);
+        if (!ok) assembly { revert(add(ret, 32), mload(ret)) }
+    }
+
+    /// @dev `keeper` is 0 for the account's own call, 1 for a keeper's liquidation that takes either
+    ///      branch, 2 for one that expects the pool (ClearingHouseSettlement.settleDebt).
+    function _settleDebt(address account, bytes32 marketId, uint256 keeper)
+        internal
+        returns (bool ok, bytes memory ret)
+    {
+        (ok, ret) = _settlement.delegatecall(
+            abi.encodeWithSignature("settleDebt(address,bytes32,uint256)", account, marketId, keeper)
         );
-        int256 base = isLong ? int256(size) : -int256(size);
-        bool whole = uint256(isLong ? positions[account][marketId].size : -positions[account][marketId].size) == size;
-        _applyTrade(account, marketId, -base, int256(quote), false, type(uint256).max);
-        // The backstop's side: an opposite position it holds is closed first, so no call flips.
-        int256 first = isLong ? int256(firstLeg) : -int256(firstLeg);
-        uint256 firstQuote = quote * firstLeg / size;
-        _applyTrade(backstop, marketId, first, -int256(firstQuote), false, type(uint256).max);
-        if (firstLeg != size) {
-            _applyTrade(backstop, marketId, base - first, -int256(quote - firstQuote), false, type(uint256).max);
-        }
-        _recoup(account, quoteToken);
-        if (!whole && _owesLiquidationDebt(account, quoteToken)) revert LiquidationDebtOutstanding();
-        emit DebtSettledFromPosition(account, marketId, backstop, base, priceX18);
     }
 
     function _owesLiquidationDebt(address account, address quoteToken) internal view returns (bool) {

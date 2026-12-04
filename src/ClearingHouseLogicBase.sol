@@ -47,10 +47,14 @@ abstract contract ClearingHouseLogicBase {
     mapping(address => mapping(address => uint256)) internal recoveredAdvances; // slot 24
     address internal backstopAccount; // slot 25
 
-    /// @dev `closeQuote` value of ClearingHouseLogic.applyTrade that marks a transfer of a position
-    ///      between two accounts at the index (ClearingHouse.settleDebtFromPosition): no swap took
-    ///      place, so no trade fee is charged. Such a call never flips a position.
+    /// @dev `closeQuote` values of ClearingHouseLogic.applyTrade that mark the legs of a transfer of
+    ///      a position between two accounts at the index (ClearingHouseSettlement.settleDebt). No swap
+    ///      took place, so no trade fee is charged, and no such leg flips a position. OFF_CURVE is the
+    ///      giving account's reduction. OFF_CURVE_TAKER is a leg of the receiving (backstop) account:
+    ///      it reserves initial margin at the index alone, so a pushed mark cannot raise it, and tops
+    ///      the position up to initial margin from the account's free collateral instead of reverting.
     uint256 internal constant OFF_CURVE = type(uint256).max;
+    uint256 internal constant OFF_CURVE_TAKER = type(uint256).max - 1;
 
     uint256 internal constant BPS_DENOMINATOR = 10_000;
 
