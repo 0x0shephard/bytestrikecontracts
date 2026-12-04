@@ -445,7 +445,7 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
         }
 
         if (!isLiquidation && absBaseDelta > 0) {
-            if (m.feeBps > 0) {
+            if (m.feeBps > 0 && closeQuote != OFF_CURVE) {
                 // On the quote the vAMM actually exchanged: a notional rebuilt from the truncated
                 // execution price can be smaller.
                 tradeFee = Calculations.mulDivRoundingUp(absQuote, m.feeBps, BPS_DENOMINATOR);

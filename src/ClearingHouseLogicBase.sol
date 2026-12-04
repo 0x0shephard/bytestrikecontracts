@@ -45,6 +45,12 @@ abstract contract ClearingHouseLogicBase {
     mapping(address => mapping(address => IClearingHouse.OwedLiquidationDebt)) internal liquidationDebtsOwedTo; // slot 22
     mapping(address => mapping(address => address[])) internal liquidationDebtRecipients; // slot 23
     mapping(address => mapping(address => uint256)) internal recoveredAdvances; // slot 24
+    address internal backstopAccount; // slot 25
+
+    /// @dev `closeQuote` value of ClearingHouseLogic.applyTrade that marks a transfer of a position
+    ///      between two accounts at the index (ClearingHouse.settleDebtFromPosition): no swap took
+    ///      place, so no trade fee is charged. Such a call never flips a position.
+    uint256 internal constant OFF_CURVE = type(uint256).max;
 
     uint256 internal constant BPS_DENOMINATOR = 10_000;
 
@@ -71,6 +77,10 @@ abstract contract ClearingHouseLogicBase {
     error LiquidationDebtOutstanding();
     error SurplusNotBooked();
     error InvalidFeeRoute();
+    error InvalidBackstop();
+    error NoLiquidationDebt();
+    error NoProfitAtIndex();
+    error HasLiquidatablePosition();
 
     // =========================================================================
     // Shared helpers
