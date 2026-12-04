@@ -105,6 +105,10 @@ interface IClearingHouse {
     event LiquidationDebtRecouped(
         address indexed account, address indexed quoteToken, address indexed recipient, uint256 insuranceUnits, uint256 penaltyUnits
     );
+    event BackstopAccountSet(address indexed account);
+    event DebtSettledFromPosition(
+        address indexed account, bytes32 indexed marketId, address indexed backstop, int256 size, uint256 priceX18
+    );
     event RecoveredAdvancesSwept(address indexed insuranceFund, address indexed token, uint256 amount);
     event RecoveredAdvancesRerouted(
         address indexed fromFund, address indexed toFund, address indexed token, uint256 amount

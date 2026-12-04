@@ -731,28 +731,29 @@ non-privileged seed wallets (`SEED_LONG_PK`, `SEED_SHORT_PK`) from the environme
   `ClearingHouse.sweepFees`, then revoke. `FeeRouter.setInsuranceFund` is refused while any
   registered market uses the router.
 - **Trading with liquidation debt.** While an account owes liquidation debt on a quote token it can
-  only reduce its positions on that token. A close, or a reduction through `openPosition`, that
-  still leaves debt after its proceeds were collected must start from a mark that was not moved
-  against the account (`MarkMovedAgainstDebtor` otherwise): reducing a long, the vAMM mark before
-  the trade must be at or above both the index and the highest mark of the vAMM's recent window
-  (`vAMM.markRange()`, the last 15 to 30 minutes); reducing a short, at or below both the index and
-  the window's lowest. The reduction's own price impact is not limited, so a position at the
-  market's minimum size can be closed whole from the index. A reduction that repays the debt in
-  full is not checked. A debtor whose reduction is refused waits for the mark to trade back (anyone
-  can trade it back), deposits the debt first, or, once the window has passed with the mark at or
-  beyond the index on its side, reduces from the mark as it stands; a partial close also needs the
-  margin that stays open to be backed, as for any account. Two limits: a mark that has stood for
-  the whole window is taken as the market's, so a premium over the index that a second account
-  sold off more than a window earlier is not protected; and any trade inside the window that left
-  a higher mark behind, a third party's small round trip included, makes a debtor's long wait
-  until the mark is back there or the window has passed. The close of an account whose other
-  position was skipped as unliquidatable is still held to the liquidation price band.
-- **vAMM mark range.** The vAMM upgrade that adds `markRange()` appends two storage slots after
-  `liveFundingSeconds` and needs no initializer call: until the first swap after the upgrade the
-  range reads as the standing mark, and that swap seeds it. Upgrade every market's vAMM before
-  ClearingHouseViews: the debtor check calls `markRange()` and reverts on a vAMM without it.
-  Upgrade the ClearingHouse implementation and ClearingHouseViews together: the ClearingHouse now
-  calls `checkReduction` on the views contract in place of `checkCloseFill`.
+  only reduce its positions on that token, and a close, or a reduction through `openPosition`, must
+  repay the debt in full from its proceeds: one that would still leave debt reverts with
+  `LiquidationDebtOutstanding`, whatever the mark and the size. A debtor whose close would fall
+  short deposits the debt first, or settles it without the pool (next point).
+- **Backstop account and `settleDebtFromPosition`.** `ClearingHouse.settleDebtFromPosition(account,
+  marketId)` can be called by anyone, the debtor or a keeper, for an account that owes liquidation
+  debt on the market's quote token and whose position there has a profit at the index. It moves the
+  smallest part of the position whose profit at the index and released margin clear the debt (and
+  back the margin that stays open) to the backstop account at exactly the index price: no vAMM
+  swap, no trade fee, open interest unchanged. The whole position moves when a part cannot clear
+  the debt or would leave less than the market's `minPositionSize`. The debt therefore recovers
+  the position's value at the index whatever the mark is or was. The call reverts while the market
+  is not active, its index cannot be read, the account or the backstop has a liquidatable position
+  on the token, or the backstop is unset, owes liquidation debt, or lacks the collateral.
+  The backstop account is set by the owner with `setBackstopAccount` (zero unsets it; until it is
+  set a debtor can only deposit or repay in full by a close). It is an ordinary account and the
+  owner must run it as one: it needs deposited collateral for the initial margin of every position
+  it receives, it pays and receives funding, it can be liquidated, and it carries the difference
+  between the index it took a position at and what the pool pays when the position is unwound.
+  Unwind with `closePosition` and an `amountLimit`, in sizes the pool takes near the index; a keeper
+  should call `settleDebtFromPosition` for debtors with a profitable position as part of its
+  liquidation round. The account is exempt only from `minPositionSize`, `maxPositionSize` and the
+  open interest caps for what it receives.
 - **Liquidation debt and rotations.** What a liquidated account still owes is recorded for the fund
   that made the advance and the router owed the penalty share at the time
   (`liquidationDebtsOwedTo`), and is repaid to them after the market's pair is switched. A repaid
@@ -797,6 +798,11 @@ non-privileged seed wallets (`SEED_LONG_PK`, `SEED_SHORT_PK`) from the environme
   this revision only against a vault and insurance funds of this revision: against older ones fee
   pushes stay booked, surplus sweeps revert and keeper incentive draws from the fund fail. Each fund
   must authorize the ClearingHouse (constructing the fund with the proxy does it).
+- **Backstop upgrade.** The backstop account is a new ClearingHouse storage slot (25, after
+  `recoveredAdvances`), empty after the upgrade. Deploy a new ClearingHouseLogic (its constructor
+  deploys ClearingHouseViews) and a ClearingHouse implementation built on it, upgrade the proxy,
+  then deposit collateral from the backstop account and call `setBackstopAccount`. The vAMM is
+  unchanged.
 
 ---
 

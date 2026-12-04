@@ -111,6 +111,11 @@ contract ClearingHouse is Initializable, Ownable2StepUpgradeable, UUPSUpgradeabl
     /// @dev Mirrored in ClearingHouseLogicBase.
     mapping(address insuranceFund => mapping(address token => uint256 amount)) public recoveredAdvances; // slot 24
 
+    /// @notice The protocol's backstop account: the account that takes over, at the index, the part of
+    ///         a debtor's position that settleDebtFromPosition moves. An ordinary account the owner
+    ///         funds and trades from; unset, settleDebtFromPosition reverts.
+    address public backstopAccount; // slot 25
+
     /// @notice Band used when a market has none set: 5%.
     uint256 public constant DEFAULT_LIQUIDATION_PRICE_BAND_BPS = 500;
     /// @notice Narrowest liquidation price band a market may have, and so the smallest allowed gap
@@ -147,6 +152,9 @@ contract ClearingHouse is Initializable, Ownable2StepUpgradeable, UUPSUpgradeabl
     error InsufficientQuoteForFee();
     error InvalidAdmin();
     error InvalidFeeRoute();
+    error InvalidBackstop();
+    error NoLiquidationDebt();
+    error NoProfitAtIndex();
     error InvalidHoldingFeeRate();
     error BackingRatioLowered();
     error InvalidLiquidationPriceBand();
@@ -158,7 +166,6 @@ contract ClearingHouse is Initializable, Ownable2StepUpgradeable, UUPSUpgradeabl
     error InvalidSize();
     error InvalidVault();
     error LiquidationPriceOutOfBand(uint256 markPriceX18, uint256 indexPriceX18);
-    error MarkMovedAgainstDebtor(uint256 markX18, uint256 referenceX18);
     error LiquidationReactionWindow();
     error MMRZero();
     error MarginBelowPenalty();
@@ -628,7 +635,7 @@ contract ClearingHouse is Initializable, Ownable2StepUpgradeable, UUPSUpgradeabl
         }
         _recoup(msg.sender, m.quoteToken);
         // Debt left after the trade means it was a reduction (fillOpen refuses anything else while
-        // debt is owed): the mark it started from is checked like a close's.
+        // debt is owed) that did not repay it: refused like a close.
         _checkReduction(false, m.quoteToken, marketId, !isLong, baseDelta, quoteDelta);
 
         emit PositionOpened(
@@ -651,12 +658,11 @@ contract ClearingHouse is Initializable, Ownable2StepUpgradeable, UUPSUpgradeabl
     ///      close's average fill must stay inside the liquidation price band around the index
     ///      (LiquidationPriceOutOfBand otherwise), so a pushed mark cannot move collateral out.
     ///      While the account owes liquidation debt on the quote token (liquidationDebts), a close
-    ///      that still leaves debt after its proceeds were collected must have started from a mark
-    ///      that was not moved against the account: for a long, not below the index and not below
-    ///      the highest mark of the vAMM's recent window (MarkMovedAgainstDebtor otherwise; mirrored
-    ///      for a short). A second account then cannot lower the mark first and take, on the way
-    ///      back, value the debt would have been repaid from. The close's own price impact is not
-    ///      limited, and a close that repays the debt in full is not checked (_checkReduction).
+    ///      must repay that debt in full from its proceeds, or it reverts
+    ///      (LiquidationDebtOutstanding): whatever a close that leaves debt gives up to the pool,
+    ///      to a mark a second account moved or held or to its own price impact, is value the debt
+    ///      would have been repaid from. A debtor whose close would fall short deposits the debt, or
+    ///      it or a keeper calls settleDebtFromPosition, which does not trade on the pool.
     /// @param marketId The ID of the perpetual market.
     /// @param size The amount of base asset to trade for closing the position.
     /// @param amountLimit For closing longs (selling base): min quote to receive. For closing shorts (buying base): max quote to spend. 0 = no limit.
@@ -700,8 +706,8 @@ contract ClearingHouse is Initializable, Ownable2StepUpgradeable, UUPSUpgradeabl
         // A realized profit and the released margin first pay what the account owes from earlier
         // liquidations.
         _recoup(msg.sender, m.quoteToken);
-        // A close that skipped a sibling must have filled inside the liquidation price band, and one
-        // that leaves liquidation debt unpaid must have started from an unmoved mark (_checkReduction).
+        // A close may not leave liquidation debt unpaid, and one that skipped a sibling must have
+        // filled inside the liquidation price band (_checkReduction).
         _checkReduction(siblings == 2, m.quoteToken, marketId, closingLong, baseDelta, quoteDelta);
 
         emit PositionClosed(
@@ -1057,8 +1063,8 @@ contract ClearingHouse is Initializable, Ownable2StepUpgradeable, UUPSUpgradeabl
     ///      (booked for sweepRecoveredAdvances) and the fee routers owed the penalty shares (booked for
     ///      sweepFees), as recorded when the debt arose. The account's funding is settled first. Also runs before a withdrawal and around the account's trades
     ///      (ClearingHouseViews.recoupLiquidationDebt). While debt is left the account can only reduce
-    ///      its positions on the token, and a reduction that leaves debt unpaid must start from a mark
-    ///      that was not moved against the account (_checkReduction).
+    ///      its positions on the token, and only by a trade that repays the debt in full
+    ///      (_checkReduction); settleDebtFromPosition settles it from a position without the pool.
     function recoupLiquidationDebt(address account, address quoteToken) external nonReentrant {
         _settleAccountFunding(account, bytes32(0), false);
         _recoup(account, quoteToken);
@@ -1070,16 +1076,16 @@ contract ClearingHouse is Initializable, Ownable2StepUpgradeable, UUPSUpgradeabl
         }
     }
 
-    /// @dev Checks a reduction by msg.sender after it was applied and its proceeds were collected.
-    ///      With `inBand` (a close that skipped a sibling no keeper can liquidate) the average fill
-    ///      must be inside the market's liquidation price band (ClearingHouseViews.checkReduction).
-    ///      If the account still owes liquidation debt on the quote token, the mark the reduction
-    ///      started from must not have been moved against it
-    ///      (also checkReduction). What such a reduction gives up to a mark that
-    ///      a second account lowered first is value the debt would have been repaid from, and the
-    ///      second account takes it on the way back; what it gives up to its own price impact stays
-    ///      with the market's other side and is the price of trading its size. A reduction that
-    ///      repays the debt in full is not checked: what it gives up beyond that was the account's.
+    /// @dev Checks a reduction by msg.sender on the pool after it was applied and its proceeds were
+    ///      collected. It may not leave the account owing liquidation debt on the quote token: the
+    ///      value such a reduction gives up to the pool is value the debt would have been repaid
+    ///      from, and a second account that moved the mark first, at any time before, takes it on its
+    ///      way back. No rule on the mark or the fill tells that mark from the market's, so the
+    ///      reduction is refused; the debt is settled off the pool (settleDebtFromPosition). A
+    ///      reduction that repays the debt in full is not limited: what it gives up beyond that was
+    ///      the account's own. With `inBand` (a close that skipped a sibling no keeper can liquidate)
+    ///      the average fill must also be inside the market's liquidation price band
+    ///      (ClearingHouseViews.checkCloseFill).
     function _checkReduction(
         bool inBand,
         address quoteToken,
@@ -1088,20 +1094,59 @@ contract ClearingHouse is Initializable, Ownable2StepUpgradeable, UUPSUpgradeabl
         int256 baseDelta,
         int256 quoteDelta
     ) internal {
-        bool owes = _owesLiquidationDebt(msg.sender, quoteToken);
-        if (inBand || owes) {
+        if (_owesLiquidationDebt(msg.sender, quoteToken)) revert LiquidationDebtOutstanding();
+        if (inBand) {
             _delegate(
                 abi.encodeWithSignature(
-                    "checkReduction(bytes32,bool,int256,int256,bool,bool)",
-                    marketId,
-                    closingLong,
-                    baseDelta,
-                    quoteDelta,
-                    inBand,
-                    owes
+                    "checkCloseFill(bytes32,bool,int256,int256)", marketId, closingLong, baseDelta, quoteDelta
                 )
             );
         }
+    }
+
+    /// @notice Sets the backstop account (see backstopAccount). Zero unsets it.
+    function setBackstopAccount(address account) external onlyAdmin {
+        backstopAccount = account;
+        emit BackstopAccountSet(account);
+    }
+
+    /// @notice Settles what `account` owes from earlier liquidations on `marketId`'s quote token out of
+    ///         its position in that market, without trading on the pool: the smallest part of the
+    ///         position whose profit at the index and released margin clear the debt moves to the
+    ///         backstop account at exactly the index price.
+    /// @dev Callable by anyone (the debtor or a keeper); the value can only go to the funds and routers
+    ///      the debt is owed to. Both accounts' funding is settled first and the account's free
+    ///      balance collected. The account realizes the moved size's PnL at the index (the risk price
+    ///      liquidation uses), with no vAMM swap and no trade fee; the backstop account receives the
+    ///      same side and size with its entry at the index, reserves initial margin for it like an
+    ///      open (it must hold the collateral), and is exempt only from the position size limits and
+    ///      the open interest caps, which the move does not change. What the debt recovers is
+    ///      therefore the position's value at the index, whatever the mark is or was and whoever
+    ///      moved it. The whole position moves when a part cannot clear the debt or would leave less
+    ///      than the market's minimum size; a part that moves must clear the debt
+    ///      (ClearingHouseViews.debtSettlement has the size and the conditions).
+    function settleDebtFromPosition(address account, bytes32 marketId) external nonReentrant {
+        address quoteToken = IMarketRegistry(marketRegistry).getMarket(marketId).quoteToken;
+        _settleAccountFunding(account, marketId, true);
+        _settleAccountFunding(backstopAccount, marketId, true);
+        _recoup(account, quoteToken);
+        (address backstop, bool isLong, uint256 size, uint256 quote, uint256 firstLeg, uint256 priceX18) = abi.decode(
+            _delegate(abi.encodeWithSignature("debtSettlement(address,bytes32)", account, marketId)),
+            (address, bool, uint256, uint256, uint256, uint256)
+        );
+        int256 base = isLong ? int256(size) : -int256(size);
+        bool whole = uint256(isLong ? positions[account][marketId].size : -positions[account][marketId].size) == size;
+        _applyTrade(account, marketId, -base, int256(quote), false, type(uint256).max);
+        // The backstop's side: an opposite position it holds is closed first, so no call flips.
+        int256 first = isLong ? int256(firstLeg) : -int256(firstLeg);
+        uint256 firstQuote = quote * firstLeg / size;
+        _applyTrade(backstop, marketId, first, -int256(firstQuote), false, type(uint256).max);
+        if (firstLeg != size) {
+            _applyTrade(backstop, marketId, base - first, -int256(quote - firstQuote), false, type(uint256).max);
+        }
+        _recoup(account, quoteToken);
+        if (!whole && _owesLiquidationDebt(account, quoteToken)) revert LiquidationDebtOutstanding();
+        emit DebtSettledFromPosition(account, marketId, backstop, base, priceX18);
     }
 
     function _owesLiquidationDebt(address account, address quoteToken) internal view returns (bool) {

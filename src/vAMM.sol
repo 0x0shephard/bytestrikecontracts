@@ -95,21 +95,6 @@ contract vAMM is Initializable, UUPSUpgradeable, Ownable2StepUpgradeable, IVAMM 
 	///         ClearingHouse's holding fee, measured in these seconds, runs on exactly the funding clock.
 	uint256 public liveFundingSeconds;
 
-	// ========= Mark range (appended storage) =========
-	/// @notice Length of one bucket of the mark range. The range covers the current bucket and the one
-	///         before it, so it looks back between one and two bucket lengths.
-	uint256 public constant MARK_WINDOW = 15 minutes;
-	/// @dev Highest and lowest mark of the bucket `_markBucket` (1e18, saturating). Zero until the
-	///      first swap after this storage was added; markRange and _recordMark then start from the
-	///      standing mark.
-	uint128 private _markHigh;
-	uint128 private _markLow;
-	/// @dev Highest and lowest mark of the bucket before `_markBucket`, and the bucket index
-	///      (block.timestamp / MARK_WINDOW) the current range belongs to.
-	uint112 private _prevMarkHigh;
-	uint112 private _prevMarkLow;
-	uint32 private _markBucket;
-
 	// ========= Events =========
 	event Initialized(
 		address indexed owner,
@@ -285,7 +270,6 @@ contract vAMM is Initializable, UUPSUpgradeable, Ownable2StepUpgradeable, IVAMM 
 		_checkReserveBounds(X, Y + grossQuoteIn);
 		reserveQuote = Y + grossQuoteIn;
 		reserveBase = X - uint256(baseAmount);
-		_recordMark(Calculations.mulDiv(Y, 1e18, X));
 
 		// Fee accounting
 		uint256 fee = grossQuoteIn - Calculations.mulDiv(grossQuoteIn, BPS_DENOMINATOR - fee_, BPS_DENOMINATOR);
@@ -361,7 +345,6 @@ contract vAMM is Initializable, UUPSUpgradeable, Ownable2StepUpgradeable, IVAMM 
 		reserveQuote = Y - quoteOut;
 
 		require(getMarkPrice() > 0, "Mark price zero");
-		_recordMark(Calculations.mulDiv(Y, 1e18, X));
 
 		// Fee accounting
 		uint256 feeInBase = Calculations.mulDivRoundingUp(grossBaseIn, fee_, BPS_DENOMINATOR);
@@ -382,65 +365,6 @@ contract vAMM is Initializable, UUPSUpgradeable, Ownable2StepUpgradeable, IVAMM 
 	function getMarkPrice() public view returns (uint256) {
 		require(reserveBase > 0, "X=0");
 		return Calculations.mulDiv(reserveQuote, 1e18, reserveBase); // Y/X in 1e18
-	}
-
-	/// @notice Lowest and highest mark over the current MARK_WINDOW bucket and the one before it, the
-	///         standing mark included: every mark a swap or a reserve reset started from or ended at in
-	///         the last 15 to 30 minutes.
-	/// @dev ClearingHouse reads it to tell whether the mark a debtor's reduction starts from was moved
-	///      against it shortly before (ClearingHouseViews.checkReduction). A bucket no swap
-	///      touched holds only the mark that stood through it, so after a quiet window, and on a vAMM
-	///      upgraded to this storage before its first swap, both ends are the standing mark.
-	function markRange() external view returns (uint256 lowX18, uint256 highX18) {
-		uint256 high;
-		uint256 low;
-		(low, high, lowX18, highX18) = _rolledRange(getMarkPrice());
-		if (low < lowX18) lowX18 = low;
-		if (high > highX18) highX18 = high;
-	}
-
-	/// @dev The stored range brought to the current bucket, given the standing mark `mark` (the mark
-	///      since the last recorded change): the current bucket's (low, high) and the previous one's.
-	///      A bucket that begins with no swap yet starts as the standing mark alone; the bucket before
-	///      it is the stored current one if that was the last bucket, and otherwise also only the
-	///      standing mark, which is all the market showed in between.
-	function _rolledRange(uint256 mark)
-		internal
-		view
-		returns (uint256 low, uint256 high, uint256 prevLow, uint256 prevHigh)
-	{
-		uint256 bucket = block.timestamp / MARK_WINDOW;
-		uint256 stored = _markBucket;
-		(low, high) = (_markLow, _markHigh);
-		if (high == 0) stored = type(uint256).max; // never recorded
-		if (bucket == stored) {
-			(prevLow, prevHigh) = (_prevMarkLow, _prevMarkHigh);
-		} else {
-			if (stored != type(uint256).max && bucket == stored + 1) (prevLow, prevHigh) = (low, high);
-			else (prevLow, prevHigh) = (mark, mark);
-			(low, high) = (mark, mark);
-		}
-	}
-
-	/// @dev Records the mark a reserve change started from (`markBefore`) and the mark it ended at in
-	///      the mark range, rolling the buckets first. Values are clamped to their storage width
-	///      (1e18-scaled marks of 5e15 and more, which no listed market comes near).
-	function _recordMark(uint256 markBefore) internal {
-		(uint256 low, uint256 high, uint256 prevLow, uint256 prevHigh) = _rolledRange(markBefore);
-		uint256 markAfter = Calculations.mulDiv(reserveQuote, 1e18, reserveBase);
-		if (markBefore < low) low = markBefore;
-		if (markAfter < low) low = markAfter;
-		if (markBefore > high) high = markBefore;
-		if (markAfter > high) high = markAfter;
-		if (low == 0) low = 1;
-		_markLow = low > type(uint128).max ? type(uint128).max : uint128(low);
-		_markHigh = high > type(uint128).max ? type(uint128).max : uint128(high);
-		uint32 bucket = uint32(block.timestamp / MARK_WINDOW);
-		if (bucket != _markBucket || _prevMarkHigh == 0) {
-			_prevMarkLow = prevLow > type(uint112).max ? type(uint112).max : uint112(prevLow);
-			_prevMarkHigh = prevHigh > type(uint112).max ? type(uint112).max : uint112(prevHigh);
-			_markBucket = bucket;
-		}
 	}
 
 	/// @notice Exposes the current sqrt price in Uniswap V3 Q96 format for integrations and diagnostics.
@@ -1025,7 +949,6 @@ contract vAMM is Initializable, UUPSUpgradeable, Ownable2StepUpgradeable, IVAMM 
 		reserveBase = newBaseReserve;
 		reserveQuote = newQuoteReserve;
 		lastResetTimestamp = uint64(block.timestamp);
-		_recordMark(currentPrice);
 
 		emit ReservesReset(newPriceX18, newBaseReserve, newQuoteReserve);
 	}
