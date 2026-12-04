@@ -28,6 +28,7 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
     error InvalidOpenInterestCaps();
     error LiquidationReactionWindow();
     error LiquidationPriceOutOfBand(uint256 markPriceX18, uint256 indexPriceX18);
+    error MarkMovedAgainstDebtor(uint256 markX18, uint256 referenceX18);
     error MarketNotActive();
     error InsufficientMargin();
     error WouldBeLiquidatable();
@@ -144,26 +145,61 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
         }
     }
 
-    /// @notice Reverts if a close's average fill is worse than the index by more than the market's
-    ///         liquidation price band: below index * (1 - band) closing a long, above
-    ///         index * (1 + band) closing a short.
-    /// @dev Delegatecall target of ClearingHouse._checkReductionFill: for a close that skips another
-    ///      position of the account that no keeper can liquidate yet, and for a close or a reduction
-    ///      through openPosition that leaves the account owing liquidation debt. In both, neither a
-    ///      mark pushed by a second account nor the trade's own price impact may move the collateral
-    ///      that the liquidation or the debt will draw on out through the fill. The band is
-    ///      ClearingHouse.liquidationPriceBandBps; a fill better than the index is never refused.
-    function checkCloseFill(bytes32 marketId, bool closingLong, int256 baseDelta, int256 quoteDelta) external view {
+    /// @notice Checks a reduction (a close, or a reduction through openPosition) after it was applied.
+    /// @dev Delegatecall target of ClearingHouse._checkReduction.
+    ///      `inBand`: the close skipped another position of the account that no keeper can liquidate
+    ///      yet. Its average fill may not be worse than the index by more than the market's
+    ///      liquidation price band (ClearingHouse.liquidationPriceBandBps): below index * (1 - band)
+    ///      closing a long, above index * (1 + band) closing a short, so neither a pushed mark nor the
+    ///      trade's own impact moves the collateral that liquidation will draw on out through the fill.
+    ///      `owes`: the account still owes liquidation debt on the quote token after the trade's
+    ///      proceeds were collected. The mark the trade started from may not have been moved against
+    ///      the account: closing a long it must be at or above both the index and the highest mark of
+    ///      the vAMM's recent window (IVAMM.markRange), closing a short at or below both the index and
+    ///      the lowest. For a constant-product pool, a fill from a mark no lower than R is no worse
+    ///      than the same size would get from the pool standing at R, so the debtor gives up nothing
+    ///      to a mark that was pushed first, in the same block or earlier in the window, and nothing
+    ///      but its own price impact against the index. That impact is not bounded: a position at the
+    ///      market's minimum size can only be closed whole. A mark that the market itself has held
+    ///      for the whole window is taken as the market's, wherever it came from.
+    ///      The starting mark is rebuilt from the reserves and the trade's deltas, which the vAMM's
+    ///      reserves move by exactly; the comparison allows one part in 1e9 for rounding.
+    function checkReduction(
+        bytes32 marketId,
+        bool closingLong,
+        int256 baseDelta,
+        int256 quoteDelta,
+        bool inBand,
+        bool owes
+    ) external view {
         uint256 absBase = uint256(baseDelta >= 0 ? baseDelta : -baseDelta);
         if (absBase == 0) return;
-        uint256 fillX18 = Calculations.mulDiv(uint256(quoteDelta >= 0 ? quoteDelta : -quoteDelta), 1e18, absBase);
-        uint256 indexX18 = _getRiskPrice(IMarketRegistry(marketRegistry).getMarket(marketId));
-        uint256 band = _bandBps(marketId);
-        if (
-            closingLong
-                ? fillX18 < Calculations.mulDiv(indexX18, BPS_DENOMINATOR - band, BPS_DENOMINATOR)
-                : fillX18 > Calculations.mulDiv(indexX18, BPS_DENOMINATOR + band, BPS_DENOMINATOR)
-        ) revert LiquidationPriceOutOfBand(fillX18, indexX18);
+        uint256 absQuote = uint256(quoteDelta >= 0 ? quoteDelta : -quoteDelta);
+        IMarketRegistry.Market memory m = IMarketRegistry(marketRegistry).getMarket(marketId);
+        uint256 indexX18 = _getRiskPrice(m);
+        if (inBand) {
+            uint256 fillX18 = Calculations.mulDiv(absQuote, 1e18, absBase);
+            uint256 band = _bandBps(marketId);
+            if (
+                closingLong
+                    ? fillX18 < Calculations.mulDiv(indexX18, BPS_DENOMINATOR - band, BPS_DENOMINATOR)
+                    : fillX18 > Calculations.mulDiv(indexX18, BPS_DENOMINATOR + band, BPS_DENOMINATOR)
+            ) revert LiquidationPriceOutOfBand(fillX18, indexX18);
+        }
+        if (owes) {
+            (uint256 x, uint256 y) = IVAMM(m.vamm).getReserves();
+            (uint256 lowX18, uint256 highX18) = IVAMM(m.vamm).markRange();
+            if (closingLong) {
+                // the sale added the base and took the quote
+                uint256 markX18 = Calculations.mulDiv(y + absQuote, 1e18, x - absBase);
+                if (highX18 > indexX18) indexX18 = highX18;
+                if (markX18 + markX18 / 1e9 < indexX18) revert MarkMovedAgainstDebtor(markX18, indexX18);
+            } else {
+                uint256 markX18 = Calculations.mulDiv(y - absQuote, 1e18, x + absBase);
+                if (lowX18 < indexX18) indexX18 = lowX18;
+                if (markX18 > indexX18 + indexX18 / 1e9) revert MarkMovedAgainstDebtor(markX18, indexX18);
+            }
+        }
     }
 
     function _indexReadable(address indexOracle) internal view returns (bool) {
@@ -527,7 +563,7 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
     ///      While the account owes liquidation debt on the market's quote token it may only reduce:
     ///      an open, an increase or a flip reverts (LiquidationDebtOutstanding), since the margin a
     ///      flip keeps would carry a realized profit past the debt into a new position. The fill of
-    ///      a reduction that leaves debt is checked by the caller (ClearingHouse._checkReductionFill).
+    ///      a reduction that leaves debt is checked by the caller (ClearingHouse._checkReduction).
     ///      Returns the trade deltas, the closing swap quote of a flip (else 0) and the average price.
     function fillOpen(address account, bytes32 marketId, bool isLong, uint128 size, uint256 amountLimit)
         external

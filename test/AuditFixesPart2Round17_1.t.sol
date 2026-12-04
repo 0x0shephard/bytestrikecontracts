@@ -260,8 +260,8 @@ abstract contract Round17DebtorCloseBase is Test {
         clearingHouse.recoupLiquidationDebt(alice, address(usdc));
     }
 
-    function _expectOutOfBand() internal {
-        vm.expectPartialRevert(bytes4(keccak256("LiquidationPriceOutOfBand(uint256,uint256)")));
+    function _expectMarkMoved() internal {
+        vm.expectPartialRevert(bytes4(keccak256("MarkMovedAgainstDebtor(uint256,uint256)")));
     }
 
     // the keeper liquidates alice's A long, bob trading A's mark back to the index between capped calls
@@ -290,10 +290,12 @@ abstract contract Round17DebtorCloseBase is Test {
 
 
 
-/// @notice Finding 1, round 17: while an account owes liquidation debt, a close or a reduction that
-///         leaves debt unpaid must fill inside the liquidation price band around the index, so neither
-///         a mark moved inside the band by a second account nor the close's own price impact can
-///         carry the value the debt is repaid from to another account.
+/// @notice Finding 1, rounds 17 and 18: while an account owes liquidation debt, a close or a reduction
+///         that leaves debt unpaid must start from a mark that was not moved against the account (for
+///         a long: at or above the index and the vAMM's recent high), so a second account cannot move
+///         the mark first and carry the value the debt is repaid from away. Round 17 bounded the
+///         average fill by the liquidation price band; round 18 replaced that with the starting mark
+///         (test/AuditFixesPart2Round18_1.t.sol), and these tests follow it.
 contract AuditFixesPart2Round17_1Test is Round17DebtorCloseBase {
     uint128 internal constant DAVE_SIZE = 146e18;
     uint256 internal constant BAND_BPS = 300;
@@ -318,8 +320,8 @@ contract AuditFixesPart2Round17_1Test is Round17DebtorCloseBase {
         assertEq(_sizeB(), 0);
     }
 
-    // the auditor's sandwich: a second account moves the mark to just inside the band, and the
-    // debtor's close, whose own impact takes the fill far below it, would leave debt unpaid
+    // the round 17 sandwich: a second account moves the mark to just inside the liquidation price
+    // band, and the debtor's close from there would leave debt unpaid
     function test_CloseAfterAMarkMoveInsideTheBandReverts() public {
         uint256 initialDebt = _createDebt();
         vm.prank(dave);
@@ -328,11 +330,11 @@ contract AuditFixesPart2Round17_1Test is Round17DebtorCloseBase {
         assertGe(mark, _floor(), "mark outside the band");
         assertLt(mark, _floor() * 1002 / 1000, "mark not at the band's edge");
 
-        _expectOutOfBand();
+        _expectMarkMoved();
         _aliceCloses(SIZE_B);
         // nor through openPosition
         vm.prank(alice);
-        _expectOutOfBand();
+        _expectMarkMoved();
         clearingHouse.openPosition(MARKET_B, false, SIZE_B, 0);
         assertEq(_debt(), initialDebt, "debt changed");
         assertEq(_sizeB(), SIZE_B, "long changed");
@@ -345,40 +347,36 @@ contract AuditFixesPart2Round17_1Test is Round17DebtorCloseBase {
         assertEq(_debt(), 0, "close at the index left debt");
     }
 
-    // the worst a pair can do within the rule: the second account holds the mark just above the
-    // band's floor and the debtor closes in small steps that each fill at the floor. Every step
-    // that leaves debt gives up at most the band on its notional, and the debt is repaid in full,
-    // as it is by a plain close
-    function test_MarkPinnedAtTheBandEdgeCostsAtMostTheBand() public {
+    // a second account holding the mark under the index gets nothing: at the band's edge, or a
+    // tenth of a percent under the index, no step that leaves debt goes through, and with the mark
+    // back at the index it does
+    function test_NoStepGoesThroughFromAMarkHeldUnderTheIndex() public {
         _createDebt();
         _backMargin();
-        uint256 initialDebt = _debt();
-        assertGt(initialDebt, 0, "backing repaid the debt");
+        uint256 debt = _debt();
+        assertGt(debt, 0, "backing repaid the debt");
         uint256 step = SIZE_B / 80;
-        // with the mark just under the floor not even one step goes through
-        _tradeMarkTo(dave, MARKET_B, _floor() * 9_995 / 10_000);
-        _expectOutOfBand();
+
+        _tradeMarkTo(dave, MARKET_B, _floor() * 10_015 / 10_000);
+        _expectMarkMoved();
         _aliceCloses(step);
-        uint256 quoteAtIndex;
-        uint256 quoteFilled;
-        while (_sizeB() != 0 && _debt() != 0) {
-            _tradeMarkTo(dave, MARKET_B, _floor() * 10_015 / 10_000);
-            (, uint256 yBefore) = vammB.getReserves();
-            _aliceCloses(step);
-            (, uint256 yAfter) = vammB.getReserves();
-            quoteFilled += yBefore - yAfter;
-            quoteAtIndex += step * RAISED_B / 1e18;
-        }
-        assertGt(quoteAtIndex, 0, "no bounded step");
-        // every bounded step filled under the index, and by no more than the band
-        assertLt(quoteFilled, quoteAtIndex * (10_000 - BAND_BPS + 30) / 10_000, "mark was not at the band's edge");
-        assertGe(quoteFilled, quoteAtIndex * (10_000 - BAND_BPS) / 10_000, "steps filled below the band");
-        assertEq(_debt(), 0, "pinned mark left debt unpaid");
+        _tradeMarkTo(dave, MARKET_B, RAISED_B * 9_990 / 10_000);
+        _expectMarkMoved();
+        _aliceCloses(step);
+        vm.prank(alice);
+        _expectMarkMoved();
+        clearingHouse.openPosition(MARKET_B, false, uint128(step), 0);
+        assertEq(_debt(), debt, "debt changed");
+
+        _tradeMarkTo(dave, MARKET_B, RAISED_B);
+        _aliceCloses(step);
+        assertLt(_debt(), debt, "step repaid nothing");
+        assertGt(_debt(), 0, "step repaid everything, nothing was checked");
     }
 
-    // an honest debtor makes progress in steps: a step that would leave debt and fill outside the
-    // band is refused, a smaller one goes through, and with the mark back at the index between
-    // them the steps repay the debt
+    // an honest debtor makes progress in steps: after a step the mark stands where the step left
+    // it, under the index, so the next one waits until the market has traded it back, and the steps
+    // repay the debt
     function test_PartialClosesRepayTheDebtStepByStep() public {
         _createDebt();
         _backMargin();
@@ -392,10 +390,9 @@ contract AuditFixesPart2Round17_1Test is Round17DebtorCloseBase {
         assertGt(_debt(), 0, "one step repaid everything");
         debt = _debt();
 
-        // the mark now sits where that step left it, so the next one would fill about 3% under:
-        // it waits for the mark to come back
-        _expectOutOfBand();
-        _aliceCloses(step * 2);
+        // the mark now sits where that step left it: the next one waits for it to come back
+        _expectMarkMoved();
+        _aliceCloses(step);
         while (_sizeB() != 0) {
             _moveMark(MARKET_B, RAISED_B);
             _aliceCloses(step);
@@ -405,9 +402,9 @@ contract AuditFixesPart2Round17_1Test is Round17DebtorCloseBase {
         assertEq(debt, 0, "steps left debt");
     }
 
-    // only the side that costs the account is bounded: with the mark far above the index a debtor's
-    // long closes though debt is left
-    function test_FillBetterThanTheIndexIsNotBounded() public {
+    // a mark the market has traded above the index is no obstacle: the debtor's long closes from
+    // it though debt is left
+    function test_CloseFromAMarkAboveTheIndexGoesThrough() public {
         _createDebt();
         _backMargin();
         _moveMark(MARKET_B, RAISED_B * 115 / 100);
@@ -416,8 +413,8 @@ contract AuditFixesPart2Round17_1Test is Round17DebtorCloseBase {
         assertEq(_sizeB(), SIZE_B * 7 / 8);
     }
 
-    // the bound lifts with the debt: once it is paid the account trades as any other
-    function test_NoBoundOnceTheDebtIsPaid() public {
+    // the check lifts with the debt: once it is paid the account trades as any other
+    function test_NoCheckOnceTheDebtIsPaid() public {
         uint256 debt = _createDebt();
         _backMargin();
         _fundAndDeposit(alice, debt);
@@ -430,8 +427,8 @@ contract AuditFixesPart2Round17_1Test is Round17DebtorCloseBase {
     }
 }
 
-/// @notice The same with the debtor short: its profitable short is closed by buying, and the fill is
-///         bounded above the index.
+/// @notice The same with the debtor short: its profitable short is closed by buying, so the mark it
+///         starts from may not be above the index or the vAMM's recent low.
 contract AuditFixesPart2Round17_1ShortTest is Round17DebtorCloseBase {
     uint128 internal constant DAVE_SIZE = 146e18;
     address internal dave;
@@ -457,35 +454,28 @@ contract AuditFixesPart2Round17_1ShortTest is Round17DebtorCloseBase {
         assertEq(_debt(), 0, "plain close leaves debt");
     }
 
-    // the short's close buys, so the fill of a step that leaves debt is bounded above the index:
-    // refused with the mark just over the band's ceiling, filled at the ceiling with it just under
-    function test_StepOfAShortIsBoundedAboveTheIndex() public {
+    // the short's close buys: a step that leaves debt is refused once a second account has bought
+    // the mark up, however little, and goes through with the mark back at the index
+    function test_StepOfAShortNeedsAnUnmovedMark() public {
         _createDebt();
         _backMargin();
         uint256 debt = _debt();
         assertGt(debt, 0, "backing repaid the debt");
         uint256 step = SIZE_B / 80;
-        uint256 ceiling = LOWERED_B * 10_300 / 10_000;
 
-        _tradeMarkTo(dave, MARKET_B, ceiling * 10_005 / 10_000);
-        _expectOutOfBand();
+        _tradeMarkTo(dave, MARKET_B, LOWERED_B * 10_010 / 10_000);
+        _expectMarkMoved();
         _aliceCloses(step);
         vm.prank(alice);
-        _expectOutOfBand();
+        _expectMarkMoved();
         clearingHouse.openPosition(MARKET_B, true, uint128(step), 0);
-
-        // with the mark just inside the band, a larger step's own impact takes its fill over the
-        // ceiling: refused as well
-        _tradeMarkTo(dave, MARKET_B, ceiling * 9_985 / 10_000);
-        _expectOutOfBand();
+        _expectMarkMoved();
         _aliceCloses(step * 10);
-        (, uint256 yBefore) = vammB.getReserves();
+
+        _tradeMarkTo(dave, MARKET_B, LOWERED_B);
         _aliceCloses(step);
-        (, uint256 yAfter) = vammB.getReserves();
         assertGt(_debt(), 0, "step repaid everything, nothing was checked");
         assertLt(_debt(), debt, "step repaid nothing");
-        assertLe(yAfter - yBefore, step * ceiling / 1e18, "step filled above the band");
-        assertGt(yAfter - yBefore, step * LOWERED_B / 1e18, "step did not fill above the index");
     }
 
     function test_PartialClosesOfAShortRepayTheDebtStepByStep() public {
@@ -503,8 +493,8 @@ contract AuditFixesPart2Round17_1ShortTest is Round17DebtorCloseBase {
         assertEq(debt, 0, "steps left debt");
     }
 
-    // with the mark far below the index a debtor's short closes though debt is left
-    function test_FillOfAShortBetterThanTheIndexIsNotBounded() public {
+    // a mark the market has traded below the index is no obstacle to a debtor's short
+    function test_CloseOfAShortFromAMarkBelowTheIndexGoesThrough() public {
         _createDebt();
         _backMargin();
         _moveMark(MARKET_B, LOWERED_B * 85 / 100);

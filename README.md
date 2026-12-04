@@ -732,11 +732,27 @@ non-privileged seed wallets (`SEED_LONG_PK`, `SEED_SHORT_PK`) from the environme
   registered market uses the router.
 - **Trading with liquidation debt.** While an account owes liquidation debt on a quote token it can
   only reduce its positions on that token. A close, or a reduction through `openPosition`, that
-  still leaves debt after its proceeds were collected must have filled inside the market's
-  liquidation price band around the index (`LiquidationPriceOutOfBand` otherwise; a fill better than
-  the index is never refused). A close that repays the debt in full is not bounded. A debtor whose
-  close is refused closes a smaller size, waits for the mark to return to the index, or deposits the
-  debt first; a partial close also needs the margin that stays open to be backed, as for any account.
+  still leaves debt after its proceeds were collected must start from a mark that was not moved
+  against the account (`MarkMovedAgainstDebtor` otherwise): reducing a long, the vAMM mark before
+  the trade must be at or above both the index and the highest mark of the vAMM's recent window
+  (`vAMM.markRange()`, the last 15 to 30 minutes); reducing a short, at or below both the index and
+  the window's lowest. The reduction's own price impact is not limited, so a position at the
+  market's minimum size can be closed whole from the index. A reduction that repays the debt in
+  full is not checked. A debtor whose reduction is refused waits for the mark to trade back (anyone
+  can trade it back), deposits the debt first, or, once the window has passed with the mark at or
+  beyond the index on its side, reduces from the mark as it stands; a partial close also needs the
+  margin that stays open to be backed, as for any account. Two limits: a mark that has stood for
+  the whole window is taken as the market's, so a premium over the index that a second account
+  sold off more than a window earlier is not protected; and any trade inside the window that left
+  a higher mark behind, a third party's small round trip included, makes a debtor's long wait
+  until the mark is back there or the window has passed. The close of an account whose other
+  position was skipped as unliquidatable is still held to the liquidation price band.
+- **vAMM mark range.** The vAMM upgrade that adds `markRange()` appends two storage slots after
+  `liveFundingSeconds` and needs no initializer call: until the first swap after the upgrade the
+  range reads as the standing mark, and that swap seeds it. Upgrade every market's vAMM before
+  ClearingHouseViews: the debtor check calls `markRange()` and reverts on a vAMM without it.
+  Upgrade the ClearingHouse implementation and ClearingHouseViews together: the ClearingHouse now
+  calls `checkReduction` on the views contract in place of `checkCloseFill`.
 - **Liquidation debt and rotations.** What a liquidated account still owes is recorded for the fund
   that made the advance and the router owed the penalty share at the time
   (`liquidationDebtsOwedTo`), and is repaid to them after the market's pair is switched. A repaid
