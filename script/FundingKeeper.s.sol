@@ -15,6 +15,10 @@ import {IClearingHouse} from "../src/Interfaces/IClearingHouse.sol";
  *      market's gap reaches the cap. settleFunding(marketId, address(0)) only advances the market's
  *      funding indices; while the quote-token oracle is down it accrues up to the moment the feed
  *      went down and skips the rest, so keeper runs during an outage never drop live time.
+ *      It settles no account: a payer's unpaid funding is recorded, and advanced into the vault by
+ *      the insurance fund, only when that account is settled (settleFunding(marketId, account),
+ *      permissionless, or the liquidation that settles it first). Such payers are liquidatable and
+ *      are found through isLiquidatable by the liquidation keepers (see README, "Funding").
  *
  *      Run (e.g. from cron every 30 minutes):
  *        CLEARING_HOUSE=<proxy> MARKET_IDS=<id1>,<id2>,... \

@@ -23,6 +23,7 @@ import {vAMM} from "../src/vAMM.sol";
 ///         Every test runs for a debtor long and a debtor short (the two contracts at the end).
 abstract contract Round20SettlementHardening is Round19DebtSettlementBase {
     uint128 internal constant NUDGE = 1e18;
+    uint256 internal constant RECOVERED_OFFSET = 1e30;
     address internal arb;
     address internal arbTwo;
     address internal erin;
@@ -37,8 +38,23 @@ abstract contract Round20SettlementHardening is Round19DebtSettlementBase {
         _fundAndDeposit(arbTwo, 500_000e6);
     }
 
+    /// @dev What the fund and the router have recovered of liquidation debt. Since the fund also
+    ///      advances unpaid funding into the vault (ClearingHouse.fundingAdvances) and is repaid it into
+    ///      the same vault balance, the advances still outstanding are counted and everything the fund
+    ///      has paid out is taken off: an advance and its repayment then leave the sum unchanged. The
+    ///      tests read it around steps in which the fund pays out nothing but such advances.
     function _recovered() internal view returns (uint256) {
-        return _balance(address(insuranceFund)) + _balance(address(feeRouter));
+        address[5] memory who = [alice, erin, frank, vm.addr(uint256(keccak256(abi.encodePacked("gina")))), backstop];
+        bytes32[3] memory markets = [MARKET_A, MARKET_B, MARKET_C];
+        uint256 outstanding;
+        for (uint256 i; i < who.length; i++) {
+            for (uint256 j; j < markets.length; j++) {
+                (uint256 units,) = clearingHouse.fundingAdvances(who[i], markets[j]);
+                outstanding += units;
+            }
+        }
+        return _balance(address(insuranceFund)) + _balance(address(feeRouter)) + outstanding
+            + RECOVERED_OFFSET - insuranceFund.totalPaid();
     }
 
     function _debtOf(address who) internal view returns (uint256) {

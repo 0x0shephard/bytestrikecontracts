@@ -286,6 +286,7 @@ mapping(address => bool) public isAuthorized;
 - Receive each market's funding surplus: `ClearingHouse.sweepFundingSurplus` pays it from the vault straight into the fund and books it with `onSurplusReceived`
 - Receive back the advances it made for liquidated accounts once they repay: `ClearingHouse.sweepRecoveredAdvances` pays them from the vault into the fund that advanced them, also booked with `onSurplusReceived`
 - Cover bad debt: when a liquidation realizes a loss (including funding debt carried on the position) beyond the trader's vault balance, ClearingHouse pays the uncovered part from the fund into the CollateralVault, which holds the winners' credits
+- Advance unpaid funding: when a funding settlement leaves a position with more funding debt than the fund already backs, ClearingHouse pays the difference from the fund into the CollateralVault at once (`ClearingHouse.fundingAdvances`), so the receivers' credits are backed before they withdraw; the advance is repaid as the debt is paid (booked in `recoveredAdvances`, paid by `sweepRecoveredAdvances`), and what a liquidation cannot collect of it stays owed to the fund as liquidation debt (see "Funding debt")
 - Pay the liquidator incentive when it cannot be collected from the liquidated account
 - Track `totalReceived` / `totalPaid`; payouts are limited to the tracked balance `totalReceived - totalPaid`. `totalPaid` counts what the fund lost (a payout plus any surcharge the token takes from the sender), and `payout` returns the amount it sent, which is less than asked when the surcharge has to fit the balance too
 
@@ -501,7 +502,7 @@ cumulativeFundingPerUnitX18 += fundingRatePerHour * elapsedHours
 lastFundingTime = block.timestamp
 ```
 
-**Accrual cap and funding keeper**: one accrual covers at most `MAX_FUNDING_ELAPSED` (1 hour); the funding clock still moves to the current time, so the part of a gap past the first hour is never charged. The cap is kept because it bounds what the first settlement after an oracle outage that no settlement observed can charge. A keeper must therefore call `ClearingHouse.settleFunding(marketId, address(0))` on every market at least every 30 minutes (`script/FundingKeeper.s.sol`, run with `CLEARING_HOUSE` and a comma-separated `MARKET_IDS`). While the quote-token oracle or the index is down, settlement accrues funding for the time before the outage and skips only the outage itself; an outage that ended before any settlement saw it is skipped the same way (see "Oracle outages and setting changes").
+**Accrual cap and funding keeper**: one accrual covers at most `MAX_FUNDING_ELAPSED` (1 hour); the funding clock still moves to the current time, so the part of a gap past the first hour is never charged. The cap is kept because it bounds what the first settlement after an oracle outage that no settlement observed can charge. A keeper must therefore call `ClearingHouse.settleFunding(marketId, address(0))` on every market at least every 30 minutes (`script/FundingKeeper.s.sol`, run with `CLEARING_HOUSE` and a comma-separated `MARKET_IDS`). That call only moves the market's indices; it settles no account, so it neither records a payer's funding debt nor makes the insurance fund's advance for it (see "Funding the payer has not paid is advanced by the insurance fund"). The script has no account list: the accounts that matter are the ones whose pending funding exceeds what they can pay, which `isLiquidatable` already reports, so the liquidation keepers, which watch that view, settle them (`liquidate` settles first; a keeper that cannot liquidate yet, e.g. inside the reaction window, should call `settleFunding(marketId, account)` on them). Operators that want the advance made sooner can run `settleFunding(marketId, account)` for such accounts from their indexer at the same cadence. While the quote-token oracle or the index is down, settlement accrues funding for the time before the outage and skips only the outage itself; an outage that ended before any settlement saw it is skipped the same way (see "Oracle outages and setting changes").
 
 **Settlement for User**:
 ```solidity
@@ -515,6 +516,10 @@ position.lastFundingIndex = cumulativeFundingPerUnitX18
 ```
 
 **Funding debt**: a funding debit larger than the trader's vault balance is not written off. The part the balance cannot pay is kept on the position as `fundingDebt`, netted against later funding, retried against the balance at every settlement (and after the account's other markets on the same quote token are settled, so their credits pay it), and subtracted from equity in every margin check. A position carrying funding debt, or whose pending funding would leave it with debt, is liquidatable; for an account that owes liquidation debt on the quote token, only once the funding debt exceeds a tenth of the position's maintenance margin (see "Funding a debtor cannot pay"). The debt is settled when the position closes or flips: a voluntary close that cannot pay it reverts, a liquidation writes off the rest (insurance fund first, then `totalBadDebt`).
+
+**Funding the payer has not paid is advanced by the insurance fund.** The receiving side is credited in full when it settles, so without a backstop a payer's unpaid funding leaves the vault holding fewer tokens than its balances, and the last depositors to withdraw find it short. Whenever a funding settlement leaves a position with funding debt, less its surplus share (the part no receiver was credited: the funding surplus and the whole unpaid holding fee, which nothing is credited for until paid), above what the fund has already advanced for it, the market's insurance fund pays the difference into the vault at that moment, in whole token units rounded up, as much as its tracked balance allows (the same draw as a liquidation shortfall: only what the vault receives counts, so with a transfer-fee token the next settlement tops up what the fee kept back). The advance and the fund that made it are recorded per position in `fundingAdvances(account, marketId)` (`FundingDebtAdvanced`). While any of it is left, further advances for the position come from that same fund, whatever fund the market has now. The debt is paid in layers: first any part no fund could back, then the advanced part, the surplus share last. So whenever a later settlement, a reduction, a close, a flip, a liquidation, a debtor's settlement at the index or a deposit followed by a settlement pays some of it, the units paid of the advanced part are credited to that fund's vault balance and booked in `recoveredAdvances` (`FundingAdvanceRepaid`), from where the permissionless `sweepRecoveredAdvances(fund, token)` pays them into the fund. A liquidation that closes the position and cannot collect the whole debt records the advanced part it could not collect as liquidation debt owed to that fund (`liquidationDebtsOwedTo`, collected from the account's later free balance like any other) and does not draw it a second time; only the rest is drawn or becomes `totalBadDebt`. The fund's exposure is what the payer's liquidation would have drawn for the same unpaid funding, moved forward to the settlement that leaves it unpaid; the payer is liquidatable from that settlement on (a debtor within its grace amount excepted, see "Funding a debtor cannot pay"). A fund that cannot pay leaves the rest of the gap as before: the receivers' credits are then not fully backed until the payer pays, the fund is topped up (the position's next settlement advances again) or the liquidation draws it.
+
+A payer that nobody has settled has no recorded debt yet: its debit is still inside its own balance, which it cannot withdraw or trade against without the settlement that charges it. `settleFunding(marketId, account)` is permissionless, so a depositor about to withdraw, a liquidation keeper or the funding keeper can settle a payer whose pending funding exceeds what it can pay (`isLiquidatable` reports such a position) and trigger the advance; a liquidation does it as its first step.
 
 **Oracle outages and setting changes**: funding and the holding fee accrue only over time in which the quote token's price and the market's index were both readable. At each accrual the vAMM counts those seconds since its last accrual, accrues them (one hour at most) and moves its clock past the rest, so it does not matter where in the interval an outage lay, how many there were, or whether the last one is over: a settlement during an outage accrues the readable time before it, and the first settlement after a recovery accrues only the time since the price came back. The vAMM's `current*` views count the same seconds.
 
@@ -761,7 +766,9 @@ non-privileged seed wallets (`SEED_LONG_PK`, `SEED_SHORT_PK`) from the environme
   the pool pays more, liquidates it whole.
   Whenever the debt is collected the account's funding is settled first, so a close or deposit
   that clears the debt pays the funding debt of the account's other positions out of the same
-  balance and does not leave them liquidatable for it.
+  balance and does not leave them liquidatable for it. A debtor's funding debt is advanced by the
+  insurance fund like anyone's, so the fund carries at most the grace amount of it per position
+  before a keeper can act, and is repaid it before the liquidation debt is collected.
 - **Liquidating a debtor.** `liquidate` on a liquidatable position of an account that owes
   liquidation debt on the market's quote token first compares the pool with the index: the average
   price of the fill a liquidation of the **whole position** would make on the pool as it stands
@@ -909,6 +916,17 @@ non-privileged seed wallets (`SEED_LONG_PK`, `SEED_SHORT_PK`) from the environme
   revision. The vAMM and the oracles are unchanged (the pending-commit check reads the existing
   `CuOracleAdapter.cuOracle()`/`assetId()` and `CuOracle.priceCommits`/`commitTimestamps`/
   `maxCommitAge` getters).
+- **Funding advances.** `fundingAdvances` is a new ClearingHouse storage slot (26, after
+  `backstopAccount`, mirrored in ClearingHouseLogicBase), empty after the upgrade. The code that
+  keeps it (`syncFundingAdvance`) lives in ClearingHouseSettlement and is reached through a
+  self-call to the new `ClearingHouse.syncFundingAdvance` (self only, `NotSelf` otherwise), so it
+  ships with the same Logic/Views/Settlement/implementation set. Funding debt that positions
+  already carry at the upgrade is not backed until each position is next settled; settle the
+  accounts whose positions carry `fundingDebt` (`settleFunding(marketId, account)`) right after
+  the upgrade, with the insurance funds funded. Each fund must keep the ClearingHouse authorized
+  while it has advances outstanding, or its later advances for those positions fail (the gap stays)
+  and its repayments stay booked until `rerouteRecoveredAdvances` moves them. Indexers should read
+  `FundingDebtAdvanced` / `FundingAdvanceRepaid` next to `LiquidationDebtRecorded`.
 
 ---
 

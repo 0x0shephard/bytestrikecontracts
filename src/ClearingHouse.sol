@@ -117,6 +117,11 @@ contract ClearingHouse is Initializable, Ownable2StepUpgradeable, UUPSUpgradeabl
     ///         funds and trades from; unset, settleDebtFromPosition reverts.
     address public backstopAccount; // slot 25
 
+    /// @notice What an insurance fund advanced into the vault for a position's unpaid funding debt
+    ///         (IClearingHouse.FundingAdvance), in units of the quote token.
+    /// @dev Mirrored in ClearingHouseLogicBase; written by ClearingHouseSettlement.syncFundingAdvance.
+    mapping(address account => mapping(bytes32 marketId => FundingAdvance)) public fundingAdvances; // slot 26
+
     /// @notice Band used when a market has none set: 5%.
     uint256 public constant DEFAULT_LIQUIDATION_PRICE_BAND_BPS = 500;
     /// @notice Narrowest liquidation price band a market may have, and so the smallest allowed gap
@@ -1184,6 +1189,15 @@ contract ClearingHouse is Initializable, Ownable2StepUpgradeable, UUPSUpgradeabl
                 )
             );
         }
+    }
+
+    /// @notice Brings the insurance fund's advance for a position's funding debt in line with the debt.
+    /// @dev Self-call only (ClearingHouseLogic, after a funding settlement or a trade changed the
+    ///      debt); runs ClearingHouseSettlement.syncFundingAdvance.
+    function syncFundingAdvance(address, bytes32, uint256) external {
+        if (msg.sender != address(this)) revert NotSelf();
+        (bool ok, bytes memory ret) = _settlement.delegatecall(msg.data);
+        if (!ok) assembly { revert(add(ret, 32), mload(ret)) }
     }
 
     /// @notice Sets the backstop account (see backstopAccount). Zero unsets it.

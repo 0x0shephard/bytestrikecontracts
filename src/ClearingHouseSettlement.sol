@@ -11,6 +11,7 @@ import {Calculations} from "./Libraries/Calculations.sol";
 /// @notice Settlement of a liquidation debt out of the debtor's position, at the index and without
 ///         the pool (ClearingHouse.settleDebtFromPosition, and the first step of ClearingHouse.liquidate
 ///         for a liquidatable position of an account that owes liquidation debt).
+///         Also keeps the insurance fund's advance for unpaid funding debt (syncFundingAdvance).
 /// @dev Deployed by the ClearingHouse implementation's constructor and only ever reached by
 ///      delegatecall from the ClearingHouse proxy, whose storage layout ClearingHouseLogicBase mirrors.
 ///      The trade bookkeeping, funding settlement, debt collection and liquidatable checks run in
@@ -159,6 +160,52 @@ contract ClearingHouseSettlement is ClearingHouseLogicBase {
         _logicCall(recoup);
         if (size != absSize && _debtOf(account, token) != 0) revert LiquidationDebtOutstanding();
         emit IClearingHouse.DebtSettledFromPosition(account, marketId, backstop, base, priceX18);
+    }
+
+    /// @notice Keeps an insurance fund's advance for a position's unpaid funding debt
+    ///         (IClearingHouse.FundingAdvance) equal to the token units of that debt less its surplus
+    ///         share: the part of the debt whose receivers were credited without the payer paying it.
+    /// @dev Reached from ClearingHouseLogic through ClearingHouse.syncFundingAdvance (a self-call that
+    ///      delegatecalls here), after a funding settlement or a trade changed the position's funding
+    ///      debt. The debt is paid in layers: first the part no fund backs,
+    ///      then the advanced part, the surplus share last. So what is left of the advance is the
+    ///      units of the debt less its surplus share, rounded up, at most the advance: the units a
+    ///      payment took off it are booked for the fund that advanced them (its vault balance and
+    ///      recoveredAdvances, paid by sweepRecoveredAdvances), as recoupLiquidationDebt books a
+    ///      recovered advance. Where the debt left needs more units than the advance holds, the fund
+    ///      pays the difference into the vault (_drawInsurance, as much as it can; what the vault
+    ///      received, net of a transfer fee); a fund that cannot pay leaves the gap, and later
+    ///      settlements of the position try again. The fund is the one that made the advance while
+    ///      any of it is left, else the market's. `writtenOff` (a liquidation that closed the side)
+    ///      is the part of the advance it could not collect: it stays owed by the account to the
+    ///      fund as liquidation debt and was not drawn a second time.
+    function syncFundingAdvance(address account, bytes32 marketId, uint256 writtenOff) external {
+        IClearingHouse.FundingAdvance storage a = fundingAdvances[account][marketId];
+        IClearingHouse.PositionView storage p = positions[account][marketId];
+        IMarketRegistry.Market memory m = IMarketRegistry(marketRegistry).getMarket(marketId);
+        uint256 units = a.units;
+        if (units != 0) m.insuranceFund = a.insuranceFund;
+        if (writtenOff != 0) {
+            units -= writtenOff;
+            _recordLiquidationDebt(account, m.quoteToken, marketId, m.insuranceFund, writtenOff, 0);
+        }
+        uint256 owed = p.fundingDebt > p.fundingDebtSurplus ? p.fundingDebt - p.fundingDebtSurplus : 0;
+        owed = Calculations.mulDivRoundingUp(owed, ICollateralVault(vault).getConfig(m.quoteToken).baseUnit, 1e18);
+        if (owed < units) {
+            uint256 repaid = units - owed;
+            units = owed;
+            ICollateralVault(vault).settlePnL(m.insuranceFund, m.quoteToken, int256(repaid));
+            recoveredAdvances[m.insuranceFund][m.quoteToken] += repaid;
+            emit IClearingHouse.FundingAdvanceRepaid(account, marketId, m.insuranceFund, repaid);
+        } else if (owed > units) {
+            uint256 drawn = _drawInsurance(m, owed - units);
+            if (drawn != 0) {
+                units += drawn;
+                emit IClearingHouse.FundingDebtAdvanced(account, marketId, m.insuranceFund, drawn);
+            }
+        }
+        a.units = units;
+        a.insuranceFund = units == 0 ? address(0) : m.insuranceFund;
     }
 
     /// @dev Whether a liquidation of `size` of the position on the pool, at the pool's reserves as
