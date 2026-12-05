@@ -6,7 +6,9 @@ import {ICollateralVault} from "./Interfaces/ICollateralVault.sol";
 import {IMarketRegistry} from "./Interfaces/IMarketRegistry.sol";
 import {IOracle} from "./Interfaces/IOracle.sol";
 import {IVAMM} from "./Interfaces/IVAMM.sol";
+import {IInsuranceFund} from "./Interfaces/IInsuranceFund.sol";
 import {Calculations} from "./Libraries/Calculations.sol";
+import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 
 /// @notice Storage layout and shared helpers of the ClearingHouse delegatecall targets
 ///         (ClearingHouseLogic and ClearingHouseViews).
@@ -46,6 +48,7 @@ abstract contract ClearingHouseLogicBase {
     mapping(address => mapping(address => address[])) internal liquidationDebtRecipients; // slot 23
     mapping(address => mapping(address => uint256)) internal recoveredAdvances; // slot 24
     address internal backstopAccount; // slot 25
+    mapping(address => mapping(bytes32 => IClearingHouse.FundingAdvance)) internal fundingAdvances; // slot 26
 
     /// @dev `closeQuote` values of ClearingHouseLogic.applyTrade that mark the legs of a transfer of
     ///      a position between two accounts at the index (ClearingHouseSettlement.settleDebt). No swap
@@ -110,6 +113,27 @@ abstract contract ClearingHouseLogicBase {
         od.insurance += insuranceUnits;
         od.penalty += penaltyUnits;
         emit IClearingHouse.LiquidationDebtRecorded(account, quoteToken, marketId, insuranceUnits, penaltyUnits);
+    }
+
+    /// @dev Pays up to `amount` quote tokens from the market's insurance fund into the vault, capped
+    /// at the fund's tracked balance (what payout enforces). Returns the amount the vault received
+    /// (its balance delta, net of any transfer fee); 0 if the fund
+    /// is unset, holds a different token, is empty, or the payout reverts.
+    function _drawInsurance(IMarketRegistry.Market memory m, uint256 amount) internal returns (uint256 paid) {
+        if (m.insuranceFund == address(0)) return 0;
+        IInsuranceFund fund = IInsuranceFund(m.insuranceFund);
+        if (fund.quoteToken() != m.quoteToken) return 0;
+        uint256 tracked = fund.totalReceived() - fund.totalPaid();
+        paid = amount < tracked ? amount : tracked;
+        if (paid == 0) return 0;
+        // Only what the vault actually received backs the loss: a quote token with a transfer fee
+        // delivers less than the payout, and the shortfall must stay in the bad debt.
+        uint256 before = IERC20(m.quoteToken).balanceOf(vault);
+        try fund.payout(vault, paid) {} catch {
+            return 0;
+        }
+        uint256 received = IERC20(m.quoteToken).balanceOf(vault) - before;
+        if (received < paid) paid = received;
     }
 
     /// @dev The market's holding fee index brought up to now at its current rate, over the funding

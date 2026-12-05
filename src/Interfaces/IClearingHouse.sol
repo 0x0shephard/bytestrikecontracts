@@ -95,6 +95,20 @@ interface IClearingHouse {
         uint256 size;
     }
 
+    /// @notice What an insurance fund paid into the vault for a position's unpaid funding debt, in
+    ///         units of the quote token, and the fund that paid it. The receivers of that funding were
+    ///         credited in full when they settled, so the fund backs their credits until the payer
+    ///         pays: it advances up to the token units of the position's funding debt less its
+    ///         surplus share (the part no receiver was credited) whenever a funding settlement leaves
+    ///         more of it unbacked, and is repaid, into its vault balance booked in recoveredAdvances,
+    ///         as that debt is paid. What a liquidation then cannot collect of the advanced part stays
+    ///         owed by the account to this fund as liquidation debt. While `units` is not zero further
+    ///         advances for the position come from the same fund, whatever fund the market has now.
+    struct FundingAdvance {
+        uint256 units;
+        address insuranceFund;
+    }
+
     // ===== Events =====
     event LiquidationDebtRecorded(
         address indexed account, address indexed quoteToken, bytes32 indexed marketId, uint256 insuranceUnits, uint256 penaltyUnits
@@ -104,6 +118,12 @@ interface IClearingHouse {
     );
     event LiquidationDebtRecouped(
         address indexed account, address indexed quoteToken, address indexed recipient, uint256 insuranceUnits, uint256 penaltyUnits
+    );
+    event FundingDebtAdvanced(
+        address indexed account, bytes32 indexed marketId, address indexed insuranceFund, uint256 units
+    );
+    event FundingAdvanceRepaid(
+        address indexed account, bytes32 indexed marketId, address indexed insuranceFund, uint256 units
     );
     event BackstopAccountSet(address indexed account);
     event DebtSettledFromPosition(

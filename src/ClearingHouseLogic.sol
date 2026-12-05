@@ -14,8 +14,9 @@ import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol
 import {ClearingHouseLogicBase} from "./ClearingHouseLogicBase.sol";
 import {ClearingHouseViews} from "./ClearingHouseViews.sol";
 
-interface IPenaltyEpisode {
+interface IClearingHouseSelfCalls {
     function endPenaltyEpisode(address account, bytes32 marketId) external;
+    function syncFundingAdvance(address account, bytes32 marketId, uint256 writtenOff) external;
 }
 
 /// @notice Logic contract for ClearingHouse heavy functions, called via delegatecall.
@@ -170,7 +171,7 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
     function _endPenaltyEpisodeIfOpen(address account, bytes32 marketId) internal {
         IClearingHouse.PositionView storage position = positions[account][marketId];
         if (position.liquidationPenaltyCharged != 0 || position.liquidationPenaltyOwed != 0) {
-            IPenaltyEpisode(address(this)).endPenaltyEpisode(account, marketId);
+            IClearingHouseSelfCalls(address(this)).endPenaltyEpisode(account, marketId);
         }
     }
 
@@ -327,7 +328,7 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
         uint256 creditValue;
         if (realized != 0) {
             // Only a liquidation may realize a loss beyond the account's vault balance or the cap above.
-            uint256 credited = _settlePnLInVault(account, marketId, realized, isLiquidation, 0, lossCapUnits);
+            uint256 credited = _settlePnLInVault(account, marketId, realized, isLiquidation, 0, lossCapUnits, 0);
             if (realized > 0) creditValue = _creditValueX18(m.quoteToken, credited);
         }
 
@@ -619,7 +620,7 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
                 // Reserved at the haircut value of the tokens credited, as the margin checks value
                 // the balance, so a credit never leaves the account's other margins unbacked.
                 uint256 creditValue =
-                    _creditValueX18(m.quoteToken, _settlePnLInVault(account, marketId, net, true, 0, 0));
+                    _creditValueX18(m.quoteToken, _settlePnLInVault(account, marketId, net, true, 0, 0, 0));
                 position.margin += creditValue;
                 _totalReservedMargin[account] += creditValue;
             } else if (net < 0) {
@@ -641,6 +642,7 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
             position.lastHoldingFeeIndexX18 = feeIndex;
             if (feeX18 != 0) _chargeHoldingFee(account, marketId, position, m, feeX18);
         }
+        _syncFundingAdvance(account, marketId, position, debt, 0);
 
         position.lastFundingPayIndex = currentPay;
         position.lastFundingReceiveIndex = currentReceive;
@@ -748,12 +750,42 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
                 isLiquidation ? _quoteBacking(account, quoteToken) : _unowedBacking(account, quoteToken, marketId);
             uint256 capUnits =
                 _pnlToQuoteUnits(_capX18(position.margin, value, reserved) + realizedX18, quoteToken, true);
-            _settlePnLInVault(account, marketId, -int256(debt), isLiquidation, surplusX18, capUnits);
+            // What a liquidation writes off of the part an insurance fund advanced is not drawn again.
+            uint256 writtenOff = _settlePnLInVault(
+                account,
+                marketId,
+                -int256(debt),
+                isLiquidation,
+                surplusX18,
+                capUnits,
+                fundingAdvances[account][marketId].units
+            );
+            _syncFundingAdvance(account, marketId, position, debt, writtenOff);
         } else {
             (, uint256 unpaidX18) = _chargeFunding(account, marketId, position, quoteToken, debt);
             position.fundingDebt = unpaidX18;
             _bookFundingSurplus(marketId, quoteToken, _carryDebtSurplus(position, surplusX18, unpaidX18));
+            _syncFundingAdvance(account, marketId, position, debt, 0);
         }
+    }
+
+    /// @dev Brings the insurance fund's advance for the position's funding debt in line with the debt
+    ///      now carried (ClearingHouseSettlement.syncFundingAdvance, reached through a self-call to
+    ///      ClearingHouse): repays what was paid of the advanced part and advances what is newly unbacked. Runs only when the position carries funding debt
+    ///      beyond its surplus share, or carried an advance before; `writtenOff` is the advanced part a
+    ///      liquidation could not collect.
+    function _syncFundingAdvance(
+        address account,
+        bytes32 marketId,
+        IClearingHouse.PositionView storage position,
+        uint256 debtBefore,
+        uint256 writtenOff
+    ) internal {
+        if (
+            position.fundingDebt <= position.fundingDebtSurplus
+                && (debtBefore == 0 || fundingAdvances[account][marketId].units == 0)
+        ) return;
+        IClearingHouseSelfCalls(address(this)).syncFundingAdvance(account, marketId, writtenOff);
     }
 
     /// @dev Carries min(surplusX18, unpaidX18) of a funding surplus share with the position's unpaid
@@ -783,14 +815,19 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
     /// fundingSurplus, and a written-off remainder of it is dropped instead of drawn from the fund.
     /// @param maxLossUnits Most quote-token units a loss may take from the balance; beyond it the loss
     /// is treated as exceeding the balance. Unused for a profit.
-    /// @return credited Quote-token units credited for a profit (0 for a loss).
+    /// @param advancedUnits Part of a loss, in token units, that an insurance fund has already paid into
+    /// the vault (funding debt's FundingAdvance). It is paid before the surplus share and after the rest;
+    /// a written-off part of it is not drawn from the fund again but returned to the caller.
+    /// @return credited Quote-token units credited for a profit; for a loss, the written-off units of
+    /// `advancedUnits`.
     function _settlePnLInVault(
         address account,
         bytes32 marketId,
         int256 realized,
         bool allowBadDebt,
         uint256 surplusX18,
-        uint256 maxLossUnits
+        uint256 maxLossUnits,
+        uint256 advancedUnits
     ) internal returns (uint256 credited) {
         IMarketRegistry.Market memory m = IMarketRegistry(marketRegistry).getMarket(marketId);
 
@@ -814,6 +851,10 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
                     uint256 dropped = surplusUnits < badDebt ? surplusUnits : badDebt;
                     surplusUnits -= dropped;
                     badDebt -= dropped;
+                    // Then the part the fund advanced: it already backs the receivers' credits, and stays
+                    // owed to that fund (recorded by ClearingHouseSettlement.syncFundingAdvance).
+                    credited = advancedUnits < badDebt ? advancedUnits : badDebt;
+                    badDebt -= credited;
                     // The winners' credits sit in the vault: back the uncovered loss with insurance
                     // tokens paid into the vault, and record only what the fund cannot pay.
                     // What the fund advances stays owed by the liquidated account and is collected
@@ -834,27 +875,6 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
             }
             if (surplusUnits > 0) fundingSurplus[marketId] += surplusUnits;
         }
-    }
-
-    /// @dev Pays up to `amount` quote tokens from the market's insurance fund into the vault, capped
-    /// at the fund's tracked balance (what payout enforces). Returns the amount the vault received
-    /// (its balance delta, net of any transfer fee); 0 if the fund
-    /// is unset, holds a different token, is empty, or the payout reverts.
-    function _drawInsurance(IMarketRegistry.Market memory m, uint256 amount) internal returns (uint256 paid) {
-        if (m.insuranceFund == address(0)) return 0;
-        IInsuranceFund fund = IInsuranceFund(m.insuranceFund);
-        if (fund.quoteToken() != m.quoteToken) return 0;
-        uint256 tracked = fund.totalReceived() - fund.totalPaid();
-        paid = amount < tracked ? amount : tracked;
-        if (paid == 0) return 0;
-        // Only what the vault actually received backs the loss: a quote token with a transfer fee
-        // delivers less than the payout, and the shortfall must stay in the bad debt.
-        uint256 before = IERC20(m.quoteToken).balanceOf(vault);
-        try fund.payout(vault, paid) {} catch {
-            return 0;
-        }
-        uint256 received = IERC20(m.quoteToken).balanceOf(vault) - before;
-        if (received < paid) paid = received;
     }
 
     function _routeTradeFee(address account, uint256 fee, IMarketRegistry.Market memory m) internal {
