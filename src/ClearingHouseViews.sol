@@ -165,73 +165,6 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
         ) revert LiquidationPriceOutOfBand(fillX18, indexX18);
     }
 
-    /// @notice Plans ClearingHouse.settleDebtFromPosition: the part of `account`'s position in
-    ///         `marketId` that moves to the backstop account at the index to clear its liquidation debt.
-    /// @dev Called after both accounts' funding was settled and the account's free balance was
-    ///      collected. Moving `size` of the position at the index realizes that share of its profit
-    ///      at the index and releases that share of its margin; `size` is the smallest whose two
-    ///      shares cover the debt left plus whatever the account's balance is short of its reserved
-    ///      margin, rounded up (two token units are added for the rounding of the credit). It is the
-    ///      whole position when that is not enough, or when the remainder would be under the
-    ///      market's minimum size. `quote` is the size at the index, rounded against the account
-    ///      (down for a long, up for a short). `firstLeg` is the part of `size` that closes an opposite
-    ///      position of the backstop, when that position is smaller than `size`; else `size`.
-    ///      Reverts if the market is not active, the index cannot be read, no backstop is set or it
-    ///      is the account, owes debt itself or has a liquidatable position, the account owes
-    ///      nothing or has a liquidatable position on the token, or the position has no profit at
-    ///      the index.
-    function debtSettlement(address account, bytes32 marketId)
-        external
-        view
-        returns (address backstop, bool isLong, uint256 size, uint256 quote, uint256 firstLeg, uint256 priceX18)
-    {
-        if (!IMarketRegistry(marketRegistry).isActive(marketId)) revert MarketNotActive();
-        IMarketRegistry.Market memory m = IMarketRegistry(marketRegistry).getMarket(marketId);
-        address token = m.quoteToken;
-        backstop = backstopAccount;
-        {
-            IClearingHouse.LiquidationDebt storage own = liquidationDebts[backstop][token];
-            if (
-                backstop == address(0) || backstop == account || own.insurance != 0 || own.penalty != 0
-                    || hasLiquidatable(backstop, token, bytes32(0), 0) != 0
-            ) revert InvalidBackstop();
-        }
-        IClearingHouse.LiquidationDebt storage d = liquidationDebts[account][token];
-        uint256 debt = d.insurance + d.penalty;
-        if (debt == 0) revert NoLiquidationDebt();
-        if (hasLiquidatable(account, token, bytes32(0), 0) != 0) revert HasLiquidatablePosition();
-
-        IClearingHouse.PositionView storage position = positions[account][marketId];
-        priceX18 = _getRiskPrice(m);
-        int256 pnl = _computeUnrealizedPnL(position, priceX18);
-        if (pnl <= 0) revert NoProfitAtIndex();
-        isLong = position.size > 0;
-        uint256 absSize = uint256(isLong ? position.size : -position.size);
-
-        // value the account must gain: the debt, and what its balance is short of its reserved margin
-        uint256 need = _quoteValueX18(token, debt + 2) + _reservedMarginForToken(account, token)
-            + _owedPenaltyShares(account, token, bytes32(0));
-        uint256 value = _quoteValueX18(token, ICollateralVault(vault).balanceOf(account, token));
-        need = need > value ? need - value : 0;
-        // value the whole position gives: its profit as credited, and its margin
-        uint256 gives = position.margin
-            + _creditValueX18(
-                token, Calculations.mulDiv(uint256(pnl), ICollateralVault(vault).getConfig(token).baseUnit, 1e18)
-            );
-        size = gives == 0 ? absSize : Calculations.mulDivRoundingUp(need, absSize, gives);
-        if (size >= absSize || absSize - size < marketRiskParams[marketId].minPositionSize) size = absSize;
-        quote = isLong
-            ? Calculations.mulDiv(size, priceX18, 1e18)
-            : Calculations.mulDivRoundingUp(size, priceX18, 1e18);
-
-        firstLeg = size;
-        int256 held = positions[backstop][marketId].size;
-        if (held != 0 && (held > 0) != isLong) {
-            uint256 absHeld = uint256(held > 0 ? held : -held);
-            if (absHeld < size) firstLeg = absHeld;
-        }
-    }
-
     function _indexReadable(address indexOracle) internal view returns (bool) {
         if (indexOracle == address(0)) return false;
         uint256 g = gasleft();
@@ -284,8 +217,8 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
         return _pendingFunding(account, marketId);
     }
 
-    /// @notice The position's margin as funding settlement would leave it, and whether settlement would
-    ///         leave it carrying funding debt.
+    /// @notice The position's margin as funding settlement would leave it, and the funding debt
+    ///         settlement would leave it carrying.
     /// @dev View behind ClearingHouse._marginState and _isLiquidatable (reached through
     ///      ClearingHouse.delegateView). `margin` is the margin valued at the backing collateral
     ///      (margin * value / reserved when the quote balance is worth less than the reserved margin),
@@ -308,7 +241,7 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
     ///      token is worth less than par as margin, so the debits are replayed one by one as the
     ///      settlement charges them. Pending funding and the holding fee are read from the vAMMs'
     ///      current indices.
-    function settledMargin(address account, bytes32 marketId) public view returns (bool debtLeft, int256 margin) {
+    function settledMargin(address account, bytes32 marketId) public view returns (uint256 debtLeft, int256 margin) {
         FundingReplay memory r;
         {
             IClearingHouse.PositionView storage pos = positions[account][marketId];
@@ -323,14 +256,14 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
                 targetFee == 0 && targetFunding == int256(pos.fundingDebt)
                     && _userActiveMarkets[account].length <= 1
             ) {
-                return (false, int256(_backedMargin(r, pos.margin)));
+                return (0, int256(_backedMargin(r, pos.margin)));
             }
             // Funding is not settled while the quote oracle or the position's own index oracle is
             // down: the carried debt stays as it is. A pending credit is replayed like a debit, since
             // the settlement books it at its haircut value, not at par.
             if (!_quoteOracleLive(r.quote) || !_indexReadable(own.oracle)) {
                 return (
-                    !noDebit && pos.fundingDebt != 0,
+                    noDebit ? 0 : pos.fundingDebt,
                     int256(_backedMargin(r, pos.margin)) + targetFunding - int256(targetFee) - int256(pos.fundingDebt)
                 );
             }
@@ -381,7 +314,7 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
         for (uint256 i = 0; i < n; i++) {
             if (debt[i] != 0) debt[i] = _replayDebit(r, i, debt[i]);
         }
-        debtLeft = debt[target] != 0;
+        debtLeft = debt[target];
         margin = int256(_backedMargin(r, r.margin[target])) - int256(debt[target]);
     }
 

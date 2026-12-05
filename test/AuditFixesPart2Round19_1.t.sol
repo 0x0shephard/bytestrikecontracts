@@ -67,8 +67,42 @@ abstract contract Round19DebtSettlementBase is Round17DebtorCloseBase {
     }
 
     function _settle() internal {
-        vm.prank(keeper);
-        clearingHouse.settleDebtFromPosition(alice, MARKET_B);
+        vm.prank(alice);
+        clearingHouse.settleDebtFromPosition(MARKET_B);
+    }
+
+    // The settlement prices the position at the index, so with the mark far better than the index
+    // a close on the pool that repays the debt leaves the debtor more. Nobody else can settle for
+    // the debtor and move that premium to the backstop: the call only ever acts on its caller
+    function test_NobodyElseCanSettleForTheDebtor() public {
+        _createDebtAt(1_000e18);
+        _moveMark(MARKET_B, _markOff(2_000));
+        uint256 snap = vm.snapshotState();
+        _aliceCloses(SIZE_B);
+        assertEq(_debt(), 0, "direct close left debt");
+        uint256 direct = _balance(alice);
+        vm.revertToState(snap);
+
+        uint256 debt = _debt();
+        address[3] memory callers = [keeper, dave, backstop];
+        for (uint256 i; i < 3; i++) {
+            vm.prank(callers[i]);
+            vm.expectRevert(bytes4(keccak256(bytes(i == 2 ? "InvalidBackstop()" : "NoLiquidationDebt()"))));
+            clearingHouse.settleDebtFromPosition(MARKET_B);
+        }
+        assertEq(_debt(), debt, "debt changed");
+        assertEq(_sizeB(), SIZE_B, "position moved");
+        assertEq(clearingHouse.getPosition(backstop, MARKET_B).size, 0, "backstop received a position");
+
+        // her close on the pool is untouched and pays what it paid before
+        _aliceCloses(SIZE_B);
+        assertEq(_debt(), 0);
+        assertEq(_balance(alice), direct, "debtor's proceeds changed");
+
+        // the recovery path is still hers when she chooses it
+        vm.revertToState(snap);
+        _settle();
+        assertEq(_debt(), 0, "own settlement left debt");
     }
 
     function _signedSize(address who) internal view returns (int256) {
@@ -396,26 +430,23 @@ contract AuditFixesPart2Round19_1Test is Round19DebtSettlementBase {
         assertLt(SIZE_B - _sizeB(), SIZE_B / 5, "more than the needed part moved");
     }
 
-    // the reviewer's minimum size case: alice holds exactly the market's minimum, so nothing smaller
-    // can move. The whole position goes to the backstop at the index, the debt is cleared, and what
-    // is left over, her own equity at the index, stays in her balance
-    function test_PositionAtTheMinimumSizeMovesWhole() public {
+    // the reviewer's minimum size case: alice holds exactly the market's minimum, so on the pool she
+    // can only close whole, and that close would leave debt. The settlement is her exit: the part
+    // that clears the debt moves to the backstop at the index and the rest stays hers
+    // (test/AuditFixesPart2Round20_1.t.sol has the remainder under the minimum)
+    function test_PositionAtTheMinimumSizeHasAnExit() public {
         vm.prank(admin);
         clearingHouse.setRiskParams(MARKET_B, IMR_BPS, MMR_BPS, PENALTY_BPS, PENALTY_CAP, 0, SIZE_B);
-        uint256 debt = _createDebtAt(750e18);
+        _createDebtAt(750e18);
         vm.expectPartialRevert(bytes4(keccak256("RemainingBelowMinCloseFull()")));
         _aliceCloses(1e18);
         vm.expectRevert(DEBT_OUTSTANDING);
         _aliceCloses(SIZE_B);
 
-        uint256 profit = _profitAtIndex();
-        uint256 balanceBefore = _balance(alice);
         _settle();
-        assertEq(_sizeB(), 0, "position not moved whole");
-        assertEq(_signedSize(backstop), int256(uint256(SIZE_B)));
         assertEq(_debt(), 0);
-        // the surplus of a forced whole move: the position's profit at the index less the debt
-        assertApproxEqAbs(_balance(alice), balanceBefore + profit - debt, 1, "surplus is not her equity at the index");
+        assertEq(_signedSize(backstop), _aliceLong() ? int256(SIZE_B - _sizeB()) : -int256(SIZE_B - _sizeB()));
+        assertLe(_free(alice), 2, "settlement left the debtor more than rounding");
     }
 
     // a position that cannot clear the debt moves whole and repays what it is worth at the index
@@ -542,8 +573,9 @@ contract AuditFixesPart2Round19_1Test is Round19DebtSettlementBase {
 
     function test_RefusedWhenThereIsNothingToSettle() public {
         // an account with a profitable position and no debt
+        vm.prank(charlie);
         vm.expectRevert(bytes4(keccak256("NoLiquidationDebt()")));
-        clearingHouse.settleDebtFromPosition(charlie, MARKET_B);
+        clearingHouse.settleDebtFromPosition(MARKET_B);
         vm.expectRevert(bytes4(keccak256("NoLiquidationDebt()")));
         _settle();
 
@@ -551,9 +583,9 @@ contract AuditFixesPart2Round19_1Test is Round19DebtSettlementBase {
         _backMargin();
         assertGt(_debt(), 0, "backing repaid the debt");
         // a debtor with no position in the market named
-        vm.prank(keeper);
+        vm.prank(alice);
         vm.expectRevert(bytes4(keccak256("NoProfitAtIndex()")));
-        clearingHouse.settleDebtFromPosition(alice, MARKET_A);
+        clearingHouse.settleDebtFromPosition(MARKET_A);
 
     }
 
@@ -571,17 +603,19 @@ contract AuditFixesPart2Round19_1Test is Round19DebtSettlementBase {
         (uint256 insurance, uint256 penalty,) = clearingHouse.liquidationDebts(erin, address(usdc));
         assertGt(insurance + penalty, 0, "no debt");
 
-        vm.prank(keeper);
-        vm.expectRevert(bytes4(keccak256("HasLiquidatablePosition()")));
-        clearingHouse.settleDebtFromPosition(erin, MARKET_B);
+        // (B is liquidatable while its margin is unbacked; that state of the settled position does
+        // not decide anything here)
+        vm.prank(erin);
+        vm.expectRevert(bytes4(keccak256("NoProfitAtIndex()")));
+        clearingHouse.settleDebtFromPosition(MARKET_B);
 
         _fundAndDeposit(erin, 80e6);
         assertFalse(clearingHouse.isLiquidatable(erin, MARKET_B), "B still liquidatable");
         (insurance, penalty,) = clearingHouse.liquidationDebts(erin, address(usdc));
         assertGt(insurance + penalty, 0, "deposit repaid the debt");
-        vm.prank(keeper);
+        vm.prank(erin);
         vm.expectRevert(bytes4(keccak256("NoProfitAtIndex()")));
-        clearingHouse.settleDebtFromPosition(erin, MARKET_B);
+        clearingHouse.settleDebtFromPosition(MARKET_B);
     }
 
     function test_RefusedWhileTheMarketIsPausedOrItsIndexUnreadable() public {
@@ -598,20 +632,6 @@ contract AuditFixesPart2Round19_1Test is Round19DebtSettlementBase {
         vm.expectRevert();
         _settle();
         assertEq(_sizeB(), SIZE_B);
-    }
-
-    // anyone may call it for a debtor, and the debtor may call it itself
-    function test_DebtorOrAnyoneMayCall() public {
-        _createDebtAt(1_000e18);
-        uint256 snap = vm.snapshotState();
-        vm.prank(alice);
-        clearingHouse.settleDebtFromPosition(alice, MARKET_B);
-        Outcome memory own = _outcome();
-        vm.revertToState(snap);
-        vm.prank(dave);
-        clearingHouse.settleDebtFromPosition(alice, MARKET_B);
-        _assertSame(_outcome(), own, "third party");
-        assertEq(own.debtLeft, 0);
     }
 }
 
