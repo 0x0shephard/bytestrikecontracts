@@ -172,6 +172,7 @@ contract ClearingHouse is Initializable, Ownable2StepUpgradeable, UUPSUpgradeabl
     error NoProfitAtIndex();
     error IndexUpdatePending();
     error PoolExpected();
+    error PoolPaysMore();
     error InvalidHoldingFeeRate();
     error BackingRatioLowered();
     error InvalidLiquidationPriceBand();
@@ -790,9 +791,18 @@ contract ClearingHouse is Initializable, Ownable2StepUpgradeable, UUPSUpgradeabl
     ///      `amountLimit` 0 the call takes whichever branch the pool's state gives.
     ///      While the market's index has a commit waiting to be revealed the settlement would fill
     ///      at a price about to change, and the call reverts IndexUpdatePending instead of going
-    ///      to the pool; the wait ends with the reveal or the commit's expiry. If the settlement
-    ///      cannot run for another reason (no usable backstop, no profit at the index, a position
-    ///      still liquidatable after it) the liquidation runs on the pool.
+    ///      to the pool; the wait ends with the reveal or the commit's expiry. Only with no usable
+    ///      backstop (InvalidBackstop) or no profit at the index does the liquidation run on the
+    ///      pool as any account's does. Where the pool pays no more and the settlement of the
+    ///      needed part fails for any other reason (another position of the account on the token
+    ///      liquidatable, the part not clearing the debt, the remainder under maintenance), the
+    ///      whole position is moved at the index instead (settleDebt with `keeper` 3), without
+    ///      the checks on the rest of the account: its profit is credited to the account's balance,
+    ///      and the debt is collected from it once no position of the account is liquidatable. Only
+    ///      if that fails too (the backstop's free collateral cannot carry the whole position) is
+    ///      the position liquidated on the pool as with no usable backstop, so a liquidation is
+    ///      never held up while the position's funding keeps accruing; the owner keeps the backstop
+    ///      funded for the largest debtor position it may have to take.
     /// @param account The address of the user whose position is being liquidated.
     /// @param marketId The ID of the market.
     /// @param size The amount of the position to liquidate.
@@ -829,13 +839,16 @@ contract ClearingHouse is Initializable, Ownable2StepUpgradeable, UUPSUpgradeabl
                 if (!_isLiquidatable(account, marketId)) return;
             } else {
                 bytes4 reason = bytes4(ret);
-                if (reason == IndexUpdatePending.selector || reason == PoolExpected.selector) {
-                    assembly { revert(add(ret, 32), mload(ret)) }
-                }
-                // With no backstop or no profit at the index no settlement is possible, and
-                // the position is liquidated as any account's is.
-                if (size != absSizeBefore && reason != InvalidBackstop.selector && reason != NoProfitAtIndex.selector) {
-                    revert InvalidSize();
+                if (reason == PoolPaysMore.selector) {
+                    if (size != absSizeBefore) revert InvalidSize();
+                } else if (reason != InvalidBackstop.selector && reason != NoProfitAtIndex.selector) {
+                    if (reason == IndexUpdatePending.selector || reason == PoolExpected.selector) {
+                        assembly { revert(add(ret, 32), mload(ret)) }
+                    }
+                    // The pool pays no more: the position is moved whole at the index. Only if the
+                    // backstop cannot take it either is it liquidated as with no usable backstop.
+                    (settled,) = _settleDebt(account, marketId, 3);
+                    if (settled) return;
                 }
             }
         }
@@ -1230,7 +1243,8 @@ contract ClearingHouse is Initializable, Ownable2StepUpgradeable, UUPSUpgradeabl
     }
 
     /// @dev `keeper` is 0 for the account's own call, 1 for a keeper's liquidation that takes either
-    ///      branch, 2 for one that expects the pool (ClearingHouseSettlement.settleDebt).
+    ///      branch, 2 for one that expects the pool, 3 for a keeper's liquidation that moves the
+    ///      whole position (ClearingHouseSettlement.settleDebt).
     function _settleDebt(address account, bytes32 marketId, uint256 keeper)
         internal
         returns (bool ok, bytes memory ret)

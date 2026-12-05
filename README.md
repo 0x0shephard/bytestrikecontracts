@@ -796,11 +796,20 @@ non-privileged seed wallets (`SEED_LONG_PK`, `SEED_SHORT_PK`) from the environme
   - If the position has no profit at the index, or no backstop account is usable (none set, or
     it owes liquidation debt itself): no settlement at the index is possible, and the
     position is liquidated on the pool as any account's is, in parts if the keeper chooses.
-  - If the settlement cannot run for another reason (another position of the account still
-    liquidatable afterwards, backstop short of collateral): the pool, again with `size` equal to
-    the whole position (the cap may then cut the fill, and the call is repeated).
-  So a keeper's call never realizes less for the debtor and the fund than the index, nor less
-  than the pool where the pool is better.
+  - If the settlement of the needed part fails for another reason (another position of the
+    account on the token still liquidatable afterwards, the part not clearing the debt, the
+    remainder under maintenance): the call moves the **whole** position at the index instead,
+    without the check on the account's other positions. Its profit is credited to the account's
+    balance, backs the other positions there, and repays the debt once none of them is
+    liquidatable (`recoupLiquidationDebt`). The move ends the position's penalty episode, so the
+    protocol's share owed from an earlier partial liquidation is collected as a close collects it.
+  - Only if the backstop's free collateral cannot carry the whole position either is it liquidated
+    on the pool as with no usable backstop, in parts if the keeper chooses. That way the
+    liquidation is never held up while the position's funding keeps accruing and the insurance
+    fund keeps advancing it. Keep the backstop funded for the largest debtor position it may have
+    to take: that is the case in which a debtor's position goes to the pool below the index.
+  So, with the backstop funded, a keeper's call never realizes less for the debtor and the fund
+  than the index, nor less than the pool where the pool is better.
   **`amountLimit` binds the branch.** A nonzero `amountLimit` means the keeper expects the pool:
   where the pool pays no more than the index the call reverts `PoolExpected` instead of settling
   (on the pool the limit keeps its usual meaning for the fill). Keepers should pass an
@@ -844,7 +853,8 @@ non-privileged seed wallets (`SEED_LONG_PK`, `SEED_SHORT_PK`) from the environme
   settlement tops the backstop's position in that market up to initial margin from its free
   collateral, so a position that lost value, paid funding or even became liquidatable does not stop
   the next debtor as long as free collateral is there; a settlement reverts
-  `InsufficientQuoteCollateral` when it is not. Keep the account funded, and unwind with
+  `InsufficientQuoteCollateral` when it is not (a keeper's liquidation then runs on the pool, below
+  the index). Keep the account funded for the largest debtor position it may have to take, and unwind with
   `closePosition` and an `amountLimit`, in sizes the pool takes near the index. The account is
   exempt only from `minPositionSize`, `maxPositionSize` and the open interest caps for what it
   receives.
