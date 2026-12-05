@@ -765,8 +765,8 @@ contract ClearingHouse is Initializable, Ownable2StepUpgradeable, UUPSUpgradeabl
     ///      A liquidatable position of an account that owes liquidation debt on the market's quote
     ///      token is first settled at the index through the backstop account
     ///      (ClearingHouseSettlement.settleDebt), unless the pool pays more: the average price of
-    ///      the fill a liquidation of the whole position would make, less the penalty, is better
-    ///      than the index. The whole position is judged whatever `size` is, and where the pool
+    ///      the fill a liquidation of the whole position would make, less the penalty it would
+    ///      actually charge (penaltyCap included), is better than the index. The whole position is judged whatever `size` is, and where the pool
     ///      pays more it takes the whole position uncapped (a fill the cap would cut averages under
     ///      the index and so never pays more). On the pool a debtor's position with a profit at
     ///      the index can only be liquidated whole (`size` must be the position's size,

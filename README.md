@@ -765,7 +765,9 @@ non-privileged seed wallets (`SEED_LONG_PK`, `SEED_SHORT_PK`) from the environme
 - **Liquidating a debtor.** `liquidate` on a liquidatable position of an account that owes
   liquidation debt on the market's quote token first compares the pool with the index: the average
   price of the fill a liquidation of the **whole position** would make on the pool as it stands
-  (the capped fill, from the reserves), less the liquidation penalty per unit, against the index.
+  (the capped fill, from the reserves), less the liquidation penalty that liquidation would actually
+  charge (the configured rate, capped by what is left of the market's `penaltyCap` for the
+  position's liquidation episode), against the fill's value at the index.
   The `size` argument does not enter the comparison.
   - Where the pool pays no more than the index (always the case with the mark at or worse than the
     index, and for a position large against the pool also at a moderate premium, since the capped

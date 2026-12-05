@@ -35,8 +35,8 @@ contract ClearingHouseSettlement is ClearingHouseLogicBase {
     ///      (liquidate, `keeper` 1 or 2). The keeper's call goes through unless the pool pays more
     ///      (PoolPaysMore): the average price of the fill a liquidation of the whole position would
     ///      make on the pool (ClearingHouseViews.liquidationFill, from the pool's reserves as they
-    ///      stand), less the liquidation penalty per unit, is better for the position than the
-    ///      index. It is judged on the whole position, whatever size the keeper asked for, so the
+    ///      stand), less the penalty that liquidation would actually charge (capped by what is left
+    ///      of the market's penaltyCap), is better for the position than the index. It is judged on the whole position, whatever size the keeper asked for, so the
     ///      size of the call cannot choose the branch. Taking a position at the index while the
     ///      pool would pay more for it is the account's choice alone; when the pool would pay no
     ///      more, the index loses the account and the fund nothing. A liquidation that could not
@@ -107,7 +107,7 @@ contract ClearingHouseSettlement is ClearingHouseLogicBase {
             int256 pnl = _computeUnrealizedPnL(position, priceX18);
             if (pnl <= 0) revert NoProfitAtIndex();
             if (keeper != 0) {
-                if (_poolPaysMore(m.vamm, marketId, isLong, absSize, priceX18)) revert PoolPaysMore();
+                if (_poolPaysMore(account, m.vamm, marketId, isLong, absSize, priceX18)) revert PoolPaysMore();
                 if (keeper == 2) revert PoolExpected();
             }
             if (_commitPending(m.oracle)) revert IndexUpdatePending();
@@ -162,15 +162,22 @@ contract ClearingHouseSettlement is ClearingHouseLogicBase {
     }
 
     /// @dev Whether a liquidation of `size` of the position on the pool, at the pool's reserves as
-    ///      they stand, would fill at an average price that is better than the index for the
-    ///      position by more than the liquidation penalty per unit. The fill is the one
+    ///      they stand, would leave the account more than the same size at the index: the quote the
+    ///      fill pays (a short: costs), less (plus) the penalty that liquidation would actually
+    ///      charge, against the fill's value at the index. The fill is the one
     ///      ClearingHouse.liquidate would make (capped by ClearingHouseViews.liquidationFill);
-    ///      constant product with no swap fee: selling dx fills at y / (x + dx), buying at
-    ///      y / (x - dx). False when that liquidation could not fill.
-    function _poolPaysMore(address vamm, bytes32 marketId, bool isLong, uint256 size, uint256 priceX18)
-        private
-        returns (bool)
-    {
+    ///      constant product with no swap fee: selling dx pays y * dx / (x + dx), buying costs
+    ///      y * dx / (x - dx). The penalty is computed as ClearingHouseViews.chargeLiquidationPenalty
+    ///      computes it, so it is capped by what is left of the market's penaltyCap for the
+    ///      position's liquidation episode. False when that liquidation could not fill.
+    function _poolPaysMore(
+        address account,
+        address vamm,
+        bytes32 marketId,
+        bool isLong,
+        uint256 size,
+        uint256 priceX18
+    ) private returns (bool) {
         (bool ok, bytes memory ret) = _logic.delegatecall(
             abi.encodeWithSignature(
                 "liquidationFill(bytes32,bool,uint128,uint256,uint256)", marketId, isLong, uint128(size), uint256(0), priceX18
@@ -179,9 +186,21 @@ contract ClearingHouseSettlement is ClearingHouseLogicBase {
         if (!ok) return false;
         (uint128 fill,,) = abi.decode(ret, (uint128, uint256, bool));
         (uint256 x, uint256 y) = IVAMM(vamm).getReserves();
-        uint256 penalty = priceX18 * marketRiskParams[marketId].liquidationPenaltyBps / 10_000;
-        if (isLong) return Calculations.mulDiv(y, 1e18, x + fill) > priceX18 + penalty;
-        return fill < x && Calculations.mulDivRoundingUp(y, 1e18, x - fill) + penalty < priceX18;
+        uint256 atIndex = Calculations.mulDiv(fill, priceX18, 1e18);
+        uint256 penalty;
+        {
+            IClearingHouse.MarketRiskParams storage rp = marketRiskParams[marketId];
+            penalty = Calculations.mulDivRoundingUp(
+                Calculations.mulDivRoundingUp(fill, priceX18, 1e18), rp.liquidationPenaltyBps, 10_000
+            );
+            if (rp.penaltyCap > 0) {
+                uint256 charged = positions[account][marketId].liquidationPenaltyCharged;
+                uint256 left = rp.penaltyCap > charged ? rp.penaltyCap - charged : 0;
+                if (penalty > left) penalty = left;
+            }
+        }
+        if (isLong) return Calculations.mulDiv(y, fill, x + fill) > atIndex + penalty;
+        return fill < x && Calculations.mulDivRoundingUp(y, fill, x - fill) + penalty < atIndex;
     }
 
     function _debtOf(address account, address token) private view returns (uint256) {
