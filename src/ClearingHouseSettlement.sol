@@ -7,6 +7,7 @@ import {ICollateralVault} from "./Interfaces/ICollateralVault.sol";
 import {IMarketRegistry} from "./Interfaces/IMarketRegistry.sol";
 import {IVAMM} from "./Interfaces/IVAMM.sol";
 import {Calculations} from "./Libraries/Calculations.sol";
+import {IClearingHouseSelfCalls} from "./ClearingHouseLogic.sol";
 
 /// @notice Settlement of a liquidation debt out of the debtor's position, at the index and without
 ///         the pool (ClearingHouse.settleDebtFromPosition, and the first step of ClearingHouse.liquidate
@@ -82,6 +83,13 @@ contract ClearingHouseSettlement is ClearingHouseLogicBase {
     ///      liquidatable but still has a profit at the index is settled like any other, the part
     ///      moved paying its funding debt and the debt without the pool, provided what stays passes
     ///      the maintenance check; a keeper's liquidation of it stays open all the while.
+    ///
+    ///      `keeper` 3 is ClearingHouse.liquidate's second attempt, made after the call with
+    ///      `keeper` 1 found the pool paying no more and then failed: the whole position moves, and
+    ///      the check that no position of the account on the token is liquidatable after the move
+    ///      is skipped. The realized profit stays in the account's balance, where it backs the
+    ///      account's other positions and repays the debt once none of them is liquidatable, so a
+    ///      second liquidatable position cannot send this one to the pool at a price under the index.
     function settleDebt(address account, bytes32 marketId, uint256 keeper) external {
         if (!IMarketRegistry(marketRegistry).isActive(marketId)) revert MarketNotActive();
         IMarketRegistry.Market memory m = IMarketRegistry(marketRegistry).getMarket(marketId);
@@ -122,7 +130,7 @@ contract ClearingHouseSettlement is ClearingHouseLogicBase {
                     token, Calculations.mulDiv(uint256(pnl), ICollateralVault(vault).getConfig(token).baseUnit, 1e18)
                 );
             size = Calculations.mulDivRoundingUp(need, absSize, gives);
-            if (size > absSize) size = absSize;
+            if (size > absSize || keeper == 3) size = absSize;
             if (size == 0) size = 1;
         }
         uint256 quote =
@@ -143,12 +151,21 @@ contract ClearingHouseSettlement is ClearingHouseLogicBase {
             _trade(backstop, marketId, first, firstQuote, OFF_CURVE_TAKER);
             if (firstLeg != size) _trade(backstop, marketId, base - first, quote - firstQuote, OFF_CURVE_TAKER);
         }
+        // A position moved whole leaves the account's active markets, where nothing would end its
+        // penalty episode: the protocol's owed share is collected now, as a close collects it.
+        if (size == absSize) {
+            IClearingHouse.PositionView storage moved = positions[account][marketId];
+            if (moved.liquidationPenaltyCharged != 0 || moved.liquidationPenaltyOwed != 0) {
+                IClearingHouseSelfCalls(address(this)).endPenaltyEpisode(account, marketId);
+            }
+        }
         // The realized profit now pays the funding debt the account's other positions on the token
         // carry. The debt is not collected while a position of the account is liquidatable
         // (recoupLiquidationDebt, which this check mirrors), so the move is refused then.
         _logicCall(settleFunding);
         if (
-            abi.decode(
+            keeper != 3
+                && abi.decode(
                 _logicCall(
                     abi.encodeWithSignature(
                         "hasLiquidatable(address,address,bytes32,uint256)", account, token, bytes32(0), uint256(1)
