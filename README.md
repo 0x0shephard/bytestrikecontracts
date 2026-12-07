@@ -36,7 +36,7 @@ A perpetual futures DEX for trading GPU compute pricing. Traders can hedge or sp
                      |                |
               +------v------+  +------v------+
               |  FeeRouter  |  | InsuranceFund|
-              | (fee split) |  | (bad debt)   |
+              | (fee split) |  | (shortfalls) |
               +-------------+  +-------------+
 ```
 
@@ -272,7 +272,7 @@ function onTradeFee(uint256 amount) external onlyCH {
 ### InsuranceFund.sol
 **Location**: `src/InsuranceFund.sol`
 
-**Purpose**: Backstop for bad debt during liquidations.
+**Purpose**: First loss tier for liquidation shortfalls of its markets.
 
 **Key State**:
 ```solidity
@@ -284,13 +284,10 @@ mapping(address => bool) public isAuthorized;
 **Responsibilities**:
 - Receive fees from FeeRouter (`onFeeReceived`) and donations (`donate`); fund it with `donate`, not a plain transfer (owner `sync()` books plain transfers)
 - Receive each market's funding surplus: `ClearingHouse.sweepFundingSurplus` pays it from the vault straight into the fund and books it with `onSurplusReceived`
-- Receive back the advances it made for liquidated accounts once they repay: `ClearingHouse.sweepRecoveredAdvances` pays them from the vault into the fund that advanced them, also booked with `onSurplusReceived`
-- Cover bad debt: when a liquidation realizes a loss (including funding debt carried on the position) beyond the trader's vault balance, ClearingHouse pays the uncovered part from the fund into the CollateralVault, which holds the winners' credits
-- Advance unpaid funding: when a funding settlement leaves a position with more funding debt than the fund already backs, ClearingHouse pays the difference from the fund into the CollateralVault at once (`ClearingHouse.fundingAdvances`), so the receivers' credits are backed before they withdraw; the advance is repaid as the debt is paid (booked in `recoveredAdvances`, paid by `sweepRecoveredAdvances`), and what a liquidation cannot collect of it stays owed to the fund as liquidation debt (see "Funding debt")
-- Pay the liquidator incentive when it cannot be collected from the liquidated account
+- Cover liquidation shortfalls: when a liquidation realizes a loss (or settles funding debt) beyond the account's whole vault balance in the quote token, ClearingHouse pays the uncovered part from the market's fund into the CollateralVault (only what the vault receives counts). It is the only payout the fund makes for losses: there are no funding advances, no liquidation debt and the fund never pays a liquidator
 - Track `totalReceived` / `totalPaid`; payouts are limited to the tracked balance `totalReceived - totalPaid`. `totalPaid` counts what the fund lost (a payout plus any surcharge the token takes from the sender), and `payout` returns the amount it sent, which is less than asked when the surcharge has to fit the balance too
 
-**Graceful Degradation**: ClearingHouse sizes every payout by the fund's tracked balance, so an underfunded fund pays what it can rather than reverting. Only the part it cannot pay is added to `totalBadDebt` (`BadDebtRecorded`). A voluntary trade whose realized loss exceeds the trader's vault balance reverts instead of creating bad debt.
+**Graceful Degradation**: ClearingHouse sizes every payout by the fund's tracked balance, so an underfunded fund pays what it can rather than reverting. What it cannot pay goes down the shortfall waterfall (see "Liquidation shortfalls"): the unswept funding surplus of the quote token's markets, then a pro-rata cut of every vault balance in the token, then its funding pots once every balance is gone, and only what exceeds all of them is recorded as uncovered. A payout whose token transfer reverts (the quote token paused, or the fund's address blocked) reverts the liquidation rather than socializing what the fund holds. `totalBadDebt` is a statistic of socialized plus uncovered amounts. A voluntary trade whose realized loss exceeds the trader's vault balance reverts instead of creating a shortfall.
 
 ---
 
@@ -417,9 +414,7 @@ Flow:
    (Oracle.priceResumedAt), so traders can top up first
 2. Check isLiquidatable(user, marketId):
    - equity < requiredMaintenanceMargin (getMarginRatio < mmrBps * 1e14), or settling funding
-     would leave the position with funding debt (for an account that owes liquidation debt on
-     the quote token, only funding debt above a tenth of maintenance margin; see "Funding a
-     debtor cannot pay")
+     would leave the position with funding debt
 3. Close up to `size` of the position at market price via vAMM. The pre-trade mark must be
    within the liquidation price band of the index, and the fill is capped at the size whose
    average price stays within d = (mmrBps - liquidationPenaltyBps) / 10000 of the index (at or above
@@ -447,8 +442,8 @@ Flow:
    half stays owed on the position (PositionView.liquidationPenaltyOwed) until the episode ends,
    so the account's collateral first covers the loss of the later calls and the insurance fund
    never pays for loss that half would have covered. At the end of the episode the owed half is
-   collected (free collateral, then surplus margin); what the account cannot pay is recorded as
-   bad debt.
+   collected (free collateral, then surplus margin); what the account cannot pay is dropped (it is
+   protocol income, never a loss to anyone else, and is not recorded as bad debt).
    While an episode is open its owed share stays out of the free collateral the account can
    spend: a later penalty, addMargin, a voluntary trade's realized loss, fee or margin
    reservation, and a funding or holding-fee debit (including the funding debt a voluntary
@@ -458,27 +453,27 @@ Flow:
    are paid before the protocol's deferred share. The health check replays pending funding under
    the same cap, so a position whose settlement would leave funding debt that only its owed shares
    could pay stays liquidatable and its episode stays open (running total and owed share kept).
-5. Calculate equity:
-   equity = position.margin + realizedPnL (from closing)
-
-6. If equity >= penalty (healthy liquidation):
-   - liquidatorReward = penalty / 2
-   - insurancePortion = penalty - liquidatorReward
-   - Transfer liquidatorReward to liquidator
-   - Transfer insurancePortion to InsuranceFund via FeeRouter
-   - Return (equity - penalty) to user's vault balance
-
-7. If equity < penalty but equity > 0 (partial bad debt):
-   - liquidatorReward = equity / 2
-   - insurancePortion = equity - liquidatorReward
-   - Transfer rewards
-   - User receives nothing
-
-8. If equity <= 0 (full bad debt):
-   - badDebt = |equity|
-   - InsuranceFund covers badDebt (graceful degradation)
-   - Liquidator receives nothing from user
-
+5. Realize the fill's PnL and settle the position's funding debt against the account's WHOLE
+   vault balance in the quote token (free collateral and every position's margin). What the
+   balance cannot pay is the shortfall, covered in the same call by the waterfall
+   (_coverShortfall, the only place a shortfall is recognized):
+     a. the market's insurance fund pays into the vault (capped at its tracked balance; only what
+        the vault receives counts);
+     b. the unswept fundingSurplus of the quote token's markets (protocol income, junior to users);
+     c. a pro-rata cut of every vault balance in the token (the CollateralVault loss index);
+     d. once every balance is gone, the funding pots of the token's markets, in turn;
+     e. only what exceeds all of them is recorded as uncovered (shortfallStats.uncovered, or
+        unfundedFunding for an unpaid funding debit, which never entered a pot).
+   One ShortfallCovered event reports each tier; shortfallStats(quoteToken) keeps the totals.
+6. The keeper's share and the protocol's share of the penalty are collected only from what the
+   account has left after step 5: when nothing is left both are zero, the insurance fund never
+   pays the keeper, and an uncollected protocol share is dropped. The keeper's share is
+   also capped at the balance left above what the account's open positions on the quote token
+   would lose at the index plus their funding debt, so splitting a bankrupt position into capped
+   calls, or liquidating one position beside a bankrupt sibling, pays the keeper nothing.
+   Liquidating a bankrupt account is therefore unpaid work for the protocol's whitelisted keepers.
+7. The account owes nothing after the liquidation: there is no liquidation debt, no debtor state,
+   no backstop and no index settlement. It trades under the ordinary rules.
 9. Clear position (size = 0, margin = 0)
 10. Remove from _userActiveMarkets
 ```
@@ -502,7 +497,7 @@ cumulativeFundingPerUnitX18 += fundingRatePerHour * elapsedHours
 lastFundingTime = block.timestamp
 ```
 
-**Accrual cap and funding keeper**: one accrual covers at most `MAX_FUNDING_ELAPSED` (1 hour); the funding clock still moves to the current time, so the part of a gap past the first hour is never charged. The cap is kept because it bounds what the first settlement after an oracle outage that no settlement observed can charge. A keeper must therefore call `ClearingHouse.settleFunding(marketId, address(0))` on every market at least every 30 minutes (`script/FundingKeeper.s.sol`, run with `CLEARING_HOUSE` and a comma-separated `MARKET_IDS`). That call only moves the market's indices; it settles no account, so it neither records a payer's funding debt nor makes the insurance fund's advance for it (see "Funding the payer has not paid is advanced by the insurance fund"). The script has no account list: the accounts that matter are the ones whose pending funding exceeds what they can pay, which `isLiquidatable` already reports, so the liquidation keepers, which watch that view, settle them (`liquidate` settles first; a keeper that cannot liquidate yet, e.g. inside the reaction window, should call `settleFunding(marketId, account)` on them). Operators that want the advance made sooner can run `settleFunding(marketId, account)` for such accounts from their indexer at the same cadence. While the quote-token oracle or the index is down, settlement accrues funding for the time before the outage and skips only the outage itself; an outage that ended before any settlement saw it is skipped the same way (see "Oracle outages and setting changes").
+**Accrual cap and funding keeper**: one accrual covers at most `MAX_FUNDING_ELAPSED` (1 hour); the funding clock still moves to the current time, so the part of a gap past the first hour is never charged. The cap is kept because it bounds what the first settlement after an oracle outage that no settlement observed can charge. A keeper must therefore call `ClearingHouse.settleFunding(marketId, address(0))` on every market at least every 30 minutes (`script/FundingKeeper.s.sol`, run with `CLEARING_HOUSE` and a comma-separated `MARKET_IDS`). That call only moves the market's indices; it settles no account, so it neither records a payer's funding debt nor moves anything into the market's funding pot (see "Funding pots and claims"). The script has no account list: the accounts that matter are the ones whose pending funding exceeds what they can pay, which `isLiquidatable` already reports, so the liquidation keepers, which watch that view, settle them (`liquidate` settles first; a keeper that cannot liquidate yet, e.g. inside the reaction window, should call `settleFunding(marketId, account)` on them). Receivers are paid only once payers are settled, so operators should also run a per-account funding keeper: `settleFunding(marketId, account)` for every account with an open position (payers first) at the same cadence, from their indexer. While the quote-token oracle or the index is down, settlement accrues funding for the time before the outage and skips only the outage itself; an outage that ended before any settlement saw it is skipped the same way (see "Oracle outages and setting changes").
 
 **Settlement for User**:
 ```solidity
@@ -515,11 +510,18 @@ position.margin -= fundingPayment  // Can go negative, triggering liquidatabilit
 position.lastFundingIndex = cumulativeFundingPerUnitX18
 ```
 
-**Funding debt**: a funding debit larger than the trader's vault balance is not written off. The part the balance cannot pay is kept on the position as `fundingDebt`, netted against later funding, retried against the balance at every settlement (and after the account's other markets on the same quote token are settled, so their credits pay it), and subtracted from equity in every margin check. A position carrying funding debt, or whose pending funding would leave it with debt, is liquidatable; for an account that owes liquidation debt on the quote token, only once the funding debt exceeds a tenth of the position's maintenance margin (see "Funding a debtor cannot pay"). The debt is settled when the position closes or flips: a voluntary close that cannot pay it reverts, a liquidation writes off the rest (insurance fund first, then `totalBadDebt`).
+**Funding debt**: a funding debit larger than what the paying position can pay (its backed margin plus the account's free collateral) is not written off. The unpaid part is kept on the position as `fundingDebt` (with its surplus share in `fundingDebtSurplus`), netted against later funding, retried at every settlement, and subtracted from equity in every margin check. A position carrying funding debt, or whose pending funding would leave it with debt, is liquidatable. A voluntary close that cannot pay it reverts; a liquidation collects it from the account's whole balance and passes what is left to the shortfall waterfall, which pays the market's pot.
 
-**Funding the payer has not paid is advanced by the insurance fund.** The receiving side is credited in full when it settles, so without a backstop a payer's unpaid funding leaves the vault holding fewer tokens than its balances, and the last depositors to withdraw find it short. Whenever a funding settlement leaves a position with funding debt, less its surplus share (the part no receiver was credited: the funding surplus and the whole unpaid holding fee, which nothing is credited for until paid), above what the fund has already advanced for it, the market's insurance fund pays the difference into the vault at that moment, in whole token units rounded up, as much as its tracked balance allows (the same draw as a liquidation shortfall: only what the vault receives counts, so with a transfer-fee token the next settlement tops up what the fee kept back). The advance and the fund that made it are recorded per position in `fundingAdvances(account, marketId)` (`FundingDebtAdvanced`). While any of it is left, further advances for the position come from that same fund, whatever fund the market has now. The debt is paid in layers: first any part no fund could back, then the advanced part, the surplus share last. So whenever a later settlement, a reduction, a close, a flip, a liquidation, a debtor's settlement at the index or a deposit followed by a settlement pays some of it, the units paid of the advanced part are credited to that fund's vault balance and booked in `recoveredAdvances` (`FundingAdvanceRepaid`), from where the permissionless `sweepRecoveredAdvances(fund, token)` pays them into the fund. A liquidation that closes the position and cannot collect the whole debt records the advanced part it could not collect as liquidation debt owed to that fund (`liquidationDebtsOwedTo`, collected from the account's later free balance like any other) and does not draw it a second time; only the rest is drawn or becomes `totalBadDebt`. The fund's exposure is what the payer's liquidation would have drawn for the same unpaid funding, moved forward to the settlement that leaves it unpaid; the payer is liquidatable from that settlement on (a debtor within its grace amount excepted, see "Funding a debtor cannot pay"). A fund that cannot pay leaves the rest of the gap as before: the receivers' credits are then not fully backed until the payer pays, the fund is topped up (the position's next settlement advances again) or the liquidation draws it.
+**Funding pots and claims.** Funding moves through a per-market pot (`fundingPot(marketId)`, in quote token units), never from the insurance fund:
+- A payer's settled debit goes into the pot (its surplus share, owed to the insurance fund, to `fundingSurplus`).
+- A receiver is paid only from the pot, rounded down to token units; what the pot cannot pay stays the receiver's claim (`fundingClaims(account, marketId)`, quote value 1e18) and is paid at its next settlement (any settlement of the position, a close, or `settleFunding` after the position closed). Payment from a short pot is first come, first served.
+- A position that both owes and is owed (a reversal, or a claim next to new debt) is netted first; only the net amount moves, and netting never credits anyone without tokens.
+- The health views (`isLiquidatable`, `getMarginRatio`) replay the settlement exactly, the pot included, so a pending credit counts only as far as the pot can pay it.
+- Every pot is backed by vault tokens at all times: the solvency ledger E(q) = T - L - P - S - U + X (tokens minus balances, pots, unswept surplus, the curve's unrealized PnL, plus uncovered) never falls below zero, and a shortfall writes pots down only once every vault balance in the token is gone.
 
-A payer that nobody has settled has no recorded debt yet: its debit is still inside its own balance, which it cannot withdraw or trade against without the settlement that charges it. `settleFunding(marketId, account)` is permissionless, so a depositor about to withdraw, a liquidation keeper or the funding keeper can settle a payer whose pending funding exceeds what it can pay (`isLiquidatable` reports such a position) and trigger the advance; a liquidation does it as its first step.
+Residual: a receiver liquidated while it still holds an unpaid claim keeps the claim (paid when the payers' debits arrive), although the insurance fund covered its shortfall; the double coverage is bounded by min(shortfall, unpaid claim) and needs a real bankruptcy at a bounded fill.
+
+A payer that nobody has settled has no recorded debt yet: its debit is still inside its own balance, which it cannot withdraw or trade against without the settlement that charges it. `settleFunding(marketId, account)` is permissionless, so a receiver waiting for its claim, a liquidation keeper or the funding keeper can settle a payer; a liquidation does it as its first step.
 
 **Oracle outages and setting changes**: funding and the holding fee accrue only over time in which the quote token's price and the market's index were both readable. At each accrual the vAMM counts those seconds since its last accrual, accrues them (one hour at most) and moves its clock past the rest, so it does not matter where in the interval an outage lay, how many there were, or whether the last one is over: a settlement during an outage accrues the readable time before it, and the first settlement after a recovery accrues only the time since the price came back. The vAMM's `current*` views count the same seconds.
 
@@ -737,149 +739,34 @@ non-privileged seed wallets (`SEED_LONG_PK`, `SEED_SHORT_PK`) from the environme
   them, switch the market's pair with `setMarketParams`, drain the old router's fees with
   `ClearingHouse.sweepFees`, then revoke. `FeeRouter.setInsuranceFund` is refused while any
   registered market uses the router.
-- **Trading with liquidation debt.** While an account owes liquidation debt on a quote token it can
-  only reduce its positions on that token, and a close, or a reduction through `openPosition`, must
-  repay the debt in full from its proceeds: one that would still leave debt reverts with
-  `LiquidationDebtOutstanding`, whatever the mark and the size. A debtor whose close would fall
-  short deposits the debt first, or settles it without the pool (next point).
-  On a zero-fee market a reduction must also leave the protocol penalty shares the account still
-  owes from an open liquidation episode covered by its collateral (`InsufficientQuoteCollateral`
-  otherwise), as the fee check already requires on markets with a fee.
-- **Funding a debtor cannot pay.** The liquidation that leaves an account in debt takes its whole
-  balance, so the first funding (or holding fee) its other positions owe cannot be paid. For every
-  other account unpaid funding makes the position liquidatable at once. For an account that owes
-  liquidation debt on the position's quote token there is a grace amount: funding debt of up to
-  the position's maintenance margin divided by `DEBTOR_FUNDING_GRACE_DIVISOR` (10) does not make
-  the position liquidatable; within it only the maintenance check does (profit or loss at the
-  index, less the funding debt, against maintenance margin; the margin counts only as far as the
-  balance backs it). So a second account's dust trade, or a block at a premium, cannot take a
-  debtor's close and its settlement away and hand a position that can repay the debt to a keeper.
-  The funding debt is not forgiven: it comes off equity, it is the first thing paid out of what a
-  reduction, a settlement or a liquidation realizes, and a full close that cannot pay it reverts.
-  It is senior to the liquidation debt, which is why it is bounded: above the grace the position is
-  liquidatable like anyone's, so a debtor that does nothing cannot let funding eat what its
-  position would repay. At the funding clamp (1% per hour) and 5% maintenance the grace is half
-  an hour of funding; keepers should watch debtors' positions at that cadence. Monitoring should
-  expect `fundingDebt` on a debtor's position while `isLiquidatable` is false. The grace scales
-  with the position (`mmrBps` cannot be 0): for a dust position it is dust, so the first units of
-  unpaid funding send such a position to the keeper, whose call settles it at the index or, where
-  the pool pays more, liquidates it whole.
-  Whenever the debt is collected the account's funding is settled first, so a close or deposit
-  that clears the debt pays the funding debt of the account's other positions out of the same
-  balance and does not leave them liquidatable for it. A debtor's funding debt is advanced by the
-  insurance fund like anyone's, so the fund carries at most the grace amount of it per position
-  before a keeper can act, and is repaid it before the liquidation debt is collected.
-- **Liquidating a debtor.** `liquidate` on a liquidatable position of an account that owes
-  liquidation debt on the market's quote token first compares the pool with the index: the average
-  price of the fill a liquidation of the **whole position** would make on the pool as it stands
-  (the capped fill, from the reserves), less the liquidation penalty that liquidation would actually
-  charge (the configured rate, capped by what is left of the market's `penaltyCap` for the
-  position's liquidation episode), against the fill's value at the index.
-  The `size` argument does not enter the comparison.
-  - Where the pool pays no more than the index (always the case with the mark at or worse than the
-    index, and for a position large against the pool also at a moderate premium, since the capped
-    fill averages down to the edge of the band): the position is settled at the index through the
-    backstop account, the same settlement the debtor can call, whatever `size` was. If the position
-    is not liquidatable afterwards the call ends there: no trade on the pool, no penalty, **no
-    keeper incentive and no `LiquidationExecuted` event** (`DebtSettledFromPosition` is emitted
-    instead), and a second call reverts `NotLiquidatable`. Keeper bots must treat that as success;
-    the call is not paid, so the protocol's own keeper has to make it.
-  - In that case, while the market's index has a commit waiting to be revealed, the call reverts
-    `IndexUpdatePending` instead of going to the pool. Retry after the reveal; the wait is bounded
-    by the oracle's `maxCommitAge`.
-  - Where the pool pays more: the liquidation runs on the pool as for any account, penalty and
-    incentive included, but only for the whole position: `size` must equal the position's size
-    (`InvalidSize` otherwise). The fill is then never capped (a capped fill averages under the
-    index and would not pay more), so one call closes the position. A debtor's position cannot be
-    liquidated on the pool in parts: a part's proceeds would pay the keeper and the position's
-    funding debt, cure it for a while and repay nothing.
-  - If the position has no profit at the index, or no backstop account is usable (none set, or
-    it owes liquidation debt itself): no settlement at the index is possible, and the
-    position is liquidated on the pool as any account's is, in parts if the keeper chooses.
-  - If the settlement of the needed part fails for another reason (another position of the
-    account on the token still liquidatable afterwards, the part not clearing the debt, the
-    remainder under maintenance): the call moves the **whole** position at the index instead,
-    without the check on the account's other positions. Its profit is credited to the account's
-    balance, backs the other positions there, and repays the debt once none of them is
-    liquidatable (`recoupLiquidationDebt`). The move ends the position's penalty episode, so the
-    protocol's share owed from an earlier partial liquidation is collected as a close collects it.
-  - Only if the backstop's free collateral cannot carry the whole position either is it liquidated
-    on the pool as with no usable backstop, in parts if the keeper chooses. That way the
-    liquidation is never held up while the position's funding keeps accruing and the insurance
-    fund keeps advancing it. Keep the backstop funded for the largest debtor position it may have
-    to take: that is the case in which a debtor's position goes to the pool below the index.
-  So, with the backstop funded, a keeper's call never realizes less for the debtor and the fund
-  than the index, nor less than the pool where the pool is better.
-  **`amountLimit` binds the branch.** A nonzero `amountLimit` means the keeper expects the pool:
-  where the pool pays no more than the index the call reverts `PoolExpected` instead of settling
-  (on the pool the limit keeps its usual meaning for the fill). Keepers should pass an
-  `amountLimit` whenever the mark is at a premium for the position (over the index for a long,
-  under it for a short): a second account that sells in front of the keeper's transaction can
-  lower the pool's price enough that the comparison turns, and with a limit the call then reverts
-  and is retried instead of settling at the index. With `amountLimit` 0 the call takes whichever
-  branch the pool's state gives; what the index branch does not collect of a premium then stays
-  in the position the backstop account receives, which is the protocol's own account, not a third
-  party's, and it is the owner's to return to the fund.
-- **Backstop account and `settleDebtFromPosition`.** `ClearingHouse.settleDebtFromPosition(marketId)`
-  is called by the debtor itself, an account that owes liquidation debt on the market's quote token
-  and whose position there has a profit at the index. Nobody can call it for another account,
-  since with the mark better than the index a close on the pool that repays the debt in full
-  leaves the account more, and that choice is the account's; the only other trigger is the
-  keeper's liquidation described above, for a position that is liquidatable anyway and only
-  where the pool would pay no more. It moves the smallest part of the position whose profit at the index and
-  released margin clear the debt (and back the margin that stays open, and pay the funding debt the
-  account's positions on the token carry, each counted in the whole token units it is paid in) to
-  the backstop account at exactly the index price: no vAMM swap, no trade fee, open interest
-  unchanged. The whole position moves only when no part clears the debt; its realized profit then
-  pays its own funding debt first. A remainder under the market's `minPositionSize` is allowed and
-  is closed whole later. The debt therefore recovers the position's value at the index whatever
-  the mark is or was. It works while the position is liquidatable (for funding debt past the
-  grace, or under maintenance with a profit at the index left), provided what stays open passes
-  the maintenance check.
-  It reverts while the market is not active or its index cannot be read, if the account owes
-  nothing (`NoLiquidationDebt`) or the position has no profit at the index (`NoProfitAtIndex`),
-  while the index oracle has a price commit that can still be revealed (`IndexUpdatePending`; the
-  debtor waits for the reveal or for `maxCommitAge`), if the backstop is unset, is the account,
-  owes liquidation debt, or lacks the free collateral, and if a position of the account on the
-  token is liquidatable after the move (`HasLiquidatablePosition`): the debt is not collected from
-  an account in that state, on a paused market too, so that position has to be topped up or
-  liquidated first.
-- **The backstop account.** Set by the owner with `setBackstopAccount` (zero unsets it; until it is
-  set a debtor can only deposit or repay in full by a close, and its liquidations run on the pool).
-  It is an ordinary account and the owner must run it as one: it needs free deposited collateral,
-  it pays and receives funding, it can be liquidated, and it carries the difference between the
-  index it took a position at and what the pool pays when the position is unwound. Each position
-  it receives reserves its initial margin at the index (the mark does not enter it), and every
-  settlement tops the backstop's position in that market up to initial margin from its free
-  collateral, so a position that lost value, paid funding or even became liquidatable does not stop
-  the next debtor as long as free collateral is there; a settlement reverts
-  `InsufficientQuoteCollateral` when it is not (a keeper's liquidation then runs on the pool, below
-  the index). Keep the account funded for the largest debtor position it may have to take, and unwind with
-  `closePosition` and an `amountLimit`, in sizes the pool takes near the index. The account is
-  exempt only from `minPositionSize`, `maxPositionSize` and the open interest caps for what it
-  receives.
-  Positions reach it from debtors' own settlements and from keepers' liquidations of debtors
-  where the pool pays no more than the index, so it typically receives a position the pool pays
-  less than the index for: unwinding at once costs that difference.
-  What it takes on from the index itself: the settlement fills at the current index, so the
-  backstop carries the index's next move on the moved size. A debtor cannot settle between a
-  CuOracle commit and its reveal (the commit blocks it until revealed or until `maxCommitAge` has
-  passed), but one who knows the off-chain price before the publisher commits can settle ahead of
-  it. That is bounded by one permitted publisher step (`maxPriceMoveBps`, 3% by default) on the
-  moved notional, which is itself bounded by the debt and unbacked margin times leverage. Owner-set
-  oracles without a commit step (MultiAssetOracle, UpdatableETHOracle) give no on-chain warning of
-  an update, so there the exposure is one owner update. Publishers should not keep a commit pending
-  longer than the reveal delay requires: settlements wait for it.
-- **Liquidation debt and rotations.** What a liquidated account still owes is recorded for the fund
-  that made the advance and the router owed the penalty share at the time
-  (`liquidationDebtsOwedTo`), and is repaid to them after the market's pair is switched. A repaid
-  advance is booked in `recoveredAdvances[fund][token]` and paid into that fund by the
-  permissionless `ClearingHouse.sweepRecoveredAdvances(fund, token)`; a repaid penalty share is
-  booked for its router and goes out with `sweepFees`. Keep the old fund's ClearingHouse
-  authorization until its recovered advances are swept, and run both sweeps for an old pair as part
-  of the rotation and again whenever a debtor repays later. For a fund that can no longer take the
-  amount, the owner moves the booking to another fund of the token with
-  `rerouteRecoveredAdvances(fromFund, toFund, token)`, as `reroutePendingFees` does for a router.
+- **Liquidation shortfalls (issue 1 redesign).** A loss or funding debt a liquidated account
+  cannot pay from its whole balance is covered in the liquidation's own call: the market's
+  insurance fund, then the quote token's unswept `fundingSurplus`, then a pro-rata cut of every
+  vault balance in the token, then its funding pots once every balance is gone, then recorded as
+  uncovered (`ShortfallCovered`, `shortfallStats(quoteToken)`). A wipe-out of every balance pauses
+  the token's deposits, `depositMargin` included (`CollateralVault.wipedOut`); reopen them with
+  `CollateralVault.setPause` only once the token's open positions are closed. Keep each
+  index step (`maxPriceMoveBps`) at or below the market's `liquidationPenaltyBps`, or a prompt
+  liquidation can still leave a shortfall. Keep the funds funded: once a fund is empty, depositors
+  bear the shortfall pro rata (and a cut can make positions close to maintenance liquidatable), and a depositor that withdraws before a
+  loss is recognized keeps full value (first mover). Run liquidation keepers and the mark-restoring
+  arbitrage promptly; the per-token withdrawal pause (`CollateralVault.setPause`) is the emergency
+  tool. Fees parked on a router's vault balance are cut like any balance; `sweepFees` pays what
+  is left.
+- **Funding keeper per account.** Receivers are paid from the pot only after payers are settled.
+  Besides the market keeper (`settleFunding(marketId, address(0))`), settle every account with an
+  open position (`settleFunding(marketId, account)`) at the same cadence, payers first, and
+  liquidate payers whose funding debt makes them liquidatable.
+- **Upgrade notes (issue 1 redesign).** The protocol is not deployed, so the ClearingHouse storage
+  was compacted: slots 20-23 are now `marginLocks`, `fundingPot`, `fundingClaims` and
+  `shortfallStats` (liquidation debt, recovered advances, the backstop account and funding advances
+  are gone, and with them `ClearingHouseSettlement`). ClearingHouseLogicBase mirrors the layout;
+  `script/check-storage-layout.sh` checks ClearingHouse, ClearingHouseLogic and ClearingHouseViews
+  slot for slot. Deploy ClearingHouseLogic (its constructor deploys ClearingHouseViews), then the
+  ClearingHouse implementation built on it; they go together. Removed entry points:
+  `settleDebtFromPosition`, `recoupLiquidationDebt`, `setBackstopAccount`, `syncFundingAdvance`,
+  `sweepRecoveredAdvances`, `rerouteRecoveredAdvances`. Indexers read `ShortfallCovered` and
+  `FundingPotMoved` instead of `BadDebtRecorded`, `LiquidationDebtRecorded` and the advance events.
 - **CuOracle cadence.** Before a `CuOracleAdapter` with a non-zero `maxAge` is listed (`addMarket` or
   `setOracle`), the oracle owner calls `CuOracle.setMarketRegistry(registry)`.
   `max(minTimeInterval, minCommitRevealDelay) + minCommitRevealDelay` must stay at or below the
@@ -912,31 +799,10 @@ non-privileged seed wallets (`SEED_LONG_PK`, `SEED_SHORT_PK`) from the environme
   `InsuranceFund.onSurplusReceived` (the funding surplus is paid from the vault straight into the
   fund) and reads the amount `InsuranceFund.payout` returns. Run a ClearingHouse implementation of
   this revision only against a vault and insurance funds of this revision: against older ones fee
-  pushes stay booked, surplus sweeps revert and keeper incentive draws from the fund fail. Each fund
+  pushes stay booked and surplus sweeps revert. The CollateralVault of this revision (share
+  index, `totalBalances`, `socializeLoss`) is a new deployment: its storage differs from the
+  previous vault's. Each fund
   must authorize the ClearingHouse (constructing the fund with the proxy does it).
-- **Backstop and settlement module.** The backstop account is a new ClearingHouse storage slot (25,
-  after `recoveredAdvances`), empty after the upgrade. The settlement code lives in
-  `ClearingHouseSettlement`, which the ClearingHouse implementation's constructor deploys with the
-  ClearingHouseLogic address it was given (nothing to deploy or wire by hand; the module is reached
-  only by delegatecall from the proxy and holds no state). Order: deploy a new ClearingHouseLogic
-  (its constructor deploys ClearingHouseViews), deploy a ClearingHouse implementation built on it
-  (its constructor deploys ClearingHouseSettlement), upgrade the proxy, then deposit collateral from
-  the backstop account and call `setBackstopAccount`. Logic, Views, Settlement and the
-  implementation go together; never point an implementation at a ClearingHouseLogic of another
-  revision. The vAMM and the oracles are unchanged (the pending-commit check reads the existing
-  `CuOracleAdapter.cuOracle()`/`assetId()` and `CuOracle.priceCommits`/`commitTimestamps`/
-  `maxCommitAge` getters).
-- **Funding advances.** `fundingAdvances` is a new ClearingHouse storage slot (26, after
-  `backstopAccount`, mirrored in ClearingHouseLogicBase), empty after the upgrade. The code that
-  keeps it (`syncFundingAdvance`) lives in ClearingHouseSettlement and is reached through a
-  self-call to the new `ClearingHouse.syncFundingAdvance` (self only, `NotSelf` otherwise), so it
-  ships with the same Logic/Views/Settlement/implementation set. Funding debt that positions
-  already carry at the upgrade is not backed until each position is next settled; settle the
-  accounts whose positions carry `fundingDebt` (`settleFunding(marketId, account)`) right after
-  the upgrade, with the insurance funds funded. Each fund must keep the ClearingHouse authorized
-  while it has advances outstanding, or its later advances for those positions fail (the gap stays)
-  and its repayments stay booked until `rerouteRecoveredAdvances` moves them. Indexers should read
-  `FundingDebtAdvanced` / `FundingAdvanceRepaid` next to `LiquidationDebtRecorded`.
 
 ---
 

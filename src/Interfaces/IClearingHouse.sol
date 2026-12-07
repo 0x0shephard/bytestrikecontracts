@@ -32,7 +32,7 @@ interface IClearingHouse {
         // yet collected: a liquidation call that leaves size open collects only the keeper's share, so
         // the account's collateral still covers the loss of the later calls. Collected once the episode
         // ends (the position closed or no longer liquidatable); what the account cannot pay then is
-        // recorded as bad debt.
+        // dropped (protocol income is never insured, socialized or owed).
         uint256 liquidationPenaltyOwed;
     }
 
@@ -59,29 +59,6 @@ interface IClearingHouse {
         uint256 updatedAt; // last time cumulativeX18 was brought up to date
     }
 
-    /// @notice What a liquidated account still owes on a quote token, in token units, summed over the
-    ///         markets it was liquidated in: `insurance` is what their insurance funds advanced for it
-    ///         (its uncovered trade loss and the keeper incentive its collateral could not pay),
-    ///         `penalty` the protocol penalty shares it could not pay. Collected from the account's
-    ///         later free balance on that token before it can be withdrawn or traded with. `marketId`
-    ///         is the market whose liquidation last added to it. Whom each part is owed to is kept in
-    ///         OwedLiquidationDebt, and each recovery goes to the fund or router that is owed it.
-    struct LiquidationDebt {
-        uint256 insurance;
-        uint256 penalty;
-        bytes32 marketId;
-    }
-
-    /// @notice The part of an account's LiquidationDebt owed to one recipient, in units of the quote
-    ///         token: `insurance` is what an insurance fund advanced and is owed back, `penalty` the
-    ///         penalty share a fee router is owed. The recipient is the fund or router the liquidated
-    ///         market had when the debt arose, and stays the recipient if the market's fund and router
-    ///         are changed later.
-    struct OwedLiquidationDebt {
-        uint256 insurance;
-        uint256 penalty;
-    }
-
     /// @notice Margin a position received through depositMargin, which bypasses the vault's deposit
     ///         pause and caps, and that is still in the position: `amount` (1e18 quote value), and the
     ///         position's `size` in base when the lock was last written (a top-up or a reduction).
@@ -95,43 +72,39 @@ interface IClearingHouse {
         uint256 size;
     }
 
-    /// @notice What an insurance fund paid into the vault for a position's unpaid funding debt, in
-    ///         units of the quote token, and the fund that paid it. The receivers of that funding were
-    ///         credited in full when they settled, so the fund backs their credits until the payer
-    ///         pays: it advances up to the token units of the position's funding debt less its
-    ///         surplus share (the part no receiver was credited) whenever a funding settlement leaves
-    ///         more of it unbacked, and is repaid, into its vault balance booked in recoveredAdvances,
-    ///         as that debt is paid. What a liquidation then cannot collect of the advanced part stays
-    ///         owed by the account to this fund as liquidation debt. While `units` is not zero further
-    ///         advances for the position come from the same fund, whatever fund the market has now.
-    struct FundingAdvance {
-        uint256 units;
-        address insuranceFund;
+    /// @notice Running totals of the liquidation shortfall waterfall for one quote token, in token
+    ///         units. `fromInsurance`: paid by insurance funds into the vault. `fromSurplus`: taken from
+    ///         unswept funding surplus. `socialized`: removed pro rata from vault balances and funding
+    ///         pots. `uncovered`: a trade loss beyond every balance, pot and surplus in the token (X in
+    ///         the solvency ledger). `unfundedFunding`: a liquidated payer's unpaid funding that nothing
+    ///         covered; it is not a liability of the vault (receivers' claims stay pending).
+    struct ShortfallStats {
+        uint256 fromInsurance;
+        uint256 fromSurplus;
+        uint256 socialized;
+        uint256 uncovered;
+        uint256 unfundedFunding;
     }
 
     // ===== Events =====
-    event LiquidationDebtRecorded(
-        address indexed account, address indexed quoteToken, bytes32 indexed marketId, uint256 insuranceUnits, uint256 penaltyUnits
+    /// @notice One liquidation shortfall and how the waterfall covered it, in quote-token units:
+    ///         shortfall == fromInsurance + fromSurplus + socialized + uncovered. `toPot` marks a
+    ///         payer's unpaid funding, whose covered part was added to the market's funding pot.
+    event ShortfallCovered(
+        bytes32 indexed marketId,
+        address indexed account,
+        uint256 shortfall,
+        uint256 fromInsurance,
+        uint256 fromSurplus,
+        uint256 socialized,
+        uint256 uncovered,
+        bool toPot
     );
+    /// @notice Funding a payer paid into the market's pot (`units`), or a receiver was paid from it
+    ///         (`units` negative), in quote-token units; `claimX18` is the receiver's claim left.
+    event FundingPotMoved(bytes32 indexed marketId, address indexed account, int256 units, uint256 claimX18);
     event PendingFeesRerouted(
         address indexed fromRouter, address indexed toRouter, address indexed token, uint256 tradeFees, uint256 liqPenalties
-    );
-    event LiquidationDebtRecouped(
-        address indexed account, address indexed quoteToken, address indexed recipient, uint256 insuranceUnits, uint256 penaltyUnits
-    );
-    event FundingDebtAdvanced(
-        address indexed account, bytes32 indexed marketId, address indexed insuranceFund, uint256 units
-    );
-    event FundingAdvanceRepaid(
-        address indexed account, bytes32 indexed marketId, address indexed insuranceFund, uint256 units
-    );
-    event BackstopAccountSet(address indexed account);
-    event DebtSettledFromPosition(
-        address indexed account, bytes32 indexed marketId, address indexed backstop, int256 size, uint256 priceX18
-    );
-    event RecoveredAdvancesSwept(address indexed insuranceFund, address indexed token, uint256 amount);
-    event RecoveredAdvancesRerouted(
-        address indexed fromFund, address indexed toFund, address indexed token, uint256 amount
     );
     event HoldingFeeRateSet(bytes32 indexed marketId, uint256 rateBpsPerYear);
     event MarginAdded(address indexed user, bytes32 indexed marketId, uint256 amount);
@@ -192,11 +165,6 @@ interface IClearingHouse {
         uint256 newMargin,
         int256 realizedPnL,
         uint256 fee
-    );
-    event BadDebtRecorded(
-        address indexed account,
-        bytes32 indexed marketId,
-        uint256 shortfall
     );
     event PositionCleared(
         address indexed user,

@@ -147,11 +147,12 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
     /// @notice Reverts if a close's average fill is worse than the index by more than the market's
     ///         liquidation price band: below index * (1 - band) closing a long, above
     ///         index * (1 + band) closing a short.
-    /// @dev Delegatecall target of ClearingHouse._checkReduction, for a close that skips another
+    /// @dev For a close that skips another
     ///      position of the account that no keeper can liquidate yet: neither a mark pushed by a
     ///      second account nor the trade's own price impact may move the collateral that the
     ///      liquidation will draw on out through the fill. The band is
     ///      ClearingHouse.liquidationPriceBandBps; a fill better than the index is never refused.
+    ///      Delegatecall target of ClearingHouse.closePosition.
     function checkCloseFill(bytes32 marketId, bool closingLong, int256 baseDelta, int256 quoteDelta) external view {
         uint256 absBase = uint256(baseDelta >= 0 ? baseDelta : -baseDelta);
         if (absBase == 0) return;
@@ -222,48 +223,53 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
     /// @dev View behind ClearingHouse._marginState and _isLiquidatable (reached through
     ///      ClearingHouse.delegateView). `margin` is the margin valued at the backing collateral
     ///      (margin * value / reserved when the quote balance is worth less than the reserved margin),
-    ///      minus the funding debt left (finding 59): a pending debit above the margin is paid from
-    ///      the free collateral first, as ClearingHouseLogic._chargeFunding pays it.
-    ///      When the position has no pending debit and no holding fee due, or its funding cannot be
-    ///      settled now (quote or own index oracle down), nothing is replayed: `margin` is the backed
-    ///      margin plus pending funding (net of the holding fee) minus carried debt, and debt is left
-    ///      only if the position carries debt that cannot be settled.
+    ///      minus the funding debt left (finding 59).
+    ///      When the position has nothing to settle and is the account's only one, or its funding
+    ///      cannot be settled now (quote or own index oracle down), nothing is replayed: `margin` is
+    ///      the backed margin plus pending funding (a credit counted only up to the market's pot, net
+    ///      of the holding fee) minus carried debt, and debt is left only if the position carries
+    ///      debt that cannot be settled.
     ///      Otherwise replays settleAccountFunding over the account's markets on the same quote token,
-    ///      in the same order and with the same rules, leaving out the markets whose index oracle
-    ///      cannot be read, which the settlement skips (finding 61). For each market, its funding net
-    ///      of carried debt: a credit adds its tokens to the balance and their value to that market's
-    ///      margin; a debit is paid up to the backed part of the paying market's margin plus the free
-    ///      collateral value net of the protocol penalty shares still owed on the quote token
-    ///      (_unowedBacking) and the balance (cutting paid * reserved / value of nominal margin when
-    ///      the balance is worth less than the reserve), the rest staying as debt. Then that market's
-    ///      holding fee, as a separate debit under the same rules (finding 26). Then markets left in
-    ///      debt are retried. Each debit is paid at par but lowers the balance value by less when a
-    ///      token is worth less than par as margin, so the debits are replayed one by one as the
-    ///      settlement charges them. Pending funding and the holding fee are read from the vAMMs'
-    ///      current indices.
+    ///      in the same order and with the same rules (ClearingHouseLogic._settleFundingInternal),
+    ///      leaving out the markets whose index oracle cannot be read, which the settlement skips
+    ///      (finding 61). For each market, the set-off with its pot: what the pot owes the position
+    ///      (pending credit plus claim) less what it owes the pot (pending debit and carried debt,
+    ///      net of the surplus share). A net credit is paid only up to the market's pot, the surplus
+    ///      share first, and adds the tokens to the balance and their value to that market's margin;
+    ///      a surplus share the payment does not cover, or a net debit plus the surplus share, is
+    ///      paid up to the backed part of the paying market's margin plus the free collateral value
+    ///      net of the protocol penalty shares still owed on the quote token (_unowedBacking), the
+    ///      rest staying as debt. Then that market's holding fee, as a separate debit under the same
+    ///      rules (finding 26). Then markets left in debt are retried. Pending funding, surplus and
+    ///      the holding fee are read from the vAMMs' current indices.
     function settledMargin(address account, bytes32 marketId) public view returns (uint256 debtLeft, int256 margin) {
         FundingReplay memory r;
         {
             IClearingHouse.PositionView storage pos = positions[account][marketId];
-            (int256 targetFunding, uint256 targetFee) = _pendingFundingAndFee(account, marketId);
             IMarketRegistry.Market memory own = IMarketRegistry(marketRegistry).getMarket(marketId);
+            (int256 targetFunding, uint256 targetFee) = _pendingFundingAndFee(account, marketId, own);
             r.quote = own.quoteToken;
             r.bal = ICollateralVault(vault).balanceOf(account, r.quote);
             r.reserved = _reservedMarginForToken(account, r.quote);
-            bool noDebit = targetFee == 0 && targetFunding - int256(pos.fundingDebt) >= 0;
             // The account's only position, with nothing to settle: the stored margin stands.
             if (
-                targetFee == 0 && targetFunding == int256(pos.fundingDebt)
+                targetFee == 0 && targetFunding == int256(pos.fundingDebt) && pos.fundingDebtSurplus == 0
+                    && fundingClaims[account][marketId] == 0 && _pendingSurplus(account, marketId, own.vamm) == 0
                     && _userActiveMarkets[account].length <= 1
             ) {
                 return (0, int256(_backedMargin(r, pos.margin)));
             }
             // Funding is not settled while the quote oracle or the position's own index oracle is
-            // down: the carried debt stays as it is. A pending credit is replayed like a debit, since
-            // the settlement books it at its haircut value, not at par.
+            // down: the carried debt stays as it is. A pending credit counts only up to the pot.
             if (!_quoteOracleLive(r.quote) || !_indexReadable(own.oracle)) {
+                if (targetFunding > 0) {
+                    uint256 potX18 = Calculations.mulDiv(
+                        fundingPot[marketId], 1e18, ICollateralVault(vault).getConfig(r.quote).baseUnit
+                    );
+                    if (uint256(targetFunding) > potX18) targetFunding = int256(potX18);
+                }
                 return (
-                    noDebit ? 0 : pos.fundingDebt,
+                    targetFee == 0 && targetFunding - int256(pos.fundingDebt) >= 0 ? 0 : pos.fundingDebt,
                     int256(_backedMargin(r, pos.margin)) + targetFunding - int256(targetFee) - int256(pos.fundingDebt)
                 );
             }
@@ -271,44 +277,41 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
 
         bytes32[] memory markets = _userActiveMarkets[account];
         uint256 n = markets.length;
-        int256[] memory net = new int256[](n);
-        uint256[] memory fee = new uint256[](n);
         r.margin = new uint256[](n);
-        bool[] memory sameQuote = new bool[](n);
-        uint256 target;
-        for (uint256 i = 0; i < n; i++) {
-            IMarketRegistry.Market memory mk = IMarketRegistry(marketRegistry).getMarket(markets[i]);
-            // A market whose index cannot be read is skipped by the settlement (finding 61): its margin
-            // stays in the reserved total, and neither its debt is paid nor its credit applied.
-            if (mk.quoteToken != r.quote || !_indexReadable(mk.oracle)) continue;
-            sameQuote[i] = true;
-            IClearingHouse.PositionView storage p = positions[account][markets[i]];
-            (int256 funding, uint256 f) = _pendingFundingAndFee(account, markets[i]);
-            net[i] = funding - int256(p.fundingDebt);
-            fee[i] = f;
-            r.margin[i] = p.margin;
-            if (markets[i] == marketId) target = i;
-        }
-
         r.baseUnit = ICollateralVault(vault).getConfig(r.quote).baseUnit;
         // Owed protocol penalty shares are kept out of every debit, as in ClearingHouseLogic._chargeFunding
         // (_unowedBacking): they are not free collateral that can pay funding.
         r.owed = _owedPenaltyShares(account, r.quote, marketId);
         // Debt each market carries after the first pass: its unpaid funding plus its unpaid holding fee.
         uint256[] memory debt = new uint256[](n);
+        bool[] memory sameQuote = new bool[](n);
+        IMarketRegistry.Market[] memory mks = new IMarketRegistry.Market[](n);
+        uint256 target;
+        for (uint256 i = 0; i < n; i++) {
+            IMarketRegistry.Market memory mk = IMarketRegistry(marketRegistry).getMarket(markets[i]);
+            mks[i] = mk;
+            // A market whose index cannot be read is skipped by the settlement (finding 61): its margin
+            // stays in the reserved total, and neither its debt is paid nor its credit applied.
+            if (mk.quoteToken != r.quote || !_indexReadable(mk.oracle)) continue;
+            sameQuote[i] = true;
+            r.margin[i] = positions[account][markets[i]].margin;
+            if (markets[i] == marketId) target = i;
+        }
         for (uint256 i = 0; i < n; i++) {
             if (!sameQuote[i]) continue;
-            int256 x = net[i];
+            IClearingHouse.PositionView storage p = positions[account][markets[i]];
+            (int256 funding, uint256 fee) = _pendingFundingAndFee(account, markets[i], mks[i]);
+            uint256 newSurplus = _pendingSurplus(account, markets[i], mks[i].vamm);
+            uint256 surplus = newSurplus + p.fundingDebtSurplus;
+            int256 x = funding + int256(newSurplus) + int256(fundingClaims[account][markets[i]])
+                - int256(p.fundingDebt) + int256(p.fundingDebtSurplus);
             if (x > 0) {
-                uint256 units = Calculations.mulDiv(uint256(x), r.baseUnit, 1e18);
-                uint256 v = _creditValueX18(r.quote, units);
-                r.bal += units;
-                r.margin[i] += v;
-                r.reserved += v;
-            } else if (x < 0) {
-                debt[i] = _replayDebit(r, i, uint256(-x));
+                surplus = _replayPotPayment(r, i, uint256(x), surplus, fundingPot[markets[i]]);
+                if (surplus != 0) debt[i] = _replayDebit(r, i, surplus);
+            } else if (uint256(-x) + surplus != 0) {
+                debt[i] = _replayDebit(r, i, uint256(-x) + surplus);
             }
-            if (fee[i] != 0) debt[i] += _replayDebit(r, i, fee[i]);
+            if (fee != 0) debt[i] += _replayDebit(r, i, fee);
         }
         // The retry of the markets left in debt.
         for (uint256 i = 0; i < n; i++) {
@@ -316,6 +319,39 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
         }
         debtLeft = debt[target];
         margin = int256(_backedMargin(r, r.margin[target])) - int256(debt[target]);
+    }
+
+    /// @dev Replays ClearingHouseLogic._payFromPot of `dueX18` against market `i` with pot `pot`:
+    ///      returns the surplus share the payment leaves uncovered.
+    function _replayPotPayment(FundingReplay memory r, uint256 i, uint256 dueX18, uint256 surplusX18, uint256 pot)
+        internal
+        view
+        returns (uint256)
+    {
+        uint256 paid = Calculations.mulDiv(dueX18, r.baseUnit, 1e18);
+        if (paid > pot) paid = pot;
+        if (paid == 0) return surplusX18;
+        uint256 paidX18 = Calculations.mulDiv(paid, 1e18, r.baseUnit);
+        uint256 toSurplusX18 = paidX18 < surplusX18 ? paidX18 : surplusX18;
+        uint256 toSurplus = Calculations.mulDivRoundingUp(toSurplusX18, r.baseUnit, 1e18);
+        uint256 credit = toSurplus < paid ? paid - toSurplus : 0;
+        if (credit != 0) {
+            uint256 v = _creditValueX18(r.quote, credit);
+            r.bal += credit;
+            r.margin[i] += v;
+            r.reserved += v;
+        }
+        return surplusX18 - toSurplusX18;
+    }
+
+    /// @dev Funding surplus share accrued on the position since its last settlement (the surplus
+    ///      index of its side, as the next accrual would leave it), on the market's vAMM `vammAddr`.
+    function _pendingSurplus(address account, bytes32 marketId, address vammAddr) internal view returns (uint256) {
+        IClearingHouse.PositionView storage p = positions[account][marketId];
+        if (p.size == 0) return 0;
+        IVAMM vamm = IVAMM(vammAddr);
+        uint256 idx = p.size > 0 ? vamm.currentCumulativeLongSurplusPerUnitX18() : vamm.currentCumulativeShortSurplusPerUnitX18();
+        return Calculations.mulDiv(idx - p.lastFundingSurplusIndex, uint256(p.size > 0 ? p.size : -p.size), 1e18);
     }
 
     /// @dev Part of `nominal` margin the quote balance backs: all of it, or nominal * value / reserved
@@ -338,17 +374,16 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
 
     /// @dev Pending funding of a position without the holding fee, and the holding fee: the two
     ///      debits ClearingHouseLogic._settleFundingInternal charges separately. _pendingFunding folds
-    ///      the fee into the funding.
-    function _pendingFundingAndFee(address account, bytes32 marketId)
+    ///      the fee into the funding. `m` is the market's registry entry.
+    function _pendingFundingAndFee(address account, bytes32 marketId, IMarketRegistry.Market memory m)
         internal
         view
         returns (int256 funding, uint256 fee)
     {
         IClearingHouse.PositionView storage p = positions[account][marketId];
         if (p.size == 0) return (0, 0);
-        IMarketRegistry.Market memory m = IMarketRegistry(marketRegistry).getMarket(marketId);
+        funding = _pendingFundingRaw(p, m.vamm);
         fee = _holdingFeeDue(p, m.oracle, _holdingFeeIndex(marketId, m.vamm));
-        funding = _pendingFunding(account, marketId) + int256(fee);
     }
 
     /// @dev Replays ClearingHouseLogic._chargeFunding of `debit` against market `i` and returns the
@@ -523,10 +558,6 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
     ///      at the opening swap's price, as closePosition followed by openPosition would. The caller's
     ///      amountLimit applies to the summed quote (scaled to the filled size if a reserve floor
     ///      clamps a leg); if the closing swap is clamped, the opening one is skipped.
-    ///      While the account owes liquidation debt on the market's quote token it may only reduce:
-    ///      an open, an increase or a flip reverts (LiquidationDebtOutstanding), since the margin a
-    ///      flip keeps would carry a realized profit past the debt into a new position. The fill of
-    ///      a reduction that leaves debt is refused by the caller (ClearingHouse._checkReduction).
     ///      Returns the trade deltas, the closing swap quote of a flip (else 0) and the average price.
     function fillOpen(address account, bytes32 marketId, bool isLong, uint128 size, uint256 amountLimit)
         external
@@ -536,17 +567,7 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
         IVAMM vamm = IVAMM(m.vamm);
         int256 s0 = positions[account][marketId].size;
         uint256 absS0 = uint256(s0 >= 0 ? s0 : -s0);
-        // Whether the account still owes liquidation debt on the quote token after its free balance
-        // was collected (ClearingHouse._recoup, before this call).
-        bool owes;
-        {
-            IClearingHouse.LiquidationDebt storage d = liquidationDebts[account][m.quoteToken];
-            owes = d.insurance != 0 || d.penalty != 0;
-        }
         bool adds = s0 == 0 || (s0 > 0) == isLong;
-        if (owes) {
-            if (adds || uint256(size) > absS0) revert LiquidationDebtOutstanding();
-        }
         if (adds || uint256(size) <= absS0) {
             (baseDelta, quoteDelta, avgPriceX18) = _swap(vamm, isLong, size, amountLimit);
         } else {
@@ -589,17 +610,14 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
         if (m.insuranceFund == address(0)) revert ZeroAddress();
         fundingSurplus[marketId] = 0;
 
-        // The payers' excess debits sit in the vault with no owner: book them to the clearing house
-        // and withdraw them straight to the fund, which books what arrived (onSurplusReceived). The
-        // withdrawal stays within the booked amount: with a quote token that takes a surcharge from
-        // the sender less is sent, and what the vault did not debit stays booked as surplus.
-        ICollateralVault(vault).settlePnL(address(this), m.quoteToken, int256(amount));
+        // The payers' excess debits sit in the vault with no owner: they are sent straight to the
+        // fund (withdrawWithin with no account, so no share balance rounds them), which books what
+        // arrived (onSurplusReceived). The transfer stays within the booked amount: with a quote
+        // token that takes a surcharge from the sender less is sent, and what the vault did not lose
+        // stays booked as surplus.
         (uint256 received, uint256 debited) =
-            ICollateralVault(vault).withdrawWithin(address(this), m.quoteToken, amount, m.insuranceFund);
+            ICollateralVault(vault).withdrawWithin(address(0), m.quoteToken, amount, m.insuranceFund);
         fundingSurplus[marketId] = amount - debited;
-        if (debited < amount) {
-            ICollateralVault(vault).settlePnL(address(this), m.quoteToken, -int256(amount - debited));
-        }
         // The fund must book all of it: one that cannot (it holds another token) is not paid.
         if (IInsuranceFund(m.insuranceFund).onSurplusReceived(received) != received) revert SurplusNotBooked();
         emit FundingSurplusSwept(marketId, m.insuranceFund, received);
@@ -767,69 +785,75 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
         return maxBase - k;
     }
 
-    /// @notice Collects what a liquidated account owes on `quoteToken` (IClearingHouse.LiquidationDebt)
-    ///         from its free balance: the share of the balance whose value exceeds the margin reserved
-    ///         on the token plus the protocol penalty shares its open episodes still owe.
-    /// @dev Delegatecall target of ClearingHouse._recoup, after the account's funding was settled.
-    ///      Reserved margin is never touched, and nothing is taken while a position of the account on
-    ///      the token is liquidatable, so a top-up first supports the live positions. The debt is kept
-    ///      per recipient (IClearingHouse.OwedLiquidationDebt): the insurance fund that made an advance
-    ///      and the fee router owed a penalty share, as the liquidated market had them when the debt
-    ///      arose. Each unit recovered goes to its recipient, not to the fund or router the market has
-    ///      now. The advances are repaid first, oldest recipient first, then the penalty shares, which
-    ///      come off totalBadDebt, where they were recorded. The units only move inside the vault, to
-    ///      the recipient's balance, and are booked for sweepRecoveredAdvances (a fund) or sweepFees
-    ///      (a router), so a recipient that cannot be paid never blocks the account's own call.
-    function recoupLiquidationDebt(address account, address quoteToken) external {
-        uint256 free = _recoupableUnits(account, quoteToken);
-        IClearingHouse.LiquidationDebt storage total = liquidationDebts[account][quoteToken];
-        address[] storage owing = liquidationDebtRecipients[account][quoteToken];
-        uint256 n = owing.length;
-        for (uint256 pass = 0; pass < 2; pass++) {
-            for (uint256 i = 0; i < n && free != 0; i++) {
-                address to = owing[i];
-                IClearingHouse.OwedLiquidationDebt storage d = liquidationDebtsOwedTo[account][to];
-                uint256 units = pass == 0 ? d.insurance : d.penalty;
-                if (units > free) units = free;
-                if (units == 0) continue;
-                free -= units;
-                if (pass == 0) {
-                    d.insurance -= units;
-                    total.insurance -= units;
-                    recoveredAdvances[to][quoteToken] += units;
-                    emit IClearingHouse.LiquidationDebtRecouped(account, quoteToken, to, units, 0);
-                } else {
-                    d.penalty -= units;
-                    total.penalty -= units;
-                    totalBadDebt -= units < totalBadDebt ? units : totalBadDebt;
-                    pendingLiqPenalties[to][quoteToken] += units;
-                    emit IClearingHouse.LiquidationDebtRecouped(account, quoteToken, to, 0, units);
+    /// @dev The one shortfall waterfall, reached only from a liquidation, for `units` token units a
+    ///      liquidated account's whole balance could not pay (a realized trade loss, or with `toPot`
+    ///      its unpaid funding owed to the market's receivers):
+    ///      1. the market's insurance fund pays into the vault, counted by the vault's balance delta
+    ///         (_drawInsurance, which reverts the liquidation if the fund's transfer fails);
+    ///      2. the quote token's unswept funding surplus is taken (protocol income is junior to users);
+    ///      3. the rest is spread pro rata over every vault balance in the token
+    ///         (CollateralVault.socializeLoss lowers the token's share index);
+    ///      4. only once every balance is gone, the funding pots of the token's markets are taken in
+    ///         turn (they hold what payers paid and receivers have not yet settled, which, like
+    ///         unrealized profit, is not cut while any balance remains);
+    ///      5. what exceeds all of them is recorded as uncovered.
+    ///      With `toPot` the covered part (steps 1 to 4) is added to the market's pot. Nothing is
+    ///      recorded as owed by anyone. Only the token's own markets are visited
+    ///      (MarketRegistry.marketIdsForQuote).
+    ///      Delegatecall target of ClearingHouseLogic._coverShortfall only: ClearingHouse forwards no
+    ///      call to it, so it cannot be reached from outside a liquidation.
+    function coverShortfall(bytes32 marketId, address account, uint256 units, bool toPot) external {
+        IMarketRegistry.Market memory m = IMarketRegistry(marketRegistry).getMarket(marketId);
+        uint256 fromInsurance = _drawInsurance(m, units);
+        uint256 rest = units - fromInsurance;
+        uint256 fromSurplus;
+        uint256 socialized;
+        if (rest != 0) {
+            bytes32[] memory ids = IMarketRegistry(marketRegistry).marketIdsForQuote(m.quoteToken);
+            for (uint256 i = 0; i < ids.length && fromSurplus < rest; i++) {
+                uint256 sp = fundingSurplus[ids[i]];
+                if (sp == 0) continue;
+                uint256 take = rest - fromSurplus < sp ? rest - fromSurplus : sp;
+                fundingSurplus[ids[i]] = sp - take;
+                fromSurplus += take;
+            }
+            rest -= fromSurplus;
+            if (rest != 0) {
+                uint256 removed = ICollateralVault(vault).socializeLoss(m.quoteToken, rest);
+                // A cut that leaves less than one unit in 1e18 wipes every balance: what it removed
+                // beyond `rest` is owned by no one and is booked as the market's surplus.
+                if (removed > rest) {
+                    fundingSurplus[marketId] += removed - rest;
+                    removed = rest;
                 }
-                ICollateralVault(vault).seize(account, to, quoteToken, units);
+                socialized = removed;
+                for (uint256 i = 0; i < ids.length && socialized < rest; i++) {
+                    // A funding shortfall is owed to this market's pot: taking from it would only be
+                    // credited straight back.
+                    if (toPot && ids[i] == marketId) continue;
+                    uint256 p = fundingPot[ids[i]];
+                    if (p == 0) continue;
+                    uint256 c = rest - socialized < p ? rest - socialized : p;
+                    fundingPot[ids[i]] = p - c;
+                    socialized += c;
+                }
             }
         }
-        // The recipients repaid in full leave the list; the rest keep their order.
-        uint256 kept;
-        for (uint256 i = 0; i < n; i++) {
-            address to = owing[i];
-            IClearingHouse.OwedLiquidationDebt storage d = liquidationDebtsOwedTo[account][to];
-            if (d.insurance != 0 || d.penalty != 0) owing[kept++] = to;
+        uint256 uncovered = rest - socialized;
+        IClearingHouse.ShortfallStats storage st = shortfallStats[m.quoteToken];
+        st.fromInsurance += fromInsurance;
+        st.fromSurplus += fromSurplus;
+        st.socialized += socialized;
+        if (toPot) {
+            st.unfundedFunding += uncovered;
+            fundingPot[marketId] += units - uncovered;
+        } else {
+            st.uncovered += uncovered;
         }
-        for (; n > kept; n--) owing.pop();
-    }
-
-    /// @dev Token units of the account's balance that are free to repay a liquidation debt: all of it
-    ///      when nothing is reserved on the token, else the share whose value exceeds the reserved
-    ///      margin plus the owed penalty shares, and nothing while a position is liquidatable.
-    function _recoupableUnits(address account, address quoteToken) internal view returns (uint256 free) {
-        free = ICollateralVault(vault).balanceOf(account, quoteToken);
-        if (free == 0) return 0;
-        uint256 reserved =
-            _reservedMarginForToken(account, quoteToken) + _owedPenaltyShares(account, quoteToken, bytes32(0));
-        if (reserved == 0) return free;
-        if (hasLiquidatable(account, quoteToken, bytes32(0), 1) == 1) return 0;
-        uint256 value = _quoteValueX18(quoteToken, free);
-        return value > reserved ? Calculations.mulDiv(free, value - reserved, value) : 0;
+        totalBadDebt += socialized + uncovered;
+        emit IClearingHouse.ShortfallCovered(
+            marketId, account, units, fromInsurance, fromSurplus, socialized, uncovered, toPot
+        );
     }
 
     /// @notice Bounds and locks a depositMargin top-up of `valueX18` already added to the position.
@@ -872,9 +896,18 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
         if (tradeFees + liqPenalties == 0) revert AmountZero();
         delete pendingTradeFees[fromRouter][token];
         delete pendingLiqPenalties[fromRouter][token];
+        // A socialized shortfall may have cut the router's balance below what is booked: only what is
+        // left moves, and the rest of the booking is dropped.
+        {
+            uint256 live = ICollateralVault(vault).balanceOf(fromRouter, token);
+            if (tradeFees + liqPenalties > live) {
+                if (tradeFees > live) tradeFees = live;
+                liqPenalties = live - tradeFees;
+            }
+        }
         pendingTradeFees[toRouter][token] += tradeFees;
         pendingLiqPenalties[toRouter][token] += liqPenalties;
-        ICollateralVault(vault).seize(fromRouter, toRouter, token, tradeFees + liqPenalties);
+        if (tradeFees + liqPenalties != 0) ICollateralVault(vault).seize(fromRouter, toRouter, token, tradeFees + liqPenalties);
         emit IClearingHouse.PendingFeesRerouted(fromRouter, toRouter, token, tradeFees, liqPenalties);
     }
 }

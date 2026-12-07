@@ -51,6 +51,9 @@ contract MarketRegistry is IMarketRegistry, AccessControlDefaultAdminRules {
     /// @notice Registered markets per fee router. The router reads it and refuses to change its
     ///         insurance fund while it is non-zero (FeeRouter.setInsuranceFund).
     mapping(address router => uint256) public override routerMarketCount;
+    /// @notice Registered market ids per quote token, in registration order (a market's quote token
+    ///         never changes). The clearing house's shortfall waterfall walks only these.
+    mapping(address quoteToken => bytes32[]) private _quoteMarketIds;
 
     /// @notice Max trade fee in basis points that governance allows (3.00%).
     uint16 public constant MAX_FEE_BPS = 300; // 3.00% cap
@@ -108,6 +111,7 @@ contract MarketRegistry is IMarketRegistry, AccessControlDefaultAdminRules {
         _checkOracleCadence(config.oracle);
         _storeMarket(config, market);
         marketIds.push(config.marketId);
+        _quoteMarketIds[config.quoteToken].push(config.marketId);
         IVAMM vamm = IVAMM(config.vamm);
         require(vamm.registry() == address(this), "vAMM registry mismatch");
         require(clearingHouse != address(0), "CH not set");
@@ -213,6 +217,11 @@ contract MarketRegistry is IMarketRegistry, AccessControlDefaultAdminRules {
     /// @notice Number of registered markets.
     function marketCount() external view returns (uint256) {
         return marketIds.length;
+    }
+
+    /// @inheritdoc IMarketRegistry
+    function marketIdsForQuote(address quoteToken) external view override returns (bytes32[] memory) {
+        return _quoteMarketIds[quoteToken];
     }
 
     function _storeMarket(

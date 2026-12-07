@@ -79,5 +79,11 @@ interface IMarketRegistry {
     function pauseMarket(bytes32 marketId, bool paused) external;
 
     function getMarket(bytes32 marketId) external view returns (Market memory);
+    /// @notice Number of markets ever added (the length of marketIds).
+    function marketCount() external view returns (uint256);
+    /// @notice The id of the `index`-th market added.
+    function marketIds(uint256 index) external view returns (bytes32);
+    /// @notice The ids of every market quoted in `quoteToken`, in registration order.
+    function marketIdsForQuote(address quoteToken) external view returns (bytes32[] memory);
     function isActive(bytes32 marketId) external view returns (bool);
 }
