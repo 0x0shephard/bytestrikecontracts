@@ -733,17 +733,24 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
         uint256 debitX18
     ) internal returns (uint256 paid, uint256 unpaidX18) {
         (uint256 value, uint256 reserved) = _unowedBacking(account, quoteToken, marketId);
-        uint256 cap = _capX18(position.margin, value, reserved);
-        uint256 paidX18 = debitX18 < cap ? debitX18 : cap;
-        paid = _pnlToQuoteUnits(paidX18, quoteToken, true);
         uint256 available = ICollateralVault(vault).balanceOf(account, quoteToken);
-        if (paid > available) {
-            paid = available;
-            paidX18 = Calculations.mulDiv(available, 1e18, ICollateralVault(vault).getConfig(quoteToken).baseUnit);
+        // The cap is a value at the quote price; it is spent as the tokens that value is worth, and
+        // the debit is paid in tokens at par. Converting the cap to tokens at the balance's own rate
+        // keeps one settlement final: below par, a value cap paid at par would leave debt while the
+        // account still holds the tokens to pay it, and the next settlement would pay it.
+        uint256 balanceValue = available == 0 ? 0 : _quoteValueX18(quoteToken, available);
+        uint256 capUnits = balanceValue == 0
+            ? 0
+            : Calculations.mulDiv(_capX18(position.margin, value, reserved), available, balanceValue);
+        paid = _pnlToQuoteUnits(debitX18, quoteToken, true);
+        uint256 paidX18 = debitX18;
+        if (capUnits < paid) {
+            paid = capUnits;
+            paidX18 = Calculations.mulDiv(paid, 1e18, ICollateralVault(vault).getConfig(quoteToken).baseUnit);
         }
         unpaidX18 = debitX18 - paidX18;
-        if (paid > 0) ICollateralVault(vault).settlePnL(account, quoteToken, -int256(paid));
-        if (paidX18 > 0) {
+        if (paid > 0) {
+            ICollateralVault(vault).settlePnL(account, quoteToken, -int256(paid));
             _reduceMargin(
                 account,
                 position,

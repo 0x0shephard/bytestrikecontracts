@@ -395,11 +395,15 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
         uint256 cap = value >= r.reserved
             ? r.margin[i] + (value - r.reserved)
             : Calculations.mulDiv(r.margin[i], value, r.reserved);
-        uint256 paidX18 = debit < cap ? debit : cap;
-        uint256 units = Calculations.mulDivRoundingUp(paidX18, r.baseUnit, 1e18);
-        if (units > r.bal) {
-            units = r.bal;
-            paidX18 = Calculations.mulDiv(r.bal, 1e18, r.baseUnit);
+        // Mirrors ClearingHouseLogic._chargeFunding: the value cap is spent as tokens at the
+        // balance's own rate, and the debit is paid in tokens at par.
+        uint256 balanceValue = r.bal == 0 ? 0 : _quoteValueX18(r.quote, r.bal);
+        uint256 capUnits = balanceValue == 0 ? 0 : Calculations.mulDiv(cap, r.bal, balanceValue);
+        uint256 units = Calculations.mulDivRoundingUp(debit, r.baseUnit, 1e18);
+        uint256 paidX18 = debit;
+        if (capUnits < units) {
+            units = capUnits;
+            paidX18 = Calculations.mulDiv(units, 1e18, r.baseUnit);
         }
         r.bal -= units;
         uint256 cut = paidX18 == 0 || value >= r.reserved
