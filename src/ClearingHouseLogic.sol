@@ -267,6 +267,13 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
             lossCapUnits =
                 _pnlToQuoteUnits(_capX18(position.margin, backingValue, backingReserved), m.quoteToken, true);
         }
+        // Pre-trade backing of a voluntary pure reduction, for its fee check below.
+        bool pureReduction = (s0 > 0 && s1 >= 0 && s1 < s0) || (s0 < 0 && s1 <= 0 && s1 > s0);
+        uint256 reduceValue = backingValue;
+        uint256 reduceReserved = backingReserved;
+        if (pureReduction && !isLiquidation && realized >= 0) {
+            (reduceValue, reduceReserved) = _unowedBacking(account, m.quoteToken, marketId);
+        }
 
         position.size = s1;
         // A voluntary trade happens only while the position is healthy: a later liquidation is a new
@@ -438,15 +445,23 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
             // reduction checks only its fee, so de-risking is not blocked; on a zero-fee market it
             // must still leave the protocol penalty shares the account owes on the token covered,
             // as the fee check does elsewhere, so a fill cannot give their backing away.
-            bool pureReduction = (s0 > 0 && s1 >= 0 && s1 < s0) || (s0 < 0 && s1 <= 0 && s1 > s0);
-            if (
+            // An account whose quote value was already below its reserved margin (after a socialized
+            // loss or a quote depeg) cannot meet that check, so its reduction instead may not lower
+            // value / reserved margin once the fee is paid: de-risking stays open exactly when it
+            // matters, and it never strips the backing of the account's other positions.
+            if (pureReduction && reduceValue < reduceReserved) {
+                (uint256 valueAfter, uint256 reservedAfter) = _quoteBacking(account, m.quoteToken);
+                if (valueAfter < tradeFee || (valueAfter - tradeFee) * reduceReserved < reduceValue * reservedAfter) {
+                    revert InsufficientQuoteCollateral();
+                }
+            } else if (
                 tradeFee > 0 || !pureReduction
                     || (m.feeBps == 0 && _owedPenaltyShares(account, m.quoteToken, marketId) != 0)
             ) {
                 _ensureAvailableCollateral(account, tradeFee, m.quoteToken, marketId);
             }
             if (tradeFee > 0) {
-                _routeTradeFee(account, tradeFee, m);
+                _routeTradeFee(account, tradeFee, m, pureReduction && reduceValue < reduceReserved);
             }
         }
 
@@ -857,11 +872,23 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
         if (!ok) assembly ("memory-safe") { revert(add(ret, 32), mload(ret)) }
     }
 
-    function _routeTradeFee(address account, uint256 fee, IMarketRegistry.Market memory m) internal {
+    /// @dev With `fromBalance` (an underbacked account's reduction, whose backing ratio the caller has
+    ///      checked with the fee) the fee is taken from the balance itself, as no free collateral exists.
+    function _routeTradeFee(address account, uint256 fee, IMarketRegistry.Market memory m, bool fromBalance) internal {
         if (fee == 0 || m.feeRouter == address(0)) return;
 
         uint256 feeInQuoteDecimals = _notionalToQuoteUnits(fee, m.quoteToken);
         if (feeInQuoteDecimals == 0) return;
+        if (fromBalance) {
+            ICollateralVault(vault).seize(account, m.feeRouter, m.quoteToken, feeInQuoteDecimals);
+            (bool pushed,) = address(this).call(
+                abi.encodeWithSignature(
+                    "pushFee(address,address,uint256,bool)", m.feeRouter, m.quoteToken, feeInQuoteDecimals, false
+                )
+            );
+            if (!pushed) pendingTradeFees[m.feeRouter][m.quoteToken] += feeInQuoteDecimals;
+            return;
+        }
 
         // The fee is booked to the router's vault balance first. Withdrawing it to the router and
         // splitting it run as one self-call (ClearingHouse.pushFee); if that fails (withdrawals or
