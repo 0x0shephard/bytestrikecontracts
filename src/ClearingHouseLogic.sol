@@ -221,9 +221,13 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
         } else if ((s0 > 0 && baseDelta > 0) || (s0 < 0 && baseDelta < 0)) {
             uint256 oldNotional = absS0 * position.entryPriceX18;
             uint256 newNotional = oldNotional + (absBaseDelta * execPxX18);
-            // Rounded toward the smaller loss (down for a long, up for a short), so the averaged
-            // position's unrealized loss never exceeds the losses its slices reserved.
-            position.entryPriceX18 = s0 > 0 ? newNotional / absS1 : (newNotional + absS1 - 1) / absS1;
+            // Rounded against the trader (up for a long, down for a short): each averaging step
+            // drops a fraction of a value-wei per unit of size, and rounded the trader's way those
+            // fractions would accumulate into PnL the curve never paid (with an 18-decimal quote
+            // token, liabilities without tokens). The slice losses reserved at open can then fall
+            // short of the averaged position's loss by under one value-wei per unit, which the
+            // margin checks' rounding already tolerates.
+            position.entryPriceX18 = s0 > 0 ? (newNotional + absS1 - 1) / absS1 : newNotional / absS1;
         } else {
             uint256 reduceAmt = absBaseDelta <= absS0 ? absBaseDelta : absS0;
             bool flips = (s0 > 0 && s1 < 0) || (s0 < 0 && s1 > 0);
@@ -234,6 +238,12 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
             } else {
                 realized = (int256(position.entryPriceX18) - int256(closePxX18)) * int256(reduceAmt) / 1e18;
             }
+            // The entry and close prices are each rounded by under one value-wei per unit of base
+            // (some in the trader's favour), and the division above truncates toward zero. Realized
+            // PnL is lowered by that bound so the trader is never booked more than the curve's quote
+            // amounts give; with an 18-decimal quote token nothing later absorbs the error, and it
+            // would accrue as liabilities without tokens.
+            realized -= int256(2 * ((reduceAmt + 1e18 - 1) / 1e18) + 1);
 
             if (absS1 == 0) {
                 position.entryPriceX18 = 0;
@@ -353,6 +363,9 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
             uint256 tradeNotional = Calculations.mulDivRoundingUp(absBaseDelta, imrPrice, 1e18);
             uint256 marginRequired = Calculations.mulDivRoundingUp(tradeNotional, rp.imrBps, BPS_DENOMINATOR)
                 + _sliceLoss(baseDelta > 0, execPxX18, absBaseDelta, oraclePrice);
+            // An increase averages the entry against the trader, by under one value-wei per unit of
+            // the new size; that much more of the position's loss is reserved with the slice.
+            if (s0 != 0) marginRequired += (absS1 + 1e18 - 1) / 1e18;
             if (!isLiquidation && marginRequired > 0) {
                 _ensureAvailableCollateral(account, marginRequired, m.quoteToken, marketId);
             }

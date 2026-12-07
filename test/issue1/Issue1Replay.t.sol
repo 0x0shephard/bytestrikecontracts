@@ -970,4 +970,25 @@ contract Issue1ReplayTest is Issue1LedgerBase {
         assertGt(_absSize(alice, ETH_PERP), 0, "fixture: not capped");
         assertGt(getCollateralBalance(liquidator) + usdc.balanceOf(liquidator), keeper0, "keeper unpaid on a solvent account");
     }
+
+    /// @notice A long scaled in many times at falling prices and then closed leaves the vault holding
+    ///         at least what it owes (18-decimal quote token): the averaged entry is rounded against
+    ///         the trader, so its per-step error never accumulates into unbacked PnL (fix review F-003).
+    function test_Hunt_AveragedEntryNoDust() public {
+        fundAndDeposit(alice, 1_000_000e18);
+        fundAndDeposit(bob, 1_000_000e18);
+        vm.prank(alice);
+        clearingHouse.openPosition(ETH_PERP, true, 100e18 + 123_456_789, 0);
+        for (uint256 i; i < 25; i++) {
+            vm.prank(bob);
+            clearingHouse.openPosition(ETH_PERP, false, uint128(3e18 + i * 7_777_777), 0);
+            vm.prank(alice);
+            clearingHouse.openPosition(ETH_PERP, true, uint128(1e18 + i * 1_234_567_891), 0);
+        }
+        _closeAll(alice, ETH_PERP);
+        _closeAll(bob, ETH_PERP);
+        uint256 owed = vault.totalBalances(address(usdc)) + clearingHouse.fundingPot(ETH_PERP)
+            + clearingHouse.fundingSurplus(ETH_PERP);
+        assertGe(usdc.balanceOf(address(vault)), owed, "liabilities without tokens");
+    }
 }
