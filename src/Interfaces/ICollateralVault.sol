@@ -79,6 +79,8 @@ interface ICollateralVault {
     event OracleSet(address indexed oracle);
     event ClearinghouseSet(address indexed clearinghouse);
     event PnLSettled(address indexed user, address indexed token, int256 amount);
+    /// @notice A liquidation shortfall was socialized over the token's balances.
+    event LossSocialized(address indexed token, uint256 amount, uint256 newLossIndex, uint256 totalBalances);
 
     // ===== Admin wiring =====
     /// @notice Set the global Oracle used for valuation helpers.
@@ -114,6 +116,8 @@ interface ICollateralVault {
     /// @notice Withdraw up to `budget` of a user's collateral to a destination so that the user's
     ///         balance is debited at most `budget`, a sender-side surcharge of the token included
     ///         (CH only). Used for the protocol's own withdrawals, which hold exactly what they send.
+    ///         With `user` 0 it sends tokens the vault holds for no account (a market's funding
+    ///         surplus, booked by the clearing house) and debits no balance.
     /// @return received Actual amount received by destination.
     /// @return debited What the user's balance was debited: the amount sent plus any surcharge.
     function withdrawWithin(address user, address token, uint256 budget, address to)
@@ -132,6 +136,19 @@ interface ICollateralVault {
 
     // ===== Views =====
     function balanceOf(address user, address token) external view returns (uint256);
+    /// @notice Lowers every balance in `token` pro rata so that their sum falls by `amount` (capped at
+    ///         that sum), through the token's share index. ClearingHouse only, for a liquidation
+    ///         shortfall that insurance and funding surplus did not cover. Returns the amount removed,
+    ///         which is the whole sum when less than one unit in 1e18 would be left (a wipe-out, which
+    ///         also pauses the token's deposits).
+    function socializeLoss(address token, uint256 amount) external returns (uint256 removed);
+    /// @notice Sum of all balances in `token` (the vault's liability in it), at least the sum of
+    ///         balanceOf over every holder.
+    function totalBalances(address token) external view returns (uint256);
+    /// @notice The token's share index (1e27 = no loss socialized since the last wipe-out).
+    function lossIndex(address token) external view returns (uint256);
+    /// @notice A holder's shares in `token`; balanceOf is shares * lossIndex / 1e27, rounded down.
+    function sharesOf(address user, address token) external view returns (uint256);
     function totalOf(address token) external view returns (uint256);
     function getConfig(address token) external view returns (CollateralConfig memory);
 

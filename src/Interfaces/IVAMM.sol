@@ -63,6 +63,8 @@ interface IVAMM {
     function currentCumulativeLongReceivePerUnitX18() external view returns (uint256);
     function currentCumulativeShortPayPerUnitX18() external view returns (uint256);
     function currentCumulativeShortReceivePerUnitX18() external view returns (uint256);
+    function currentCumulativeLongSurplusPerUnitX18() external view returns (uint256);
+    function currentCumulativeShortSurplusPerUnitX18() external view returns (uint256);
 
     /// @notice Push open interest from ClearingHouse to vAMM for balanced funding scaling.
     function updateOpenInterest(uint256 longOI, uint256 shortOI) external;

@@ -12,7 +12,8 @@ import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 
 /// @notice Storage layout and shared helpers of the ClearingHouse delegatecall targets
 ///         (ClearingHouseLogic and ClearingHouseViews).
-/// @dev Storage layout MUST mirror ClearingHouse exactly (slots 11-12 are placeholders).
+/// @dev Storage layout MUST mirror ClearingHouse exactly (slots 11-12 are placeholders); checked by
+///      script/check-storage-layout.sh.
 ///      Any addition/removal of storage variables in ClearingHouse must be reflected here.
 abstract contract ClearingHouseLogicBase {
     // =========================================================================
@@ -41,23 +42,10 @@ abstract contract ClearingHouseLogicBase {
     mapping(address => mapping(address => uint256)) internal pendingLiqPenalties; // slot 17
     mapping(bytes32 => IClearingHouse.HoldingFee) internal holdingFees; // slot 18
     mapping(bytes32 => uint256) internal holdingFeeLiveSecondsAt; // slot 19
-    mapping(address => mapping(address => IClearingHouse.LiquidationDebt)) internal liquidationDebts; // slot 20
-
-    mapping(address => mapping(bytes32 => IClearingHouse.MarginLock)) internal marginLocks; // slot 21
-    mapping(address => mapping(address => IClearingHouse.OwedLiquidationDebt)) internal liquidationDebtsOwedTo; // slot 22
-    mapping(address => mapping(address => address[])) internal liquidationDebtRecipients; // slot 23
-    mapping(address => mapping(address => uint256)) internal recoveredAdvances; // slot 24
-    address internal backstopAccount; // slot 25
-    mapping(address => mapping(bytes32 => IClearingHouse.FundingAdvance)) internal fundingAdvances; // slot 26
-
-    /// @dev `closeQuote` values of ClearingHouseLogic.applyTrade that mark the legs of a transfer of
-    ///      a position between two accounts at the index (ClearingHouseSettlement.settleDebt). No swap
-    ///      took place, so no trade fee is charged, and no such leg flips a position. OFF_CURVE is the
-    ///      giving account's reduction. OFF_CURVE_TAKER is a leg of the receiving (backstop) account:
-    ///      it reserves initial margin at the index alone, so a pushed mark cannot raise it, and tops
-    ///      the position up to initial margin from the account's free collateral instead of reverting.
-    uint256 internal constant OFF_CURVE = type(uint256).max;
-    uint256 internal constant OFF_CURVE_TAKER = type(uint256).max - 1;
+    mapping(address => mapping(bytes32 => IClearingHouse.MarginLock)) internal marginLocks; // slot 20
+    mapping(bytes32 => uint256) internal fundingPot; // slot 21
+    mapping(address => mapping(bytes32 => uint256)) internal fundingClaims; // slot 22
+    mapping(address => IClearingHouse.ShortfallStats) internal shortfallStats; // slot 23
 
     uint256 internal constant BPS_DENOMINATOR = 10_000;
 
@@ -81,57 +69,35 @@ abstract contract ClearingHouseLogicBase {
     error ExceedsMaxNetOI();
     error InvalidHoldingFeeRate();
     error BackingRatioLowered();
-    error LiquidationDebtOutstanding();
     error SurplusNotBooked();
     error InvalidFeeRoute();
-    error InvalidBackstop();
-    error NoLiquidationDebt();
-    error NoProfitAtIndex();
     error HasLiquidatablePosition();
 
     // =========================================================================
     // Shared helpers
     // =========================================================================
 
-    /// @dev Adds to what a liquidated account owes on `quoteToken` (IClearingHouse.LiquidationDebt) and
-    ///      to the part of it owed for `marketId`, which joins the account's list of markets owed on
-    ///      the token with its first unit.
-    function _recordLiquidationDebt(
-        address account,
-        address quoteToken,
-        bytes32 marketId,
-        address recipient,
-        uint256 insuranceUnits,
-        uint256 penaltyUnits
-    ) internal {
-        IClearingHouse.LiquidationDebt storage d = liquidationDebts[account][quoteToken];
-        d.insurance += insuranceUnits;
-        d.penalty += penaltyUnits;
-        d.marketId = marketId;
-        IClearingHouse.OwedLiquidationDebt storage od = liquidationDebtsOwedTo[account][recipient];
-        if (od.insurance == 0 && od.penalty == 0) liquidationDebtRecipients[account][quoteToken].push(recipient);
-        od.insurance += insuranceUnits;
-        od.penalty += penaltyUnits;
-        emit IClearingHouse.LiquidationDebtRecorded(account, quoteToken, marketId, insuranceUnits, penaltyUnits);
-    }
-
     /// @dev Pays up to `amount` quote tokens from the market's insurance fund into the vault, capped
     /// at the fund's tracked balance (what payout enforces). Returns the amount the vault received
     /// (its balance delta, net of any transfer fee); 0 if the fund
-    /// is unset, holds a different token, is empty, or the payout reverts.
+    /// is unset, holds a different token or is empty. A payout that reverts (the quote token paused,
+    /// or the fund's address blocked by the issuer) reverts the liquidation: the fund is senior to
+    /// every balance, and treating it as empty would socialize what it holds for good.
     function _drawInsurance(IMarketRegistry.Market memory m, uint256 amount) internal returns (uint256 paid) {
         if (m.insuranceFund == address(0)) return 0;
         IInsuranceFund fund = IInsuranceFund(m.insuranceFund);
         if (fund.quoteToken() != m.quoteToken) return 0;
         uint256 tracked = fund.totalReceived() - fund.totalPaid();
+        // payout refuses a fund holding no tokens; capping at what it holds leaves only a failed
+        // transfer to revert.
+        uint256 held = IERC20(m.quoteToken).balanceOf(address(fund));
+        if (held < tracked) tracked = held;
         paid = amount < tracked ? amount : tracked;
         if (paid == 0) return 0;
         // Only what the vault actually received backs the loss: a quote token with a transfer fee
-        // delivers less than the payout, and the shortfall must stay in the bad debt.
+        // delivers less than the payout, and the rest of the shortfall goes on down the waterfall.
         uint256 before = IERC20(m.quoteToken).balanceOf(vault);
-        try fund.payout(vault, paid) {} catch {
-            return 0;
-        }
+        fund.payout(vault, paid);
         uint256 received = IERC20(m.quoteToken).balanceOf(vault) - before;
         if (received < paid) paid = received;
     }
@@ -174,7 +140,18 @@ abstract contract ClearingHouseLogicBase {
         IClearingHouse.PositionView storage position = positions[account][marketId];
         if (position.size == 0) return 0;
         IMarketRegistry.Market memory m = IMarketRegistry(marketRegistry).getMarket(marketId);
-        IVAMM vamm = IVAMM(m.vamm);
+        return _pendingFundingRaw(position, m.vamm)
+            - int256(_holdingFeeDue(position, m.oracle, _holdingFeeIndex(marketId, m.vamm)));
+    }
+
+    /// @dev Funding not yet settled for an open position on `vamm`, from its current (accrued)
+    ///      indices, without the holding fee.
+    function _pendingFundingRaw(IClearingHouse.PositionView storage position, address vammAddr)
+        internal
+        view
+        returns (int256)
+    {
+        IVAMM vamm = IVAMM(vammAddr);
         uint256 payDelta;
         uint256 receiveDelta;
         if (position.size > 0) {
@@ -185,11 +162,9 @@ abstract contract ClearingHouseLogicBase {
             receiveDelta = vamm.currentCumulativeShortReceivePerUnitX18() - position.lastFundingReceiveIndex;
         }
         uint256 absSize = uint256(position.size > 0 ? position.size : -position.size);
-        return (
-            receiveDelta >= payDelta
-                ? int256(Calculations.mulDiv(receiveDelta - payDelta, absSize, 1e18))
-                : -int256(Calculations.mulDivRoundingUp(payDelta - receiveDelta, absSize, 1e18))
-        ) - int256(_holdingFeeDue(position, m.oracle, _holdingFeeIndex(marketId, m.vamm)));
+        return receiveDelta >= payDelta
+            ? int256(Calculations.mulDiv(receiveDelta - payDelta, absSize, 1e18))
+            : -int256(Calculations.mulDivRoundingUp(payDelta - receiveDelta, absSize, 1e18));
     }
 
     function _reservedMarginForToken(address account, address quoteToken) internal view returns (uint256 reserved) {

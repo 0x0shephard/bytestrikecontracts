@@ -536,6 +536,27 @@ contract vAMM is Initializable, UUPSUpgradeable, Ownable2StepUpgradeable, IVAMM 
 		return _cumulativeShortReceivePerUnitX18;
 	}
 
+	/// @notice cumulativeLongSurplusPerUnitX18 as the next accrual would leave it (view mirror of
+	///         _accrueFundingUntil, as the other current* views).
+	function currentCumulativeLongSurplusPerUnitX18() external view returns (uint256) {
+		int256 fundingRateX18 = _computeFundingRate();
+		if (fundingRateX18 > 0 && totalLongOI > totalShortOI && totalShortOI > 0) {
+			return _cumulativeLongSurplusPerUnitX18
+				+ (uint256(fundingRateX18) * (totalLongOI - totalShortOI)) / totalLongOI;
+		}
+		return _cumulativeLongSurplusPerUnitX18;
+	}
+
+	/// @notice cumulativeShortSurplusPerUnitX18 as the next accrual would leave it.
+	function currentCumulativeShortSurplusPerUnitX18() external view returns (uint256) {
+		int256 fundingRateX18 = _computeFundingRate();
+		if (fundingRateX18 < 0 && totalShortOI > totalLongOI && totalLongOI > 0) {
+			return _cumulativeShortSurplusPerUnitX18
+				+ (uint256(-fundingRateX18) * (totalShortOI - totalLongOI)) / totalShortOI;
+		}
+		return _cumulativeShortSurplusPerUnitX18;
+	}
+
 	/// @notice Returns the cached oracle index price used for continuous funding accrual.
 	function cachedIndexPrice() external view returns (uint256) {
 		return _cachedIndexPriceX18;

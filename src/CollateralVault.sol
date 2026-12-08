@@ -30,10 +30,36 @@ contract CollateralVault is ICollateralVault, AccessControlDefaultAdminRules {
     uint256 public constant BPS_DENOMINATOR = 10_000;
     /// @notice Per-token configuration keyed by token address.
     mapping(address token => CollateralConfig) public collateralConfigs;
-    /// @notice Per-user balances for each token held in the vault.
-    mapping(address user => mapping(address token => uint256 amount)) public userBalances;
+    /// @dev Per-user shares of each token held in the vault. A balance is shares * lossIndex / 1e27,
+    ///      rounded down (balanceOf); a credit mints shares rounded down and a debit burns them rounded
+    ///      up, so the sum of balances never exceeds totalBalances.
+    mapping(address user => mapping(address token => uint256 shares)) internal _shares;
     /// @notice List of registered collateral token addresses for iteration in views.
     address[] public registeredTokens;
+    /// @notice Sum of all balances per token, in token units: the vault's liability in the token. Moves
+    ///         by exactly the amount of every credit and debit, and by the amount socializeLoss removes.
+    mapping(address token => uint256 amount) public override totalBalances;
+    /// @dev Share index per token (RAY = 1e27, stored as 0 until the first socialization). Never rises
+    ///      except back to RAY when a new epoch starts.
+    mapping(address token => uint256 index) internal _lossIndex;
+    /// @notice Epoch counter per token. A socialization that would take the index below MIN_INDEX
+    ///         starts a new epoch at RAY, so the index never loses precision; a wipe-out (nothing
+    ///         left) is the case whose carry is 0.
+    mapping(address token => uint256 epoch) public lossEpoch;
+    /// @dev Epoch the holder's shares were minted in.
+    mapping(address user => mapping(address token => uint256 epoch)) internal _shareEpoch;
+    /// @notice The index an epoch ended at, by which its shares convert into the next epoch's
+    ///         (0 for a wipe-out: the epoch's shares are worth nothing).
+    mapping(address token => mapping(uint256 epoch => uint256 index)) public epochCarry;
+    /// @notice Precision of the share index.
+    uint256 public constant RAY = 1e27;
+    /// @notice Below this index a socialization starts a new epoch, carrying every balance over, so
+    ///         the relative rounding of later socializations and credits stays under 1e-18.
+    uint256 public constant MIN_INDEX = 1e18;
+    /// @notice Set by a wipe-out of the token's balances: every deposit path, depositForMargin
+    ///         included, is refused until the admin reopens deposits (setPause), because the token's
+    ///         open positions have no collateral and new money would bear their later losses.
+    mapping(address token => bool) public wipedOut;
     /// @notice Additional admin role besides DEFAULT_ADMIN_ROLE.
     bytes32 public constant VAULT_ADMIN_ROLE = keccak256("VAULT_ADMIN_ROLE");
 
@@ -144,6 +170,7 @@ contract CollateralVault is ICollateralVault, AccessControlDefaultAdminRules {
         CollateralConfig storage cfg = collateralConfigs[token];
         cfg.depositPaused = depositsPaused;
         cfg.withdrawPaused = withdrawalsPaused;
+        if (!depositsPaused) wipedOut[token] = false;
         emit PauseUpdated(token, depositsPaused, withdrawalsPaused);
     }
 
@@ -157,7 +184,8 @@ contract CollateralVault is ICollateralVault, AccessControlDefaultAdminRules {
     function deposit(address token, uint256 amount, address onBehalfOf) external onlyClearingHouse override returns (uint256 received) {
         CollateralConfig memory cfg = collateralConfigs[token];
         require(cfg.enabled, "CV: token disabled");
-        require(!cfg.depositPaused, "CV: deposits paused");
+        // After a wipe-out only setPause reopens deposits (setCollateralParams does not clear wipedOut).
+        require(!cfg.depositPaused && !wipedOut[token], "CV: deposits paused");
         require(amount > 0, "CV: amount=0");
         require(onBehalfOf != address(0), "CV: zero address");
         
@@ -167,19 +195,20 @@ contract CollateralVault is ICollateralVault, AccessControlDefaultAdminRules {
         received = IERC20(token).balanceOf(address(this)) - beforeBal;
         // Enforce caps (0 means unlimited) using the credited amount.
         if (cfg.accountCap != 0) {
-            require(userBalances[onBehalfOf][token] + received <= cfg.accountCap, "CV: account cap");
+            require(_balanceOf(onBehalfOf, token) + received <= cfg.accountCap, "CV: account cap");
         }
         if (cfg.cap != 0) {
             require(IERC20(token).balanceOf(address(this)) <= cfg.cap, "CV: token cap");
         }
-        userBalances[onBehalfOf][token] += received;
+        _credit(onBehalfOf, token, received);
         emit Deposit(msg.sender, token, amount, onBehalfOf, received);
         return received;
 
     }
 
     /// @notice Deposit collateral that ClearingHouse adds to an open position's margin. CH only.
-    /// @dev Ignores the deposit pause, the caps and the enabled flag, so a position can be topped up
+    /// @dev Refused after a wipe-out until the admin reopens deposits (wipedOut). Otherwise ignores
+    /// the deposit pause, the caps and the enabled flag, so a position can be topped up
     /// while they bind, including while its quote token is being retired (disabled for new deposits);
     /// ClearingHouse.depositMargin bounds each top-up by the position's shortfall from its initial margin.
     /// @param token ERC20 collateral token.
@@ -189,11 +218,12 @@ contract CollateralVault is ICollateralVault, AccessControlDefaultAdminRules {
     function depositForMargin(address token, uint256 amount, address onBehalfOf) external onlyClearingHouse override returns (uint256 received) {
         require(amount > 0, "CV: amount=0");
         require(onBehalfOf != address(0), "CV: zero address");
+        require(!wipedOut[token], "CV: deposits paused");
 
         uint256 beforeBal = IERC20(token).balanceOf(address(this));
         IERC20(token).safeTransferFrom(onBehalfOf, address(this), amount);
         received = IERC20(token).balanceOf(address(this)) - beforeBal;
-        userBalances[onBehalfOf][token] += received;
+        _credit(onBehalfOf, token, received);
         emit Deposit(msg.sender, token, amount, onBehalfOf, received);
     }
 
@@ -213,9 +243,7 @@ contract CollateralVault is ICollateralVault, AccessControlDefaultAdminRules {
         require(amount > 0, "CV: amount=0");
         require(user != address(0), "CV: zero address");
         require(to != address(0), "CV: to zero address");
-        require(userBalances[user][token] >= amount, "CV: insufficient balance");
-
-        userBalances[user][token] -= amount;
+        _debit(user, token, amount);
 
         // Balance deltas: what the destination received and what the vault actually lost
         uint256 balanceBefore = IERC20(token).balanceOf(to);
@@ -227,8 +255,8 @@ contract CollateralVault is ICollateralVault, AccessControlDefaultAdminRules {
         // Sender-side surcharge: the vault lost more than `amount`; the withdrawing account pays it
         if (vaultAfter + amount < vaultBefore) {
             uint256 surcharge = vaultBefore - vaultAfter - amount;
-            require(userBalances[user][token] >= surcharge, "CV: surcharge exceeds balance");
-            userBalances[user][token] -= surcharge;
+            require(_balanceOf(user, token) >= surcharge, "CV: surcharge exceeds balance");
+            _debit(user, token, surcharge);
             emit WithdrawSurcharge(user, token, surcharge);
         }
 
@@ -249,9 +277,10 @@ contract CollateralVault is ICollateralVault, AccessControlDefaultAdminRules {
     {
         require(!collateralConfigs[token].withdrawPaused, "CV: withdrawals paused");
         require(budget > 0, "CV: amount=0");
-        require(user != address(0), "CV: zero address");
         require(to != address(0), "CV: to zero address");
-        require(userBalances[user][token] >= budget, "CV: insufficient balance");
+        // `user` 0 sends tokens the vault holds for no account (a market's funding surplus, which the
+        // clearing house books): no balance is checked or debited, and the caller keeps the booking.
+        if (user != address(0)) require(_balanceOf(user, token) >= budget, "CV: insufficient balance");
 
         uint256 balanceBefore = IERC20(token).balanceOf(to);
         // A token without a surcharge goes out whole in one transfer. sendWhole reverts when the
@@ -265,7 +294,7 @@ contract CollateralVault is ICollateralVault, AccessControlDefaultAdminRules {
         received = IERC20(token).balanceOf(to) - balanceBefore;
         // The ledger never keeps more than the vault kept.
         if (debited < sent) debited = sent;
-        userBalances[user][token] -= debited;
+        if (user != address(0)) _debit(user, token, debited);
 
         if (debited > sent) emit WithdrawSurcharge(user, token, debited - sent);
         emit Withdraw(msg.sender, user, token, sent, to, received);
@@ -283,11 +312,10 @@ contract CollateralVault is ICollateralVault, AccessControlDefaultAdminRules {
     function seize(address from, address to, address token, uint256 amount) external onlyClearingHouse override {
         require(amount > 0, "CV: amount=0");
         require(from != address(0) && to != address(0), "CV: zero address");
-        require(userBalances[from][token] >= amount, "CV: insufficient balance");
         // No accountCap check: seize only moves existing collateral between internal balances
         // (liquidator incentive, fee router) and adds no deposit, so the deposit cap does not apply.
-        userBalances[from][token] -= amount;
-        userBalances[to][token] += amount;
+        _debit(from, token, amount);
+        _credit(to, token, amount);
         emit Seize(from, to, token, amount);
     }
 
@@ -300,13 +328,104 @@ contract CollateralVault is ICollateralVault, AccessControlDefaultAdminRules {
     function settlePnL(address user, address token, int256 amount) external onlyClearingHouse override {
         require(user != address(0), "CV: zero address");
         if (amount > 0) {
-            userBalances[user][token] += uint256(amount);
+            _credit(user, token, uint256(amount));
         } else if (amount < 0) {
-            uint256 debit = uint256(-amount);
-            require(userBalances[user][token] >= debit, "CV: insufficient balance");
-            userBalances[user][token] -= debit;
+            _debit(user, token, uint256(-amount));
         }
         emit PnLSettled(user, token, amount);
+    }
+
+    /// @inheritdoc ICollateralVault
+    /// @dev The index falls by the ratio (total - removed) / total, rounded down, so every balance
+    ///      falls in proportion and their sum by at least `removed`. Removing the whole total (a
+    ///      wipe-out) starts a new epoch: every existing share is worth nothing and the index is reset,
+    ///      so later deposits are not cut by the past loss.
+    function socializeLoss(address token, uint256 amount) external onlyClearingHouse override returns (uint256 removed) {
+        uint256 total = totalBalances[token];
+        removed = amount < total ? amount : total;
+        if (removed == 0) return 0;
+        uint256 left = total - removed;
+        uint256 newIndex = left == 0 ? 0 : Calculations.mulDiv(_index(token), left, total);
+        if (newIndex == 0) {
+            // A wipe-out (or less than one unit in 1e18 left, which no balance could hold): every
+            // balance goes, and deposits pause, because the token's open positions now have no
+            // collateral and a new deposit would bear their later losses. The admin reopens
+            // deposits (setPause) once that book is closed.
+            removed = total;
+            left = 0;
+            wipedOut[token] = true;
+            CollateralConfig storage cfg = collateralConfigs[token];
+            if (!cfg.depositPaused) {
+                cfg.depositPaused = true;
+                emit PauseUpdated(token, true, cfg.withdrawPaused);
+            }
+        }
+        if (newIndex < MIN_INDEX) {
+            // New epoch: shares carry over at newIndex (each balance is kept, rounded down), and the
+            // index restarts at RAY with full precision.
+            uint256 epoch = lossEpoch[token];
+            epochCarry[token][epoch] = newIndex;
+            lossEpoch[token] = epoch + 1;
+            delete _lossIndex[token];
+            newIndex = RAY;
+        } else {
+            _lossIndex[token] = newIndex;
+        }
+        totalBalances[token] = left;
+        emit LossSocialized(token, removed, newIndex, left);
+    }
+
+    /// @dev The token's share index (RAY until the first socialization of the epoch).
+    function _index(address token) internal view returns (uint256 idx) {
+        idx = _lossIndex[token];
+        if (idx == 0) idx = RAY;
+    }
+
+    /// @dev The holder's shares, 0 if they were minted before the token's last wipe-out.
+    function _sharesOf(address user, address token) internal view returns (uint256 sh) {
+        sh = _shares[user][token];
+        uint256 current = lossEpoch[token];
+        for (uint256 e = _shareEpoch[user][token]; e < current && sh != 0; e++) {
+            sh = Calculations.mulDiv(sh, epochCarry[token][e], RAY);
+        }
+    }
+
+    /// @dev Converts the holder's shares into the current epoch's.
+    function _syncShares(address user, address token) internal {
+        uint256 epoch = lossEpoch[token];
+        if (_shareEpoch[user][token] != epoch) {
+            _shares[user][token] = _sharesOf(user, token);
+            _shareEpoch[user][token] = epoch;
+        }
+    }
+
+    function _balanceOf(address user, address token) internal view returns (uint256) {
+        uint256 sh = _sharesOf(user, token);
+        if (sh == 0) return 0;
+        uint256 idx = _index(token);
+        return idx == RAY ? sh : Calculations.mulDiv(sh, idx, RAY);
+    }
+
+    /// @dev Credits `amount` to the holder: shares minted rounded down, the liability raised by `amount`.
+    function _credit(address user, address token, uint256 amount) internal {
+        if (amount == 0) return;
+        _syncShares(user, token);
+        uint256 idx = _index(token);
+        _shares[user][token] += idx == RAY ? amount : Calculations.mulDiv(amount, RAY, idx);
+        totalBalances[token] += amount;
+    }
+
+    /// @dev Debits `amount` from the holder: shares burned rounded up (capped at the holder's), the
+    ///      liability lowered by `amount`. Reverts if the balance is smaller.
+    function _debit(address user, address token, uint256 amount) internal {
+        if (amount == 0) return;
+        require(_balanceOf(user, token) >= amount, "CV: insufficient balance");
+        _syncShares(user, token);
+        uint256 idx = _index(token);
+        uint256 burn = idx == RAY ? amount : Calculations.mulDivRoundingUp(amount, RAY, idx);
+        uint256 sh = _shares[user][token];
+        _shares[user][token] = burn < sh ? sh - burn : 0;
+        totalBalances[token] -= amount;
     }
 
     /// @dev Validate collateral config parameters to prevent division-by-zero
@@ -332,10 +451,20 @@ contract CollateralVault is ICollateralVault, AccessControlDefaultAdminRules {
 
     /// @notice Get user's internal balance for a token.
     function balanceOf(address user, address token) external view override returns (uint256) {
-        return userBalances[user][token];
+        return _balanceOf(user, token);
     }
 
-    /// @notice Total contract balance of a token (sum of all users and any fees).
+    /// @inheritdoc ICollateralVault
+    function lossIndex(address token) external view override returns (uint256) {
+        return _index(token);
+    }
+
+    /// @inheritdoc ICollateralVault
+    function sharesOf(address user, address token) external view override returns (uint256) {
+        return _sharesOf(user, token);
+    }
+
+    /// @notice Token balance the vault holds (T in the solvency ledger; totalBalances is the liability).
     function totalOf(address token) external view override returns (uint256) {
         return IERC20(token).balanceOf(address(this));
     }
@@ -369,7 +498,7 @@ contract CollateralVault is ICollateralVault, AccessControlDefaultAdminRules {
         for (uint256 i = 0; i < tokens.length; i++) {
             CollateralConfig memory cfg = collateralConfigs[tokens[i]];
             if (!cfg.enabled) continue;
-            uint256 bal = userBalances[user][tokens[i]];
+            uint256 bal = _balanceOf(user, tokens[i]);
             if (bal == 0) continue;
 
             uint256 pxX18;

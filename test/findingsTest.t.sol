@@ -688,7 +688,9 @@ contract AuditFindingsTest is BaseTest {
         IClearingHouse.PositionView memory pos = clearingHouse.getPosition(alice, ETH_PERP);
         uint256 expectedAllocation =
             _riskPricedImr(size - seed) + _sliceLossAtIndex(quoteReserveAfter - quoteReserveBefore, size - seed);
-        uint256 expectedMargin = seedMargin + preTradeIMR + expectedAllocation;
+        // An increase also reserves ceil(size / 1e18) value-wei for the averaged entry's rounding,
+        // which is rounded against the trader (issue 1 redesign).
+        uint256 expectedMargin = seedMargin + preTradeIMR + expectedAllocation + (size + 1e18 - 1) / 1e18;
 
         assertEq(pos.margin, expectedMargin, "Margin should be explicit addMargin + risk-priced allocation only");
         console.log("Pre-trade IMR (addMargin):", preTradeIMR);
