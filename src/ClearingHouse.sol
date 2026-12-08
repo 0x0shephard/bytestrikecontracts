@@ -97,8 +97,9 @@ contract ClearingHouse is Initializable, Ownable2StepUpgradeable, UUPSUpgradeabl
     ///         (net of the surplus share booked to fundingSurplus) plus what the shortfall waterfall
     ///         covered of a liquidated payer's unpaid funding, less what receivers were paid. Tokens
     ///         in the vault that belong to no balance. Receivers are paid only from it.
-    /// @dev Mirrored in ClearingHouseLogicBase. Written down pro rata with the vault balances of its
-    ///      quote token when a liquidation shortfall is socialized (ClearingHouseLogic._coverShortfall).
+    /// @dev Mirrored in ClearingHouseLogicBase. Written down by a liquidation shortfall only once every
+    ///      vault balance in its quote token is gone, after the pro-rata cut of those balances
+    ///      (ClearingHouseViews.coverShortfall, step 4).
     mapping(bytes32 marketId => uint256 units) public fundingPot; // slot 21
 
     /// @notice Funding credit an account is owed in a market that the pot could not pay yet, in quote
@@ -706,10 +707,12 @@ contract ClearingHouse is Initializable, Ownable2StepUpgradeable, UUPSUpgradeabl
     ///      realized loss, and the funding debt the close settles, are taken from the account's whole
     ///      balance in the quote token; what that cannot pay goes through the shortfall waterfall
     ///      (ClearingHouseLogic._coverShortfall: the market's insurance fund into the vault, then the
-    ///      token's unswept funding surplus, then a pro-rata cut of every vault balance and funding pot
-    ///      in the token). The penalty is collected only from what is left after that: the keeper
-    ///      receives what _collectQuote can seize and the insurance fund never pays a keeper, so a
-    ///      bankrupt account's liquidation pays the keeper nothing. `insurancePayout` in
+    ///      token's unswept funding surplus, then a pro-rata cut of every vault balance in the token,
+    ///      then, only once every such balance is gone, the token's funding pots). The penalty is
+    ///      collected only from what is left after that, and both its shares (the keeper's here, the
+    ///      protocol's when the episode ends) only from the balance above what the account's open
+    ///      positions on the token still need (_capToLossRoom): the insurance fund never pays a
+    ///      penalty, so a bankrupt account's liquidation pays the keeper and the protocol nothing. `insurancePayout` in
     ///      LiquidationExecuted is what the waterfall drew from the fund in this call.
     /// @param account The address of the user whose position is being liquidated.
     /// @param marketId The ID of the market.
@@ -805,14 +808,9 @@ contract ClearingHouse is Initializable, Ownable2StepUpgradeable, UUPSUpgradeabl
         // the token would lose at the index, plus their funding debt (in token units at par, as a
         // liquidation realizes them): a keeper splitting a bankrupt position into capped parts, or
         // liquidating one position of an account whose sibling is bankrupt, is never paid out of
-        // collateral those losses need, which the waterfall would otherwise make good.
-        if (liqIncentiveInQuote != 0) {
-            uint256 need = _openLossUnits(account, m.quoteToken);
-            uint256 bal = ICollateralVault(vault).balanceOf(account, m.quoteToken);
-            uint256 room = bal > need ? bal - need : 0;
-            if (liqIncentiveInQuote > room) liqIncentiveInQuote = room;
-        }
-        _collectQuote(account, msg.sender, m.quoteToken, liqIncentiveInQuote);
+        // collateral those losses need, which the waterfall would otherwise make good. The protocol's
+        // share is capped the same way when the episode ends (_routeLiqPenalty).
+        _collectQuote(account, msg.sender, m.quoteToken, _capToLossRoom(account, m.quoteToken, liqIncentiveInQuote));
 
         // A partial liquidation must not leave the remainder with a worse margin ratio than the
         // position had before (effective margin per unit of size; the index is unchanged), with
@@ -1089,6 +1087,30 @@ contract ClearingHouse is Initializable, Ownable2StepUpgradeable, UUPSUpgradeabl
         return v < par ? v : par;
     }
 
+    /// @notice Whether any market quoted in `quoteToken` (MarketRegistry.marketIdsForQuote, paused
+    ///         ones included) has an open position, long or short.
+    /// @dev Read by CollateralVault only when the token's total balance is 0: open positions with no
+    ///      balance behind them make the token's book a wipe-out (CollateralVault.wipedOut).
+    function hasOpenInterest(address quoteToken) external view returns (bool) {
+        bytes32[] memory ids = IMarketRegistry(marketRegistry).marketIdsForQuote(quoteToken);
+        for (uint256 i = 0; i < ids.length; i++) {
+            if (totalLongOI[ids[i]] != 0 || totalShortOI[ids[i]] != 0) return true;
+        }
+        return false;
+    }
+
+    /// @dev `amount` capped at the account's balance in `quoteToken` above _openLossUnits: what a
+    ///      liquidation penalty share (keeper's or protocol's) may take, so it never comes out of
+    ///      collateral the open losses and funding debt on the token need, which the shortfall
+    ///      waterfall would otherwise make good.
+    function _capToLossRoom(address account, address quoteToken, uint256 amount) internal view returns (uint256) {
+        if (amount == 0) return 0;
+        uint256 need = _openLossUnits(account, quoteToken);
+        uint256 bal = ICollateralVault(vault).balanceOf(account, quoteToken);
+        uint256 room = bal > need ? bal - need : 0;
+        return amount < room ? amount : room;
+    }
+
     /// @dev Token units (at par, rounded up) the account's open positions on `quoteToken` would lose at
     ///      the index, plus their funding debt; unrealized profits are not counted against the losses.
     function _openLossUnits(address account, address quoteToken) internal view returns (uint256) {
@@ -1173,8 +1195,12 @@ contract ClearingHouse is Initializable, Ownable2StepUpgradeable, UUPSUpgradeabl
     }
 
     /// @notice Collects a liquidation penalty's protocol share for the market's fee router.
-    /// @dev Free collateral first, then surplus margin on the account's positions (_collectQuote); the
-    ///      part neither covers is dropped: it is protocol income, never insured, socialized or owed.
+    /// @dev Capped first, as the keeper's share, at the balance above what the account's open
+    ///      positions on the quote token would lose at the index plus their funding debt
+    ///      (_capToLossRoom), so a bankrupt sibling's losses never pay it. Then free collateral first,
+    ///      then surplus margin on the account's positions (_collectQuote). The part the cap or the
+    ///      collection drops is forgiven (the caller has already cleared the owed total): it is
+    ///      protocol income, never insured, socialized or owed.
     function _routeLiqPenalty(
         address account,
         uint256 amount,
@@ -1182,7 +1208,8 @@ contract ClearingHouse is Initializable, Ownable2StepUpgradeable, UUPSUpgradeabl
     ) internal {
         if (amount == 0 || m.feeRouter == address(0)) return;
 
-        uint256 penaltyInQuoteDecimals = _notionalToQuoteUnits(amount, m.quoteToken);
+        uint256 penaltyInQuoteDecimals =
+            _capToLossRoom(account, m.quoteToken, _notionalToQuoteUnits(amount, m.quoteToken));
 
         if (penaltyInQuoteDecimals == 0) return;
 

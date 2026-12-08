@@ -467,10 +467,13 @@ Flow:
    One ShortfallCovered event reports each tier; shortfallStats(quoteToken) keeps the totals.
 6. The keeper's share and the protocol's share of the penalty are collected only from what the
    account has left after step 5: when nothing is left both are zero, the insurance fund never
-   pays the keeper, and an uncollected protocol share is dropped. The keeper's share is
-   also capped at the balance left above what the account's open positions on the quote token
-   would lose at the index plus their funding debt, so splitting a bankrupt position into capped
-   calls, or liquidating one position beside a bankrupt sibling, pays the keeper nothing.
+   pays the keeper, and an uncollected protocol share is dropped. Both shares are also capped at
+   the balance left above what the account's open positions on the quote token would lose at the
+   index plus their funding debt (the protocol's share when its episode ends, by a liquidation,
+   a margin top-up or a funding settlement), so splitting a bankrupt position into capped calls,
+   or liquidating one position beside a bankrupt sibling, pays neither the keeper nor the
+   protocol out of collateral those losses need; the protocol share the cap drops is forgiven
+   with the episode, never owed later.
    Liquidating a bankrupt account is therefore unpaid work for the protocol's whitelisted keepers.
 7. The account owes nothing after the liquidation: there is no liquidation debt, no debtor state,
    no backstop and no index settlement. It trades under the ordinary rules.
@@ -518,7 +521,7 @@ position.lastFundingIndex = cumulativeFundingPerUnitX18
 - A payer's settled debit goes into the pot (its surplus share, owed to the insurance fund, to `fundingSurplus`).
 - A receiver is paid only from the pot, rounded down to token units; what the pot cannot pay stays the receiver's claim (`fundingClaims(account, marketId)`, quote value 1e18) and is paid at its next settlement (any settlement of the position, a close, or `settleFunding` after the position closed). Payment from a short pot is first come, first served.
 - A position that both owes and is owed (a reversal, or a claim next to new debt) is netted first; only the net amount moves, and netting never credits anyone without tokens.
-- The health views (`isLiquidatable`, `getMarginRatio`) replay the settlement exactly, the pot included, so a pending credit counts only as far as the pot can pay it.
+- The health views (`isLiquidatable`, `getMarginRatio`) replay the settlement exactly, the pot included, so a pending credit counts only as far as the pot can pay it. The balance is replayed as the vault holds it, in shares at the token's loss index: after a socialized loss every debit burns shares rounded up and every credit mints them rounded down, and the balance is read rounded down, so the views agree with `liquidate` to the unit.
 - Every pot is backed by vault tokens at all times: the solvency ledger E(q) = T - L - P - S - U + X (tokens minus balances, pots, unswept surplus, the curve's unrealized PnL, plus uncovered) never falls below zero, and a shortfall writes pots down only once every vault balance in the token is gone.
 
 Residual: a receiver liquidated while it still holds an unpaid claim keeps the claim (paid when the payers' debits arrive), although the insurance fund covered its shortfall; the double coverage is bounded by min(shortfall, unpaid claim) and needs a real bankruptcy at a bounded fill.
@@ -745,9 +748,19 @@ non-privileged seed wallets (`SEED_LONG_PK`, `SEED_SHORT_PK`) from the environme
   cannot pay from its whole balance is covered in the liquidation's own call: the market's
   insurance fund, then the quote token's unswept `fundingSurplus`, then a pro-rata cut of every
   vault balance in the token, then its funding pots once every balance is gone, then recorded as
-  uncovered (`ShortfallCovered`, `shortfallStats(quoteToken)`). A wipe-out of every balance pauses
-  the token's deposits, `depositMargin` included (`CollateralVault.wipedOut`); reopen them with
-  `CollateralVault.setPause` only once the token's open positions are closed. Keep each
+  uncovered (`ShortfallCovered`, `shortfallStats(quoteToken)`). A wipe-out of every balance
+  pauses the token's deposits, `depositMargin` included (`CollateralVault.wipedOut`). So does an
+  empty ledger behind open positions: a withdrawal, loss or funding debit, or a shortfall that
+  leaves the token's vault total below 1e-4 of a whole token while any market quoted in it has
+  open interest (`ClearingHouse.hasOpenInterest`), since every open position is then unbacked and
+  a new deposit would bear losses that already exist. The vault total (`totalBalances`) is derived
+  from an exact sum of the holders' shares (`totalShares`), and a debit that empties a holder
+  burns all of its shares. The dust bound covers what is left: a carry epoch's rounding remainder
+  kept by a dust holder that never transacts again, and dust a holder keeps on purpose. Deposits stay refused until the admin calls `CollateralVault.setPause`;
+  reopen once the token's open positions are closed, or earlier on purpose, for instance when a
+  capped liquidation fill has left the mark at the edge of the fill band and an arbitrageur must
+  deposit to trade it back before the rest can be liquidated (new money then shares the book's
+  later losses, and a debit that empties the ledger again pauses deposits again). Keep each
   index step (`maxPriceMoveBps`) at or below the market's `liquidationPenaltyBps`, or a prompt
   liquidation can still leave a shortfall. Keep the funds funded: once a fund is empty, depositors
   bear the shortfall pro rata (and a cut can make positions close to maintenance liquidatable), and a depositor that withdraws before a

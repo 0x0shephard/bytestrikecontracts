@@ -1,0 +1,102 @@
+// SPDX-License-Identifier: MIT
+pragma solidity 0.8.28;
+
+import {BaseTest} from "../BaseTest.sol";
+import {FeeRouter} from "../../src/FeeRouter.sol";
+import {InsuranceFund} from "../../src/InsuranceFund.sol";
+
+// Regression: a capped liquidation fill on an empty ledger leaves the mark at the edge of the fill
+// band, so the remainder cannot be liquidated until someone trades the mark back. The empty ledger
+// is a wipe-out (deposits refused), but the deposit paths must not refuse on open interest beyond
+// that flag: the admin's setPause(false) reopens them, an arbitrageur deposits and restores the
+// mark, and the liquidation of the remainder proceeds. Without that the token's every market froze
+// until the oracle index came back on its own.
+contract EmptyLedgerReopenAfterCappedFillTest is BaseTest {
+    address internal carol;
+
+    function setUp() public override {
+        super.setUp();
+        carol = makeAddr("carol");
+        vm.startPrank(admin);
+        InsuranceFund emptyFund = new InsuranceFund(address(usdc), address(clearingHouse));
+        FeeRouter emptyRouter =
+            new FeeRouter(address(usdc), address(emptyFund), treasury, address(clearingHouse), 5000, 3000);
+        emptyFund.setFeeRouter(address(emptyRouter), true);
+        emptyFund.setAuthorized(address(clearingHouse), true);
+        marketRegistry.grantRole(marketRegistry.PARAM_ADMIN_ROLE(), admin);
+        marketRegistry.setMarketParams(ETH_PERP, TRADE_FEE_BPS, address(emptyRouter), address(emptyFund));
+        vm.stopPrank();
+    }
+
+    function test_AdminReopensEmptyLedgerAndArbitrageUnblocksLiquidation() public {
+        fundAndDeposit(alice, 15_000e18);
+        fundAndDeposit(bob, 200_000e18);
+        vm.prank(alice);
+        clearingHouse.openPosition(ETH_PERP, true, 60e18, 0);
+        vm.prank(bob);
+        clearingHouse.openPosition(ETH_PERP, false, 60e18, 0);
+        uint256 t = vm.getBlockTimestamp();
+        for (uint256 i; i < 80; ++i) {
+            t += 1 hours;
+            vm.warp(t);
+            setOraclePrice(1_800e18);
+            settleFunding(bob);
+        }
+        vm.prank(bob);
+        clearingHouse.closePosition(ETH_PERP, 60e18, 0);
+        uint256 bobBal = getCollateralBalance(bob);
+        vm.prank(bob);
+        clearingHouse.withdraw(address(usdc), bobBal);
+        settleFunding(alice);
+        assertEq(vault.totalBalances(address(usdc)), 0, "ledger not empty");
+        assertTrue(vault.wipedOut(address(usdc)), "empty ledger behind open interest not a wipe-out");
+
+        // A capped fill leaves an open remainder and the mark at the band edge
+        setOraclePrice(2_180e18);
+        vm.prank(liquidator);
+        clearingHouse.liquidate(alice, ETH_PERP, 60e18, 0);
+        int256 rem = getPosition(alice).size;
+        assertGt(rem, 0, "not capped");
+
+        // With the index unchanged the remainder cannot be liquidated
+        setOraclePrice(2_190e18);
+        vm.prank(liquidator);
+        vm.expectRevert();
+        clearingHouse.liquidate(alice, ETH_PERP, uint128(uint256(rem)), 0);
+
+        // Before any admin action a new deposit is refused
+        fundUser(carol, 100_000e18);
+        vm.startPrank(carol);
+        usdc.approve(address(vault), 100_000e18);
+        vm.expectRevert(bytes("CV: deposits paused"));
+        clearingHouse.deposit(address(usdc), 100_000e18);
+        vm.stopPrank();
+
+        // The admin reopens deposits on purpose; the arbitrageur deposits and buys the mark back up
+        vm.prank(admin);
+        vault.setPause(address(usdc), false, false);
+        assertFalse(vault.wipedOut(address(usdc)), "wipedOut kept");
+        vm.prank(carol);
+        clearingHouse.deposit(address(usdc), 100_000e18);
+        assertEq(getCollateralBalance(carol), 100_000e18, "arbitrage deposit not credited");
+        uint256 markBefore = vamm.getMarkPrice();
+        vm.prank(carol);
+        clearingHouse.openPosition(ETH_PERP, true, 40e18, 0);
+        assertGt(vamm.getMarkPrice(), markBefore, "mark not restored");
+
+        // Alice can top up her own position too
+        fundUser(alice, 1_000e18);
+        vm.startPrank(alice);
+        usdc.approve(address(vault), 1_000e18);
+        clearingHouse.depositMargin(ETH_PERP, 1_000e18);
+        vm.stopPrank();
+
+        // The liquidation of the remainder now proceeds, index unchanged
+        for (uint256 i; i < 10 && getPosition(alice).size != 0; ++i) {
+            int256 s = getPosition(alice).size;
+            vm.prank(liquidator);
+            clearingHouse.liquidate(alice, ETH_PERP, uint128(uint256(s)), 0);
+        }
+        assertEq(getPosition(alice).size, 0, "remainder not liquidated");
+    }
+}
