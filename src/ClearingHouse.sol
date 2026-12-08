@@ -350,9 +350,8 @@ contract ClearingHouse is Initializable, Ownable2StepUpgradeable, UUPSUpgradeabl
     /// @param marketId The ID of the market for the position.
     /// @param amount The amount of margin to add (in quote currency value, 1e18).
     function addMargin(bytes32 marketId, uint256 amount) external override {
-        // Every position on the market's quote token is settled first: a sibling's pending funding
-        // debit lowers its reserved margin by more than it lowers the haircut value of the balance,
-        // so the sibling check and the free collateral below are read after it.
+        // Every position on the market's quote token is settled first, so the sibling check and the
+        // free collateral below are read on the settled margins, debts and balance.
         _settleAccountFunding(msg.sender, marketId, true);
         if (!(amount > 0)) revert AmountZero();
         if (positions[msg.sender][marketId].size == 0) revert NoPosition();

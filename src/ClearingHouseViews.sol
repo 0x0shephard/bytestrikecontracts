@@ -389,26 +389,29 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
     /// @dev Replays ClearingHouseLogic._chargeFunding of `debit` against market `i` and returns the
     ///      part left unpaid.
     function _replayDebit(FundingReplay memory r, uint256 i, uint256 debit) internal view returns (uint256) {
-        uint256 value = r.bal == 0 ? 0 : _quoteValueX18(r.quote, r.bal);
+        uint256 balanceValue = r.bal == 0 ? 0 : _quoteValueX18(r.quote, r.bal);
+        uint256 value = balanceValue;
         if (value > r.reserved) value -= r.owed < value - r.reserved ? r.owed : value - r.reserved;
         // Below the reserved margin each margin is backed only in the ratio value / reserved.
         uint256 cap = value >= r.reserved
             ? r.margin[i] + (value - r.reserved)
             : Calculations.mulDiv(r.margin[i], value, r.reserved);
         // Mirrors ClearingHouseLogic._chargeFunding: the value cap is spent as tokens at the
-        // balance's own rate, and the debit is paid in tokens at par.
-        uint256 balanceValue = r.bal == 0 ? 0 : _quoteValueX18(r.quote, r.bal);
+        // balance's own rate, and the debit is paid in tokens at par. The margin is cut by the
+        // nominal margin the tokens used (ClearingHouseLogic._unitsToMargin, on the balance before
+        // the debit), or wholly when the cap bounds the debit.
         uint256 capUnits = balanceValue == 0 ? 0 : Calculations.mulDiv(cap, r.bal, balanceValue);
         uint256 units = Calculations.mulDivRoundingUp(debit, r.baseUnit, 1e18);
         uint256 paidX18 = debit;
+        uint256 cut = r.margin[i];
         if (capUnits < units) {
             units = capUnits;
             paidX18 = Calculations.mulDiv(units, 1e18, r.baseUnit);
+        } else {
+            cut = Calculations.mulDivRoundingUp(units, value < r.reserved ? r.reserved : balanceValue, r.bal);
         }
+        if (units == 0) cut = 0;
         r.bal -= units;
-        uint256 cut = paidX18 == 0 || value >= r.reserved
-            ? paidX18
-            : Calculations.mulDivRoundingUp(paidX18, r.reserved, value);
         if (cut > r.margin[i]) cut = r.margin[i];
         r.margin[i] -= cut;
         r.reserved = r.reserved > cut ? r.reserved - cut : 0;

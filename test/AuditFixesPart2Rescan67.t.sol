@@ -100,7 +100,7 @@ contract AuditFixesPart2Rescan67Test is BaseTest {
     }
 
     function test_AddMarginSettlesSiblingFundingFirst() public {
-        // A 1% haircut: a settled debit lowers reserved margin by more than the balance's value.
+        // A 1% haircut on the quote token.
         ICollateralVault.CollateralConfig memory cfg = vault.getConfig(address(usdc));
         cfg.haircutBps = 100;
         vm.prank(admin);
@@ -120,20 +120,38 @@ contract AuditFixesPart2Rescan67Test is BaseTest {
         assertFalse(clearingHouse.isLiquidatable(alice, ETH_PERP));
         assertFalse(clearingHouse.isLiquidatable(alice, B_PERP));
 
-        // Settling the sibling's debit lowers reserved margin by more than the 1% haircut value of
-        // the balance, so it frees collateral.
+        // The state a direct settlement of the B sibling leaves: its funding indices, margin and
+        // debt, Alice's balance and B's funding pot.
+        IClearingHouse.PositionView memory bBefore = clearingHouse.getPosition(alice, B_PERP);
+        uint256 balBefore = vault.balanceOf(alice, address(usdc));
+        uint256 potBefore = clearingHouse.fundingPot(B_PERP);
         uint256 freeBefore = _free();
         uint256 snap = vm.snapshotState();
         clearingHouse.settleFunding(B_PERP, alice);
+        IClearingHouse.PositionView memory bSettled = clearingHouse.getPosition(alice, B_PERP);
+        uint256 balSettled = vault.balanceOf(alice, address(usdc));
+        uint256 potSettled = clearingHouse.fundingPot(B_PERP);
         uint256 freeAfter = _free();
         vm.revertToState(snap);
-        assertGt(freeAfter, freeBefore + 1e12, "settlement frees nothing");
+        // The sibling has funding pending, so its settlement is observable.
+        assertGt(bSettled.lastFundingPayIndex, bBefore.lastFundingPayIndex, "no funding pending on B");
+        assertLt(balSettled, balBefore, "B's debit not pending");
+        assertGt(potSettled, potBefore, "B's pot not credited by the settlement");
 
-        // A top-up inside that gap goes through without a separate settlement.
-        uint256 topUp = (freeBefore + freeAfter) / 2;
+        // A top-up on the ETH position settles the B sibling first: afterwards B, Alice's balance and
+        // B's pot are exactly as the direct settlement left them.
+        uint256 topUp = freeBefore < freeAfter ? freeBefore : freeAfter;
         uint256 marginBefore = clearingHouse.getPosition(alice, ETH_PERP).margin;
         vm.prank(alice);
         clearingHouse.addMargin(ETH_PERP, topUp);
+        IClearingHouse.PositionView memory bAfter = clearingHouse.getPosition(alice, B_PERP);
+        assertEq(bAfter.lastFundingPayIndex, bSettled.lastFundingPayIndex, "B pay index not settled");
+        assertEq(bAfter.lastFundingReceiveIndex, bSettled.lastFundingReceiveIndex, "B receive index not settled");
+        assertEq(bAfter.lastHoldingFeeIndexX18, bSettled.lastHoldingFeeIndexX18, "B holding fee not settled");
+        assertEq(bAfter.margin, bSettled.margin, "B margin not settled");
+        assertEq(bAfter.fundingDebt, bSettled.fundingDebt, "B debt not settled");
+        assertEq(vault.balanceOf(alice, address(usdc)), balSettled, "B debit not taken from the balance");
+        assertEq(clearingHouse.fundingPot(B_PERP), potSettled, "B pot not credited");
         assertEq(clearingHouse.getPosition(alice, ETH_PERP).margin, marginBefore + topUp);
     }
 }

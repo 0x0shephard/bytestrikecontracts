@@ -9,11 +9,14 @@ import {ERC1967Proxy} from "@openzeppelin/contracts/proxy/ERC1967/ERC1967Proxy.s
 
 /// @notice Regression for finding 37 (second mitigation review): while an account's quote value is below
 /// its reserved margin, a voluntary trade that realizes a loss may not lower value / reserved margin, so
-/// a partial close cannot lose more than its slice's backed share and strip the other positions' backing.
+/// a partial close cannot strip the other positions' backing. Since issue 61 the loss is charged to the
+/// closing position's own margin at reserved / balance per token, which keeps the ratio by itself.
 contract AuditFixesPart2Review37bTest is BaseTest {
     bytes32 internal constant MARKET_Z = keccak256("Z-PERP");
     bytes32 internal constant MARKET_C = keccak256("C-PERP");
     bytes4 internal constant BACKING_RATIO_LOWERED = bytes4(keccak256("BackingRatioLowered()"));
+    bytes4 internal constant IMR_BREACH = bytes4(keccak256("IMRBreach()"));
+    bytes4 internal constant INSUFFICIENT_QUOTE = bytes4(keccak256("InsufficientQuoteCollateral()"));
 
     MockOracle internal oracleZ;
     MockOracle internal oracleC;
@@ -97,7 +100,7 @@ contract AuditFixesPart2Review37bTest is BaseTest {
         uint256 passed;
         uint256 refused;
         // bob pushes the Z mark down by growing amounts; alice then closes half of Z
-        for (uint256 push = 50e18; push <= 900e18; push += 50e18) {
+        for (uint256 push = 50e18; push <= 1_200e18; push += 50e18) {
             uint256 snap = vm.snapshotState();
             uint256 valueBefore = getCollateralBalance(alice);
             uint256 reservedBefore = _reserved();
@@ -114,11 +117,15 @@ contract AuditFixesPart2Review37bTest is BaseTest {
                 );
                 assertFalse(clearingHouse.isLiquidatable(alice, ETH_PERP), "ETH long stripped of backing");
             } catch (bytes memory err) {
-                if (bytes4(err) == BACKING_RATIO_LOWERED) refused++;
+                // Issue 61: the loss beyond the slice is charged to Z's own margin at reserved / balance
+                // per token, which keeps the ratio; a loss Z's own backing cannot carry is refused by
+                // its margin check or the loss cap, with the ratio check as the backstop.
+                bytes4 sel = bytes4(err);
+                if (sel == BACKING_RATIO_LOWERED || sel == IMR_BREACH || sel == INSUFFICIENT_QUOTE) refused++;
             }
             vm.revertToState(snap);
         }
         assertGt(passed, 0, "no close passed");
-        assertGt(refused, 0, "no close refused for lowering the backing ratio");
+        assertGt(refused, 0, "no close refused beyond the position's own backing");
     }
 }
