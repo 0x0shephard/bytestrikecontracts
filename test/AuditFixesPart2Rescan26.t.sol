@@ -89,7 +89,8 @@ contract AuditFixesPart2Rescan26Test is BaseTest {
 
         uint256 paidX18 = marginBefore - clearingHouse.getPosition(alice, ETH_PERP).margin;
         assertGt(paidX18, 0, "no holding fee accrued");
-        assertLt(paidX18, 1e12, "fee is not sub-micro USDC");
+        // The margin drops by the value of the one micro-USDC debited (issue 61), not the sub-micro fee.
+        assertEq(paidX18, 1e12, "margin not cut by the value of the unit debited");
         assertEq(payerBefore - vault.balanceOf(alice, address(usdc)), 1, "payer debit");
         // The unit the payer lost is booked to the fee router.
         assertEq(vault.balanceOf(address(feeRouter), address(usdc)) - routerBefore, 1, "router booking");

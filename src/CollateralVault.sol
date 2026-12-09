@@ -32,13 +32,27 @@ contract CollateralVault is ICollateralVault, AccessControlDefaultAdminRules {
     mapping(address token => CollateralConfig) public collateralConfigs;
     /// @dev Per-user shares of each token held in the vault. A balance is shares * lossIndex / 1e27,
     ///      rounded down (balanceOf); a credit mints shares rounded down and a debit burns them rounded
-    ///      up, so the sum of balances never exceeds totalBalances.
+    ///      up (all of them when the balance left would be 0), so no holder is ever left with shares
+    ///      a debit could not reach.
     mapping(address user => mapping(address token => uint256 shares)) internal _shares;
     /// @notice List of registered collateral token addresses for iteration in views.
     address[] public registeredTokens;
-    /// @notice Sum of all balances per token, in token units: the vault's liability in the token. Moves
-    ///         by exactly the amount of every credit and debit, and by the amount socializeLoss removes.
-    mapping(address token => uint256 amount) public override totalBalances;
+    /// @notice Current-epoch shares per token: exactly the sum of the shares of every holder whose
+    ///         shares are in the current epoch (holders still in an earlier epoch are in _stale).
+    ///         The vault's liability (totalBalances) is derived from it, so it moves with the shares
+    ///         every credit and debit mints and burns and never keeps a remainder no holder owns.
+    mapping(address token => uint256 shares) public totalShares;
+    /// @dev Holders a new epoch left behind (synced lazily, on their next credit or debit). `shares`
+    ///      is exactly the sum of their stored shares (each in its own epoch), `value` an upper bound
+    ///      on what those shares convert to in the current epoch (each conversion rounds down), and
+    ///      `liveFrom` the first epoch after the last wipe-out: shares minted before it are worth
+    ///      nothing and were dropped from both sums when it happened.
+    struct Stale {
+        uint256 shares;
+        uint256 value;
+        uint256 liveFrom;
+    }
+    mapping(address token => Stale) internal _stale;
     /// @dev Share index per token (RAY = 1e27, stored as 0 until the first socialization). Never rises
     ///      except back to RAY when a new epoch starts.
     mapping(address token => uint256 index) internal _lossIndex;
@@ -58,7 +72,13 @@ contract CollateralVault is ICollateralVault, AccessControlDefaultAdminRules {
     uint256 public constant MIN_INDEX = 1e18;
     /// @notice Set by a wipe-out of the token's balances: every deposit path, depositForMargin
     ///         included, is refused until the admin reopens deposits (setPause), because the token's
-    ///         open positions have no collateral and new money would bear their later losses.
+    ///         open positions have no collateral and new money would bear their later losses. A
+    ///         wipe-out is also any debit (a withdrawal, a loss or funding debit) or shortfall that
+    ///         leaves the token's liability (totalBalances) at 0 while a market quoted in it has open
+    ///         interest (ClearingHouse.hasOpenInterest). setPause(token, false, ...) clears the flag:
+    ///         reopening while positions are still open is the admin's explicit choice (for instance
+    ///         to let an arbitrageur deposit and trade the mark back so the book can be liquidated),
+    ///         and a later debit that empties the ledger again sets it again.
     mapping(address token => bool) public wipedOut;
     /// @notice Additional admin role besides DEFAULT_ADMIN_ROLE.
     bytes32 public constant VAULT_ADMIN_ROLE = keccak256("VAULT_ADMIN_ROLE");
@@ -259,6 +279,7 @@ contract CollateralVault is ICollateralVault, AccessControlDefaultAdminRules {
             _debit(user, token, surcharge);
             emit WithdrawSurcharge(user, token, surcharge);
         }
+        _wipeOutIfUnbacked(token);
 
         emit Withdraw(msg.sender, user, token, amount, to, received);
     }
@@ -294,7 +315,10 @@ contract CollateralVault is ICollateralVault, AccessControlDefaultAdminRules {
         received = IERC20(token).balanceOf(to) - balanceBefore;
         // The ledger never keeps more than the vault kept.
         if (debited < sent) debited = sent;
-        if (user != address(0)) _debit(user, token, debited);
+        if (user != address(0)) {
+            _debit(user, token, debited);
+            _wipeOutIfUnbacked(token);
+        }
 
         if (debited > sent) emit WithdrawSurcharge(user, token, debited - sent);
         emit Withdraw(msg.sender, user, token, sent, to, received);
@@ -331,19 +355,23 @@ contract CollateralVault is ICollateralVault, AccessControlDefaultAdminRules {
             _credit(user, token, uint256(amount));
         } else if (amount < 0) {
             _debit(user, token, uint256(-amount));
+            _wipeOutIfUnbacked(token);
         }
         emit PnLSettled(user, token, amount);
     }
 
     /// @inheritdoc ICollateralVault
     /// @dev The index falls by the ratio (total - removed) / total, rounded down, so every balance
-    ///      falls in proportion and their sum by at least `removed`. Removing the whole total (a
-    ///      wipe-out) starts a new epoch: every existing share is worth nothing and the index is reset,
-    ///      so later deposits are not cut by the past loss.
+    ///      falls in proportion and the liability (derived from the shares) by at least `removed`.
+    ///      Removing the whole total (a wipe-out) starts a new epoch: every existing share is worth
+    ///      nothing and the index is reset, so later deposits are not cut by the past loss. A loss that
+    ///      finds no balance left (total == 0) removes nothing but is a wipe-out all the same: deposits
+    ///      pause, so a new deposit cannot join a book whose open positions have no collateral, and
+    ///      shares worth less than one unit in all are voided. amount == 0 is a no-op.
     function socializeLoss(address token, uint256 amount) external onlyClearingHouse override returns (uint256 removed) {
-        uint256 total = totalBalances[token];
+        if (amount == 0) return 0;
+        uint256 total = _liability(token);
         removed = amount < total ? amount : total;
-        if (removed == 0) return 0;
         uint256 left = total - removed;
         uint256 newIndex = left == 0 ? 0 : Calculations.mulDiv(_index(token), left, total);
         if (newIndex == 0) {
@@ -353,26 +381,50 @@ contract CollateralVault is ICollateralVault, AccessControlDefaultAdminRules {
             // deposits (setPause) once that book is closed.
             removed = total;
             left = 0;
-            wipedOut[token] = true;
-            CollateralConfig storage cfg = collateralConfigs[token];
-            if (!cfg.depositPaused) {
-                cfg.depositPaused = true;
-                emit PauseUpdated(token, true, cfg.withdrawPaused);
-            }
+            _wipeOut(token);
+            // No share is left to void: there is no index or epoch to move.
+            if (totalShares[token] == 0 && _stale[token].shares == 0) return 0;
         }
         if (newIndex < MIN_INDEX) {
             // New epoch: shares carry over at newIndex (each balance is kept, rounded down), and the
-            // index restarts at RAY with full precision.
+            // index restarts at RAY with full precision. The current shares join the stale holders,
+            // whose converted value is bounded by the total's conversion; a wipe-out drops them all.
             uint256 epoch = lossEpoch[token];
             epochCarry[token][epoch] = newIndex;
             lossEpoch[token] = epoch + 1;
             delete _lossIndex[token];
+            Stale storage st = _stale[token];
+            uint256 cur = totalShares[token];
+            if (newIndex == 0) {
+                st.shares = 0;
+                st.value = 0;
+                st.liveFrom = epoch + 1;
+            } else {
+                st.value = Calculations.mulDiv(cur + st.value, newIndex, RAY);
+                st.shares += cur;
+            }
+            totalShares[token] = 0;
             newIndex = RAY;
         } else {
             _lossIndex[token] = newIndex;
         }
-        totalBalances[token] = left;
-        emit LossSocialized(token, removed, newIndex, left);
+        emit LossSocialized(token, removed, newIndex, _liability(token));
+    }
+
+    /// @inheritdoc ICollateralVault
+    /// @dev Derived from the shares: (totalShares + stale value) * lossIndex / 1e27, rounded down. It
+    ///      is at least the sum of balanceOf (each balance rounds down on its own) and above it by
+    ///      less than one unit per holder, and only after a socialized loss. A credit raises it
+    ///      by at most the amount credited and a debit lowers it by at least the amount debited, so
+    ///      the vault's tokens keep covering it. It is 0 when no holder has shares.
+    function totalBalances(address token) external view override returns (uint256) {
+        return _liability(token);
+    }
+
+    function _liability(address token) internal view returns (uint256) {
+        uint256 sh = totalShares[token] + _stale[token].value;
+        uint256 idx = _index(token);
+        return idx == RAY ? sh : Calculations.mulDiv(sh, idx, RAY);
     }
 
     /// @dev The token's share index (RAY until the first socialization of the epoch).
@@ -390,13 +442,27 @@ contract CollateralVault is ICollateralVault, AccessControlDefaultAdminRules {
         }
     }
 
-    /// @dev Converts the holder's shares into the current epoch's.
+    /// @dev Converts the holder's shares into the current epoch's, moving them from the stale sums
+    ///      (when minted after the last wipe-out) into totalShares.
     function _syncShares(address user, address token) internal {
         uint256 epoch = lossEpoch[token];
-        if (_shareEpoch[user][token] != epoch) {
-            _shares[user][token] = _sharesOf(user, token);
-            _shareEpoch[user][token] = epoch;
+        uint256 from = _shareEpoch[user][token];
+        if (from == epoch) return;
+        uint256 raw = _shares[user][token];
+        if (raw != 0) {
+            uint256 sh = _sharesOf(user, token);
+            Stale storage st = _stale[token];
+            if (from >= st.liveFrom) {
+                uint256 restShares = st.shares - raw;
+                uint256 v = st.value;
+                st.shares = restShares;
+                // The last stale holder takes the conversions' rounding remainder with it.
+                st.value = restShares == 0 || v <= sh ? 0 : v - sh;
+            }
+            _shares[user][token] = sh;
+            totalShares[token] += sh;
         }
+        _shareEpoch[user][token] = epoch;
     }
 
     function _balanceOf(address user, address token) internal view returns (uint256) {
@@ -406,26 +472,71 @@ contract CollateralVault is ICollateralVault, AccessControlDefaultAdminRules {
         return idx == RAY ? sh : Calculations.mulDiv(sh, idx, RAY);
     }
 
-    /// @dev Credits `amount` to the holder: shares minted rounded down, the liability raised by `amount`.
+    /// @dev Marks the token wiped out and pauses its deposits; the admin reopens them (setPause) once
+    ///      the token's open positions are closed.
+    function _wipeOut(address token) internal {
+        wipedOut[token] = true;
+        CollateralConfig storage cfg = collateralConfigs[token];
+        if (!cfg.depositPaused) {
+            cfg.depositPaused = true;
+            emit PauseUpdated(token, true, cfg.withdrawPaused);
+        }
+    }
+
+    /// @dev Whether the clearing house reports an open position on a market quoted in `token`
+    ///      (ClearingHouse.hasOpenInterest). Asked only when a debit has left the token's liability
+    ///      at 0: every such position is then unbacked and a new deposit would bear losses that
+    ///      already exist, so the debit wipes the ledger out (_wipeOutIfUnbacked). A clearing house
+    ///      that does not answer (no code, or no such function) counts as no open position.
+    function _openInterest(address token) internal view returns (bool) {
+        (bool ok, bytes memory ret) =
+            clearinghouse.staticcall(abi.encodeWithSignature("hasOpenInterest(address)", token));
+        return ok && ret.length >= 32 && abi.decode(ret, (bool));
+    }
+
+    /// @dev After a debit, a wipe-out when it has left the liability at dust (below 1e-4 of a whole
+    ///      token: a stale rounding remainder, or holders' sub-unit or deliberately kept dust)
+    ///      behind open positions (_openInterest), so a later credit cannot join that book unless
+    ///      the admin reopens deposits. A misfire only pauses deposits, which the admin can reopen.
+    function _wipeOutIfUnbacked(address token) internal {
+        uint256 dust = collateralConfigs[token].baseUnit / 1e4;
+        if (dust == 0) dust = 1;
+        // Current-epoch shares worth the dust bound or more already make the ledger non-empty.
+        uint256 sh = totalShares[token];
+        uint256 idx = _index(token);
+        if ((idx == RAY ? sh : Calculations.mulDiv(sh, idx, RAY)) >= dust) return;
+        if (_liability(token) < dust && _openInterest(token)) _wipeOut(token);
+    }
+
+    /// @dev Credits `amount` to the holder: shares minted rounded down, and added to totalShares.
     function _credit(address user, address token, uint256 amount) internal {
         if (amount == 0) return;
         _syncShares(user, token);
         uint256 idx = _index(token);
-        _shares[user][token] += idx == RAY ? amount : Calculations.mulDiv(amount, RAY, idx);
-        totalBalances[token] += amount;
+        uint256 minted = idx == RAY ? amount : Calculations.mulDiv(amount, RAY, idx);
+        _shares[user][token] += minted;
+        totalShares[token] += minted;
     }
 
-    /// @dev Debits `amount` from the holder: shares burned rounded up (capped at the holder's), the
-    ///      liability lowered by `amount`. Reverts if the balance is smaller.
+    /// @dev Debits `amount` from the holder: shares burned rounded up, and every share when the
+    ///      balance left would be 0, so a holder emptied by a debit holds no share; totalShares falls
+    ///      by the shares burned. Reverts if the balance is smaller.
     function _debit(address user, address token, uint256 amount) internal {
         if (amount == 0) return;
         require(_balanceOf(user, token) >= amount, "CV: insufficient balance");
         _syncShares(user, token);
         uint256 idx = _index(token);
-        uint256 burn = idx == RAY ? amount : Calculations.mulDivRoundingUp(amount, RAY, idx);
         uint256 sh = _shares[user][token];
-        _shares[user][token] = burn < sh ? sh - burn : 0;
-        totalBalances[token] -= amount;
+        uint256 rest;
+        if (idx == RAY) {
+            rest = sh - amount;
+        } else {
+            uint256 burn = Calculations.mulDivRoundingUp(amount, RAY, idx);
+            rest = burn < sh ? sh - burn : 0;
+            if (Calculations.mulDiv(rest, idx, RAY) == 0) rest = 0;
+        }
+        _shares[user][token] = rest;
+        totalShares[token] -= sh - rest;
     }
 
     /// @dev Validate collateral config parameters to prevent division-by-zero

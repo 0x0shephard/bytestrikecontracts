@@ -279,6 +279,10 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
         uint256 n = markets.length;
         r.margin = new uint256[](n);
         r.baseUnit = ICollateralVault(vault).getConfig(r.quote).baseUnit;
+        // The balance is replayed as the vault keeps it, in shares at the loss index
+        // (_replayVaultMove), so every debit and credit rounds as CollateralVault's does.
+        r.idx = ICollateralVault(vault).lossIndex(r.quote);
+        r.sh = ICollateralVault(vault).sharesOf(account, r.quote);
         // Owed protocol penalty shares are kept out of every debit, as in ClearingHouseLogic._chargeFunding
         // (_unowedBacking): they are not free collateral that can pay funding.
         r.owed = _owedPenaltyShares(account, r.quote, marketId);
@@ -337,7 +341,7 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
         uint256 credit = toSurplus < paid ? paid - toSurplus : 0;
         if (credit != 0) {
             uint256 v = _creditValueX18(r.quote, credit);
-            r.bal += credit;
+            _replayVaultMove(r, credit, true);
             r.margin[i] += v;
             r.reserved += v;
         }
@@ -362,10 +366,24 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
         return value < r.reserved ? Calculations.mulDiv(nominal, value, r.reserved) : nominal;
     }
 
+    /// @dev Replays CollateralVault.settlePnL of `units` for the account: a credit mints shares
+    ///      rounded down, a debit burns them rounded up (capped at the holder's), and the balance is
+    ///      the shares at the loss index rounded down, exactly as CollateralVault._credit, _debit and
+    ///      _balanceOf. Tracking the shares, not the balance, keeps a sequence of moves exact.
+    function _replayVaultMove(FundingReplay memory r, uint256 units, bool credit) internal pure {
+        // At the full index (RAY) both conversions are exact, as the vault's shortcut there.
+        uint256 s =
+            credit ? Calculations.mulDiv(units, 1e27, r.idx) : Calculations.mulDivRoundingUp(units, 1e27, r.idx);
+        r.sh = credit ? r.sh + s : (s < r.sh ? r.sh - s : 0);
+        r.bal = Calculations.mulDiv(r.sh, r.idx, 1e27);
+    }
+
     /// @dev State of the funding settlement settledMargin replays.
     struct FundingReplay {
         address quote;
         uint256 bal;
+        uint256 sh;
+        uint256 idx;
         uint256 reserved;
         uint256 baseUnit;
         uint256 owed;
@@ -389,26 +407,29 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
     /// @dev Replays ClearingHouseLogic._chargeFunding of `debit` against market `i` and returns the
     ///      part left unpaid.
     function _replayDebit(FundingReplay memory r, uint256 i, uint256 debit) internal view returns (uint256) {
-        uint256 value = r.bal == 0 ? 0 : _quoteValueX18(r.quote, r.bal);
+        uint256 balanceValue = r.bal == 0 ? 0 : _quoteValueX18(r.quote, r.bal);
+        uint256 value = balanceValue;
         if (value > r.reserved) value -= r.owed < value - r.reserved ? r.owed : value - r.reserved;
         // Below the reserved margin each margin is backed only in the ratio value / reserved.
         uint256 cap = value >= r.reserved
             ? r.margin[i] + (value - r.reserved)
             : Calculations.mulDiv(r.margin[i], value, r.reserved);
         // Mirrors ClearingHouseLogic._chargeFunding: the value cap is spent as tokens at the
-        // balance's own rate, and the debit is paid in tokens at par.
-        uint256 balanceValue = r.bal == 0 ? 0 : _quoteValueX18(r.quote, r.bal);
+        // balance's own rate, and the debit is paid in tokens at par. The margin is cut by the
+        // nominal margin the tokens used (ClearingHouseLogic._unitsToMargin, on the balance before
+        // the debit), or wholly when the cap bounds the debit.
         uint256 capUnits = balanceValue == 0 ? 0 : Calculations.mulDiv(cap, r.bal, balanceValue);
         uint256 units = Calculations.mulDivRoundingUp(debit, r.baseUnit, 1e18);
         uint256 paidX18 = debit;
+        uint256 cut = r.margin[i];
         if (capUnits < units) {
             units = capUnits;
             paidX18 = Calculations.mulDiv(units, 1e18, r.baseUnit);
+        } else {
+            cut = Calculations.mulDivRoundingUp(units, value < r.reserved ? r.reserved : balanceValue, r.bal);
         }
-        r.bal -= units;
-        uint256 cut = paidX18 == 0 || value >= r.reserved
-            ? paidX18
-            : Calculations.mulDivRoundingUp(paidX18, r.reserved, value);
+        if (units == 0) cut = 0;
+        _replayVaultMove(r, units, false);
         if (cut > r.margin[i]) cut = r.margin[i];
         r.margin[i] -= cut;
         r.reserved = r.reserved > cut ? r.reserved - cut : 0;

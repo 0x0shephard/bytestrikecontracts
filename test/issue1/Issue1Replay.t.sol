@@ -745,7 +745,10 @@ contract Issue1ReplayTest is Issue1LedgerBase {
         assertEq(pot1, pot0, "pot cut while balances remain");
         uint256 L1 = vault.totalBalances(address(usdc));
         assertGt(L1, 0, "fixture: balances wiped");
-        assertEq(L0 - L1, soc, "balance cut differs from the socialized amount");
+        // The liability is derived from the shares at the new index (rounded down), so it falls by
+        // the socialized amount and at most a unit more per holder.
+        assertGe(L0 - L1, soc, "balance cut below the socialized amount");
+        assertLe(L0 - L1, soc + 8, "balance cut differs from the socialized amount");
 
         uint256 tokens = usdc.balanceOf(address(vault));
         assertLe(pot1, tokens, "pot exceeds tokens");
@@ -939,9 +942,16 @@ contract Issue1ReplayTest is Issue1LedgerBase {
         vm.prank(admin);
         vault.setPause(address(usdc), false, false);
         assertFalse(vault.wipedOut(address(usdc)), "flag kept after reopening");
+        // Alice's long is still open on an empty ledger, but the admin's setPause is an explicit
+        // override: the vault refuses deposits only on the wipe-out flag (CollateralVault.wipedOut),
+        // so both deposit paths work again.
+        assertEq(vault.totalBalances(address(usdc)), 0, "ledger not empty");
         vm.prank(alice);
         clearingHouse.depositMargin(ETH_PERP, 50e18);
         assertEq(getCollateralBalance(alice), 50e18, "top-up not credited");
+        vm.prank(alice);
+        clearingHouse.deposit(address(usdc), 50e18);
+        assertEq(getCollateralBalance(alice), 100e18, "deposit not credited");
     }
 
     /// @notice The keeper cap is account-wide: a capped liquidation of a position whose own margin
