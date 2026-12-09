@@ -295,6 +295,23 @@ abstract contract ClearingHouseLogicBase {
         _totalReservedMargin[account] = _totalReservedMargin[account] > cut ? _totalReservedMargin[account] - cut : 0;
     }
 
+    /// @dev Calculations.fitDebit on the account's shares in `token`: the largest debit of at most
+    ///      `units` whose drop of the vault balance stays within `room`, and that drop. After a
+    ///      socialization (index below RAY) a debit can lower the balance by one unit more than it
+    ///      moves; at RAY the drop is the debit.
+    function _fitDebit(address account, address token, uint256 units, uint256 room)
+        internal
+        view
+        returns (uint256, uint256)
+    {
+        uint256 idx = ICollateralVault(vault).lossIndex(token);
+        if (idx == 1e27) {
+            uint256 u = units < room ? units : room;
+            return (u, u);
+        }
+        return Calculations.fitDebit(ICollateralVault(vault).sharesOf(account, token), idx, units, room);
+    }
+
     function _notionalToQuoteUnits(uint256 notionalX18, address quoteToken) internal view returns (uint256) {
         if (notionalX18 == 0) return 0;
         ICollateralVault.CollateralConfig memory cfg = ICollateralVault(vault).getConfig(quoteToken);

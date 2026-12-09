@@ -132,6 +132,30 @@ library Calculations {
     }
 
     /**
+     * @notice The largest debit of at most `units` token units whose balance drop stays within
+     *         `room`, and that drop, for a holder of `sh` shares at share index `idx` (1e27 = RAY).
+     * @dev Mirrors CollateralVault._debit and _balanceOf: shares burned rounded up (at most all of
+     *      them) and the balance read rounded down, so below RAY a debit of u units can lower the
+     *      balance by u + 1. The drop of u - 1 units is at most u, so one step down always fits.
+     */
+    function fitDebit(uint256 sh, uint256 idx, uint256 units, uint256 room)
+        internal
+        pure
+        returns (uint256 u, uint256 drop)
+    {
+        u = units < room ? units : room;
+        if (u == 0) return (0, 0);
+        uint256 bal = mulDiv(sh, idx, 1e27);
+        drop = bal - _balanceAfterBurn(sh, idx, u);
+        if (drop > room) drop = bal - _balanceAfterBurn(sh, idx, --u);
+    }
+
+    function _balanceAfterBurn(uint256 sh, uint256 idx, uint256 units) private pure returns (uint256) {
+        uint256 burn = mulDivRoundingUp(units, 1e27, idx);
+        return burn < sh ? mulDiv(sh - burn, idx, 1e27) : 0;
+    }
+
+    /**
      * @notice Integer square root via Newton-Raphson, rounds down.
      */
     function sqrt(uint256 x) internal pure returns (uint256 r) {

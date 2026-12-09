@@ -260,22 +260,21 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
         // ends. Taken before the position changes (a full close drops the market from the reserved
         // total, which would count its margin twice). The value cap is converted to tokens at the
         // balance's own rate, as in _chargeFunding. The realized loss uses the nominal margin of the
-        // tokens it takes (_unitsToMargin), not its par amount.
+        // tokens it takes (_unitsToMargin), not its par amount: the units of the loss, or the drop of
+        // the balance when the vault's share rounding takes one unit more (measured at the debit).
         uint256 lossCapUnits = type(uint256).max;
         uint256 lossMargin;
+        uint256 lossUnits;
+        uint256 lossAvailable;
+        uint256 lossRate;
         uint256 backingValue;
         uint256 backingReserved;
         if (realized < 0) {
             (uint256 available, uint256 balanceValue, uint256 value, uint256 reserved) =
                 _debitBacking(account, m.quoteToken, marketId, !isLiquidation);
-            lossMargin = _unitsToMargin(
-                _pnlToQuoteUnits(uint256(-realized), m.quoteToken, true),
-                available,
-                balanceValue,
-                value,
-                reserved,
-                uint256(-realized)
-            );
+            lossUnits = _pnlToQuoteUnits(uint256(-realized), m.quoteToken, true);
+            // _unitsToMargin's rate, kept for the debit below.
+            (lossAvailable, lossRate) = (available, value < reserved ? reserved : balanceValue);
             if (!isLiquidation) {
                 (backingValue, backingReserved) = (value, reserved);
                 lossCapUnits = _valueToUnits(_capX18(position.margin, value, reserved), available, balanceValue);
@@ -329,8 +328,15 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
         uint256 creditValue;
         if (realized != 0) {
             // Only a liquidation may realize a loss beyond the account's vault balance or the cap above.
-            uint256 credited = _settleTradePnL(account, marketId, m.quoteToken, realized, lossCapUnits);
-            if (realized > 0) creditValue = _creditValueX18(m.quoteToken, credited);
+            uint256 moved = _settleTradePnL(account, marketId, m.quoteToken, realized, lossCapUnits);
+            if (realized > 0) {
+                creditValue = _creditValueX18(m.quoteToken, moved);
+            } else {
+                // A liquidation's shortfall drops the balance by less than the loss: the loss stands.
+                lossMargin = lossAvailable == 0
+                    ? uint256(-realized)
+                    : Calculations.mulDivRoundingUp(moved > lossUnits ? moved : lossUnits, lossRate, lossAvailable);
+            }
         }
 
         // Margin share of the closed slice, taken from the margin before any realized loss. A flip
@@ -475,7 +481,14 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
                 _ensureAvailableCollateral(account, tradeFee, m.quoteToken, marketId);
             }
             if (tradeFee > 0) {
-                _routeTradeFee(account, tradeFee, m, pureReduction && reduceValue < reduceReserved);
+                bool fromBalance = pureReduction && reduceValue < reduceReserved;
+                _routeTradeFee(account, tradeFee, m, fromBalance);
+                // Checked again on the balance the seize left, which share rounding can make a unit
+                // smaller than the fee alone.
+                if (fromBalance) {
+                    (uint256 valueAfter, uint256 reservedAfter) = _quoteBacking(account, m.quoteToken);
+                    if (valueAfter * reduceReserved < reduceValue * reservedAfter) revert InsufficientQuoteCollateral();
+                }
             }
         }
 
@@ -736,10 +749,14 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
     /// plus the account's free collateral value net of the protocol penalty shares still owed on the
     /// quote token (_unowedBacking), so one position's funding never takes the collateral that backs
     /// the account's other positions, nor an owed share that its episode's end must collect. The
-    /// paying margin is cut by the nominal margin the tokens paid used (_unitsToMargin): their value
-    /// at the balance's own rate, or paid * R / balance when the balance value V is below the
+    /// paying margin is cut by the nominal margin the balance drop used (_unitsToMargin): its value
+    /// at the balance's own rate, or drop * R / balance when the balance value V is below the
     /// reserved margin R, so the other margins keep their backing ratio; a debit the cap bounds uses
-    /// the whole margin. Returns the token units debited and the value left unpaid, which the caller
+    /// the whole margin. The drop is what the vault's share rounding takes, which after a
+    /// socialization can be one unit more than the debit; the cap bounds the drop (_fitDebit). A
+    /// capped debit is charged again on the backing it left until it pays nothing more, so the
+    /// valuation's rounding leaves no unit that a later settlement could still pay: one settlement
+    /// is final. Returns the token units debited and the value left unpaid, which the caller
     /// carries as funding debt.
     function _chargeFunding(
         address account,
@@ -748,28 +765,32 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
         address quoteToken,
         uint256 debitX18
     ) internal returns (uint256 paid, uint256 unpaidX18) {
-        (uint256 available, uint256 balanceValue, uint256 value, uint256 reserved) =
-            _debitBacking(account, quoteToken, marketId, true);
-        // The cap is a value at the quote price; it is spent as the tokens that value is worth, and
-        // the debit is paid in tokens at par. Converting the cap to tokens at the balance's own rate
-        // keeps one settlement final: below par, a value cap paid at par would leave debt while the
-        // account still holds the tokens to pay it, and the next settlement would pay it.
-        uint256 capUnits = _valueToUnits(_capX18(position.margin, value, reserved), available, balanceValue);
-        paid = _pnlToQuoteUnits(debitX18, quoteToken, true);
-        uint256 paidX18 = debitX18;
-        bool capped = capUnits < paid;
-        if (capped) {
-            paid = capUnits;
-            paidX18 = Calculations.mulDiv(paid, 1e18, ICollateralVault(vault).getConfig(quoteToken).baseUnit);
-        }
-        unpaidX18 = debitX18 - paidX18;
-        if (paid > 0) {
-            ICollateralVault(vault).settlePnL(account, quoteToken, -int256(paid));
+        unpaidX18 = debitX18;
+        while (unpaidX18 != 0) {
+            (uint256 available, uint256 balanceValue, uint256 value, uint256 reserved) =
+                _debitBacking(account, quoteToken, marketId, true);
+            // The cap is a value at the quote price; it is spent as the tokens that value is worth,
+            // and the debit is paid in tokens at par. Converting the cap to tokens at the balance's
+            // own rate keeps one settlement final: below par, a value cap paid at par would leave
+            // debt while the account still holds the tokens to pay it.
+            uint256 capUnits = _valueToUnits(_capX18(position.margin, value, reserved), available, balanceValue);
+            uint256 units = _pnlToQuoteUnits(unpaidX18, quoteToken, true);
+            // The cap bounds the balance drop, not the units moved: after a socialization the vault
+            // burns shares rounded up, and the drop can be one unit more than the debit (_fitDebit).
+            (uint256 p, uint256 drop) = _fitDebit(account, quoteToken, units, capUnits);
+            if (p == 0) break;
+            bool capped = p < units;
+            uint256 pX18 =
+                capped ? Calculations.mulDiv(p, 1e18, ICollateralVault(vault).getConfig(quoteToken).baseUnit) : unpaidX18;
+            ICollateralVault(vault).settlePnL(account, quoteToken, -int256(p));
             _reduceMargin(
                 account,
                 position,
-                capped ? position.margin : _unitsToMargin(paid, available, balanceValue, value, reserved, paidX18)
+                capped ? position.margin : _unitsToMargin(drop, available, balanceValue, value, reserved, pX18)
             );
+            paid += p;
+            unpaidX18 -= pX18;
+            if (!capped) break;
         }
     }
 
@@ -851,22 +872,22 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
             return 0;
         }
         uint256 owed = _pnlToQuoteUnits(debt, quoteToken, true);
-        uint256 capUnits = type(uint256).max;
-        marginUsed = debt;
-        if (!isLiquidation) {
-            (uint256 available, uint256 balanceValue, uint256 value, uint256 reserved) =
-                _debitBacking(account, quoteToken, marketId, true);
-            capUnits = _valueToUnits(_capX18(position.margin, value, reserved), available, balanceValue);
-            marginUsed = _unitsToMargin(owed, available, balanceValue, value, reserved, debt);
+        uint256 surplusUnits = _pnlToQuoteUnits(surplusX18, quoteToken, false);
+        if (isLiquidation) {
+            _debitOrCover(account, marketId, quoteToken, owed, type(uint256).max, surplusUnits, true);
+            return debt;
         }
-        _debitOrCover(
-            account,
-            marketId,
-            quoteToken,
-            owed,
-            capUnits,
-            _pnlToQuoteUnits(surplusX18, quoteToken, false),
-            true
+        (uint256 available, uint256 balanceValue, uint256 value, uint256 reserved) =
+            _debitBacking(account, quoteToken, marketId, true);
+        uint256 capUnits = _valueToUnits(_capX18(position.margin, value, reserved), available, balanceValue);
+        // The margin used is that of the balance drop, which share rounding can make a unit larger.
+        marginUsed = _unitsToMargin(
+            _debitOrCover(account, marketId, quoteToken, owed, capUnits, surplusUnits, true),
+            available,
+            balanceValue,
+            value,
+            reserved,
+            debt
         );
     }
 
@@ -875,19 +896,19 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
     /// credited. A loss is debited up to `maxLossUnits` and the balance; beyond that a voluntary
     /// trade reverts, and a liquidation (the only caller with an unbounded `maxLossUnits` for a
     /// loss) debits the whole balance and passes the rest to the shortfall waterfall. Returns the
-    /// units credited for a profit.
+    /// units credited for a profit, or the drop of the balance for a loss.
     function _settleTradePnL(
         address account,
         bytes32 marketId,
         address quoteToken,
         int256 realized,
         uint256 maxLossUnits
-    ) internal returns (uint256 credited) {
+    ) internal returns (uint256 moved) {
         if (realized > 0) {
-            credited = _pnlToQuoteUnits(uint256(realized), quoteToken, false);
-            if (credited > 0) ICollateralVault(vault).settlePnL(account, quoteToken, int256(credited));
+            moved = _pnlToQuoteUnits(uint256(realized), quoteToken, false);
+            if (moved > 0) ICollateralVault(vault).settlePnL(account, quoteToken, int256(moved));
         } else {
-            _debitOrCover(account, marketId, quoteToken, _pnlToQuoteUnits(uint256(-realized), quoteToken, true), maxLossUnits, 0, false);
+            moved = _debitOrCover(account, marketId, quoteToken, _pnlToQuoteUnits(uint256(-realized), quoteToken, true), maxLossUnits, 0, false);
         }
     }
 
@@ -897,7 +918,7 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
     /// the debit is funding: `surplusUnits` of it is the surplus share, the last part paid (an
     /// unpaid part of it is dropped, not covered), booked to fundingSurplus, and the rest of what is
     /// paid goes into the market's pot. The balance is taken before the waterfall, so the
-    /// socialization never reaches it.
+    /// socialization never reaches it. Returns the drop of the account's balance.
     function _debitOrCover(
         address account,
         bytes32 marketId,
@@ -906,14 +927,18 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
         uint256 maxUnits,
         uint256 surplusUnits,
         bool toPot
-    ) internal {
-        uint256 available = ICollateralVault(vault).balanceOf(account, quoteToken);
-        if (available > maxUnits) available = maxUnits;
+    ) internal returns (uint256 drop) {
+        uint256 room = ICollateralVault(vault).balanceOf(account, quoteToken);
+        if (room > maxUnits) room = maxUnits;
+        // The balance drop, not the units moved, stays within the room (_fitDebit): a voluntary debit
+        // whose share rounding would take one unit beyond its cap reverts like a larger one.
+        uint256 take;
+        (take, drop) = _fitDebit(account, quoteToken, owed, room);
         uint256 shortUnits;
-        if (owed > available) {
+        if (owed > take) {
             if (maxUnits != type(uint256).max) revert InsufficientQuoteCollateral();
-            shortUnits = owed - available;
-            owed = available;
+            shortUnits = owed - take;
+            owed = take;
             uint256 dropped = surplusUnits < shortUnits ? surplusUnits : shortUnits;
             surplusUnits -= dropped;
             shortUnits -= dropped;
@@ -1018,7 +1043,9 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
                     : 0;
             }
         }
-        uint256 seized = amount <= available ? amount : available;
+        // The balance drop, which share rounding can make a unit larger than the seize, stays within
+        // the free collateral (_fitDebit), so the fee never takes reserved margin's backing.
+        (uint256 seized,) = _fitDebit(account, quoteToken, amount, available);
         actualReceived = seized;
 
         if (seized > 0) {

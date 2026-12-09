@@ -408,8 +408,8 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
         fee = _holdingFeeDue(p, m.oracle, _holdingFeeIndex(marketId, m.vamm));
     }
 
-    /// @dev Replays ClearingHouseLogic._chargeFunding of `debit` against market `i` and returns the
-    ///      part left unpaid.
+    /// @dev Replays ClearingHouseLogic._chargeFunding of `debit` against market `i` (repeated while a
+    ///      capped debit still pays) and returns the part left unpaid.
     function _replayDebit(FundingReplay memory r, uint256 i, uint256 debit) internal view returns (uint256) {
         uint256 balanceValue = r.bal == 0 ? 0 : _quoteValueX18(r.quote, r.bal);
         uint256 value = balanceValue;
@@ -420,23 +420,26 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
             : Calculations.mulDiv(r.margin[i], value, r.reserved);
         // Mirrors ClearingHouseLogic._chargeFunding: the value cap is spent as tokens at the
         // balance's own rate, and the debit is paid in tokens at par. The margin is cut by the
-        // nominal margin the tokens used (ClearingHouseLogic._unitsToMargin, on the balance before
-        // the debit), or wholly when the cap bounds the debit.
+        // nominal margin the balance drop used (ClearingHouseLogic._unitsToMargin, on the balance
+        // before the debit), or wholly when the cap bounds the debit. The cap bounds the drop, which
+        // share rounding can make a unit larger than the debit (Calculations.fitDebit).
         uint256 capUnits = balanceValue == 0 ? 0 : Calculations.mulDiv(cap, r.bal, balanceValue);
         uint256 units = Calculations.mulDivRoundingUp(debit, r.baseUnit, 1e18);
+        (uint256 paid, uint256 drop) = Calculations.fitDebit(r.sh, r.idx, units, capUnits);
         uint256 paidX18 = debit;
         uint256 cut = r.margin[i];
-        if (capUnits < units) {
-            units = capUnits;
-            paidX18 = Calculations.mulDiv(units, 1e18, r.baseUnit);
+        if (paid < units) {
+            paidX18 = Calculations.mulDiv(paid, 1e18, r.baseUnit);
         } else {
-            cut = Calculations.mulDivRoundingUp(units, value < r.reserved ? r.reserved : balanceValue, r.bal);
+            cut = Calculations.mulDivRoundingUp(drop, value < r.reserved ? r.reserved : balanceValue, r.bal);
         }
-        if (units == 0) cut = 0;
-        _replayVaultMove(r, units, false);
+        if (paid == 0) cut = 0;
+        _replayVaultMove(r, paid, false);
         if (cut > r.margin[i]) cut = r.margin[i];
         r.margin[i] -= cut;
         r.reserved = r.reserved > cut ? r.reserved - cut : 0;
+        // A capped debit that paid something is charged again on the backing it left.
+        if (paid != 0 && paid < units) return _replayDebit(r, i, debit - paidX18);
         return debit - paidX18;
     }
 

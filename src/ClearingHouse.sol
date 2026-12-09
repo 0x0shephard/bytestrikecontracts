@@ -1188,11 +1188,18 @@ contract ClearingHouse is Initializable, Ownable2StepUpgradeable, UUPSUpgradeabl
                 (uint256)
             );
         }
-        actualReceived = seized;
-
+        // After a socialization the vault burns shares rounded up, so a seize can lower the balance by
+        // one unit more than it moves; it is cut by that unit, so the account never loses more than
+        // the recipient receives and the reserved margin and open losses keep their backing.
         if (seized > 0) {
-            ICollateralVault(vault).seize(account, recipient, quoteToken, seized);
+            uint256 idx = ICollateralVault(vault).lossIndex(quoteToken);
+            if (idx < 1e27) {
+                (seized,) =
+                    Calculations.fitDebit(ICollateralVault(vault).sharesOf(account, quoteToken), idx, seized, seized);
+            }
+            if (seized > 0) ICollateralVault(vault).seize(account, recipient, quoteToken, seized);
         }
+        actualReceived = seized;
         shortfall = amount - seized;
     }
 
