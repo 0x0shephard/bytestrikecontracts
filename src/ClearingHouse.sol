@@ -1089,8 +1089,10 @@ contract ClearingHouse is Initializable, Ownable2StepUpgradeable, UUPSUpgradeabl
 
     /// @notice Whether any market quoted in `quoteToken` (MarketRegistry.marketIdsForQuote, paused
     ///         ones included) has an open position, long or short.
-    /// @dev Read by CollateralVault only when the token's total balance is 0: open positions with no
-    ///      balance behind them make the token's book a wipe-out (CollateralVault.wipedOut).
+    /// @dev Read by CollateralVault only in socializeLoss, when a liquidation shortfall would leave
+    ///      the token's total below 1e-4 of a whole token: open positions with only that dust behind
+    ///      them make the token's book a wipe-out (CollateralVault.wipedOut). Ordinary debits never
+    ///      read it.
     function hasOpenInterest(address quoteToken) external view returns (bool) {
         bytes32[] memory ids = IMarketRegistry(marketRegistry).marketIdsForQuote(quoteToken);
         for (uint256 i = 0; i < ids.length; i++) {
@@ -1186,11 +1188,18 @@ contract ClearingHouse is Initializable, Ownable2StepUpgradeable, UUPSUpgradeabl
                 (uint256)
             );
         }
-        actualReceived = seized;
-
+        // After a socialization the vault burns shares rounded up, so a seize can lower the balance by
+        // one unit more than it moves; it is cut by that unit, so the account never loses more than
+        // the recipient receives and the reserved margin and open losses keep their backing.
         if (seized > 0) {
-            ICollateralVault(vault).seize(account, recipient, quoteToken, seized);
+            uint256 idx = ICollateralVault(vault).lossIndex(quoteToken);
+            if (idx < 1e27) {
+                (seized,) =
+                    Calculations.fitDebit(ICollateralVault(vault).sharesOf(account, quoteToken), idx, seized, seized);
+            }
+            if (seized > 0) ICollateralVault(vault).seize(account, recipient, quoteToken, seized);
         }
+        actualReceived = seized;
         shortfall = amount - seized;
     }
 

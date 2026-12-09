@@ -10,7 +10,8 @@ import {InsuranceFund} from "../../src/InsuranceFund.sol";
 // drifted above the sum of the balances, leaving a few units no holder owned, so it never read 0 and
 // the empty-ledger wipe-out never fired. The liability is now derived from an exact total of the
 // holders' shares, and a debit that empties a holder burns all of its shares: once the last holder
-// is emptied the liability is exactly 0 and the wipe-out fires as on a ledger that never saw a loss.
+// is emptied the liability is exactly 0, and the liquidation shortfall that then reaches
+// socializeLoss finds nothing left and wipes out as on a ledger that never saw a loss.
 contract OwnerlessDustLedgerTest is BaseTest {
     address internal carol;
     address internal dave;
@@ -83,7 +84,17 @@ contract OwnerlessDustLedgerTest is BaseTest {
         assertEq(vault.totalBalances(address(usdc)), 0, "ownerless remainder in the liability");
         assertTrue(clearingHouse.hasOpenInterest(address(usdc)), "no open interest");
 
-        // The empty ledger behind Alice's open long is a wipe-out: Carol's deposit is refused
+        // The funding debit is an ordinary debit: it does not wipe the ledger out
+        assertFalse(vault.wipedOut(address(usdc)), "an ordinary debit wiped the ledger out");
+
+        // Alice's liquidation sends her unpaid funding debt to socializeLoss with nothing left: a
+        // wipe-out, so Carol's deposit is refused
+        setOraclePrice(2_100e18);
+        vm.prank(liquidator);
+        clearingHouse.liquidate(alice, ETH_PERP, 60e18, 0);
+        (,,,, uint256 unfundedFunding) = clearingHouse.shortfallStats(address(usdc));
+        assertGt(unfundedFunding, 0, "shortfall did not reach the empty ledger");
+        assertEq(vault.totalBalances(address(usdc)), 0, "a balance was left");
         assertTrue(vault.wipedOut(address(usdc)), "not wiped out");
         assertTrue(vault.getConfig(address(usdc)).depositPaused, "deposits not paused");
         fundUser(carol, 10_000e18);

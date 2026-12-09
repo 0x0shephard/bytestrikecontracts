@@ -7,9 +7,10 @@ import {InsuranceFund} from "../../src/InsuranceFund.sol";
 
 // Regression for an empty quote-token ledger behind open positions: once CollateralVault::totalBalances
 // reaches 0 while a market quoted in the token still has open interest, every open position on the token
-// is unbacked. The vault treats it as a wipe-out: wipedOut is set and deposits pause when a debit empties
-// the ledger (or a shortfall reaches socializeLoss with nothing left), and every deposit path refuses
-// until the admin reopens deposits (setPause). Reopening is the admin's call: once the book is cleared
+// is unbacked. The vault treats the liquidation shortfall that then reaches socializeLoss as a wipe-out:
+// wipedOut is set, deposits pause, and every deposit path refuses until the admin reopens deposits
+// (setPause). The ordinary debit (funding, a withdrawal) that empties the ledger never pauses: a healthy
+// position can leave its owner with no balance too, and must not be able to pause deposits. Reopening is the admin's call: once the book is cleared
 // a fresh deposit keeps its full value, and reopening earlier (to let an arbitrageur restore the mark)
 // lets new money in on purpose.
 contract EmptyLedgerShortfallPausesDepositsTest is BaseTest {
@@ -105,48 +106,70 @@ contract EmptyLedgerShortfallPausesDepositsTest is BaseTest {
         assertEq(getPosition(user).size, 0, "position not closed");
     }
 
-    /// @dev (a) The auditors' scenario verbatim: a funding debit empties the ledger, then a capped
-    ///      partial liquidation leaves an insolvent remainder open. Carol's deposit is refused, so the
-    ///      remainder's liquidation cannot socialize it.
-    function test_EmptyLedgerAfterFundingDebitRefusesNewDepositThroughCappedLiquidation() public {
-        _emptyLedger();
+    /// @dev The funding debit that empties the ledger behind Alice's open long is an ordinary debit:
+    ///      no wipe-out, deposits stay open.
+    function _assertNotWipedOut() internal view {
+        assertFalse(vault.wipedOut(address(usdc)), "an ordinary debit wiped the ledger out");
+        assertFalse(vault.getConfig(address(usdc)).depositPaused, "an ordinary debit paused deposits");
+    }
 
-        // The funding debit that emptied the ledger behind Alice's open long is a wipe-out
-        assertTrue(vault.wipedOut(address(usdc)), "wipedOut not set when the ledger emptied");
-        assertTrue(vault.getConfig(address(usdc)).depositPaused, "deposits not paused when the ledger emptied");
-
-        // Index sits at 2,180 so _maxLiquidationBase caps the 60 ETH liquidation fill (mark ~2,247 -> avg ~2,120 < 2,158)
+    /// @dev Capped liquidation of Alice's 60 ETH long on the empty ledger: the index sits at 2,180 so
+    ///      _maxLiquidationBase caps the fill (mark ~2,247 -> avg ~2,120 < 2,158), leaving an open
+    ///      remainder. The fill's realized profit pays part of her funding debt and the rest stays on
+    ///      the remainder, so no shortfall reaches the vault yet: deposits stay open.
+    function _cappedLiquidation() internal returns (int256 remSize) {
         setOraclePrice(2_180e18);
-
-        // Keeper requests full liquidation of Alice's 60 ETH long; _maxLiquidationBase caps the fill,
-        // leaving an open remainder
         vm.prank(liquidator);
         clearingHouse.liquidate(alice, ETH_PERP, 60e18, 0);
-        int256 remSize = getPosition(alice).size;
+        remSize = getPosition(alice).size;
         assertGt(remSize, 0, "Alice position was not capped");
-        assertTrue(vault.wipedOut(address(usdc)), "wipedOut cleared");
-        assertTrue(vault.getConfig(address(usdc)).depositPaused, "deposits reopened");
+        assertGt(getPosition(alice).fundingDebt, 0, "fixture: debt paid by the capped fill");
+        _assertNotWipedOut();
+    }
+
+    /// @dev Liquidates Alice's remainder (index near the post-fill mark, then following the mark)
+    ///      until a liquidation shortfall reaches socializeLoss with nothing left in the vault: the
+    ///      wipe-out, which pauses deposits.
+    function _liquidateUntilShortfall() internal {
+        // Only socializeLoss sets wipedOut
+        vm.expectCall(address(vault), abi.encodeWithSelector(vault.socializeLoss.selector, address(usdc)));
+        setOraclePrice(2_050e18);
+        for (uint256 i; i < 20 && !vault.wipedOut(address(usdc)) && getPosition(alice).size != 0; ++i) {
+            if (i != 0) setOraclePrice(vamm.getMarkPrice());
+            uint128 size = uint128(uint256(getPosition(alice).size));
+            vm.prank(liquidator);
+            clearingHouse.liquidate(alice, ETH_PERP, size, 0);
+        }
+        assertTrue(vault.wipedOut(address(usdc)), "wipedOut not set by the shortfall");
+        assertTrue(vault.getConfig(address(usdc)).depositPaused, "deposits not paused by the shortfall");
+    }
+
+    /// @dev (a) The auditors' scenario: a funding debit empties the ledger (no pause: an ordinary
+    ///      debit), a capped partial liquidation leaves an insolvent remainder open, and the
+    ///      liquidation that sends Alice's unpaid debt to socializeLoss with nothing left is the
+    ///      wipe-out: from then on Carol's deposit is refused and loses nothing.
+    function test_EmptyLedgerAfterFundingDebitRefusesNewDepositThroughCappedLiquidation() public {
+        _emptyLedger();
+        _assertNotWipedOut();
+
+        _cappedLiquidation();
+        _liquidateUntilShortfall();
 
         // Innocent depositor Carol cannot deposit into the insolvent book and loses nothing
         uint256 carolDeposit = 10_000e18;
         _assertDepositRefused(carol, carolDeposit);
-
-        // Index moves to 2,050 (near the post-first-fill mark of ~2,058) and the keeper liquidates
-        // Alice's remaining insolvent position
-        setOraclePrice(2_050e18);
-        vm.prank(liquidator);
-        clearingHouse.liquidate(alice, ETH_PERP, uint128(uint256(remSize)), 0);
         assertEq(usdc.balanceOf(carol), carolDeposit, "Carol lost tokens");
         assertEq(getCollateralBalance(carol), 0, "Carol has a balance to socialize");
 
         // Clear the book: the keeper liquidates what the fill bound left, the index following the mark
-        _liquidateRest(alice);
+        if (getPosition(alice).size != 0) _liquidateRest(alice);
 
         // The book is cleared: the admin reopens deposits and Carol's deposit keeps its full value
         _reopenAndDeposit(carol, carolDeposit);
     }
 
     /// @dev (b) The last solvent holder withdraws everything while an insolvent position stays open.
+    ///      The withdrawal is an ordinary debit and does not pause; the liquidation's shortfall does.
     function test_LastHolderWithdrawalBehindInsolventPositionRefusesNewDeposit() public {
         _openAndAccrueFunding();
         // Alice's balance goes to the pot first; Bob is then the only balance left
@@ -159,36 +182,25 @@ contract EmptyLedgerShortfallPausesDepositsTest is BaseTest {
         _bobExits();
         assertEq(vault.totalBalances(address(usdc)), 0, "vault totalBalances not zero");
         assertGt(getPosition(alice).size, 0, "Alice position closed");
-        assertTrue(vault.wipedOut(address(usdc)), "wipedOut not set by the withdrawal");
-        assertTrue(vault.getConfig(address(usdc)).depositPaused, "deposits not paused by the withdrawal");
+        _assertNotWipedOut();
+
+        // The liquidation whose shortfall reaches socializeLoss with nothing left is the wipe-out
+        _cappedLiquidation();
+        _liquidateUntilShortfall();
 
         uint256 carolDeposit = 10_000e18;
         _assertDepositRefused(carol, carolDeposit);
 
-        // depositMargin is refused as well
-        vm.prank(alice);
-        usdc.approve(address(vault), type(uint256).max);
-        fundUser(alice, 1_000e18);
-        vm.prank(alice);
-        vm.expectRevert(bytes("CV: deposits paused"));
-        clearingHouse.depositMargin(ETH_PERP, 1_000e18);
-
         // Clear the book, then reopen
-        setOraclePrice(2_100e18);
-        vm.prank(liquidator);
-        clearingHouse.liquidate(alice, ETH_PERP, 60e18, 0);
-        assertEq(getPosition(alice).size, 0, "Alice position not closed");
+        if (getPosition(alice).size != 0) _liquidateRest(alice);
         _reopenAndDeposit(carol, carolDeposit);
     }
 
-    /// @dev (c) The uncapped variant: with deposits reopened while the ledger is empty, a full
+    /// @dev (c) The uncapped variant: with deposits open while the ledger is empty, a full
     ///      liquidation sends a positive shortfall to socializeLoss with total == 0, which is a wipe-out.
     function test_EmptyLedgerShortfallSetsWipeoutAndRefusesNewDeposit() public {
         _emptyLedger();
-        // Undo the wipe-out the funding debit set, so the liquidation's own shortfall must set it
-        vm.prank(admin);
-        vault.setPause(address(usdc), false, false);
-        assertFalse(vault.wipedOut(address(usdc)), "wipedOut not cleared");
+        _assertNotWipedOut();
 
         // Index at 2,100: the full 60 ETH fill (mark ~2,247 -> avg ~2,120) stays inside the fill bound,
         // so the liquidation closes the long and settles all of its funding debt. Its realized profit
@@ -222,23 +234,58 @@ contract EmptyLedgerShortfallPausesDepositsTest is BaseTest {
         assertFalse(vault.wipedOut(address(usdc)), "wiped out");
     }
 
-    /// @dev A deposit never asks the clearing house for open interest: only a debit that empties the
-    ///      ledger does.
-    function test_DepositWithBalanceLeftSkipsOpenInterestQuery() public {
+    /// @dev Neither a deposit nor a withdrawal asks the clearing house for open interest: only a
+    ///      shortfall reaching socializeLoss does.
+    function test_DepositAndWithdrawalSkipOpenInterestQuery() public {
         fundAndDeposit(bob, 10_000e18);
         vm.prank(bob);
         clearingHouse.openPosition(ETH_PERP, true, 1e18, 0);
         vm.expectCall(address(clearingHouse), abi.encodeWithSignature("hasOpenInterest(address)", address(usdc)), 0);
         fundAndDeposit(carol, 10_000e18);
         assertEq(getCollateralBalance(carol), 10_000e18, "deposit not credited");
+        vm.prank(carol);
+        clearingHouse.withdraw(address(usdc), 10_000e18);
+        assertEq(getCollateralBalance(carol), 0, "withdrawal not debited");
+    }
+
+    /// @dev The residual: on an empty ledger behind a bankrupt position, a deposit made before the
+    ///      position's liquidation is accepted and shares its shortfall pro rata like any other
+    ///      depositor's; the pause starts when the shortfall reaches the vault.
+    function test_DepositBeforeShortfallSharesIt() public {
+        _emptyLedger();
+        _assertNotWipedOut();
+        _cappedLiquidation();
+        fundAndDeposit(carol, 10_000e18);
+        assertEq(getCollateralBalance(carol), 10_000e18, "deposit refused before the shortfall");
+
+        setOraclePrice(2_050e18);
+        uint128 rem = uint128(uint256(getPosition(alice).size));
+        vm.prank(liquidator);
+        clearingHouse.liquidate(alice, ETH_PERP, rem, 0);
+        if (getPosition(alice).size != 0) _liquidateRest(alice);
+        assertLt(getCollateralBalance(carol), 10_000e18, "the shortfall did not reach Carol's balance");
+        (,, uint256 socialized,,) = clearingHouse.shortfallStats(address(usdc));
+        assertGt(socialized, 0, "nothing socialized");
     }
 
     /// @dev An explicit setPause(false) while positions are still open on an empty ledger reopens both
     ///      deposit paths: the vault refuses only on the wipe-out flag, which the admin clears.
     function test_AdminReopenWhileBookOpenAdmitsDeposits() public {
         _emptyLedger();
+        // A shortfall reaches the empty ledger while Alice's long is still open (as another
+        // bankrupt account's liquidation would send it): a wipe-out
+        vm.prank(address(clearingHouse));
+        vault.socializeLoss(address(usdc), 1);
         assertTrue(vault.wipedOut(address(usdc)), "not wiped out");
         _assertDepositRefused(carol, 1_000e18);
+
+        // depositMargin is refused as well
+        fundUser(alice, 1_000e18);
+        vm.startPrank(alice);
+        usdc.approve(address(vault), 1_000e18);
+        vm.expectRevert(bytes("CV: deposits paused"));
+        clearingHouse.depositMargin(ETH_PERP, 1_000e18);
+        vm.stopPrank();
 
         vm.prank(admin);
         vault.setPause(address(usdc), false, false);
@@ -247,11 +294,8 @@ contract EmptyLedgerShortfallPausesDepositsTest is BaseTest {
         clearingHouse.deposit(address(usdc), 1_000e18);
         assertEq(getCollateralBalance(carol), 1_000e18, "deposit refused after the admin reopened");
 
-        fundUser(alice, 1_000e18);
-        vm.startPrank(alice);
-        usdc.approve(address(vault), 1_000e18);
+        vm.prank(alice);
         clearingHouse.depositMargin(ETH_PERP, 1_000e18);
-        vm.stopPrank();
         assertEq(getCollateralBalance(alice), 1_000e18, "top-up refused after the admin reopened");
     }
 }
