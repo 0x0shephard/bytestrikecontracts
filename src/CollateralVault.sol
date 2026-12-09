@@ -70,15 +70,20 @@ contract CollateralVault is ICollateralVault, AccessControlDefaultAdminRules {
     /// @notice Below this index a socialization starts a new epoch, carrying every balance over, so
     ///         the relative rounding of later socializations and credits stays under 1e-18.
     uint256 public constant MIN_INDEX = 1e18;
-    /// @notice Set by a wipe-out of the token's balances: every deposit path, depositForMargin
-    ///         included, is refused until the admin reopens deposits (setPause), because the token's
-    ///         open positions have no collateral and new money would bear their later losses. A
-    ///         wipe-out is also any debit (a withdrawal, a loss or funding debit) or shortfall that
-    ///         leaves the token's liability (totalBalances) at 0 while a market quoted in it has open
-    ///         interest (ClearingHouse.hasOpenInterest). setPause(token, false, ...) clears the flag:
-    ///         reopening while positions are still open is the admin's explicit choice (for instance
-    ///         to let an arbitrageur deposit and trade the mark back so the book can be liquidated),
-    ///         and a later debit that empties the ledger again sets it again.
+    /// @notice Set by a wipe-out of the token's balances, which only a liquidation shortfall reaching
+    ///         the vault (socializeLoss) causes: one that finds no balance left, one that removes the
+    ///         whole total, or one that leaves the liability (totalBalances) below 1e-4 of a whole
+    ///         token while a market quoted in the token has open interest
+    ///         (ClearingHouse.hasOpenInterest), which voids what is left. Every deposit path, depositForMargin
+    ///         included, is then refused until the admin reopens deposits (setPause), because the
+    ///         token's open positions have no collateral and new money would bear their later losses.
+    ///         An ordinary debit (a withdrawal, a loss or funding debit, a fee sweep) never wipes the
+    ///         ledger out or pauses deposits, however little it leaves: until a shortfall reaches the
+    ///         vault, a deposit shares later losses pro rata like any other balance.
+    ///         setPause(token, false, ...) clears the flag: reopening while positions are still open
+    ///         is the admin's explicit choice (for instance to let an arbitrageur deposit and trade
+    ///         the mark back so the book can be liquidated), and a later shortfall that empties the
+    ///         ledger again sets it again.
     mapping(address token => bool) public wipedOut;
     /// @notice Additional admin role besides DEFAULT_ADMIN_ROLE.
     bytes32 public constant VAULT_ADMIN_ROLE = keccak256("VAULT_ADMIN_ROLE");
@@ -279,7 +284,6 @@ contract CollateralVault is ICollateralVault, AccessControlDefaultAdminRules {
             _debit(user, token, surcharge);
             emit WithdrawSurcharge(user, token, surcharge);
         }
-        _wipeOutIfUnbacked(token);
 
         emit Withdraw(msg.sender, user, token, amount, to, received);
     }
@@ -315,10 +319,7 @@ contract CollateralVault is ICollateralVault, AccessControlDefaultAdminRules {
         received = IERC20(token).balanceOf(to) - balanceBefore;
         // The ledger never keeps more than the vault kept.
         if (debited < sent) debited = sent;
-        if (user != address(0)) {
-            _debit(user, token, debited);
-            _wipeOutIfUnbacked(token);
-        }
+        if (user != address(0)) _debit(user, token, debited);
 
         if (debited > sent) emit WithdrawSurcharge(user, token, debited - sent);
         emit Withdraw(msg.sender, user, token, sent, to, received);
@@ -355,7 +356,6 @@ contract CollateralVault is ICollateralVault, AccessControlDefaultAdminRules {
             _credit(user, token, uint256(amount));
         } else if (amount < 0) {
             _debit(user, token, uint256(-amount));
-            _wipeOutIfUnbacked(token);
         }
         emit PnLSettled(user, token, amount);
     }
@@ -367,21 +367,41 @@ contract CollateralVault is ICollateralVault, AccessControlDefaultAdminRules {
     ///      nothing and the index is reset, so later deposits are not cut by the past loss. A loss that
     ///      finds no balance left (total == 0) removes nothing but is a wipe-out all the same: deposits
     ///      pause, so a new deposit cannot join a book whose open positions have no collateral, and
-    ///      shares worth less than one unit in all are voided. amount == 0 is a no-op.
+    ///      shares worth less than one unit in all are voided. A cut that would leave the liability
+    ///      below 1e-4 of a whole token (at least 1 unit) while a market quoted in the token still has
+    ///      open interest is a wipe-out too: the shortfall shows the book is insolvent, and that dust
+    ///      cannot back what is still open. These are the only wipe-outs: an ordinary debit never
+    ///      sets wipedOut or pauses deposits. amount == 0 is a no-op.
     function socializeLoss(address token, uint256 amount) external onlyClearingHouse override returns (uint256 removed) {
         if (amount == 0) return 0;
         uint256 total = _liability(token);
         removed = amount < total ? amount : total;
         uint256 left = total - removed;
         uint256 newIndex = left == 0 ? 0 : Calculations.mulDiv(_index(token), left, total);
+        if (newIndex != 0) {
+            uint256 dust = collateralConfigs[token].baseUnit / 1e4;
+            if (dust == 0) dust = 1;
+            // The liability the cut leaves (the shares valued at the new index, as _liability reads
+            // them after either branch below).
+            if (
+                Calculations.mulDiv(totalShares[token] + _stale[token].value, newIndex, RAY) < dust
+                    && _openInterest(token)
+            ) newIndex = 0;
+        }
         if (newIndex == 0) {
-            // A wipe-out (or less than one unit in 1e18 left, which no balance could hold): every
-            // balance goes, and deposits pause, because the token's open positions now have no
-            // collateral and a new deposit would bear their later losses. The admin reopens
-            // deposits (setPause) once that book is closed.
+            // A wipe-out (nothing, less than one unit in 1e18, or dust behind open interest left):
+            // every balance goes, and deposits pause, because the token's open positions now have
+            // no collateral and a new deposit would bear their later losses. The admin reopens
+            // deposits (setPause) once that book is closed. The whole total is removed; what that
+            // takes beyond `amount` is owned by no one (ClearingHouse books it as surplus).
             removed = total;
             left = 0;
-            _wipeOut(token);
+            wipedOut[token] = true;
+            CollateralConfig storage cfg = collateralConfigs[token];
+            if (!cfg.depositPaused) {
+                cfg.depositPaused = true;
+                emit PauseUpdated(token, true, cfg.withdrawPaused);
+            }
             // No share is left to void: there is no index or epoch to move.
             if (totalShares[token] == 0 && _stale[token].shares == 0) return 0;
         }
@@ -472,40 +492,16 @@ contract CollateralVault is ICollateralVault, AccessControlDefaultAdminRules {
         return idx == RAY ? sh : Calculations.mulDiv(sh, idx, RAY);
     }
 
-    /// @dev Marks the token wiped out and pauses its deposits; the admin reopens them (setPause) once
-    ///      the token's open positions are closed.
-    function _wipeOut(address token) internal {
-        wipedOut[token] = true;
-        CollateralConfig storage cfg = collateralConfigs[token];
-        if (!cfg.depositPaused) {
-            cfg.depositPaused = true;
-            emit PauseUpdated(token, true, cfg.withdrawPaused);
-        }
-    }
-
     /// @dev Whether the clearing house reports an open position on a market quoted in `token`
-    ///      (ClearingHouse.hasOpenInterest). Asked only when a debit has left the token's liability
-    ///      at 0: every such position is then unbacked and a new deposit would bear losses that
-    ///      already exist, so the debit wipes the ledger out (_wipeOutIfUnbacked). A clearing house
-    ///      that does not answer (no code, or no such function) counts as no open position.
+    ///      (ClearingHouse.hasOpenInterest). Asked only by socializeLoss, once a liquidation shortfall
+    ///      would leave the liability below 1e-4 of a whole token: the shortfall shows the book is
+    ///      insolvent, and that dust cannot back what is still open, so the ledger is wiped out. A
+    ///      clearing house that does not answer (no code, or no such function) counts as no open
+    ///      position.
     function _openInterest(address token) internal view returns (bool) {
         (bool ok, bytes memory ret) =
             clearinghouse.staticcall(abi.encodeWithSignature("hasOpenInterest(address)", token));
         return ok && ret.length >= 32 && abi.decode(ret, (bool));
-    }
-
-    /// @dev After a debit, a wipe-out when it has left the liability at dust (below 1e-4 of a whole
-    ///      token: a stale rounding remainder, or holders' sub-unit or deliberately kept dust)
-    ///      behind open positions (_openInterest), so a later credit cannot join that book unless
-    ///      the admin reopens deposits. A misfire only pauses deposits, which the admin can reopen.
-    function _wipeOutIfUnbacked(address token) internal {
-        uint256 dust = collateralConfigs[token].baseUnit / 1e4;
-        if (dust == 0) dust = 1;
-        // Current-epoch shares worth the dust bound or more already make the ledger non-empty.
-        uint256 sh = totalShares[token];
-        uint256 idx = _index(token);
-        if ((idx == RAY ? sh : Calculations.mulDiv(sh, idx, RAY)) >= dust) return;
-        if (_liability(token) < dust && _openInterest(token)) _wipeOut(token);
     }
 
     /// @dev Credits `amount` to the holder: shares minted rounded down, and added to totalShares.

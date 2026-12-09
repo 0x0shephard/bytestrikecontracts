@@ -369,13 +369,17 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
     /// @dev Replays CollateralVault.settlePnL of `units` for the account: a credit mints shares
     ///      rounded down, a debit burns them rounded up (capped at the holder's), and the balance is
     ///      the shares at the loss index rounded down, exactly as CollateralVault._credit, _debit and
-    ///      _balanceOf. Tracking the shares, not the balance, keeps a sequence of moves exact.
+    ///      _balanceOf. Tracking the shares, not the balance, keeps a sequence of moves exact. As in
+    ///      _debit, a move of 0 changes nothing, and a debit that leaves the balance at 0 burns the
+    ///      sub-unit shares left too, so a later credit does not add onto them.
     function _replayVaultMove(FundingReplay memory r, uint256 units, bool credit) internal pure {
+        if (units == 0) return;
         // At the full index (RAY) both conversions are exact, as the vault's shortcut there.
         uint256 s =
             credit ? Calculations.mulDiv(units, 1e27, r.idx) : Calculations.mulDivRoundingUp(units, 1e27, r.idx);
         r.sh = credit ? r.sh + s : (s < r.sh ? r.sh - s : 0);
         r.bal = Calculations.mulDiv(r.sh, r.idx, 1e27);
+        if (!credit && r.bal == 0) r.sh = 0;
     }
 
     /// @dev State of the funding settlement settledMargin replays.

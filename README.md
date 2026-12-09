@@ -748,19 +748,23 @@ non-privileged seed wallets (`SEED_LONG_PK`, `SEED_SHORT_PK`) from the environme
   cannot pay from its whole balance is covered in the liquidation's own call: the market's
   insurance fund, then the quote token's unswept `fundingSurplus`, then a pro-rata cut of every
   vault balance in the token, then its funding pots once every balance is gone, then recorded as
-  uncovered (`ShortfallCovered`, `shortfallStats(quoteToken)`). A wipe-out of every balance
-  pauses the token's deposits, `depositMargin` included (`CollateralVault.wipedOut`). So does an
-  empty ledger behind open positions: a withdrawal, loss or funding debit, or a shortfall that
-  leaves the token's vault total below 1e-4 of a whole token while any market quoted in it has
-  open interest (`ClearingHouse.hasOpenInterest`), since every open position is then unbacked and
-  a new deposit would bear losses that already exist. The vault total (`totalBalances`) is derived
-  from an exact sum of the holders' shares (`totalShares`), and a debit that empties a holder
-  burns all of its shares. The dust bound covers what is left: a carry epoch's rounding remainder
-  kept by a dust holder that never transacts again, and dust a holder keeps on purpose. Deposits stay refused until the admin calls `CollateralVault.setPause`;
+  uncovered (`ShortfallCovered`, `shortfallStats(quoteToken)`). A wipe-out pauses the token's
+  deposits, `depositMargin` included (`CollateralVault.wipedOut`), and only a shortfall reaching
+  the vault (`CollateralVault.socializeLoss`) causes one: a shortfall that finds no balance left, one that
+  removes every balance, or one that leaves the token's vault total below 1e-4 of a whole token
+  while any market quoted in the token has open interest (`ClearingHouse.hasOpenInterest`), which
+  voids what is left, since every open position is then unbacked and a new deposit would bear
+  losses that already exist. The vault total (`totalBalances`) is derived from an exact sum of the
+  holders' shares (`totalShares`), and a debit that empties a holder burns all of its shares. An
+  ordinary debit (a withdrawal, a loss or funding debit, a fee sweep) never wipes the ledger out or
+  pauses deposits, however little it leaves, so no position, healthy or not, can be used to pause
+  deposits. Residual: if ordinary withdrawals empty the ledger while a bankrupt position is open, a
+  deposit made before that position's liquidation shares its shortfall pro rata like any other
+  depositor; the pause starts when the shortfall reaches the vault. Deposits stay refused until the admin calls `CollateralVault.setPause`;
   reopen once the token's open positions are closed, or earlier on purpose, for instance when a
   capped liquidation fill has left the mark at the edge of the fill band and an arbitrageur must
   deposit to trade it back before the rest can be liquidated (new money then shares the book's
-  later losses, and a debit that empties the ledger again pauses deposits again). Keep each
+  later losses, and a later shortfall that empties the ledger again pauses deposits again). Keep each
   index step (`maxPriceMoveBps`) at or below the market's `liquidationPenaltyBps`, or a prompt
   liquidation can still leave a shortfall. Keep the funds funded: once a fund is empty, depositors
   bear the shortfall pro rata (and a cut can make positions close to maintenance liquidatable), and a depositor that withdraws before a

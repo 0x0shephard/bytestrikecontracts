@@ -139,11 +139,13 @@ interface ICollateralVault {
     /// @notice Lowers every balance in `token` pro rata so that their sum falls by `amount` (capped at
     ///         that sum), through the token's share index. ClearingHouse only, for a liquidation
     ///         shortfall that insurance and funding surplus did not cover. Returns the amount removed,
-    ///         which is the whole sum when less than one unit in 1e18 would be left (a wipe-out, which
-    ///         also pauses the token's deposits). A positive `amount` with no balance left removes
-    ///         nothing and also pauses deposits; `amount` 0 is a no-op. Any debit that leaves the
-    ///         token's total at 0 while the clearing house reports open interest on it is a wipe-out
-    ///         too (CollateralVault.wipedOut); deposits stay refused until the admin reopens them.
+    ///         which is the whole sum when less than one unit in 1e18 would be left, or when less than
+    ///         1e-4 of a whole token (at least 1 unit) would be left while the clearing house reports
+    ///         open interest on the token (a wipe-out, which voids every balance and pauses the
+    ///         token's deposits). A positive `amount` with no balance left removes nothing and also
+    ///         pauses deposits; `amount` 0 is a no-op. This is the only path that wipes the ledger out
+    ///         (CollateralVault.wipedOut): an ordinary debit never does, however little it leaves.
+    ///         Deposits stay refused until the admin reopens them.
     function socializeLoss(address token, uint256 amount) external returns (uint256 removed);
     /// @notice The vault's liability in `token`, derived from the holders' shares: at least the sum
     ///         of balanceOf over every holder, above it by less than one unit per holder (only after

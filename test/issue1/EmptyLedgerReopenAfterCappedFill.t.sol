@@ -6,8 +6,11 @@ import {FeeRouter} from "../../src/FeeRouter.sol";
 import {InsuranceFund} from "../../src/InsuranceFund.sol";
 
 // Regression: a capped liquidation fill on an empty ledger leaves the mark at the edge of the fill
-// band, so the remainder cannot be liquidated until someone trades the mark back. The empty ledger
-// is a wipe-out (deposits refused), but the deposit paths must not refuse on open interest beyond
+// band, so the remainder cannot be liquidated until someone trades the mark back. The capped fill
+// itself sends no shortfall to the vault (the unpaid debt stays on the remainder) and the funding
+// debit that emptied the ledger is an ordinary debit, so deposits stay open and an arbitrageur can
+// restore the mark. Once a shortfall reaches socializeLoss the empty ledger is a wipe-out (deposits
+// refused), but the deposit paths must not refuse on open interest beyond
 // that flag: the admin's setPause(false) reopens them, an arbitrageur deposits and restores the
 // mark, and the liquidation of the remainder proceeds. Without that the token's every market froze
 // until the oracle index came back on its own.
@@ -28,7 +31,9 @@ contract EmptyLedgerReopenAfterCappedFillTest is BaseTest {
         vm.stopPrank();
     }
 
-    function test_AdminReopensEmptyLedgerAndArbitrageUnblocksLiquidation() public {
+    /// @dev Empties the ledger behind Alice's long, then a capped fill leaves an open remainder with
+    ///      the mark at the band edge. Returns the remainder.
+    function _cappedFillOnEmptyLedger() internal returns (int256 rem) {
         fundAndDeposit(alice, 15_000e18);
         fundAndDeposit(bob, 200_000e18);
         vm.prank(alice);
@@ -49,20 +54,57 @@ contract EmptyLedgerReopenAfterCappedFillTest is BaseTest {
         clearingHouse.withdraw(address(usdc), bobBal);
         settleFunding(alice);
         assertEq(vault.totalBalances(address(usdc)), 0, "ledger not empty");
-        assertTrue(vault.wipedOut(address(usdc)), "empty ledger behind open interest not a wipe-out");
+        // The funding debit that emptied the ledger is an ordinary debit: no wipe-out
+        assertFalse(vault.wipedOut(address(usdc)), "an ordinary debit wiped the ledger out");
 
-        // A capped fill leaves an open remainder and the mark at the band edge
+        // A capped fill leaves an open remainder and the mark at the band edge; no shortfall
+        // reaches the vault yet
         setOraclePrice(2_180e18);
         vm.prank(liquidator);
         clearingHouse.liquidate(alice, ETH_PERP, 60e18, 0);
-        int256 rem = getPosition(alice).size;
+        rem = getPosition(alice).size;
         assertGt(rem, 0, "not capped");
+        assertFalse(vault.wipedOut(address(usdc)), "wiped out without a shortfall");
 
         // With the index unchanged the remainder cannot be liquidated
         setOraclePrice(2_190e18);
         vm.prank(liquidator);
         vm.expectRevert();
         clearingHouse.liquidate(alice, ETH_PERP, uint128(uint256(rem)), 0);
+    }
+
+    function _liquidateRemainder() internal {
+        for (uint256 i; i < 10 && getPosition(alice).size != 0; ++i) {
+            int256 s = getPosition(alice).size;
+            vm.prank(liquidator);
+            clearingHouse.liquidate(alice, ETH_PERP, uint128(uint256(s)), 0);
+        }
+        assertEq(getPosition(alice).size, 0, "remainder not liquidated");
+    }
+
+    /// @dev Without a shortfall at the vault deposits stay open: the arbitrageur deposits and restores
+    ///      the mark with no admin action, and the remainder's liquidation proceeds.
+    function test_ArbitrageUnblocksLiquidationWithoutAdmin() public {
+        _cappedFillOnEmptyLedger();
+        fundUser(carol, 100_000e18);
+        vm.startPrank(carol);
+        usdc.approve(address(vault), 100_000e18);
+        clearingHouse.deposit(address(usdc), 100_000e18);
+        uint256 markBefore = vamm.getMarkPrice();
+        clearingHouse.openPosition(ETH_PERP, true, 40e18, 0);
+        vm.stopPrank();
+        assertGt(vamm.getMarkPrice(), markBefore, "mark not restored");
+        _liquidateRemainder();
+    }
+
+    function test_AdminReopensEmptyLedgerAndArbitrageUnblocksLiquidation() public {
+        _cappedFillOnEmptyLedger();
+
+        // A shortfall reaches the empty ledger while the remainder is open (as another bankrupt
+        // account's liquidation would send it): a wipe-out
+        vm.prank(address(clearingHouse));
+        vault.socializeLoss(address(usdc), 1);
+        assertTrue(vault.wipedOut(address(usdc)), "empty-ledger shortfall not a wipe-out");
 
         // Before any admin action a new deposit is refused
         fundUser(carol, 100_000e18);
@@ -92,11 +134,6 @@ contract EmptyLedgerReopenAfterCappedFillTest is BaseTest {
         vm.stopPrank();
 
         // The liquidation of the remainder now proceeds, index unchanged
-        for (uint256 i; i < 10 && getPosition(alice).size != 0; ++i) {
-            int256 s = getPosition(alice).size;
-            vm.prank(liquidator);
-            clearingHouse.liquidate(alice, ETH_PERP, uint128(uint256(s)), 0);
-        }
-        assertEq(getPosition(alice).size, 0, "remainder not liquidated");
+        _liquidateRemainder();
     }
 }
