@@ -286,17 +286,18 @@ contract ClearingHouse is Initializable, Ownable2StepUpgradeable, UUPSUpgradeabl
         // top-up may close collects its owed share against the backing their funding leaves.
         _settleAccountFunding(msg.sender, marketId, 1);
         if (!(amount > 0)) revert AmountZero();
-        PositionView storage position = positions[msg.sender][marketId];
-        if (position.size == 0) revert NoPosition();
+        if (positions[msg.sender][marketId].size == 0) revert NoPosition();
         IMarketRegistry.Market memory m = IMarketRegistry(marketRegistry).getMarket(marketId);
-        uint256 valueX18 =
-            _quoteValueX18(m.quoteToken, ICollateralVault(vault).depositForMargin(m.quoteToken, amount, msg.sender));
-        position.margin += valueX18;
-        _totalReservedMargin[msg.sender] += valueX18;
-        // Bounds the top-up by the position's shortfall from its initial margin at the index and locks
-        // it against removeMargin (ClearingHouseViews.lockMarginTopUp).
-        _delegate(
-            abi.encodeWithSignature("lockMarginTopUp(address,bytes32,uint256)", msg.sender, marketId, valueX18)
+        uint256 balance = ICollateralVault(vault).balanceOf(msg.sender, m.quoteToken);
+        ICollateralVault(vault).depositForMargin(m.quoteToken, amount, msg.sender);
+        // Adds the value of what the balance grew by to the margin, bounds the top-up by the position's
+        // shortfall from its initial margin at the index and locks it against removeMargin
+        // (ClearingHouseViews.lockMarginTopUp).
+        uint256 valueX18 = abi.decode(
+            _delegate(
+                abi.encodeWithSignature("lockMarginTopUp(address,bytes32,uint256)", msg.sender, marketId, balance)
+            ),
+            (uint256)
         );
         _endPenaltyEpisode(msg.sender, marketId, 0);
         emit CollateralDeposited(msg.sender, m.quoteToken, amount);
@@ -304,8 +305,9 @@ contract ClearingHouse is Initializable, Ownable2StepUpgradeable, UUPSUpgradeabl
     }
 
     /// @notice Withdraws collateral from the vault for the caller.
-    /// @dev Checks that the withdrawal does not compromise the user's total reserved margin
-    ///      and that no positions would become liquidatable after withdrawal.
+    /// @dev Checks that the withdrawal leaves the margin reserved on the token and the protocol penalty
+    ///      shares its positions still owe backed, and that no positions would become liquidatable
+    ///      after withdrawal (ClearingHouseViews.hasLiquidatable, mode 3).
     /// @param token The address of the ERC20 token to withdraw.
     /// @param amount The amount of the token to withdraw.
     function withdraw(address token, uint256 amount) external override nonReentrant {
@@ -314,27 +316,19 @@ contract ClearingHouse is Initializable, Ownable2StepUpgradeable, UUPSUpgradeabl
         // Settle funding for all active markets to ensure margin values are current
         _settleAccountFunding(msg.sender, bytes32(0), 0);
 
-        // The withdrawn token's remaining balance must still cover all margin reserved against it
-        // (checked after the vault call, below).
-        uint256 reservedForToken = _reservedMarginForToken(msg.sender, token);
-        if (reservedForToken > 0) {
-            uint256 balAfter = ICollateralVault(vault).balanceOf(msg.sender, token);
-            if (!(balAfter >= amount)) revert InsufficientBalance();
-        }
+        if (
+            _reservedMarginForToken(msg.sender, token) > 0
+                && ICollateralVault(vault).balanceOf(msg.sender, token) < amount
+        ) revert InsufficientBalance();
 
         // withdrawFor returns actual received amount (fee-on-transfer support)
         uint256 received = ICollateralVault(vault).withdrawFor(msg.sender, token, amount, msg.sender);
 
         // Checked on the balance the vault left, not on balance - amount: the vault debits what it
-        // actually lost, which for a token with a sender-side surcharge is more than `amount`.
-        if (
-            reservedForToken > 0
-                && _quoteValueX18(token, ICollateralVault(vault).balanceOf(msg.sender, token)) < reservedForToken
-        ) revert InsufficientQuoteCollateral();
-
-        // Post-withdrawal check: no position backed by the withdrawn token may become liquidatable.
-        // Positions on other quote tokens are unaffected, so their feeds cannot block the withdrawal.
-        if (_hasLiquidatable(msg.sender, token, bytes32(0), 0) != 0) revert WouldBeLiquidatable();
+        // actually lost, which for a token with a sender-side surcharge is more than `amount`. No
+        // position backed by the withdrawn token may become liquidatable; positions on other quote
+        // tokens are unaffected, so their feeds cannot block the withdrawal.
+        if (_hasLiquidatable(msg.sender, token, bytes32(0), 3) != 0) revert WouldBeLiquidatable();
 
         emit CollateralWithdrawn(msg.sender, token, amount, received);
     }
@@ -1016,17 +1010,49 @@ contract ClearingHouse is Initializable, Ownable2StepUpgradeable, UUPSUpgradeabl
     ///      2) always resets the running total, so the next liquidation pays a full penalty, but leaves
     ///      the owed share for the account's next action when the account still has funding debt
     ///      (`kind` 2) or the share would draw surplus margin (more units than the free collateral).
+    ///      An open position whose quote price cannot be read (the oracle reverts or returns 0) keeps
+    ///      its owed share for a later call, as a funding settlement skips the outage: the share
+    ///      cannot be sized, and nothing it backs can leave meanwhile (withdraw keeps owed shares
+    ///      backed). A closed position has left the active markets, where its share would no longer
+    ///      be counted, so its episode end reverts instead (only a liquidation's own close reaches
+    ///      it, and that needs the price anyway; a voluntary close of a position still owing a share
+    ///      reverts in ClearingHouseLogic._applyTrade).
+    ///      Units of the protocol's share (1e18 quote value) are capped, as the keeper's share, at
+    ///      the balance above what the account's open positions on the quote token would lose at the
+    ///      index plus their funding debt (_capToLossRoom), so a bankrupt sibling's losses never pay
+    ///      it; 0 without a fee router.
     function _endPenaltyEpisode(address account, bytes32 marketId, uint256 kind) internal {
+        uint256 g = gasleft();
         try this.isLiquidatable(account, marketId) returns (bool liquidatable) {
             if (liquidatable) return;
         } catch {
+            // A check the caller starved of gas is not an unreadable state.
+            if (gasleft() < g / 2) revert OracleProbeOutOfGas();
             return;
         }
         PositionView storage position = positions[account][marketId];
-        IMarketRegistry.Market memory m = IMarketRegistry(marketRegistry).getMarket(marketId);
-        uint256 units = _penaltyUnits(account, position.liquidationPenaltyOwed, m);
         position.liquidationPenaltyCharged = 0;
-        if (kind == 2 || (kind == 1 && units > _freeUnits(account, m.quoteToken))) return;
+        uint256 owed = position.liquidationPenaltyOwed;
+        if (kind == 2 || owed == 0) return;
+        IMarketRegistry.Market memory m = IMarketRegistry(marketRegistry).getMarket(marketId);
+        uint256 units;
+        if (m.feeRouter != address(0)) {
+            ICollateralVault.CollateralConfig memory cfg = ICollateralVault(vault).getConfig(m.quoteToken);
+            uint256 px;
+            g = gasleft();
+            try IOracle(ICollateralVault(vault).oracle()).getPrice(cfg.oracleSymbol) returns (uint256 p) {
+                px = p;
+            } catch {
+                // A probe the caller starved of gas is not an outage.
+                if (gasleft() < g / 2) revert OracleProbeOutOfGas();
+            }
+            if (px == 0) {
+                if (position.size != 0) return;
+                revert QuoteOracleUnavailable();
+            }
+            units = _capToLossRoom(account, m.quoteToken, Calculations.mulDivRoundingUp(owed, cfg.baseUnit, px));
+            if (kind == 1 && units > _freeUnits(account, m.quoteToken)) return;
+        }
         position.liquidationPenaltyOwed = 0;
         _routeLiqPenalty(account, units, m);
     }
@@ -1089,27 +1115,6 @@ contract ClearingHouse is Initializable, Ownable2StepUpgradeable, UUPSUpgradeabl
         }
     }
 
-    /// @dev Value of a quote-token amount as margin: the vault's haircut oracle value, with the token
-    ///      price capped at par (1e18 per whole token, before the haircut). Realized PnL and funding
-    ///      are debited at par, so a token must not back more margin than it pays at that rate.
-    function _quoteValueX18(address quoteToken, uint256 amount) internal view returns (uint256) {
-        if (amount == 0) return 0;
-        uint256 v = ICollateralVault(vault).getTokenValueX18(quoteToken, amount);
-        ICollateralVault.CollateralConfig memory cfg = ICollateralVault(vault).getConfig(quoteToken);
-        // A balance the vault values at 0 is dust (worth less than a value unit after the haircut) when
-        // a whole token still has a value; only a token that cannot be priced reverts.
-        if (v == 0) {
-            if (ICollateralVault(vault).getTokenValueX18(quoteToken, cfg.baseUnit) == 0) {
-                revert QuoteTokenValuationUnavailable();
-            }
-            return 0;
-        }
-        uint256 par = Calculations.mulDiv(
-            Calculations.mulDiv(1e18, amount, cfg.baseUnit), BPS_DENOMINATOR - cfg.haircutBps, BPS_DENOMINATOR
-        );
-        return v < par ? v : par;
-    }
-
     /// @notice Whether any market quoted in `quoteToken` (MarketRegistry.marketIdsForQuote, paused
     ///         ones included) has an open position, long or short.
     /// @dev Read by CollateralVault only in socializeLoss, when a liquidation shortfall would leave
@@ -1155,14 +1160,6 @@ contract ClearingHouse is Initializable, Ownable2StepUpgradeable, UUPSUpgradeabl
             } catch {}
         }
         return Calculations.mulDivRoundingUp(lossX18, ICollateralVault(vault).getConfig(quoteToken).baseUnit, 1e18);
-    }
-
-    function _notionalToQuoteUnits(uint256 notionalX18, address quoteToken) internal view returns (uint256) {
-        if (notionalX18 == 0) return 0;
-        ICollateralVault.CollateralConfig memory cfg = ICollateralVault(vault).getConfig(quoteToken);
-        uint256 priceX18 = IOracle(ICollateralVault(vault).oracle()).getPrice(cfg.oracleSymbol);
-        if (!(priceX18 > 0)) revert QuoteOracleUnavailable();
-        return Calculations.mulDivRoundingUp(notionalX18, cfg.baseUnit, priceX18);
     }
 
     // =========================================================================
@@ -1213,24 +1210,13 @@ contract ClearingHouse is Initializable, Ownable2StepUpgradeable, UUPSUpgradeabl
         shortfall = amount - seized;
     }
 
-    /// @dev Units of a liquidation penalty's protocol share of `amount` (1e18 quote value) to collect
-    ///      for the market's fee router: capped, as the keeper's share, at the balance above what the
-    ///      account's open positions on the quote token would lose at the index plus their funding
-    ///      debt (_capToLossRoom), so a bankrupt sibling's losses never pay it. 0 without a router.
-    function _penaltyUnits(address account, uint256 amount, IMarketRegistry.Market memory m)
-        internal
-        view
-        returns (uint256)
-    {
-        if (amount == 0 || m.feeRouter == address(0)) return 0;
-        return _capToLossRoom(account, m.quoteToken, _notionalToQuoteUnits(amount, m.quoteToken));
-    }
-
     /// @dev Token units of the account's balance in `quoteToken` above the fewest units still worth
     ///      the margin reserved on it (ClearingHouseLogicBase._unitsWorth): what can leave while the
     ///      balance, as the margin, withdrawal and health checks value it, keeps backing every margin.
+    ///      An empty balance has none, without reading the quote price.
     function _freeUnits(address account, address quoteToken) internal view returns (uint256) {
         uint256 balance = ICollateralVault(vault).balanceOf(account, quoteToken);
+        if (balance == 0) return 0;
         uint256 reserved = _reservedMarginForToken(account, quoteToken);
         if (reserved == 0) return balance;
         ICollateralVault.CollateralConfig memory cfg = ICollateralVault(vault).getConfig(quoteToken);
@@ -1244,7 +1230,7 @@ contract ClearingHouse is Initializable, Ownable2StepUpgradeable, UUPSUpgradeabl
     }
 
     /// @notice Collects `penaltyInQuoteDecimals` units of a liquidation penalty's protocol share
-    ///         (_penaltyUnits) for the market's fee router.
+    ///         (sized in _endPenaltyEpisode) for the market's fee router.
     /// @dev Free collateral first, then surplus margin on the account's positions (_collectQuote).
     ///      The part the cap or the collection drops is forgiven (the caller has already cleared the
     ///      owed total): it is protocol income, never insured, socialized or owed.

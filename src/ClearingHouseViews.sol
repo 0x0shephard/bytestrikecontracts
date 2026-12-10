@@ -18,15 +18,12 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
     /// @dev Mirrors ClearingHouse.DEFAULT_LIQUIDATION_PRICE_BAND_BPS and MIN_LIQUIDATION_BAND_BPS.
     uint256 internal constant DEFAULT_LIQUIDATION_PRICE_BAND_BPS = 500;
     uint256 internal constant MIN_LIQUIDATION_BAND_BPS = 100;
-    /// @dev Mirrors ClearingHouse.LIQUIDATION_REACTION_WINDOW.
-    uint256 internal constant LIQUIDATION_REACTION_WINDOW = 30 minutes;
 
     error IMRBelowMMR();
     error MMRZero();
     error MinExceedsMax();
     error InvalidLiquidationPriceBand();
     error InvalidOpenInterestCaps();
-    error LiquidationReactionWindow();
     error LiquidationPriceOutOfBand(uint256 markPriceX18, uint256 indexPriceX18);
     error MarketNotActive();
     error InsufficientMargin();
@@ -87,11 +84,24 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
     ///      position whose index cannot be read; mode 2 (closePosition) also skips a liquidatable
     ///      position on a paused market. No keeper can liquidate a skipped position until its index or
     ///      market is back, so it does not block the call.
+    ///      Mode 3 (withdraw, after the vault call) is mode 0 after a backing check: the balance left
+    ///      must stay worth the margin reserved on the token plus the protocol penalty shares its
+    ///      positions still owe (_owedPenaltyShares), else InsufficientQuoteCollateral. An episode
+    ///      whose end could not collect its share yet keeps the share backed until it does. With
+    ///      neither, the balance is not valued, so a token without positions leaves while its price
+    ///      is down.
     function hasLiquidatable(address account, address quoteToken, bytes32 skip, uint256 mode)
         public
         view
         returns (uint256 result)
     {
+        if (mode == 3) {
+            uint256 keep = _reservedMarginForToken(account, quoteToken) + _owedPenaltyShares(account, quoteToken, skip);
+            if (keep != 0 && _quoteValueX18(quoteToken, ICollateralVault(vault).balanceOf(account, quoteToken)) < keep) {
+                revert InsufficientQuoteCollateral();
+            }
+            mode = 0;
+        }
         bytes32[] memory markets = _userActiveMarkets[account];
         for (uint256 i = 0; i < markets.length; i++) {
             if (markets[i] == skip) continue;
@@ -310,8 +320,10 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
         uint256 toSurplus = Calculations.mulDivRoundingUp(toSurplusX18, r.baseUnit, 1e18);
         uint256 credit = toSurplus < paid ? paid - toSurplus : 0;
         if (credit != 0) {
-            uint256 v = _creditValueX18(r.quote, credit);
+            // Margin is the value of what the balance grew by, as ClearingHouseLogic._credit measures it.
+            uint256 before = r.bal;
             _replayVaultMove(r, credit, true);
+            uint256 v = _creditValueX18(r.quote, r.bal - before);
             r.margin[i] += v;
             r.reserved += v;
         }
@@ -400,38 +412,6 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
         r.reserved = r.reserved > cut ? r.reserved - cut : 0;
         // A capped debit that paid something is charged again on the backing it left.
         return paid < units ? _replayDebit(r, i, debit - Calculations.mulDiv(paid, 1e18, r.baseUnit)) : 0;
-    }
-
-    /// @notice Reverts while liquidations of positions on `quoteToken` wait for traders to top up:
-    ///         until LIQUIDATION_REACTION_WINDOW after the vault oracle's post-restart sequencer grace
-    ///         period ends (sequencerGraceEndsAt), and after the round that made the token's price
-    ///         readable again after it was stale (priceResumedAt). addMargin and depositMargin cannot
-    ///         value collateral while the quote price is unreadable, so they need that time first.
-    /// @dev Delegatecall target of ClearingHouse.liquidate. Each time is probed with a low-level
-    ///      staticcall: a failed call or short return data (an oracle without the function) reads as
-    ///      0, which leaves liquidation open. A call that fails for lack of gas reverts instead.
-    function checkLiquidationWindow(address quoteToken) external view {
-        address quoteOracle = ICollateralVault(vault).oracle();
-        uint256 opensAt = _probeTime(quoteOracle, abi.encodeWithSignature("sequencerGraceEndsAt()"));
-        uint256 resumedAt = _probeTime(
-            quoteOracle,
-            abi.encodeWithSignature(
-                "priceResumedAt(string,uint256)",
-                ICollateralVault(vault).getConfig(quoteToken).oracleSymbol,
-                LIQUIDATION_REACTION_WINDOW
-            )
-        );
-        if (resumedAt > opensAt) opensAt = resumedAt;
-        if (opensAt != 0 && block.timestamp < opensAt + LIQUIDATION_REACTION_WINDOW) {
-            revert LiquidationReactionWindow();
-        }
-    }
-
-    function _probeTime(address target, bytes memory data) internal view returns (uint256) {
-        uint256 g = gasleft();
-        (bool ok, bytes memory ret) = target.staticcall(data);
-        if (!ok) _probeGas(g);
-        return ok && ret.length >= 32 ? abi.decode(ret, (uint256)) : 0;
     }
 
     // Liquidation penalty steps, moved from ClearingHouseLogic for size (reached through its fallback).
@@ -847,17 +827,30 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
         );
     }
 
-    /// @notice Bounds and locks a depositMargin top-up of `valueX18` already added to the position.
-    /// @dev Delegatecall target of ClearingHouse.depositMargin. The position's equity after the top-up
+    /// @notice Adds a depositMargin top-up to the position's margin, then bounds and locks it. Returns
+    ///         the margin added.
+    /// @dev Delegatecall target of ClearingHouse.depositMargin, after the vault credited the deposit;
+    ///      `balanceBefore` is the account's balance in the quote token before it. The margin added is
+    ///      the value of what the balance grew by: after a socialization (index below RAY) the vault
+    ///      mints the deposit's shares rounded down, so the balance can grow by one unit less than it
+    ///      received, and reserving the received amount would leave the other margins short of
+    ///      backing. The position's equity after the top-up
     ///      (margin as funding settlement leaves it, plus min(unrealized PnL at the index, 0)) may not
     ///      exceed its initial margin at the index. The index is used alone: the vAMM mark can be
     ///      pushed up for one block by a second account, which would enlarge the shortfall of every
     ///      holder and let them deposit past the vault's pause and caps. The amount is then added to
     ///      the position's MarginLock, which every later reduction of the position scales down with
     ///      its size (ClearingHouseLogic._applyTrade).
-    function lockMarginTopUp(address account, bytes32 marketId, uint256 valueX18) external {
+    function lockMarginTopUp(address account, bytes32 marketId, uint256 balanceBefore)
+        external
+        returns (uint256 valueX18)
+    {
         IClearingHouse.PositionView storage position = positions[account][marketId];
-        uint256 riskPrice = _getRiskPrice(IMarketRegistry(marketRegistry).getMarket(marketId));
+        IMarketRegistry.Market memory m = IMarketRegistry(marketRegistry).getMarket(marketId);
+        valueX18 = _quoteValueX18(m.quoteToken, ICollateralVault(vault).balanceOf(account, m.quoteToken) - balanceBefore);
+        position.margin += valueX18;
+        _totalReservedMargin[account] += valueX18;
+        uint256 riskPrice = _getRiskPrice(m);
         (, int256 equityAfter) = settledMargin(account, marketId);
         int256 unrealizedPnL = _computeUnrealizedPnL(position, riskPrice);
         if (unrealizedPnL < 0) equityAfter += unrealizedPnL;

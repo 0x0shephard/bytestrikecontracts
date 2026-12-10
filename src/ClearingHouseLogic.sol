@@ -33,7 +33,8 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
     }
 
     /// @dev Forwards the functions that live in ClearingHouseViews (the views, the admin setters,
-    ///      fillOpen, sweepFundingSurplus, removeMargin and the liquidation steps). Reached only through ClearingHouse's delegatecall, so the second
+    ///      fillOpen, sweepFundingSurplus, removeMargin and the liquidation steps other than
+    ///      checkLiquidationWindow). Reached only through ClearingHouse's delegatecall, so the second
     ///      delegatecall keeps ClearingHouse's storage, msg.sender and address(this).
     fallback() external {
         address target = _views;
@@ -53,6 +54,10 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
 
     /// @dev Highest holding fee rate: 100% of notional per year.
     uint256 private constant MAX_HOLDING_FEE_BPS_PER_YEAR = 10_000;
+    /// @dev Mirrors ClearingHouse.LIQUIDATION_REACTION_WINDOW.
+    uint256 private constant LIQUIDATION_REACTION_WINDOW = 30 minutes;
+
+    error LiquidationReactionWindow();
 
     // =========================================================================
     // Events — signatures must match IClearingHouse exactly so that events
@@ -100,6 +105,38 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
         emit HoldingFeeRateSet(marketId, rateBpsPerYear);
     }
 
+    /// @notice Reverts while liquidations of positions on `quoteToken` wait for traders to top up:
+    ///         until LIQUIDATION_REACTION_WINDOW after the vault oracle's post-restart sequencer grace
+    ///         period ends (sequencerGraceEndsAt), and after the round that made the token's price
+    ///         readable again after it was stale (priceResumedAt). addMargin and depositMargin cannot
+    ///         value collateral while the quote price is unreadable, so they need that time first.
+    /// @dev Delegatecall target of ClearingHouse.liquidate. Each time is probed with a low-level
+    ///      staticcall: a failed call or short return data (an oracle without the function) reads as
+    ///      0, which leaves liquidation open. A call that fails for lack of gas reverts instead.
+    function checkLiquidationWindow(address quoteToken) external view {
+        address quoteOracle = ICollateralVault(vault).oracle();
+        uint256 opensAt = _probeTime(quoteOracle, abi.encodeWithSignature("sequencerGraceEndsAt()"));
+        uint256 resumedAt = _probeTime(
+            quoteOracle,
+            abi.encodeWithSignature(
+                "priceResumedAt(string,uint256)",
+                ICollateralVault(vault).getConfig(quoteToken).oracleSymbol,
+                LIQUIDATION_REACTION_WINDOW
+            )
+        );
+        if (resumedAt > opensAt) opensAt = resumedAt;
+        if (opensAt != 0 && block.timestamp < opensAt + LIQUIDATION_REACTION_WINDOW) {
+            revert LiquidationReactionWindow();
+        }
+    }
+
+    function _probeTime(address target, bytes memory data) internal view returns (uint256) {
+        uint256 g = gasleft();
+        (bool ok, bytes memory ret) = target.staticcall(data);
+        if (!ok) _probeGas(g);
+        return ok && ret.length >= 32 ? abi.decode(ret, (uint256)) : 0;
+    }
+
     function settleFundingInternal(bytes32 marketId, address account) external {
         _settleFundingInternal(marketId, account);
     }
@@ -113,21 +150,26 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
     ///      settled again afterwards with the free collateral left at the end. A credit in another
     ///      market is reserved as that market's margin and does not pay the debt (finding 61).
     ///      Ending an episode collects or forgives the protocol's owed share, which funding debits
-    ///      leave free until then. Modes 0 and 1 end episodes before that last pass, so collateral a
-    ///      forgiven share frees pays the debt in the same call. A public settlement (mode 2) must
-    ///      change nothing ClearingHouseViews.settledMargin does not replay. It always resets a
-    ///      healthy `marketId`'s running penalty total (the view never reads it), but settles the
-    ///      owed share only once no market on the quote token carries funding debt, and only from
-    ///      free collateral alone (ClearingHouse._endPenaltyEpisode, `kind` 1 or 2): forgiving a
-    ///      share then frees nothing a debt could use, and no margin is drawn. Otherwise the share
-    ///      waits for the account's next action. One settlement is final: a second one in the same
-    ///      block changes nothing.
+    ///      leave free until then. In modes 0 and 1 the two steps feed each other: collateral a
+    ///      collected or forgiven share frees can pay a debt, and a paid debt can make a position
+    ///      healthy, whose episode must then end. They are repeated until a round ends no episode and
+    ///      pays no debt (a further round needs an episode ended or a debt paid in the round before,
+    ///      bounded by the active markets), so no healthy position the mode covers is left with its
+    ///      episode open. A public settlement (mode 2) must change nothing
+    ///      ClearingHouseViews.settledMargin does not replay: one retry, no episode ended before it.
+    ///      It always resets a healthy `marketId`'s running penalty total (the view never reads it),
+    ///      but settles the owed share only once no market on the quote token carries funding debt,
+    ///      and only from free collateral alone (ClearingHouse._endPenaltyEpisode, `kind` 1 or 2):
+    ///      forgiving a share then frees nothing a debt could use, and no margin is drawn. Otherwise
+    ///      the share waits for the account's next action. One settlement is final: a second one in
+    ///      the same block changes nothing.
     function settleAccountFunding(address account, bytes32 marketId, uint256 mode) external {
         address quote;
         if (mode != 0) quote = IMarketRegistry(marketRegistry).getMarket(marketId).quoteToken;
         bytes32[] memory markets = _userActiveMarkets[account];
-        bool[] memory settled = new bool[](markets.length);
-        for (uint256 i = 0; i < markets.length; i++) {
+        uint256 n = markets.length;
+        bool[] memory settled = new bool[](n);
+        for (uint256 i = 0; i < n; i++) {
             if (mode == 0 || IMarketRegistry(marketRegistry).getMarket(markets[i]).quoteToken == quote) {
                 _settleFundingInternal(markets[i], account);
                 settled[i] = true;
@@ -136,31 +178,45 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
         if (marketId != bytes32(0) && !_isMarketActive[account][marketId]) {
             _settleFundingInternal(marketId, account);
         }
-        // A position that is no longer liquidatable ends its penalty episode before the account trades
-        // or withdraws (every settled market) or closes it (marketId), so the protocol's owed share is
-        // collected. A liquidation's own market is still liquidatable, and its siblings are left as they are.
-        for (uint256 i = 0; i < markets.length; i++) {
-            if (settled[i] && (mode == 0 || (mode == 1 && markets[i] == marketId))) {
-                _endPenaltyEpisodeIfOpen(account, markets[i], 0);
-            }
-        }
         bool debt;
-        for (uint256 i = 0; i < markets.length; i++) {
-            if (settled[i] && positions[account][markets[i]].fundingDebt != 0) {
-                _settleFundingInternal(markets[i], account);
-                if (positions[account][markets[i]].fundingDebt != 0) debt = true;
+        // Round 0 and each round that ends an owed share can change state (at most n + 1 rounds);
+        // one more round then ends every episode the last debt payment cured.
+        for (uint256 round = 0; round <= n + 1; round++) {
+            // A position that is no longer liquidatable ends its penalty episode before the account
+            // trades or withdraws (every settled market) or closes it (marketId), so the protocol's
+            // owed share is collected. A liquidation's own market is still liquidatable, and its
+            // siblings are left as they are.
+            bool changed;
+            for (uint256 i = 0; i < n; i++) {
+                if (
+                    settled[i] && (mode == 0 || (mode == 1 && markets[i] == marketId))
+                        && _endPenaltyEpisodeIfOpen(account, markets[i], 0)
+                ) changed = true;
             }
+            debt = false;
+            for (uint256 i = 0; i < n; i++) {
+                IClearingHouse.PositionView storage p = positions[account][markets[i]];
+                uint256 d = p.fundingDebt;
+                if (settled[i] && d != 0) {
+                    _settleFundingInternal(markets[i], account);
+                    if (p.fundingDebt < d) changed = true;
+                    if (p.fundingDebt != 0) debt = true;
+                }
+            }
+            if (!changed || mode == 2) break;
         }
         if (mode == 2 && _isMarketActive[account][marketId]) _endPenaltyEpisodeIfOpen(account, marketId, debt ? 2 : 1);
     }
 
     /// @dev ClearingHouse.endPenaltyEpisode (a self-call) for a position in a penalty episode
-    ///      (anything charged or owed).
-    function _endPenaltyEpisodeIfOpen(address account, bytes32 marketId, uint256 kind) internal {
+    ///      (anything charged or owed). True if the episode's owed share was settled.
+    function _endPenaltyEpisodeIfOpen(address account, bytes32 marketId, uint256 kind) internal returns (bool) {
         IClearingHouse.PositionView storage position = positions[account][marketId];
-        if (position.liquidationPenaltyCharged != 0 || position.liquidationPenaltyOwed != 0) {
+        uint256 owed = position.liquidationPenaltyOwed;
+        if (position.liquidationPenaltyCharged != 0 || owed != 0) {
             IClearingHouseSelfCalls(address(this)).endPenaltyEpisode(account, marketId, kind);
         }
+        return owed != 0 && position.liquidationPenaltyOwed == 0;
     }
 
     /// @dev Brings the market's holding fee index up to the vAMM's funding clock: the current rate is
@@ -307,6 +363,11 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
             (reduceValue, reduceReserved) = _unowedBacking(account, m.quoteToken, marketId);
         }
 
+        // A voluntary close ends the healthy position's penalty episode before the trade
+        // (settleAccountFunding), collecting its owed share. A share still owed here was skipped
+        // there because the quote price could not be read; the position may not leave the active
+        // markets with it, where no backing check counts it any more.
+        if (s1 == 0 && !isLiquidation && position.liquidationPenaltyOwed != 0) revert QuoteOracleUnavailable();
         position.size = s1;
         // A voluntary trade happens only while the position is healthy: a later liquidation is a new
         // episode with a full penalty cap.
@@ -342,7 +403,7 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
             _removeActiveMarket(account, marketId);
         }
 
-        // A realized profit backs margin at the haircut value of the tokens actually credited, as
+        // A realized profit backs margin at the haircut value of what the balance actually grew by, as
         // the margin checks value the balance, so the credit never leaves reserved margin unbacked.
         uint256 creditValue;
         if (realized != 0) {
@@ -681,7 +742,7 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
     ///      (rounded down to token units); the rest is kept as its claim (fundingClaims). Of the
     ///      payment, up to `surplusX18` (the position's surplus share, owed to the insurance fund) is
     ///      booked to fundingSurplus first; the rest is credited to the account's balance and, for an
-    ///      open position, to its margin at the haircut value of the tokens credited. Returns the
+    ///      open position, to its margin at the haircut value of what the balance grew by (_credit). Returns the
     ///      surplus share the payment did not cover.
     function _payFromPot(
         address account,
@@ -706,9 +767,9 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
         if (toSurplus != 0) fundingSurplus[marketId] += toSurplus;
         uint256 credit = paid - toSurplus;
         if (credit != 0) {
-            ICollateralVault(vault).settlePnL(account, quoteToken, int256(credit));
+            uint256 grown = _credit(account, quoteToken, credit);
             if (position.size != 0) {
-                uint256 creditValue = _creditValueX18(quoteToken, credit);
+                uint256 creditValue = _creditValueX18(quoteToken, grown);
                 position.margin += creditValue;
                 _totalReservedMargin[account] += creditValue;
             }
@@ -891,7 +952,7 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
     /// credited. A loss is debited up to `maxLossUnits` and the balance; beyond that a voluntary
     /// trade reverts, and a liquidation (the only caller with an unbounded `maxLossUnits` for a
     /// loss) debits the whole balance and passes the rest to the shortfall waterfall. Returns the
-    /// units credited for a profit, or the drop of the balance for a loss.
+    /// growth of the balance for a profit (_credit), or the drop of the balance for a loss.
     function _settleTradePnL(
         address account,
         bytes32 marketId,
@@ -900,11 +961,21 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
         uint256 maxLossUnits
     ) internal returns (uint256 moved) {
         if (realized > 0) {
-            moved = _pnlToQuoteUnits(uint256(realized), quoteToken, false);
-            if (moved > 0) ICollateralVault(vault).settlePnL(account, quoteToken, int256(moved));
+            moved = _credit(account, quoteToken, _pnlToQuoteUnits(uint256(realized), quoteToken, false));
         } else {
             moved = _debitOrCover(account, marketId, quoteToken, _pnlToQuoteUnits(uint256(-realized), quoteToken, true), maxLossUnits, 0, false);
         }
+    }
+
+    /// @dev Credits `units` to the account's vault balance and returns what the balance grew by. After
+    ///      a socialization (index below RAY) the vault mints the credit's shares rounded down, so the
+    ///      balance can grow by one unit less than the credit; margin reserved for a credit is the
+    ///      value of that growth, so it never exceeds what the balance gained.
+    function _credit(address account, address quoteToken, uint256 units) internal returns (uint256) {
+        if (units == 0) return 0;
+        uint256 before = ICollateralVault(vault).balanceOf(account, quoteToken);
+        ICollateralVault(vault).settlePnL(account, quoteToken, int256(units));
+        return ICollateralVault(vault).balanceOf(account, quoteToken) - before;
     }
 
     /// @dev Debits `owed` token units from the account's balance, at most `maxUnits` of it. Beyond

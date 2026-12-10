@@ -440,7 +440,15 @@ abstract contract ClearingHouseLogicBase {
             if (equity <= int256(mm)) continue;
             // Value that can leave: above maintenance, within the backed margin, and leaving the
             // position at least its penalty floor (taken in nominal margin below).
+            // While the balance is worth less than the reserved margin (V < R) the margin released for
+            // x is take = ceil(x * R / V), and the donor keeps floor((margin - take) * V' / R') of
+            // backed margin, where V' / R' >= V / R (every draw keeps the ratio). take * V / R exceeds
+            // x by less than V / R < 1, so its backed margin can fall by x + 1 after the floor. Drawing
+            // at most equity - mm - 1 then always leaves it at or above maintenance: with x' = x - 1,
+            // (margin - take') * V / R > margin * V / R - x, whose floor is at least backed - x.
+            // While V >= R, take = x exactly and the margin left stays fully backed.
             uint256 x = uint256(equity - int256(mm));
+            if (valueX18 < reserved) x -= 1;
             if (x > backedMargin) x = backedMargin;
             // No more than the penalty floor lets the margin release.
             uint256 xMax = Calculations.mulDiv(p.margin - penaltyFloor, backedX18, reserved);
