@@ -156,7 +156,8 @@ contract AuditFixesPart2Round27_61Test is BaseTest {
     }
 
     // ---------------------------------------------------------------------------------------------
-    // Underbacked payer: its margin drops by its share of the reserved margin, siblings keep theirs
+    // Underbacked payer: its margin drops by the value it paid's share of the reserved margin
+    // (round 30: measured on the balance's value before and after the debit), siblings keep theirs
     // ---------------------------------------------------------------------------------------------
 
     function _underbackedFunding(bool haircut) internal {
@@ -215,7 +216,7 @@ contract AuditFixesPart2Round27_61Test is BaseTest {
         assertEq(clearingHouse.getPosition(alice, ETH_PERP).fundingDebt, 0, "A carries funding debt");
         assertEq(
             marginABefore - marginAAfter,
-            Calculations.mulDivRoundingUp(paid, resBefore, balBefore),
+            Calculations.mulDivRoundingUp(valBefore - valAfter, resBefore, valBefore),
             "A not cut by its share of the reserved margin"
         );
         assertEq(clearingHouse.getPosition(alice, MARKET_B).margin, marginBBefore, "sibling margin changed");

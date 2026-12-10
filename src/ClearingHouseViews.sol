@@ -79,39 +79,6 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
         );
     }
 
-    /// @notice Sets the aggregate open-interest caps for a market. 0 disables a cap.
-    /// @dev Delegatecall target of ClearingHouse.setOpenInterestCaps. Lowering a cap below current OI
-    ///      never traps positions: closes, pure reductions and liquidations are never capped. Above the
-    ///      gross cap, a trade is accepted only if it moves the vAMM mark toward the index without
-    ///      crossing it, so a pushed premium can always be traded back (see checkOpenInterestCaps).
-    /// @param maxGrossOI Cap on long OI + short OI, in base units (1e18).
-    /// @param maxNetOI Cap on |long OI - short OI|, in base units (1e18). Limits new one-sided exposure only;
-    ///        closes can still leave net OI above it. Requires a non-zero maxGrossOI.
-    function setOpenInterestCaps(bytes32 marketId, uint128 maxGrossOI, uint128 maxNetOI) external {
-        if (!(IMarketRegistry(marketRegistry).getMarket(marketId).vamm != address(0))) revert MarketNotFound();
-        // Net OI can be pushed past its cap by building both sides and then closing one, so the
-        // gross cap is the hard bound and a net cap is only accepted alongside one.
-        if (maxNetOI != 0 && (maxGrossOI == 0 || maxNetOI > maxGrossOI)) revert InvalidOpenInterestCaps();
-
-        openInterestCaps[marketId] = IClearingHouse.OpenInterestCaps({maxGrossOI: maxGrossOI, maxNetOI: maxNetOI});
-        emit IClearingHouse.OpenInterestCapsSet(marketId, maxGrossOI, maxNetOI);
-    }
-
-    /// @notice Sets how far the pre-trade mark may be worse than the index for a liquidation.
-    ///         0 restores the default (5%, capped at mmrBps - liquidationPenaltyBps).
-    /// @dev Delegatecall target of ClearingHouse.setLiquidationPriceBand.
-    /// @param bandBps Band in bps; at least MIN_LIQUIDATION_BAND_BPS, and bandBps + liquidationPenaltyBps
-    ///        must not exceed mmrBps, so the market's risk parameters must be set first.
-    function setLiquidationPriceBand(bytes32 marketId, uint256 bandBps) external {
-        if (!(IMarketRegistry(marketRegistry).getMarket(marketId).vamm != address(0))) revert MarketNotFound();
-        IClearingHouse.MarketRiskParams storage rp = marketRiskParams[marketId];
-        if (bandBps != 0 && (bandBps < MIN_LIQUIDATION_BAND_BPS || bandBps + rp.liquidationPenaltyBps > rp.mmrBps)) {
-            revert InvalidLiquidationPriceBand();
-        }
-        _liquidationPriceBandBps[marketId] = bandBps;
-        emit IClearingHouse.LiquidationPriceBandSet(marketId, bandBps);
-    }
-
     /// @notice 1 if a position of the account on `quoteToken`, other than the one in `skip`, is
     ///         liquidatable (ClearingHouse.isLiquidatable); otherwise 2 if `mode` skipped a position,
     ///         else 0.
@@ -241,7 +208,10 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
     ///      net of the protocol penalty shares still owed on the quote token (_unowedBacking), the
     ///      rest staying as debt. Then that market's holding fee, as a separate debit under the same
     ///      rules (finding 26). Then markets left in debt are retried. Pending funding, surplus and
-    ///      the holding fee are read from the vAMMs' current indices.
+    ///      the holding fee are read from the vAMMs' current indices. The owed shares are held as
+    ///      they are: a public settlement ends a penalty episode only when no funding debt is left
+    ///      and the share is paid from free collateral, which changes nothing replayed here
+    ///      (ClearingHouseLogic.settleAccountFunding, mode 2).
     function settledMargin(address account, bytes32 marketId) public view returns (uint256 debtLeft, int256 margin) {
         FundingReplay memory r;
         {
@@ -409,38 +379,27 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
     }
 
     /// @dev Replays ClearingHouseLogic._chargeFunding of `debit` against market `i` (repeated while a
-    ///      capped debit still pays) and returns the part left unpaid.
+    ///      capped debit still pays) and returns the part left unpaid: the same cap on what the balance
+    ///      keeps (_capUnits) bounds the drop, which share rounding can make a unit larger than the
+    ///      debit (Calculations.fitDebit); the debit is paid in tokens at par; the margin is cut by
+    ///      the nominal margin of the value the debit removed (_marginUsed), or wholly when the cap
+    ///      bounds the debit.
     function _replayDebit(FundingReplay memory r, uint256 i, uint256 debit) internal view returns (uint256) {
         uint256 balanceValue = r.bal == 0 ? 0 : _quoteValueX18(r.quote, r.bal);
         uint256 value = balanceValue;
         if (value > r.reserved) value -= r.owed < value - r.reserved ? r.owed : value - r.reserved;
-        // Below the reserved margin each margin is backed only in the ratio value / reserved.
-        uint256 cap = value >= r.reserved
-            ? r.margin[i] + (value - r.reserved)
-            : Calculations.mulDiv(r.margin[i], value, r.reserved);
-        // Mirrors ClearingHouseLogic._chargeFunding: the value cap is spent as tokens at the
-        // balance's own rate, and the debit is paid in tokens at par. The margin is cut by the
-        // nominal margin the balance drop used (ClearingHouseLogic._unitsToMargin, on the balance
-        // before the debit), or wholly when the cap bounds the debit. The cap bounds the drop, which
-        // share rounding can make a unit larger than the debit (Calculations.fitDebit).
-        uint256 capUnits = balanceValue == 0 ? 0 : Calculations.mulDiv(cap, r.bal, balanceValue);
         uint256 units = Calculations.mulDivRoundingUp(debit, r.baseUnit, 1e18);
-        (uint256 paid, uint256 drop) = Calculations.fitDebit(r.sh, r.idx, units, capUnits);
-        uint256 paidX18 = debit;
-        uint256 cut = r.margin[i];
-        if (paid < units) {
-            paidX18 = Calculations.mulDiv(paid, 1e18, r.baseUnit);
-        } else {
-            cut = Calculations.mulDivRoundingUp(drop, value < r.reserved ? r.reserved : balanceValue, r.bal);
-        }
-        if (paid == 0) cut = 0;
+        (uint256 paid,) = Calculations.fitDebit(
+            r.sh, r.idx, units, _capUnits(r.quote, _capX18(r.margin[i], value, r.reserved), r.bal, balanceValue)
+        );
+        if (paid == 0) return debit;
         _replayVaultMove(r, paid, false);
+        uint256 cut = paid < units ? r.margin[i] : _marginUsed(balanceValue, _quoteValueX18(r.quote, r.bal), r.reserved);
         if (cut > r.margin[i]) cut = r.margin[i];
         r.margin[i] -= cut;
         r.reserved = r.reserved > cut ? r.reserved - cut : 0;
         // A capped debit that paid something is charged again on the backing it left.
-        if (paid != 0 && paid < units) return _replayDebit(r, i, debit - paidX18);
-        return debit - paidX18;
+        return paid < units ? _replayDebit(r, i, debit - Calculations.mulDiv(paid, 1e18, r.baseUnit)) : 0;
     }
 
     /// @notice Reverts while liquidations of positions on `quoteToken` wait for traders to top up:

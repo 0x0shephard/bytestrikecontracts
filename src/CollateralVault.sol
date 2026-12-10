@@ -402,8 +402,12 @@ contract CollateralVault is ICollateralVault, AccessControlDefaultAdminRules {
                 cfg.depositPaused = true;
                 emit PauseUpdated(token, true, cfg.withdrawPaused);
             }
-            // No share is left to void: there is no index or epoch to move.
-            if (totalShares[token] == 0 && _stale[token].shares == 0) return 0;
+            // No share is left to void: no epoch to move, but the index restarts at RAY, so deposits
+            // after the reopen carry no rounding from a past cut.
+            if (totalShares[token] == 0 && _stale[token].shares == 0) {
+                delete _lossIndex[token];
+                return 0;
+            }
         }
         if (newIndex < MIN_INDEX) {
             // New epoch: shares carry over at newIndex (each balance is kept, rounded down), and the

@@ -15,7 +15,7 @@ import {ClearingHouseLogicBase} from "./ClearingHouseLogicBase.sol";
 import {ClearingHouseViews} from "./ClearingHouseViews.sol";
 
 interface IClearingHouseSelfCalls {
-    function endPenaltyEpisode(address account, bytes32 marketId) external;
+    function endPenaltyEpisode(address account, bytes32 marketId, uint256 kind) external;
 }
 
 /// @notice Logic contract for ClearingHouse heavy functions, called via delegatecall.
@@ -105,17 +105,30 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
     }
 
     /// @notice Settles funding for `account` in its active markets and in `marketId` (skipped when 0).
-    /// @dev With `sameQuoteOnly`, only markets sharing `marketId`'s quote token are settled, so markets
-    ///      on other quote tokens cannot block a close or liquidation. Markets left carrying funding
-    ///      debt are settled again afterwards with the free collateral left at the end. A credit in
-    ///      another market is reserved as that market's margin and does not pay the debt (finding 61).
-    function settleAccountFunding(address account, bytes32 marketId, bool sameQuoteOnly) external {
+    /// @dev `mode` 0 (withdraw, openPosition) settles every market and ends the penalty episode of
+    ///      every settled position that is no longer liquidatable; 1 (closePosition, addMargin,
+    ///      depositMargin, liquidate) and 2 (settleFunding) settle only the markets sharing
+    ///      `marketId`'s quote token, so markets on other quote tokens cannot block a close or
+    ///      liquidation, and end only `marketId`'s episode. Markets left carrying funding debt are
+    ///      settled again afterwards with the free collateral left at the end. A credit in another
+    ///      market is reserved as that market's margin and does not pay the debt (finding 61).
+    ///      Ending an episode collects or forgives the protocol's owed share, which funding debits
+    ///      leave free until then. Modes 0 and 1 end episodes before that last pass, so collateral a
+    ///      forgiven share frees pays the debt in the same call. A public settlement (mode 2) must
+    ///      change nothing ClearingHouseViews.settledMargin does not replay. It always resets a
+    ///      healthy `marketId`'s running penalty total (the view never reads it), but settles the
+    ///      owed share only once no market on the quote token carries funding debt, and only from
+    ///      free collateral alone (ClearingHouse._endPenaltyEpisode, `kind` 1 or 2): forgiving a
+    ///      share then frees nothing a debt could use, and no margin is drawn. Otherwise the share
+    ///      waits for the account's next action. One settlement is final: a second one in the same
+    ///      block changes nothing.
+    function settleAccountFunding(address account, bytes32 marketId, uint256 mode) external {
         address quote;
-        if (sameQuoteOnly) quote = IMarketRegistry(marketRegistry).getMarket(marketId).quoteToken;
+        if (mode != 0) quote = IMarketRegistry(marketRegistry).getMarket(marketId).quoteToken;
         bytes32[] memory markets = _userActiveMarkets[account];
         bool[] memory settled = new bool[](markets.length);
         for (uint256 i = 0; i < markets.length; i++) {
-            if (!sameQuoteOnly || IMarketRegistry(marketRegistry).getMarket(markets[i]).quoteToken == quote) {
+            if (mode == 0 || IMarketRegistry(marketRegistry).getMarket(markets[i]).quoteToken == quote) {
                 _settleFundingInternal(markets[i], account);
                 settled[i] = true;
             }
@@ -123,25 +136,30 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
         if (marketId != bytes32(0) && !_isMarketActive[account][marketId]) {
             _settleFundingInternal(marketId, account);
         }
-        for (uint256 i = 0; i < markets.length; i++) {
-            if (settled[i] && positions[account][markets[i]].fundingDebt != 0) {
-                _settleFundingInternal(markets[i], account);
-            }
-        }
         // A position that is no longer liquidatable ends its penalty episode before the account trades
         // or withdraws (every settled market) or closes it (marketId), so the protocol's owed share is
         // collected. A liquidation's own market is still liquidatable, and its siblings are left as they are.
         for (uint256 i = 0; i < markets.length; i++) {
-            if (settled[i] && (!sameQuoteOnly || markets[i] == marketId)) _endPenaltyEpisodeIfOpen(account, markets[i]);
+            if (settled[i] && (mode == 0 || (mode == 1 && markets[i] == marketId))) {
+                _endPenaltyEpisodeIfOpen(account, markets[i], 0);
+            }
         }
+        bool debt;
+        for (uint256 i = 0; i < markets.length; i++) {
+            if (settled[i] && positions[account][markets[i]].fundingDebt != 0) {
+                _settleFundingInternal(markets[i], account);
+                if (positions[account][markets[i]].fundingDebt != 0) debt = true;
+            }
+        }
+        if (mode == 2 && _isMarketActive[account][marketId]) _endPenaltyEpisodeIfOpen(account, marketId, debt ? 2 : 1);
     }
 
     /// @dev ClearingHouse.endPenaltyEpisode (a self-call) for a position in a penalty episode
     ///      (anything charged or owed).
-    function _endPenaltyEpisodeIfOpen(address account, bytes32 marketId) internal {
+    function _endPenaltyEpisodeIfOpen(address account, bytes32 marketId, uint256 kind) internal {
         IClearingHouse.PositionView storage position = positions[account][marketId];
         if (position.liquidationPenaltyCharged != 0 || position.liquidationPenaltyOwed != 0) {
-            IClearingHouseSelfCalls(address(this)).endPenaltyEpisode(account, marketId);
+            IClearingHouseSelfCalls(address(this)).endPenaltyEpisode(account, marketId, kind);
         }
     }
 
@@ -258,26 +276,27 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
         // the account's other positions; a larger loss reverts. The free collateral is net of the
         // protocol penalty shares still owed on the quote token, which stay free until their episode
         // ends. Taken before the position changes (a full close drops the market from the reserved
-        // total, which would count its margin twice). The value cap is converted to tokens at the
-        // balance's own rate, as in _chargeFunding. The realized loss uses the nominal margin of the
-        // tokens it takes (_unitsToMargin), not its par amount: the units of the loss, or the drop of
-        // the balance when the vault's share rounding takes one unit more (measured at the debit).
+        // total, which would count its margin twice). The cap bounds what the balance keeps
+        // (_capUnits), as in _chargeFunding. The realized loss uses the nominal margin of the value
+        // the debit removed from the balance (_marginUsed), not its par amount.
         uint256 lossCapUnits = type(uint256).max;
         uint256 lossMargin;
         uint256 lossUnits;
         uint256 lossAvailable;
-        uint256 lossRate;
+        uint256 lossValue;
+        uint256 lossReserved;
         uint256 backingValue;
         uint256 backingReserved;
         if (realized < 0) {
-            (uint256 available, uint256 balanceValue, uint256 value, uint256 reserved) =
+            uint256 value;
+            (lossAvailable, lossValue, value, lossReserved) =
                 _debitBacking(account, m.quoteToken, marketId, !isLiquidation);
             lossUnits = _pnlToQuoteUnits(uint256(-realized), m.quoteToken, true);
-            // _unitsToMargin's rate, kept for the debit below.
-            (lossAvailable, lossRate) = (available, value < reserved ? reserved : balanceValue);
             if (!isLiquidation) {
-                (backingValue, backingReserved) = (value, reserved);
-                lossCapUnits = _valueToUnits(_capX18(position.margin, value, reserved), available, balanceValue);
+                (backingValue, backingReserved) = (value, lossReserved);
+                lossCapUnits = _capUnits(
+                    m.quoteToken, _capX18(position.margin, value, lossReserved), lossAvailable, lossValue
+                );
             }
         }
         // Pre-trade backing of a voluntary pure reduction, for its fee check below.
@@ -332,10 +351,15 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
             if (realized > 0) {
                 creditValue = _creditValueX18(m.quoteToken, moved);
             } else {
-                // A liquidation's shortfall drops the balance by less than the loss: the loss stands.
-                lossMargin = lossAvailable == 0
-                    ? uint256(-realized)
-                    : Calculations.mulDivRoundingUp(moved > lossUnits ? moved : lossUnits, lossRate, lossAvailable);
+                // A liquidation's shortfall drops the balance by less than the loss: the loss stands,
+                // at the rate of the balance it empties.
+                lossMargin = moved >= lossUnits && lossValue != 0
+                    ? _marginUsed(lossValue, _balanceValue(account, m.quoteToken), lossReserved)
+                    : lossAvailable == 0
+                        ? uint256(-realized)
+                        : Calculations.mulDivRoundingUp(
+                            lossUnits, lossValue < lossReserved ? lossReserved : lossValue, lossAvailable
+                        );
             }
         }
 
@@ -748,16 +772,17 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
     /// account's vault balance, but never more than the backed part of the paying position's margin
     /// plus the account's free collateral value net of the protocol penalty shares still owed on the
     /// quote token (_unowedBacking), so one position's funding never takes the collateral that backs
-    /// the account's other positions, nor an owed share that its episode's end must collect. The
-    /// paying margin is cut by the nominal margin the balance drop used (_unitsToMargin): its value
-    /// at the balance's own rate, or drop * R / balance when the balance value V is below the
-    /// reserved margin R, so the other margins keep their backing ratio; a debit the cap bounds uses
-    /// the whole margin. The drop is what the vault's share rounding takes, which after a
-    /// socialization can be one unit more than the debit; the cap bounds the drop (_fitDebit). A
-    /// capped debit is charged again on the backing it left until it pays nothing more, so the
-    /// valuation's rounding leaves no unit that a later settlement could still pay: one settlement
-    /// is final. Returns the token units debited and the value left unpaid, which the caller
-    /// carries as funding debt.
+    /// the account's other positions, nor an owed share that its episode's end must collect. The cap
+    /// bounds what the balance keeps, measured as the vault values it (_capUnits): the balance left
+    /// is worth at least its value before less the cap, so the other margins stay backed (or keep
+    /// their backing ratio) to the value-wei. The paying margin is cut by the nominal margin the
+    /// value the debit removed used (_marginUsed, on the balance's value before and after); a debit
+    /// the cap bounds uses the whole margin. The drop is what the vault's share rounding takes,
+    /// which after a socialization can be one unit more than the debit; the cap bounds the drop
+    /// (_fitDebit). A capped debit is charged again on the backing it left until it pays nothing
+    /// more, so the valuation's rounding leaves no unit that a later settlement could still pay: one
+    /// settlement is final. Returns the token units debited and the value left unpaid, which the
+    /// caller carries as funding debt.
     function _chargeFunding(
         address account,
         bytes32 marketId,
@@ -769,15 +794,12 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
         while (unpaidX18 != 0) {
             (uint256 available, uint256 balanceValue, uint256 value, uint256 reserved) =
                 _debitBacking(account, quoteToken, marketId, true);
-            // The cap is a value at the quote price; it is spent as the tokens that value is worth,
-            // and the debit is paid in tokens at par. Converting the cap to tokens at the balance's
-            // own rate keeps one settlement final: below par, a value cap paid at par would leave
-            // debt while the account still holds the tokens to pay it.
-            uint256 capUnits = _valueToUnits(_capX18(position.margin, value, reserved), available, balanceValue);
             uint256 units = _pnlToQuoteUnits(unpaidX18, quoteToken, true);
             // The cap bounds the balance drop, not the units moved: after a socialization the vault
             // burns shares rounded up, and the drop can be one unit more than the debit (_fitDebit).
-            (uint256 p, uint256 drop) = _fitDebit(account, quoteToken, units, capUnits);
+            (uint256 p,) = _fitDebit(
+                account, quoteToken, units, _capUnits(quoteToken, _capX18(position.margin, value, reserved), available, balanceValue)
+            );
             if (p == 0) break;
             bool capped = p < units;
             uint256 pX18 =
@@ -786,7 +808,7 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
             _reduceMargin(
                 account,
                 position,
-                capped ? position.margin : _unitsToMargin(drop, available, balanceValue, value, reserved, pX18)
+                capped ? position.margin : _marginUsed(balanceValue, _balanceValue(account, quoteToken), reserved)
             );
             paid += p;
             unpaidX18 -= pX18;
@@ -814,35 +836,10 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
         }
     }
 
-    /// @dev Token units of a balance of `available` worth `balanceValue` that a value of `valueX18`
-    ///      is worth, at the balance's own rate (min(price, 1) * (1 - haircut)), rounded down.
-    function _valueToUnits(uint256 valueX18, uint256 available, uint256 balanceValue) internal pure returns (uint256) {
-        return balanceValue == 0 ? 0 : Calculations.mulDiv(valueX18, available, balanceValue);
+    /// @dev Value of the account's balance in `quoteToken` now (after a debit).
+    function _balanceValue(address account, address quoteToken) internal view returns (uint256) {
+        return _quoteValueX18(quoteToken, ICollateralVault(vault).balanceOf(account, quoteToken));
     }
-
-    /// @dev Nominal margin that debiting `units` tokens from a balance of `available` (worth
-    ///      `balanceValue`) uses, rounded up: the value they take from the balance while it covers the
-    ///      reserved margin, otherwise their share of the reserved margin (units * reserved /
-    ///      available), so the other margins keep their backing ratio. An empty balance backs no
-    ///      margin, and `parX18` (the amount at par) is used.
-    function _unitsToMargin(
-        uint256 units,
-        uint256 available,
-        uint256 balanceValue,
-        uint256 value,
-        uint256 reserved,
-        uint256 parX18
-    ) internal pure returns (uint256) {
-        if (available == 0) return parX18;
-        return Calculations.mulDivRoundingUp(units, value < reserved ? reserved : balanceValue, available);
-    }
-
-    /// @dev margin + (V - R) when the balance value V covers the reserved margin R; otherwise each
-    /// margin is backed only in the ratio V / R, so margin * V / R.
-    function _capX18(uint256 margin, uint256 value, uint256 reserved) internal pure returns (uint256) {
-        return value >= reserved ? margin + (value - reserved) : Calculations.mulDiv(margin, value, reserved);
-    }
-
 
 
     /// @dev Settles funding debt carried by a position that a trade reduces. A partial reduction
@@ -852,9 +849,9 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
     /// from the account's whole balance in the quote token, and the part the balance cannot pay,
     /// less the surplus share (dropped), goes through the shortfall waterfall into the market's
     /// pot (_coverShortfall with toPot). What is paid goes into the pot, the surplus share last.
-    /// The voluntary cap is converted to tokens at the balance's own rate, as in _chargeFunding.
-    /// Returns the nominal margin a voluntary close or flip used to pay the debt (_unitsToMargin),
-    /// which a flip cuts from the margin it keeps.
+    /// The voluntary cap bounds what the balance keeps (_capUnits), as in _chargeFunding.
+    /// Returns the nominal margin a voluntary close or flip used to pay the debt (_marginUsed, on the
+    /// value the debit removed), which a flip cuts from the margin it keeps.
     function _settleFundingDebt(
         address account,
         bytes32 marketId,
@@ -879,16 +876,14 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
         }
         (uint256 available, uint256 balanceValue, uint256 value, uint256 reserved) =
             _debitBacking(account, quoteToken, marketId, true);
-        uint256 capUnits = _valueToUnits(_capX18(position.margin, value, reserved), available, balanceValue);
-        // The margin used is that of the balance drop, which share rounding can make a unit larger.
-        marginUsed = _unitsToMargin(
-            _debitOrCover(account, marketId, quoteToken, owed, capUnits, surplusUnits, true),
-            available,
-            balanceValue,
-            value,
-            reserved,
-            debt
+        // The debit's balance drop (share rounding can make it a unit larger) stays within the cap,
+        // and the margin used is that of the value it removed. A debit the balance cannot pay reverts
+        // (owed is at least one unit), so the balance was worth something.
+        _debitOrCover(
+            account, marketId, quoteToken, owed,
+            _capUnits(quoteToken, _capX18(position.margin, value, reserved), available, balanceValue), surplusUnits, true
         );
+        marginUsed = _marginUsed(balanceValue, _balanceValue(account, quoteToken), reserved);
     }
 
     /// @dev Books a trade's realized PnL in the vault, converted at the fixed par rate
@@ -1029,18 +1024,14 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
         }
 
         uint256 balance = ICollateralVault(vault).balanceOf(account, quoteToken);
-        uint256 available;
+        uint256 available = balance;
         {
-            // Free is the share of the balance whose haircut value exceeds the reserved margin, as the
-            // margin, withdrawal and health checks value the balance.
+            // Free is what the balance holds beyond the fewest units still worth the reserved margin
+            // (_unitsWorth), as the margin, withdrawal and health checks value the balance.
             uint256 reservedForToken = _reservedMarginForToken(account, quoteToken);
-            if (reservedForToken == 0) {
-                available = balance;
-            } else if (balance > 0) {
-                uint256 balanceValueX18 = _quoteValueX18(quoteToken, balance);
-                available = balanceValueX18 > reservedForToken
-                    ? Calculations.mulDiv(balance, balanceValueX18 - reservedForToken, balanceValueX18)
-                    : 0;
+            if (reservedForToken != 0) {
+                uint256 keep = _unitsWorth(quoteToken, reservedForToken);
+                available = balance > keep ? balance - keep : 0;
             }
         }
         // The balance drop, which share rounding can make a unit larger than the seize, stays within
