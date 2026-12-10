@@ -8,6 +8,9 @@ import {IMarketRegistry} from "../../src/Interfaces/IMarketRegistry.sol";
 import {ICollateralVault} from "../../src/Interfaces/ICollateralVault.sol";
 import {Calculations} from "../../src/Libraries/Calculations.sol";
 import {ERC1967Proxy} from "@openzeppelin/contracts/proxy/ERC1967/ERC1967Proxy.sol";
+import {MockERC20} from "../../script/MockERC20.sol";
+import {FeeRouter} from "../../src/FeeRouter.sol";
+import {InsuranceFund} from "../../src/InsuranceFund.sol";
 
 // The settledMargin view agrees with what settleFunding books: settling an account's funding moves
 // neither the debt nor the margin of any of its positions, nor its liquidatability, with the share
@@ -200,5 +203,203 @@ contract SettledMarginParityFuzzTest is BaseTest {
         if (backedBefore) {
             assertGe(getCollateralBalance(alice), clearingHouse._totalReservedMargin(alice), "debit took sibling backing");
         }
+    }
+}
+
+// One public settlement is final and the settledMargin view taken before it equals the state after
+// it, on a quote token with a haircut priced below or above par, with 6 or 18 decimals, at a full
+// share index. A capped funding debit on market A leaves sibling B's margin backed as the vault values
+// the balance left (two floored steps), and a second settlement in the same block moves nothing.
+contract SettlementFinalityFuzzTest is BaseTest {
+    bytes32 internal constant MARKET_A = keccak256("Q-A");
+    bytes32 internal constant MARKET_B = keccak256("Q-B");
+    MockERC20 internal q;
+    MockOracle internal oracleA;
+    MockOracle internal oracleB;
+    uint256 internal hcBps;
+    uint256 internal unit;
+
+    struct Snap {
+        uint256 dA;
+        int256 mA;
+        uint256 dB;
+        int256 mB;
+        uint256 rA;
+        uint256 rB;
+        uint256 debtA;
+        uint256 debtB;
+        uint256 marginA;
+        uint256 marginB;
+        uint256 bal;
+        uint256 owed;
+    }
+
+    function _setupQuote(uint8 dec, uint256 px, uint256 hc) internal {
+        hcBps = hc;
+        unit = 10 ** dec;
+        vm.startPrank(admin);
+        q = new MockERC20("Q", "Q", dec);
+        oracle.setSymbolPrice("Q", px);
+        vault.registerCollateral(
+            ICollateralVault.CollateralConfig({
+                token: address(q),
+                baseUnit: unit,
+                haircutBps: uint16(hc),
+                liqIncentiveBps: 0,
+                cap: type(uint128).max,
+                accountCap: type(uint128).max,
+                enabled: true,
+                depositPaused: false,
+                withdrawPaused: false,
+                oracleSymbol: "Q"
+            })
+        );
+        InsuranceFund fund = new InsuranceFund(address(q), address(clearingHouse));
+        FeeRouter router = new FeeRouter(address(q), address(fund), treasury, address(clearingHouse), 5000, 3000);
+        fund.setFeeRouter(address(router), true);
+        fund.setAuthorized(address(clearingHouse), true);
+        oracleA = _market(MARKET_A, address(router), address(fund));
+        oracleB = _market(MARKET_B, address(router), address(fund));
+        vm.stopPrank();
+    }
+
+    function _market(bytes32 id, address router, address fund) internal returns (MockOracle o) {
+        o = new MockOracle(INITIAL_ETH_PRICE, 18);
+        bytes memory init = abi.encodeCall(
+            vAMM.initialize,
+            (address(clearingHouse), address(o), INITIAL_ETH_PRICE, INITIAL_BASE_RESERVE, LIQUIDITY_INDEX,
+             VAMM_FEE_BPS, FUNDING_MAX_BPS_PER_HOUR, FUNDING_K)
+        );
+        vAMM v = vAMM(address(new ERC1967Proxy(address(new vAMM()), init)));
+        v.setRegistry(address(marketRegistry));
+        marketRegistry.addMarket(IMarketRegistry.AddMarketConfig({
+            marketId: id, vamm: address(v), oracle: address(o), baseAsset: address(weth), quoteToken: address(q),
+            baseUnit: 1e18, feeBps: TRADE_FEE_BPS, feeRouter: router, insuranceFund: fund}));
+        clearingHouse.setRiskParams(id, 1000, 500, 200, PENALTY_CAP, 0, 0);
+        clearingHouse.setHoldingFeeRate(id, 2000);
+    }
+
+    function _dep(address who, uint256 amt) internal {
+        q.mint(who, amt);
+        vm.startPrank(who);
+        q.approve(address(vault), amt);
+        clearingHouse.deposit(address(q), amt);
+        vm.stopPrank();
+    }
+
+    /// Value of `units` of Q as margin (ClearingHouse._quoteValueX18: the vault value capped at par).
+    function _marginValue(uint256 units) internal view returns (uint256) {
+        if (units == 0) return 0;
+        uint256 v = vault.getTokenValueX18(address(q), units);
+        uint256 par = Calculations.mulDiv(Calculations.mulDiv(1e18, units, unit), 10_000 - hcBps, 10_000);
+        return v < par ? v : par;
+    }
+
+    function _sm(bytes32 mid) internal returns (uint256 d, int256 m) {
+        vm.prank(address(clearingHouse));
+        bytes memory ret = clearingHouse.delegateView(abi.encodeWithSignature("settledMargin(address,bytes32)", alice, mid));
+        (d, m) = abi.decode(ret, (uint256, int256));
+    }
+
+    function _snap() internal returns (Snap memory s) {
+        (s.dA, s.mA) = _sm(MARKET_A);
+        (s.dB, s.mB) = _sm(MARKET_B);
+        s.rA = clearingHouse.getMarginRatio(alice, MARKET_A);
+        s.rB = clearingHouse.getMarginRatio(alice, MARKET_B);
+        s.debtA = clearingHouse.getPosition(alice, MARKET_A).fundingDebt;
+        s.debtB = clearingHouse.getPosition(alice, MARKET_B).fundingDebt;
+        s.marginA = clearingHouse.getPosition(alice, MARKET_A).margin;
+        s.marginB = clearingHouse.getPosition(alice, MARKET_B).margin;
+        s.bal = vault.balanceOf(alice, address(q));
+        s.owed = clearingHouse.getPosition(alice, MARKET_A).liquidationPenaltyOwed
+            + clearingHouse.getPosition(alice, MARKET_B).liquidationPenaltyOwed;
+    }
+
+    function _eqViews(Snap memory a, Snap memory b) internal pure {
+        assertEq(a.dA, b.dA, "view debt A");
+        assertEq(a.mA, b.mA, "view margin A");
+        assertEq(a.dB, b.dB, "view debt B");
+        assertEq(a.mB, b.mB, "view margin B");
+        assertEq(a.rA, b.rA, "ratio A");
+        assertEq(a.rB, b.rB, "ratio B");
+    }
+
+    function _eqState(Snap memory a, Snap memory b) internal pure {
+        assertEq(a.debtA, b.debtA, "debt A");
+        assertEq(a.debtB, b.debtB, "debt B");
+        assertEq(a.marginA, b.marginA, "margin A");
+        assertEq(a.marginB, b.marginB, "margin B");
+        assertEq(a.bal, b.bal, "balance");
+        assertEq(a.owed, b.owed, "owed shares");
+    }
+
+    /// `kind` 0: 18 decimals below par with a haircut; 1: 6 decimals below par with a haircut;
+    /// 2: 18 decimals above par with a haircut. B pays funding too (`bPays`) or receives it.
+    function testFuzz_OneSettlementIsFinal(uint8 kind, uint256 px, uint256 hc, uint256 hours_, uint256 slack, bool bPays)
+        public
+    {
+        kind = uint8(bound(kind, 0, 2));
+        px = kind == 2 ? bound(px, 1e18 + 1, 1.5e18) : bound(px, 0.5e18, 1e18 - 1);
+        _setupQuote(kind == 1 ? 6 : 18, px, bound(hc, 1, 3000));
+        hours_ = bound(hours_, 1, 80);
+
+        _dep(alice, 10_000 * unit);
+        vm.startPrank(alice);
+        clearingHouse.openPosition(MARKET_A, true, 1e18, 0);
+        clearingHouse.openPosition(MARKET_B, true, 1e18, 0);
+        vm.stopPrank();
+        // Leave the fewest units worth the reserved margin plus a few, so A's debit reaches its cap.
+        {
+            uint256 res = clearingHouse._totalReservedMargin(alice);
+            uint256 bal = vault.balanceOf(alice, address(q));
+            uint256 lo;
+            uint256 hi = bal;
+            while (lo < hi) {
+                uint256 mid = (lo + hi) / 2;
+                if (_marginValue(mid) >= res) hi = mid;
+                else lo = mid + 1;
+            }
+            uint256 target = lo + bound(slack, 0, 3 * unit);
+            if (target < bal) {
+                vm.prank(alice);
+                try clearingHouse.withdraw(address(q), bal - target) {} catch {}
+            }
+        }
+        _dep(bob, 1_000_000 * unit);
+        vm.startPrank(bob);
+        clearingHouse.openPosition(MARKET_A, true, 20e18, 0);
+        clearingHouse.openPosition(MARKET_B, bPays, 20e18, 0);
+        vm.stopPrank();
+
+        uint256 t = vm.getBlockTimestamp();
+        for (uint256 h; h < hours_; ++h) {
+            t += 1 hours;
+            vm.warp(t);
+            oracleA.setPrice(1_700e18);
+            oracleB.setPrice(bPays ? 1_900e18 : 2_100e18);
+            clearingHouse.settleFunding(MARKET_A, bob);
+            clearingHouse.settleFunding(MARKET_B, bob);
+        }
+
+        bool backedBefore =
+            _marginValue(vault.balanceOf(alice, address(q))) >= clearingHouse._totalReservedMargin(alice);
+        Snap memory before = _snap();
+        clearingHouse.settleFunding(MARKET_A, alice);
+        Snap memory after1 = _snap();
+        _eqViews(before, after1);
+        assertEq(after1.debtA, before.dA, "booked debt A != view");
+        assertEq(after1.debtB, before.dB, "booked debt B != view");
+        if (backedBefore) {
+            assertGe(
+                _marginValue(vault.balanceOf(alice, address(q))),
+                clearingHouse._totalReservedMargin(alice),
+                "debit took sibling backing"
+            );
+        }
+        clearingHouse.settleFunding(MARKET_A, alice);
+        clearingHouse.settleFunding(MARKET_B, alice);
+        Snap memory after2 = _snap();
+        _eqState(after1, after2);
+        _eqViews(after1, after2);
     }
 }

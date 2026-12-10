@@ -229,6 +229,51 @@ abstract contract ClearingHouseLogicBase {
         return v < par ? v : par;
     }
 
+    /// @dev Fewest token units _quoteValueX18 values at `valueX18` or more. It inverts the valuation's
+    ///      floored steps exactly: with the price capped at par p and the haircut h, the value of u
+    ///      units is at least V iff floor(p * u / baseUnit) >= ceil(V / (1 - h)), iff
+    ///      u >= ceil(ceil(V / (1 - h)) * baseUnit / p). The valuation's floors make it superadditive,
+    ///      so a balance's average rate cannot size what may leave it; this can.
+    function _unitsWorth(address quoteToken, uint256 valueX18) internal view returns (uint256) {
+        if (valueX18 == 0) return 0;
+        ICollateralVault.CollateralConfig memory cfg = ICollateralVault(vault).getConfig(quoteToken);
+        uint256 px = IOracle(ICollateralVault(vault).oracle()).getPrice(cfg.oracleSymbol);
+        return Calculations.mulDivRoundingUp(
+            Calculations.mulDivRoundingUp(valueX18, BPS_DENOMINATOR, BPS_DENOMINATOR - cfg.haircutBps),
+            cfg.baseUnit,
+            px < 1e18 ? px : 1e18
+        );
+    }
+
+    /// @dev Token units of a balance of `available` worth `balanceValue` that may leave so that what
+    ///      stays is still worth balanceValue - capX18 (_unitsWorth stays): the backing the cap
+    ///      protects is measured on the balance left, not at the balance's average rate.
+    function _capUnits(address quoteToken, uint256 capX18, uint256 available, uint256 balanceValue)
+        internal
+        view
+        returns (uint256)
+    {
+        if (balanceValue == 0) return 0;
+        uint256 keep = _unitsWorth(quoteToken, balanceValue > capX18 ? balanceValue - capX18 : 0);
+        return available > keep ? available - keep : 0;
+    }
+
+    /// @dev Nominal margin a debit used that lowered the balance's value from `balanceValue` (> 0) to
+    ///      `valueAfter`, rounded up: the value it removed while the balance covers the reserved margin
+    ///      R, otherwise that value's share of R (removed * R / balanceValue), so the other margins
+    ///      keep their backing ratio.
+    function _marginUsed(uint256 balanceValue, uint256 valueAfter, uint256 reserved) internal pure returns (uint256) {
+        return Calculations.mulDivRoundingUp(
+            balanceValue - valueAfter, balanceValue < reserved ? reserved : balanceValue, balanceValue
+        );
+    }
+
+    /// @dev margin + (V - R) when the balance value V covers the reserved margin R; otherwise each
+    /// margin is backed only in the ratio V / R, so margin * V / R.
+    function _capX18(uint256 margin, uint256 value, uint256 reserved) internal pure returns (uint256) {
+        return value >= reserved ? margin + (value - reserved) : Calculations.mulDiv(margin, value, reserved);
+    }
+
     function _getRiskPrice(IMarketRegistry.Market memory m) internal view returns (uint256) {
         if (!(m.oracle != address(0))) revert OracleNotSet();
         uint256 indexPrice = IOracle(m.oracle).getPrice();
@@ -357,6 +402,12 @@ abstract contract ClearingHouseLogicBase {
         if (valueX18 == 0) return 0;
         // A balance worth less than the reserved margin backs each margin only in that ratio.
         uint256 backedX18 = valueX18 < reserved ? valueX18 : reserved;
+        // The value the whole draw takes from the balance, and the value the draws so far may take:
+        // the units drawn always leave the balance worth at least valueX18 - takenX18 (_unitsWorth),
+        // and the margin released for a value x is x * reserved / backed rounded up, so the margins
+        // left stay backed (or keep their backing ratio) to the value-wei.
+        uint256 needX18 = valueX18 - _quoteValueX18(quoteToken, balanceLeft - need);
+        uint256 takenX18;
         bytes32[] memory markets = _userActiveMarkets[account];
         for (uint256 i = 0; i < markets.length && drawn < need; i++) {
             IMarketRegistry.Market memory mkt = IMarketRegistry(marketRegistry).getMarket(markets[i]);
@@ -391,21 +442,19 @@ abstract contract ClearingHouseLogicBase {
             // position at least its penalty floor (taken in nominal margin below).
             uint256 x = uint256(equity - int256(mm));
             if (x > backedMargin) x = backedMargin;
-            uint256 wantX18 = Calculations.mulDivRoundingUp(need - drawn, valueX18, balanceLeft);
+            // No more than the penalty floor lets the margin release.
+            uint256 xMax = Calculations.mulDiv(p.margin - penaltyFloor, backedX18, reserved);
+            if (x > xMax) x = xMax;
             uint256 units;
-            if (x >= wantX18) {
-                x = wantX18;
+            if (takenX18 + x >= needX18) {
+                x = needX18 > takenX18 ? needX18 - takenX18 : 0;
                 units = need - drawn;
             } else {
-                units = Calculations.mulDiv(x, balanceLeft, valueX18);
+                units = balanceLeft - _unitsWorth(quoteToken, valueX18 - takenX18 - x) - drawn;
             }
+            if (units == 0) continue;
+            takenX18 += x;
             uint256 take = Calculations.mulDivRoundingUp(x, reserved, backedX18);
-            uint256 maxTake = p.margin - penaltyFloor;
-            if (take > maxTake) {
-                // Scale the draw down to what the penalty floor allows.
-                units = Calculations.mulDiv(units, maxTake, take);
-                take = maxTake;
-            }
             p.margin -= take;
             _totalReservedMargin[account] = _totalReservedMargin[account] >= take ? _totalReservedMargin[account] - take : 0;
             drawn += units;
