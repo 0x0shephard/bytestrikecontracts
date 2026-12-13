@@ -7,6 +7,7 @@ import {MockERC20} from "script/MockERC20.sol";
 import {CollateralVault} from "src/CollateralVault.sol";
 import {MarketRegistry} from "src/MarketRegistry.sol";
 import {ClearingHouse} from "src/ClearingHouse.sol";
+import {ClearingHouseFunding} from "src/ClearingHouseFunding.sol";
 import {ClearingHouseLogic} from "src/ClearingHouseLogic.sol";
 import {vAMM} from "src/vAMM.sol";
 import {FeeRouter} from "src/FeeRouter.sol";
@@ -44,7 +45,7 @@ contract AuditFixesPart2Rescan67Test is BaseTest {
         vault.setOracle(address(oracle));
         marketRegistry = new MarketRegistry();
         ClearingHouseLogic logic = new ClearingHouseLogic();
-        clearingHouse = ClearingHouse(address(new ERC1967Proxy(address(new ClearingHouse(address(logic))), abi.encodeCall(ClearingHouse.initialize, (address(vault), address(marketRegistry), admin)))));
+        clearingHouse = ClearingHouse(address(new ERC1967Proxy(address(new ClearingHouse(address(logic), address(new ClearingHouseFunding()))), abi.encodeCall(ClearingHouse.initialize, (address(vault), address(marketRegistry), admin)))));
         vAMM vimpl = new vAMM();
         vamm = vAMM(address(new ERC1967Proxy(address(vimpl), abi.encodeCall(vAMM.initialize, (address(clearingHouse), address(oracle), INITIAL_ETH_PRICE, INITIAL_BASE_RESERVE, LIQUIDITY_INDEX, VAMM_FEE_BPS, FUNDING_MAX_BPS_PER_HOUR, FUNDING_K)))));
         insuranceFund = new InsuranceFund(address(usdc), address(clearingHouse));

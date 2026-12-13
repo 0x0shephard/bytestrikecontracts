@@ -780,9 +780,11 @@ non-privileged seed wallets (`SEED_LONG_PK`, `SEED_SHORT_PK`) from the environme
   was compacted: slots 20-23 are now `marginLocks`, `fundingPot`, `fundingClaims` and
   `shortfallStats` (liquidation debt, recovered advances, the backstop account and funding advances
   are gone, and with them `ClearingHouseSettlement`). ClearingHouseLogicBase mirrors the layout;
-  `script/check-storage-layout.sh` checks ClearingHouse, ClearingHouseLogic and ClearingHouseViews
-  slot for slot. Deploy ClearingHouseLogic (its constructor deploys ClearingHouseViews), then the
-  ClearingHouse implementation built on it; they go together. Removed entry points:
+  `script/check-storage-layout.sh` checks ClearingHouse, ClearingHouseLogic, ClearingHouseViews,
+  ClearingHouseFunding and ClearingHouseLiquidation slot for slot. Deploy ClearingHouseLogic (its
+  constructor deploys ClearingHouseViews) and ClearingHouseFunding, then the ClearingHouse
+  implementation with both addresses (`new ClearingHouse(logic, funding)`; its constructor deploys
+  ClearingHouseLiquidation); they go together. Removed entry points:
   `settleDebtFromPosition`, `recoupLiquidationDebt`, `setBackstopAccount`, `syncFundingAdvance`,
   `sweepRecoveredAdvances`, `rerouteRecoveredAdvances`. Indexers read `ShortfallCovered` and
   `FundingPotMoved` instead of `BadDebtRecorded`, `LiquidationDebtRecorded` and the advance events.

@@ -4,6 +4,7 @@ pragma solidity 0.8.28;
 import {Script} from "forge-std/Script.sol";
 import {console} from "forge-std/console.sol";
 import {ClearingHouse} from "../src/ClearingHouse.sol";
+import {ClearingHouseFunding} from "../src/ClearingHouseFunding.sol";
 import {ClearingHouseLogic} from "../src/ClearingHouseLogic.sol";
 
 /**
@@ -31,7 +32,7 @@ contract UpgradeClearingHouseV3 is Script {
         // Deploy new implementation
         console.log("Deploying new ClearingHouse implementation...");
         ClearingHouseLogic chLogic = new ClearingHouseLogic();
-        ClearingHouse newImpl = new ClearingHouse(address(chLogic));
+        ClearingHouse newImpl = new ClearingHouse(address(chLogic), address(new ClearingHouseFunding()));
         console.log("New Implementation:", address(newImpl));
         console.log("");
 

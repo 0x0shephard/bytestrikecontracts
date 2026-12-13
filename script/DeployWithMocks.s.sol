@@ -7,6 +7,7 @@ import {MockOracle} from "../test/mocks/MockOracle.sol";
 import {CollateralVault} from "../src/CollateralVault.sol";
 import {MarketRegistry} from "../src/MarketRegistry.sol";
 import {ClearingHouse} from "../src/ClearingHouse.sol";
+import {ClearingHouseFunding} from "../src/ClearingHouseFunding.sol";
 import {ClearingHouseLogic} from "../src/ClearingHouseLogic.sol";
 import {vAMM} from "../src/vAMM.sol";
 import {FeeRouter} from "../src/FeeRouter.sol";
@@ -101,7 +102,7 @@ contract DeployWithMocks is Script {
         marketRegistry = new MarketRegistry();
 
         ClearingHouseLogic chLogic = new ClearingHouseLogic();
-        ClearingHouse clearingHouseImplementation = new ClearingHouse(address(chLogic));
+        ClearingHouse clearingHouseImplementation = new ClearingHouse(address(chLogic), address(new ClearingHouseFunding()));
         bytes memory clearingHouseInitData = abi.encodeCall(
             ClearingHouse.initialize,
             (address(vault), address(marketRegistry), admin)

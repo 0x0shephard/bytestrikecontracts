@@ -4,6 +4,7 @@ pragma solidity 0.8.28;
 import {Script} from "forge-std/Script.sol";
 import {console} from "forge-std/console.sol";
 import {ClearingHouse} from "../src/ClearingHouse.sol";
+import {ClearingHouseFunding} from "../src/ClearingHouseFunding.sol";
 import {ClearingHouseLogic} from "../src/ClearingHouseLogic.sol";
 import {CollateralVault} from "../src/CollateralVault.sol";
 import {ICollateralVault} from "../src/Interfaces/ICollateralVault.sol";
@@ -54,7 +55,7 @@ contract MigrateToNewVault is Script {
         vm.startBroadcast();
 
         ClearingHouseLogic chLogic = new ClearingHouseLogic();
-        ClearingHouse newClearingHouseImpl = new ClearingHouse(address(chLogic));
+        ClearingHouse newClearingHouseImpl = new ClearingHouse(address(chLogic), address(new ClearingHouseFunding()));
         console.log("  New ClearingHouse V4 impl:", address(newClearingHouseImpl));
         console.log("");
 

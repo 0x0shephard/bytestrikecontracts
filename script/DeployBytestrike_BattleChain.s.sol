@@ -13,6 +13,7 @@ import { CuOracleAdapter } from "../src/Oracle/CuOracleAdapter.sol";
 import { MarketRegistry } from "../src/MarketRegistry.sol";
 import { CollateralVault } from "../src/CollateralVault.sol";
 import { ClearingHouse } from "../src/ClearingHouse.sol";
+import {ClearingHouseFunding} from "../src/ClearingHouseFunding.sol";
 import { ClearingHouseLogic } from "../src/ClearingHouseLogic.sol";
 import { InsuranceFund } from "../src/InsuranceFund.sol";
 import { FeeRouter } from "../src/FeeRouter.sol";
@@ -146,7 +147,9 @@ contract DeployBytestrike_BattleChain is BCScript {
         ClearingHouseLogic chLogic = new ClearingHouseLogic();
         console.log("ClearingHouseLogic deployed at:", address(chLogic));
 
-        ClearingHouse chImpl = new ClearingHouse(address(chLogic));
+        ClearingHouseFunding chFunding = new ClearingHouseFunding();
+        console.log("ClearingHouseFunding deployed at:", address(chFunding));
+        ClearingHouse chImpl = new ClearingHouse(address(chLogic), address(chFunding));
         bytes memory chInit = abi.encodeWithSelector(
             ClearingHouse.initialize.selector,
             address(vault),

@@ -4,6 +4,7 @@ pragma solidity 0.8.28;
 import {Script} from "forge-std/Script.sol";
 import {console} from "forge-std/console.sol";
 import {ClearingHouse} from "../src/ClearingHouse.sol";
+import {ClearingHouseFunding} from "../src/ClearingHouseFunding.sol";
 import {ClearingHouseLogic} from "../src/ClearingHouseLogic.sol";
 import {ERC1967Proxy} from "@openzeppelin/contracts/proxy/ERC1967/ERC1967Proxy.sol";
 
@@ -42,7 +43,7 @@ contract UpgradeClearingHouse is Script {
         // Step 1: Deploy new implementation
         console.log("Step 1: Deploying new ClearingHouse implementation...");
         ClearingHouseLogic chLogic = new ClearingHouseLogic();
-        ClearingHouse newImplementation = new ClearingHouse(address(chLogic));
+        ClearingHouse newImplementation = new ClearingHouse(address(chLogic), address(new ClearingHouseFunding()));
         console.log("  New Implementation:", address(newImplementation));
         console.log("");
 

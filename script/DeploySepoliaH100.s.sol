@@ -13,6 +13,7 @@ import {CuOracleAdapter} from "../src/Oracle/CuOracleAdapter.sol";
 import {MarketRegistry} from "../src/MarketRegistry.sol";
 import {CollateralVault} from "../src/CollateralVault.sol";
 import {ClearingHouse} from "../src/ClearingHouse.sol";
+import {ClearingHouseFunding} from "../src/ClearingHouseFunding.sol";
 import {ClearingHouseLogic} from "../src/ClearingHouseLogic.sol";
 import {InsuranceFund} from "../src/InsuranceFund.sol";
 import {FeeRouter} from "../src/FeeRouter.sol";
@@ -101,6 +102,7 @@ contract DeploySepoliaH100 is Script {
         MarketRegistry registry;
         CollateralVault vault;
         ClearingHouseLogic chLogic;
+        ClearingHouseFunding chFunding;
         ClearingHouse chImpl;
         ClearingHouse ch;
         InsuranceFund insuranceFund;
@@ -195,7 +197,8 @@ contract DeploySepoliaH100 is Script {
 
         // ClearingHouse logic + impl + UUPS proxy. Slots 0-10 of logic mirror impl.
         d.chLogic = new ClearingHouseLogic();
-        d.chImpl  = new ClearingHouse(address(d.chLogic));
+        d.chFunding = new ClearingHouseFunding();
+        d.chImpl  = new ClearingHouse(address(d.chLogic), address(d.chFunding));
         bytes memory chInit = abi.encodeCall(
             ClearingHouse.initialize,
             (address(d.vault), address(d.registry), d.deployer)
@@ -239,6 +242,7 @@ contract DeploySepoliaH100 is Script {
         console.log("  MarketRegistry:    ", address(d.registry));
         console.log("  CollateralVault:   ", address(d.vault));
         console.log("  ClearingHouseLogic:", address(d.chLogic));
+        console.log("  ClearingHouseFunding:", address(d.chFunding));
         console.log("  ClearingHouse impl:", address(d.chImpl));
         console.log("  ClearingHouse:     ", address(d.ch));
         console.log("  InsuranceFund:     ", address(d.insuranceFund));
@@ -333,6 +337,7 @@ contract DeploySepoliaH100 is Script {
         vm.serializeAddress(key, "registry",        address(d.registry));
         vm.serializeAddress(key, "vault",           address(d.vault));
         vm.serializeAddress(key, "chLogic",         address(d.chLogic));
+        vm.serializeAddress(key, "chFunding",       address(d.chFunding));
         vm.serializeAddress(key, "chImpl",          address(d.chImpl));
         vm.serializeAddress(key, "clearingHouse",   address(d.ch));
         vm.serializeAddress(key, "insuranceFund",   address(d.insuranceFund));

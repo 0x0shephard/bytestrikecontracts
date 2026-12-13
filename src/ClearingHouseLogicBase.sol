@@ -11,7 +11,7 @@ import {Calculations} from "./Libraries/Calculations.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 
 /// @notice Storage layout and shared helpers of the ClearingHouse delegatecall targets
-///         (ClearingHouseLogic and ClearingHouseViews).
+///         (ClearingHouseLogic, ClearingHouseViews, ClearingHouseFunding and ClearingHouseLiquidation).
 /// @dev Storage layout MUST mirror ClearingHouse exactly (slots 11-12 are placeholders); checked by
 ///      script/check-storage-layout.sh.
 ///      Any addition/removal of storage variables in ClearingHouse must be reflected here.
@@ -48,6 +48,9 @@ abstract contract ClearingHouseLogicBase {
     mapping(address => IClearingHouse.ShortfallStats) internal shortfallStats; // slot 23
 
     uint256 internal constant BPS_DENOMINATOR = 10_000;
+    /// @dev Mirrors ClearingHouse.DEFAULT_LIQUIDATION_PRICE_BAND_BPS and MIN_LIQUIDATION_BAND_BPS.
+    uint256 internal constant DEFAULT_LIQUIDATION_PRICE_BAND_BPS = 500;
+    uint256 internal constant MIN_LIQUIDATION_BAND_BPS = 100;
 
     // =========================================================================
     // Errors — must match ClearingHouse custom errors exactly
@@ -469,4 +472,144 @@ abstract contract ClearingHouseLogicBase {
         }
     }
 
+    // Funding debit helpers shared by ClearingHouseLogic (trade) and ClearingHouseFunding (settlement).
+
+    /// @dev Charges a funding debit of `debitX18` (of which `surplusX18` is the surplus share, the
+    ///      last part paid) like any funding debit (_chargeFunding): the paid surplus share is booked
+    ///      to fundingSurplus and the rest of what was paid goes into the market's pot; the unpaid
+    ///      part is carried as funding debt with up to its size of the surplus share.
+    function _chargeToPot(
+        address account,
+        bytes32 marketId,
+        IClearingHouse.PositionView storage position,
+        address quoteToken,
+        uint256 debitX18,
+        uint256 surplusX18
+    ) internal {
+        (uint256 paid, uint256 unpaidX18) = _chargeFunding(account, marketId, position, quoteToken, debitX18);
+        uint256 carried = surplusX18 < unpaidX18 ? surplusX18 : unpaidX18;
+        position.fundingDebt += unpaidX18;
+        position.fundingDebtSurplus += carried;
+        uint256 toSurplus = _pnlToQuoteUnits(surplusX18 - carried, quoteToken, false);
+        if (toSurplus != 0) fundingSurplus[marketId] += toSurplus;
+        if (paid > toSurplus) {
+            fundingPot[marketId] += paid - toSurplus;
+            emit IClearingHouse.FundingPotMoved(marketId, account, int256(paid - toSurplus), 0);
+        }
+    }
+
+    /// @dev Debits up to `debitX18` of funding (converted at the fixed PnL rate, rounded up) from the
+    /// account's vault balance, but never more than the backed part of the paying position's margin
+    /// plus the account's free collateral value net of the protocol penalty shares still owed on the
+    /// quote token (_unowedBacking), so one position's funding never takes the collateral that backs
+    /// the account's other positions, nor an owed share that its episode's end must collect. The cap
+    /// bounds what the balance keeps, measured as the vault values it (_capUnits): the balance left
+    /// is worth at least its value before less the cap, so the other margins stay backed (or keep
+    /// their backing ratio) to the value-wei. The paying margin is cut by the nominal margin the
+    /// value the debit removed used (_marginUsed, on the balance's value before and after); a debit
+    /// the cap bounds uses the whole margin. The drop is what the vault's share rounding takes,
+    /// which after a socialization can be one unit more than the debit; the cap bounds the drop
+    /// (_fitDebit). A capped debit is charged again on the backing it left until it pays nothing
+    /// more, so the valuation's rounding leaves no unit that a later settlement could still pay: one
+    /// settlement is final. Returns the token units debited and the value left unpaid, which the
+    /// caller carries as funding debt.
+    function _chargeFunding(
+        address account,
+        bytes32 marketId,
+        IClearingHouse.PositionView storage position,
+        address quoteToken,
+        uint256 debitX18
+    ) internal returns (uint256 paid, uint256 unpaidX18) {
+        unpaidX18 = debitX18;
+        while (unpaidX18 != 0) {
+            (uint256 available, uint256 balanceValue, uint256 value, uint256 reserved) =
+                _debitBacking(account, quoteToken, marketId, true);
+            uint256 units = _pnlToQuoteUnits(unpaidX18, quoteToken, true);
+            // The cap bounds the balance drop, not the units moved: after a socialization the vault
+            // burns shares rounded up, and the drop can be one unit more than the debit (_fitDebit).
+            (uint256 p,) = _fitDebit(
+                account, quoteToken, units, _capUnits(quoteToken, _capX18(position.margin, value, reserved), available, balanceValue)
+            );
+            if (p == 0) break;
+            bool capped = p < units;
+            uint256 pX18 =
+                capped ? Calculations.mulDiv(p, 1e18, ICollateralVault(vault).getConfig(quoteToken).baseUnit) : unpaidX18;
+            ICollateralVault(vault).settlePnL(account, quoteToken, -int256(p));
+            _reduceMargin(
+                account,
+                position,
+                capped ? position.margin : _marginUsed(balanceValue, _balanceValue(account, quoteToken), reserved)
+            );
+            paid += p;
+            unpaidX18 -= pX18;
+            if (!capped) break;
+        }
+    }
+
+    /// @dev The account's quote-token balance, its value (_quoteValueX18) and the backing a debit
+    ///      may spend (as _unowedBacking: the value, net of the owed penalty shares above the reserved
+    ///      margin when `netOwed`, and the reserved margin), read before the debit. Without `netOwed`
+    ///      `value` only tells whether the balance covers the reserved margin, which the owed shares
+    ///      never change.
+    function _debitBacking(address account, address quoteToken, bytes32 marketId, bool netOwed)
+        internal
+        view
+        returns (uint256 available, uint256 balanceValue, uint256 value, uint256 reserved)
+    {
+        available = ICollateralVault(vault).balanceOf(account, quoteToken);
+        balanceValue = available == 0 ? 0 : _quoteValueX18(quoteToken, available);
+        reserved = _reservedMarginForToken(account, quoteToken);
+        value = balanceValue;
+        if (netOwed && value > reserved) {
+            uint256 owed = _owedPenaltyShares(account, quoteToken, marketId);
+            value -= owed < value - reserved ? owed : value - reserved;
+        }
+    }
+
+    /// @dev Value of the account's balance in `quoteToken` now (after a debit).
+    function _balanceValue(address account, address quoteToken) internal view returns (uint256) {
+        return _quoteValueX18(quoteToken, ICollateralVault(vault).balanceOf(account, quoteToken));
+    }
+
+    /// @dev Credits `units` to the account's vault balance and returns what the balance grew by. After
+    ///      a socialization (index below RAY) the vault mints the credit's shares rounded down, so the
+    ///      balance can grow by one unit less than the credit; margin reserved for a credit is the
+    ///      value of that growth, so it never exceeds what the balance gained.
+    function _credit(address account, address quoteToken, uint256 units) internal returns (uint256) {
+        if (units == 0) return 0;
+        uint256 before = ICollateralVault(vault).balanceOf(account, quoteToken);
+        ICollateralVault(vault).settlePnL(account, quoteToken, int256(units));
+        return ICollateralVault(vault).balanceOf(account, quoteToken) - before;
+    }
+
+    /// @dev Converts realized PnL or funding (1e18 quote value) to quote-token units at a fixed
+    /// rate of one whole token (`baseUnit`, i.e. 10**decimals) per 1e18 of quote value, independent
+    /// of the live quote-token oracle. Profits round down, losses round up.
+    /// Fees and penalties keep using the live oracle price; margin valuation uses it capped at par.
+    function _pnlToQuoteUnits(uint256 amountX18, address quoteToken, bool roundUp) internal view returns (uint256) {
+        if (amountX18 == 0) return 0;
+        uint256 baseUnit = ICollateralVault(vault).getConfig(quoteToken).baseUnit;
+        return roundUp
+            ? Calculations.mulDivRoundingUp(amountX18, baseUnit, 1e18)
+            : Calculations.mulDiv(amountX18, baseUnit, 1e18);
+    }
+
+    // Shared by ClearingHouseViews and ClearingHouseLiquidation.
+
+    /// @dev Effective liquidation price band of a market (ClearingHouse.liquidationPriceBandBps).
+    function _bandBps(bytes32 marketId) internal view returns (uint256) {
+        uint256 band = _liquidationPriceBandBps[marketId];
+        if (band == 0) band = DEFAULT_LIQUIDATION_PRICE_BAND_BPS;
+        IClearingHouse.MarketRiskParams storage rp = marketRiskParams[marketId];
+        uint256 maxBand = rp.mmrBps > rp.liquidationPenaltyBps ? rp.mmrBps - rp.liquidationPenaltyBps : 0;
+        return band < maxBand ? band : maxBand;
+    }
+
+    /// @dev Free quote value above the reserved margin, less the protocol penalty shares still owed
+    ///      on `quoteToken` (ClearingHouseViews.unowedFreeValue).
+    function _unowedFreeValue(address account, address quoteToken, bytes32 marketId) internal view returns (uint256) {
+        uint256 owed = _owedPenaltyShares(account, quoteToken, marketId);
+        uint256 free = _freeQuoteValue(account, quoteToken);
+        return free > owed ? free - owed : 0;
+    }
 }

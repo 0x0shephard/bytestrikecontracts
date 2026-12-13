@@ -3,6 +3,7 @@ pragma solidity 0.8.28;
 
 import {BaseTest} from "./BaseTest.sol";
 import {ClearingHouse} from "../src/ClearingHouse.sol";
+import {ClearingHouseFunding} from "../src/ClearingHouseFunding.sol";
 import {IClearingHouse} from "../src/Interfaces/IClearingHouse.sol";
 
 /// @notice Liquidation price band (internal review C-1), insurance payout griefing (M-6)
@@ -185,10 +186,11 @@ contract LiquidationProtectionTest is BaseTest {
     // --- Logic address must have code ---
 
     function test_ConstructorRejectsLogicWithoutCode() public {
+        address funding = address(new ClearingHouseFunding());
         vm.expectRevert(ClearingHouse.InvalidLogic.selector);
-        new ClearingHouse(address(0xBEEF));
+        new ClearingHouse(address(0xBEEF), funding);
 
         vm.expectRevert(ClearingHouse.InvalidLogic.selector);
-        new ClearingHouse(address(0));
+        new ClearingHouse(address(0), funding);
     }
 }
