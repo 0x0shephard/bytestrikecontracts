@@ -23,9 +23,10 @@ contract ClearingHouse is Initializable, Ownable2StepUpgradeable, UUPSUpgradeabl
     using EnumerableSet for EnumerableSet.AddressSet;
 
     // =========================================================================
-    // Storage layout — must match ClearingHouseLogic exactly.
-    // Do NOT reorder or insert variables without updating ClearingHouseLogic.
-    // Slots 11-14 are used here only; ClearingHouseLogic holds placeholders for them.
+    // Storage layout — must match ClearingHouseLogicBase (inherited by every module) exactly.
+    // Do NOT reorder or insert variables without updating ClearingHouseLogicBase.
+    // Slots 11-12 are used here only; ClearingHouseLogicBase holds placeholders for them. Slots 13-14
+    // are typed mappings there too, read by the modules.
     // =========================================================================
 
     /// @notice Address of the collateral vault contract.
@@ -374,7 +375,9 @@ contract ClearingHouse is Initializable, Ownable2StepUpgradeable, UUPSUpgradeabl
 
     /// @notice Adds margin to a specific position from the user's available collateral.
     /// @dev Requires an open position in the market. Allowed while the market is paused, since it
-    ///      touches no vAMM state and lets traders defend positions whose index keeps moving. While
+    ///      trades nothing on the vAMM and lets traders defend positions whose index keeps moving; its
+    ///      funding settlement still moves the vAMMs' funding clocks (skipFunding, bindQuoteToken,
+    ///      pokeFunding), as any settlement does. While
     ///      another position on the same quote token is liquidatable, only a liquidatable position
     ///      can take margin, so free collateral stays available to that liquidation. A position whose
     ///      index cannot be read (the topped-up one or another) counts as not liquidatable for this
@@ -825,7 +828,7 @@ contract ClearingHouse is Initializable, Ownable2StepUpgradeable, UUPSUpgradeabl
     ///         0 restores the default (5%, capped at mmrBps - liquidationPenaltyBps).
     /// @dev bandBps must be at least MIN_LIQUIDATION_BAND_BPS, and bandBps + liquidationPenaltyBps
     ///      must not exceed mmrBps, so the market's risk parameters must be set first. Runs in
-    ///      ClearingHouseFunding.setFundingPriceBand.
+    ///      ClearingHouseFunding.setLiquidationPriceBand.
     function setLiquidationPriceBand(bytes32, uint256) external onlyAdmin {
         _delegateTo(_funding, msg.data);
     }
@@ -837,7 +840,8 @@ contract ClearingHouse is Initializable, Ownable2StepUpgradeable, UUPSUpgradeabl
         return m;
     }
 
-    /// @notice Returns the preferred risk price for margin checks, preferring oracle/index price with mark price fallback.
+    /// @notice Returns the risk price for margin checks: the index oracle's price. There is no mark
+    ///         price fallback; reverts if the oracle is unset (OracleNotSet) or returns 0 (OraclePriceZero).
     function _getRiskPrice(IMarketRegistry.Market memory m) internal view returns (uint256) {
         if (!(m.oracle != address(0))) revert OracleNotSet();
         uint256 indexPrice = IOracle(m.oracle).getPrice();

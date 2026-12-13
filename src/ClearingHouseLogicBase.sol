@@ -36,7 +36,7 @@ abstract contract ClearingHouseLogicBase {
     bool private _slot11AllowlistEnforced; // slot 11 (packed)
     mapping(address => bool) private _slot12AllowedTraders; // slot 12
     mapping(bytes32 => IClearingHouse.OpenInterestCaps) internal openInterestCaps; // slot 13 (read by checkOpenInterestCaps)
-    mapping(bytes32 => uint256) internal _liquidationPriceBandBps; // slot 14 (set by ClearingHouseViews.setLiquidationPriceBand)
+    mapping(bytes32 => uint256) internal _liquidationPriceBandBps; // slot 14 (set by ClearingHouseFunding.setLiquidationPriceBand, run for ClearingHouse.setLiquidationPriceBand)
     mapping(bytes32 => uint256) internal fundingSurplus; // slot 15
     mapping(address => mapping(address => uint256)) internal pendingTradeFees; // slot 16
     mapping(address => mapping(address => uint256)) internal pendingLiqPenalties; // slot 17
