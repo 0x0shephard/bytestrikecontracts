@@ -126,7 +126,7 @@ struct CollateralConfig {
     uint256 baseUnit;        // Token decimals (1e6 for USDC, 1e18 for ETH)
     uint16 haircutBps;       // Discount for volatile collateral (0 for stables)
     uint16 liqIncentiveBps;  // Bonus to liquidator
-    uint256 cap;             // Max total deposits
+    uint256 cap;             // Max total deposits (credited liability, totalBalances; tokens sent outside deposit do not count)
     uint256 accountCap;      // Max per-account deposits
     bool enabled;
     bool depositPaused;

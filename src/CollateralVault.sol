@@ -204,7 +204,9 @@ contract CollateralVault is ICollateralVault, IBudgetedSender, AccessControlDefa
     }
 
     /// @notice Deposit collateral into the vault for a user.
-    /// @dev Uses balance delta to support fee-on-transfer tokens. Caps of 0 mean unlimited.
+    /// @dev Uses balance delta to support fee-on-transfer tokens. Caps of 0 mean unlimited. Both caps
+    /// are read from the ledger: accountCap against the holder's balance, cap against the token's
+    /// total credited liability (totalBalances), never against the vault's raw token balance.
     /// Reverts if token disabled or deposits paused. Caller must have approved tokens.
     /// @param token ERC20 collateral token.
     /// @param amount Amount to transferFrom.
@@ -226,10 +228,13 @@ contract CollateralVault is ICollateralVault, IBudgetedSender, AccessControlDefa
         if (cfg.accountCap != 0) {
             require(_balanceOf(onBehalfOf, token) + received <= cfg.accountCap, "CV: account cap");
         }
-        if (cfg.cap != 0) {
-            require(IERC20(token).balanceOf(address(this)) <= cfg.cap, "CV: token cap");
-        }
         _credit(onBehalfOf, token, received);
+        // The token cap bounds the deposits the vault has credited (its liability, totalBalances),
+        // not its raw token balance: tokens sent to the vault outside deposit belong to no holder and
+        // must not use up deposit capacity.
+        if (cfg.cap != 0) {
+            require(_liability(token) <= cfg.cap, "CV: token cap");
+        }
         emit Deposit(msg.sender, token, amount, onBehalfOf, received);
         return received;
 
