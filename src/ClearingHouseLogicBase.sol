@@ -239,8 +239,29 @@ abstract contract ClearingHouseLogicBase {
     /// @dev The market's holding fee index brought up to now at its current rate, over the
     ///      index-weighted funding seconds the vAMM would have accrued by now
     ///      (IVAMM.currentLiveIndexSeconds).
+    ///      A vAMM without the accumulator (not upgraded yet) adds nothing (_liveIndexSeconds).
     function _holdingFeeIndex(bytes32 marketId, address vamm) internal view returns (uint256) {
-        return _holdingFeeGrowth(holdingFees[marketId], IVAMM(vamm).currentLiveIndexSeconds(), holdingFeeIndexSecondsAt[marketId]);
+        (bool ok, uint256 live) = _liveIndexSeconds(vamm, true);
+        uint256 at = holdingFeeIndexSecondsAt[marketId];
+        return _holdingFeeGrowth(holdingFees[marketId], ok ? live : at, at);
+    }
+
+    /// @dev The vAMM's index-weighted funding seconds: IVAMM.currentLiveIndexSeconds when `current`,
+    ///      else IVAMM.liveIndexSeconds. `ok` is false when the call fails or returns no word, as on a
+    ///      vAMM implementation from before the accumulator: a ClearingHouse upgraded before its vAMMs
+    ///      then charges no holding fee on them instead of reverting every settlement. A call that
+    ///      fails because the caller gave it too little gas reverts (_probeGas).
+    function _liveIndexSeconds(address vamm, bool current) internal view returns (bool ok, uint256 live) {
+        uint256 g = gasleft();
+        bytes memory ret;
+        (ok, ret) = vamm.staticcall(
+            abi.encodeWithSelector(
+                current ? IVAMM.currentLiveIndexSeconds.selector : IVAMM.liveIndexSeconds.selector
+            )
+        );
+        if (ok && ret.length >= 32) return (true, abi.decode(ret, (uint256)));
+        _probeGas(g);
+        return (false, 0);
     }
 
     /// @dev `h`'s index grown at its rate over the index-weighted seconds from `at` to `live`

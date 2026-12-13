@@ -19,6 +19,10 @@ contract AuditFixesPart2Round32_26Test is BaseTest {
         clearingHouse.openPosition(ETH_PERP, true, 1e18, 0);
     }
 
+    function _cumulative() internal view returns (uint256 cum) {
+        (, cum,) = clearingHouse.holdingFees(ETH_PERP);
+    }
+
     function _pending() internal view returns (uint256) {
         return clearingHouse.pendingTradeFees(address(feeRouter), address(usdc));
     }
@@ -98,5 +102,28 @@ contract AuditFixesPart2Round32_26Test is BaseTest {
         uint256 aliceFee = _settleAndMeasure(alice);
         uint256 expected = (p0 * 30 minutes + 3 * p0 * 30 minutes) * RATE_BPS / 10_000 / 365 days;
         assertApproxEqAbs(aliceFee, expected, 2, "stretches not priced at their own index");
+    }
+
+    /// @dev A ClearingHouse upgraded before its vAMM: the vAMM has no liveIndexSeconds yet. Funding
+    ///      settlements and closes go on, the holding fee index does not grow while the call fails,
+    ///      and the fee accrues from the clock's value once the vAMM has the accumulator.
+    function test_VammWithoutLiveIndexSecondsDoesNotBrick() public {
+        vm.prank(admin);
+        clearingHouse.setHoldingFeeRate(ETH_PERP, RATE_BPS);
+        vm.mockCallRevert(address(vamm), abi.encodeWithSignature("liveIndexSeconds()"), "");
+        vm.mockCallRevert(address(vamm), abi.encodeWithSignature("currentLiveIndexSeconds()"), "");
+        uint256 cumBefore = _cumulative();
+
+        vm.warp(vm.getBlockTimestamp() + 1 hours);
+        clearingHouse.settleFunding(ETH_PERP, alice);
+        vm.prank(alice);
+        clearingHouse.closePosition(ETH_PERP, 1e18, 0);
+        clearingHouse.settleFunding(ETH_PERP, bob);
+        assertEq(_cumulative(), cumBefore, "index grew without the clock");
+
+        vm.clearMockedCalls();
+        _pokeHourly(1);
+        assertGt(_cumulative(), cumBefore, "fee did not resume");
+        assertGt(_settleAndMeasure(bob), 0, "no fee after the upgrade");
     }
 }

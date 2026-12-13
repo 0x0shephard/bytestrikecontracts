@@ -870,6 +870,22 @@ non-privileged seed wallets (`SEED_LONG_PK`, `SEED_SHORT_PK`) from the environme
   `settleDebtFromPosition`, `recoupLiquidationDebt`, `setBackstopAccount`, `syncFundingAdvance`,
   `sweepRecoveredAdvances`, `rerouteRecoveredAdvances`. Indexers read `ShortfallCovered` and
   `FundingPotMoved` instead of `BadDebtRecorded`, `LiquidationDebtRecorded` and the advance events.
+- **Holding fee upgrade (issue 26).** The holding fee index changed units: it was rate times live
+  seconds (a fraction of notional, the price applied at settlement) and is now rate times the
+  index integrated over live seconds (quote value per unit of base, `vAMM.liveIndexSeconds`), with
+  its clock in a new slot (`holdingFeeIndexSecondsAt`, slot 24; slot 19 is no longer read). Every
+  ClearingHouse upgrade script (`UpgradeClearingHouse`, and `UpgradeClearingHouseV2`, `V3` and
+  `RiskControls`, which run the same procedure) therefore refuses to run if any market's raw
+  `holdingFees` slots (18) are non-zero, since positions' fee snapshots in the old units would be
+  charged against the new index. It then upgrades every market's vAMM (`MARKET_IDS`, checked
+  against `MarketRegistry.marketCount`) before the ClearingHouse, upgrades the ClearingHouse with
+  fresh modules, and checkpoints each market (`settleFunding(marketId, address(0))`). Without
+  ownership of a proxy it prints the calldata for the owner in that order. The ClearingHouse also
+  tolerates a vAMM that has no `liveIndexSeconds` yet: it accrues no holding fee for that market
+  and leaves the clock unmoved, so settlements and trades do not revert. The recorded deployments
+  (`deployments/sepolia.json`, `deployments/battlechain-testnet-deployment.json`, last changed in
+  `3b778a5`) predate the holding fee (`7593572`, which descends from `3b778a5`), so no recorded
+  ClearingHouse holds holding fee state and the refusal does not trigger on them.
 - **CuOracle cadence.** Before a `CuOracleAdapter` with a non-zero `maxAge` is listed (`addMarket` or
   `setOracle`), the oracle owner calls `CuOracle.setMarketRegistry(registry)`.
   `max(minTimeInterval, minCommitRevealDelay) + minCommitRevealDelay` must stay at or below the

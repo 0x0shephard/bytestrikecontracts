@@ -167,11 +167,14 @@ contract ClearingHouseFunding is ClearingHouseLogicBase {
     ///      paused, quote or index oracle down, gaps past the 1 hour cap) is never charged, and the
     ///      live time a pause or other vAMM flush accrued before it is. Call after the vAMM's clock
     ///      was moved. Returns the index.
+    ///      A vAMM that does not implement liveIndexSeconds yet (not upgraded) grows the index by
+    ///      nothing and leaves the clock where it is, so funding and trading go on, and the fee
+    ///      accrues from the clock's value once the vAMM is upgraded (_liveIndexSeconds).
     function _accrueHoldingFee(bytes32 marketId, address vamm) internal returns (uint256) {
         IClearingHouse.HoldingFee storage h = holdingFees[marketId];
-        uint256 live = IVAMM(vamm).liveIndexSeconds();
+        (bool ok, uint256 live) = _liveIndexSeconds(vamm, false);
         uint256 at = holdingFeeIndexSecondsAt[marketId];
-        if (live > at) {
+        if (ok && live > at) {
             h.cumulativeX18 = _holdingFeeGrowth(h, live, at);
             holdingFeeIndexSecondsAt[marketId] = live;
         }
