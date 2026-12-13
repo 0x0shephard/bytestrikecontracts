@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.28;
 
-import {IOracle, IOracleHistory} from "../Interfaces/IOracle.sol";
+import {IOracle, IOracleHistory, IOracleIndexCumulative} from "../Interfaces/IOracle.sol";
+import {IndexCumulative} from "../Libraries/IndexCumulative.sol";
 import {Ownable, Ownable2Step} from "@openzeppelin/contracts/access/Ownable2Step.sol";
 
 /**
@@ -10,7 +11,9 @@ import {Ownable, Ownable2Step} from "@openzeppelin/contracts/access/Ownable2Step
  * @dev Ownership moves in two steps (Ownable2Step) and cannot be renounced: the owner is the only
  *      price writer.
  */
-contract UpdatableETHOracle is IOracle, IOracleHistory, Ownable2Step {
+contract UpdatableETHOracle is IOracle, IOracleHistory, IOracleIndexCumulative, Ownable2Step {
+    using IndexCumulative for IndexCumulative.Accumulator;
+
     error InvalidPrice();
 
     uint256 public ethPrice; // Price in 1e18 format
@@ -23,12 +26,16 @@ contract UpdatableETHOracle is IOracle, IOracleHistory, Ownable2Step {
     /// @dev Every price the oracle was set to, oldest first, so funding settlement can price each
     ///      stretch since its last accrual at the price that was current in it.
     PriceUpdate[] internal _priceUpdates;
+    /// @dev Running totals of the price over time (no staleness bound: it is always readable), so funding
+    ///      settlement reads the average index of any interval in two reads.
+    IndexCumulative.Accumulator internal _totals;
 
     event PriceUpdated(uint256 indexed newPrice, uint256 timestamp);
 
     constructor(uint256 _initialPrice) Ownable(msg.sender) {
         if (_initialPrice == 0) revert InvalidPrice();
         ethPrice = _initialPrice;
+        _totals.restart(1, block.timestamp, _initialPrice, type(uint64).max);
         _recordPriceUpdate(_initialPrice);
         emit PriceUpdated(_initialPrice, block.timestamp);
     }
@@ -48,6 +55,7 @@ contract UpdatableETHOracle is IOracle, IOracleHistory, Ownable2Step {
     function updatePrice(uint256 _newPrice) external onlyOwner {
         if (_newPrice == 0) revert InvalidPrice();
         ethPrice = _newPrice;
+        _totals.publish(_newPrice, type(uint64).max);
         _recordPriceUpdate(_newPrice);
         emit PriceUpdated(_newPrice, block.timestamp);
     }
@@ -62,6 +70,16 @@ contract UpdatableETHOracle is IOracle, IOracleHistory, Ownable2Step {
     function priceUpdateAt(uint256 i) external view override returns (uint256 at, uint256 price, uint256 readableUntil) {
         PriceUpdate storage u = _priceUpdates[i];
         return (u.at, u.price, type(uint256).max);
+    }
+
+    /// @inheritdoc IOracleIndexCumulative
+    function indexCumulative(uint256 t)
+        external
+        view
+        override
+        returns (uint256, uint256, uint256, uint256, uint256, uint256)
+    {
+        return _totals.read(t);
     }
 
     /// @dev Lists a price. A second one in the same second replaces the first, which no reader could

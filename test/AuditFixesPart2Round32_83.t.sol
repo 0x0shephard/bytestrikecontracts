@@ -7,8 +7,10 @@ import {MultiAssetOracleAdapter} from "../src/Oracle/MultiAssetOracleAdapter.sol
 import {UpdatableETHOracle} from "../src/Oracle/UpdatableETHOracle.sol";
 
 /// @notice Finding 83: funding prices every stretch since the last accrual at the index that was
-///         current in it, so an index update, including the price that ends an outage, takes effect
-///         from the moment it was published instead of from the next poke.
+///         current in it (through the time-weighted average of the index over the interval's readable
+///         seconds, read from the oracle's running totals), so an index update, including the price
+///         that ends an outage, takes effect from the moment it was published instead of from the
+///         next poke.
 contract AuditFixesPart2Round32_83Test is BaseTest {
     address internal carol;
 
@@ -117,6 +119,21 @@ contract AuditFixesPart2Round32_83Test is BaseTest {
             "post-recovery window charged at the restored index"
         );
         vm.clearMockedCalls();
+    }
+
+    /// @dev UpdatableETHOracle keeps running totals of its price over time
+    function test_UpdatableETHOracleKeepsTotals() public {
+        UpdatableETHOracle eth = new UpdatableETHOracle(5e18);
+        uint256 t0 = vm.getBlockTimestamp();
+        (uint256 gen, uint256 since,,, uint256 live0, uint256 ps0) = eth.indexCumulative(t0);
+        assertEq(gen, 1);
+        assertEq(since, t0);
+        vm.warp(t0 + 100);
+        eth.updatePrice(6e18);
+        eth.updatePrice(7e18); // same second: replaces the previous price, adds nothing
+        (,,,, uint256 live1, uint256 ps1) = eth.indexCumulative(t0 + 150);
+        assertEq(live1 - live0, 150);
+        assertEq(ps1 - ps0, 100 * 5e18 + 50 * 7e18);
     }
 
     /// @dev The adapters and UpdatableETHOracle forward their price lists
