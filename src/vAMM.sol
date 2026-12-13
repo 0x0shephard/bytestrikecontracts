@@ -3,7 +3,7 @@ pragma solidity 0.8.28;
 
 import {IVAMM} from "./Interfaces/IVAMM.sol";
 import {Calculations} from "./Libraries/Calculations.sol";
-import {IOracle, IOracleAvailability, IOracleLiveTime, IOracleOutage} from "./Interfaces/IOracle.sol";
+import {IOracle, IOracleAvailability, IOracleLiveTime, IOracleOutage, IOracleHistory} from "./Interfaces/IOracle.sol";
 import {ICollateralVault} from "./Interfaces/ICollateralVault.sol";
 import {IClearingHouse} from "./Interfaces/IClearingHouse.sol";
 import {Initializable} from "@openzeppelin/contracts/proxy/utils/Initializable.sol";
@@ -424,25 +424,10 @@ contract vAMM is Initializable, UUPSUpgradeable, Ownable2StepUpgradeable, IVAMM 
 		return _cumulativeShortSurplusPerUnitX18;
 	}
 
-	/// @dev Computes the raw funding rate for the elapsed period (view helper).
-	function _computeFundingRate() internal view returns (int256 fundingRateX18) {
-		if (swapsPaused || _cachedIndexPriceX18 == 0) return 0;
-
-		uint64 nowTs = uint64(block.timestamp);
-		uint64 lastTs = lastFundingTimestamp;
-		if (nowTs <= lastTs) return 0;
-
-		uint256 markX18 = getMarkPrice();
-		uint256 indexPriceX18 = _cachedIndexPriceX18;
-
-		// Only the time the next accrual would count: outage time is left out, as it will be then
-		uint256 timeElapsed = _liveElapsed(_indexPrice() > 0);
-		if (timeElapsed > MAX_FUNDING_ELAPSED) {
-			timeElapsed = MAX_FUNDING_ELAPSED;
-		}
-		if (timeElapsed == 0) return 0;
-
-		fundingRateX18 = _fundingRateX18(markX18, indexPriceX18, timeElapsed);
+	/// @dev The funding and live seconds the next accrual would add now (view mirror of _accrueTo).
+	function _pendingFunding() internal view returns (FundingDeltas memory d, uint256 live) {
+		if (swapsPaused || block.timestamp <= lastFundingTimestamp) return (d, live);
+		return _fundingDeltas(_fundingSegments(_indexPrice(), block.timestamp));
 	}
 
 	/// @dev Signed funding per unit for `timeElapsed` seconds (positive: longs pay). The magnitude
@@ -488,73 +473,41 @@ contract vAMM is Initializable, UUPSUpgradeable, Ownable2StepUpgradeable, IVAMM 
 
 	/// @notice liveFundingSeconds including the time the next accrual would add now.
 	function currentLiveFundingSeconds() external view returns (uint256) {
-		if (swapsPaused || _cachedIndexPriceX18 == 0 || block.timestamp <= lastFundingTimestamp) {
-			return liveFundingSeconds;
-		}
-		uint256 live = _liveElapsed(_indexPrice() > 0);
-		return liveFundingSeconds + (live > MAX_FUNDING_ELAPSED ? MAX_FUNDING_ELAPSED : live);
-	}
-
-	function _cappedElapsed(uint64 fromTs, uint64 toTs) internal pure returns (uint256) {
-		uint256 elapsed = toTs - fromTs;
-		return elapsed > MAX_FUNDING_ELAPSED ? MAX_FUNDING_ELAPSED : elapsed;
+		(, uint256 live) = _pendingFunding();
+		return liveFundingSeconds + live;
 	}
 
 	function currentCumulativeLongPayPerUnitX18() external view returns (uint256) {
-		int256 fundingRateX18 = _computeFundingRate();
-		if (fundingRateX18 > 0 && totalLongOI > 0 && totalShortOI > 0) {
-			return _cumulativeLongPayPerUnitX18 + uint256(fundingRateX18);
-		}
-		return _cumulativeLongPayPerUnitX18;
+		(FundingDeltas memory d,) = _pendingFunding();
+		return _cumulativeLongPayPerUnitX18 + d.longPay;
 	}
 
 	function currentCumulativeLongReceivePerUnitX18() external view returns (uint256) {
-		int256 fundingRateX18 = _computeFundingRate();
-		if (fundingRateX18 < 0 && totalLongOI > 0 && totalShortOI > 0) {
-			uint256 rate = uint256(-fundingRateX18);
-			if (totalShortOI > totalLongOI) return _cumulativeLongReceivePerUnitX18 + rate;
-			return _cumulativeLongReceivePerUnitX18 + (rate * totalShortOI) / totalLongOI;
-		}
-		return _cumulativeLongReceivePerUnitX18;
+		(FundingDeltas memory d,) = _pendingFunding();
+		return _cumulativeLongReceivePerUnitX18 + d.longReceive;
 	}
 
 	function currentCumulativeShortPayPerUnitX18() external view returns (uint256) {
-		int256 fundingRateX18 = _computeFundingRate();
-		if (fundingRateX18 < 0 && totalLongOI > 0 && totalShortOI > 0) {
-			return _cumulativeShortPayPerUnitX18 + uint256(-fundingRateX18);
-		}
-		return _cumulativeShortPayPerUnitX18;
+		(FundingDeltas memory d,) = _pendingFunding();
+		return _cumulativeShortPayPerUnitX18 + d.shortPay;
 	}
 
 	function currentCumulativeShortReceivePerUnitX18() external view returns (uint256) {
-		int256 fundingRateX18 = _computeFundingRate();
-		if (fundingRateX18 > 0 && totalLongOI > 0 && totalShortOI > 0) {
-			uint256 rate = uint256(fundingRateX18);
-			if (totalLongOI > totalShortOI) return _cumulativeShortReceivePerUnitX18 + rate;
-			return _cumulativeShortReceivePerUnitX18 + (rate * totalLongOI) / totalShortOI;
-		}
-		return _cumulativeShortReceivePerUnitX18;
+		(FundingDeltas memory d,) = _pendingFunding();
+		return _cumulativeShortReceivePerUnitX18 + d.shortReceive;
 	}
 
 	/// @notice cumulativeLongSurplusPerUnitX18 as the next accrual would leave it (view mirror of
-	///         _accrueFundingUntil, as the other current* views).
+	///         _accrueTo, as the other current* views).
 	function currentCumulativeLongSurplusPerUnitX18() external view returns (uint256) {
-		int256 fundingRateX18 = _computeFundingRate();
-		if (fundingRateX18 > 0 && totalLongOI > totalShortOI && totalShortOI > 0) {
-			return _cumulativeLongSurplusPerUnitX18
-				+ (uint256(fundingRateX18) * (totalLongOI - totalShortOI)) / totalLongOI;
-		}
-		return _cumulativeLongSurplusPerUnitX18;
+		(FundingDeltas memory d,) = _pendingFunding();
+		return _cumulativeLongSurplusPerUnitX18 + d.longSurplus;
 	}
 
 	/// @notice cumulativeShortSurplusPerUnitX18 as the next accrual would leave it.
 	function currentCumulativeShortSurplusPerUnitX18() external view returns (uint256) {
-		int256 fundingRateX18 = _computeFundingRate();
-		if (fundingRateX18 < 0 && totalShortOI > totalLongOI && totalLongOI > 0) {
-			return _cumulativeShortSurplusPerUnitX18
-				+ (uint256(-fundingRateX18) * (totalShortOI - totalLongOI)) / totalShortOI;
-		}
-		return _cumulativeShortSurplusPerUnitX18;
+		(FundingDeltas memory d,) = _pendingFunding();
+		return _cumulativeShortSurplusPerUnitX18 + d.shortSurplus;
 	}
 
 	/// @notice Returns the cached oracle index price used for continuous funding accrual.
@@ -600,7 +553,7 @@ contract vAMM is Initializable, UUPSUpgradeable, Ownable2StepUpgradeable, IVAMM 
 	/// @dev Funding rate is clamped by frMaxBpsPerHour and accumulated into the long/short cumulative indices.
 	/// @dev Funding accrues only over the time in which ClearingHouse could settle it: the seconds
 	///      since the last accrual in which both the index and the quote token's price were readable
-	///      (_liveElapsed). The rest of the interval is skipped, wherever in it the outage lay and
+	///      (_fundingSegments). The rest of the interval is skipped, wherever in it the outage lay and
 	///      whether or not it is over, so payers are never charged for time in which they could not
 	///      close, add margin or withdraw, and readable time is not dropped.
 	/// @dev Caps the accrued time to 1 hour so a single update never covers more than one funding interval.
@@ -637,7 +590,7 @@ contract vAMM is Initializable, UUPSUpgradeable, Ownable2StepUpgradeable, IVAMM 
 	function _skipFunding(uint64 liveUntil) internal {
 		if (swapsPaused) return;
 		uint64 nowTs = uint64(block.timestamp);
-		if (liveUntil > lastFundingTimestamp) _accrueFundingUntil(liveUntil < nowTs ? liveUntil : nowTs);
+		if (liveUntil > lastFundingTimestamp) _accrueTo(liveUntil < nowTs ? liveUntil : nowTs, _indexPrice());
 		lastFundingTimestamp = nowTs;
 		emit FundingSkipped(nowTs);
 	}
@@ -659,19 +612,16 @@ contract vAMM is Initializable, UUPSUpgradeable, Ownable2StepUpgradeable, IVAMM 
 		}
 	}
 
-	/// @dev Seconds since the last accrual in which funding could be settled: the index and the quote
-	///      token's price were both readable. `indexLive` tells whether the index is readable now.
-	///      The index was readable over (last, liveTo] and (liveFrom, now]: all of the interval, the
-	///      part before its current outage, or the parts around the outage its latest price ended
-	///      (IOracleOutage; an index oracle without it only reports a current outage, through
-	///      IOracleAvailability, and an outage whose start is unknown leaves nothing before it).
-	///      Within those, the quote oracle counts the seconds its price was readable.
-	function _liveElapsed(bool indexLive) internal view returns (uint256) {
+	/// @dev For an index oracle that lists no update history: the index was readable over
+	///      (last, liveTo] and (liveFrom, now]: all of the interval, the part before its current outage,
+	///      or the parts around the outage its latest price ended (IOracleOutage; an index oracle
+	///      without it only reports a current outage, through IOracleAvailability, and an outage whose
+	///      start is unknown leaves nothing before it). `indexLive` tells whether it is readable now.
+	function _liveBounds(bool indexLive) internal view returns (uint256 liveTo, uint256 liveFrom) {
 		uint256 last = lastFundingTimestamp;
 		uint256 nowTs = block.timestamp;
-		if (nowTs <= last) return 0;
-		uint256 liveTo = indexLive ? nowTs : last;
-		uint256 liveFrom = nowTs;
+		liveTo = indexLive ? nowTs : last;
+		liveFrom = nowTs;
 		uint256 g = gasleft();
 		try IOracleOutage(oracle).lastPriceOutage() returns (uint256 since, uint256 until) {
 			if (since > nowTs) since = nowTs;
@@ -691,7 +641,151 @@ contract vAMM is Initializable, UUPSUpgradeable, Ownable2StepUpgradeable, IVAMM 
 				if (since > last) liveTo = since;
 			}
 		}
-		return _quoteLiveSeconds(last, liveTo) + _quoteLiveSeconds(liveFrom, nowTs);
+	}
+
+	/// @dev One stretch of an accrual interval: its live seconds and the index they are priced at.
+	struct IndexSegment {
+		uint256 liveSeconds;
+		uint256 indexPriceX18;
+	}
+
+	/// @dev What one accrual adds to each funding index.
+	struct FundingDeltas {
+		uint256 longPay;
+		uint256 longReceive;
+		uint256 shortPay;
+		uint256 shortReceive;
+		uint256 longSurplus;
+		uint256 shortSurplus;
+	}
+
+	/// @notice Most index updates one accrual walks back through. The seconds before the oldest walked
+	///         update are taken as under the update just before it.
+	uint256 public constant MAX_INDEX_SEGMENTS = 32;
+
+	/// @dev The seconds of (lastFundingTimestamp, `to`] in which funding could be settled (the index
+	///      and the quote token's price both readable), split by the index update in force, newest
+	///      first. `price` is the index read now (0 when unreadable).
+	///      An index oracle that lists its updates (IOracleHistory) gives, for every update since the
+	///      last accrual, the span in which it was current and the moment it went stale, so every
+	///      index outage in the interval is left out, however many there were and whatever updates
+	///      followed them. The walk stops once the segments cover MAX_FUNDING_ELAPSED, the most one
+	///      accrual charges, or after MAX_INDEX_SEGMENTS updates.
+	///      One that does not falls back to _liveBounds.
+	function _fundingSegments(uint256 price, uint256 to) internal view returns (IndexSegment[] memory segs) {
+		uint256 last = lastFundingTimestamp;
+		segs = new IndexSegment[](MAX_INDEX_SEGMENTS + 2);
+		uint256 n;
+		(uint256 count, bool history) = _indexUpdateCount();
+		if (history) {
+			uint256 end = to;
+			uint256 covered;
+			while (count > 0 && covered < MAX_FUNDING_ELAPSED) {
+				(uint256 at, uint256 updated, uint256 readableUntil) = IOracleHistory(oracle).priceUpdateAt(count - 1);
+				count--;
+				// Walk limit: the seconds left are taken as under this update
+				if (n == MAX_INDEX_SEGMENTS) at = last;
+				uint256 lo = at > last ? at : last;
+				uint256 hi = readableUntil < end ? readableUntil : end;
+				if (hi > lo) {
+					uint256 live = _quoteLiveSeconds(lo, hi);
+					segs[n++] = IndexSegment(live, _segmentPrice(updated));
+					covered += live;
+				}
+				if (at <= last) break;
+				if (at < end) end = at;
+			}
+		} else {
+			(uint256 liveTo, uint256 liveFrom) = _liveBounds(price > 0);
+			uint256 lo = liveFrom > last ? liveFrom : last;
+			if (to > lo) segs[n++] = IndexSegment(_quoteLiveSeconds(lo, to), _afterOutagePrice(price));
+			uint256 hi = liveTo < to ? liveTo : to;
+			if (hi > last) segs[n++] = IndexSegment(_quoteLiveSeconds(last, hi), _cachedIndexPriceX18);
+		}
+		assembly ("memory-safe") {
+			mstore(segs, n)
+		}
+	}
+
+	/// @dev The index a listed update's seconds are priced at.
+	function _segmentPrice(uint256) internal view returns (uint256) {
+		return _cachedIndexPriceX18;
+	}
+
+	/// @dev The index the seconds after an ended outage are priced at, for an oracle without history.
+	function _afterOutagePrice(uint256) internal view returns (uint256) {
+		return _cachedIndexPriceX18;
+	}
+
+	/// @dev How many updates the index oracle lists (IOracleHistory), and whether it lists any.
+	function _indexUpdateCount() internal view returns (uint256 count, bool history) {
+		uint256 g = gasleft();
+		try IOracleHistory(oracle).priceUpdateCount() returns (uint256 c) {
+			return (c, true);
+		} catch {
+			_probeGas(g);
+		}
+	}
+
+	/// @dev The funding `segs` add, each stretch with its own premium, pay/receive/surplus split and
+	///      hourly clamp, the newest seconds first within one MAX_FUNDING_ELAPSED budget, and the live
+	///      seconds that budget used. Neighbouring segments at the same index are booked as one, so an
+	///      interval with one index rounds exactly as a single accrual.
+	function _fundingDeltas(IndexSegment[] memory segs) internal view returns (FundingDeltas memory d, uint256 live) {
+		bool book = totalLongOI > 0 && totalShortOI > 0;
+		uint256 markX18 = book ? getMarkPrice() : 0;
+		uint256 budget = MAX_FUNDING_ELAPSED;
+		uint256 runPrice;
+		uint256 runSeconds;
+		for (uint256 i = 0; i <= segs.length && budget > 0; i++) {
+			uint256 price;
+			uint256 secs;
+			if (i < segs.length) {
+				price = segs[i].indexPriceX18;
+				secs = segs[i].liveSeconds;
+				if (secs == 0) continue;
+				if (runSeconds == 0 || price == runPrice) {
+					runPrice = price;
+					runSeconds += secs;
+					continue;
+				}
+			}
+			if (runSeconds != 0) {
+				uint256 timeElapsed = runSeconds < budget ? runSeconds : budget;
+				budget -= timeElapsed;
+				if (book && runPrice != 0) _bookFunding(d, _fundingRateX18(markX18, runPrice, timeElapsed));
+			}
+			runPrice = price;
+			runSeconds = secs;
+		}
+		live = MAX_FUNDING_ELAPSED - budget;
+	}
+
+	/// @dev Adds one stretch's signed rate (positive: longs pay) to `d`. A receiver earns at most the
+	///      paying rate per unit; when the paying side is larger, its excess is surplus, spread over
+	///      the paying units (rounded down, so the booked surplus never exceeds what payers pay).
+	function _bookFunding(FundingDeltas memory d, int256 fundingRateX18) internal view {
+		uint256 longOI = totalLongOI;
+		uint256 shortOI = totalShortOI;
+		if (fundingRateX18 > 0) {
+			uint256 rate = uint256(fundingRateX18);
+			d.longPay += rate;
+			if (longOI > shortOI) {
+				d.shortReceive += rate;
+				d.longSurplus += (rate * (longOI - shortOI)) / longOI;
+			} else {
+				d.shortReceive += (rate * longOI) / shortOI;
+			}
+		} else if (fundingRateX18 < 0) {
+			uint256 rate = uint256(-fundingRateX18);
+			d.shortPay += rate;
+			if (shortOI > longOI) {
+				d.longReceive += rate;
+				d.shortSurplus += (rate * (shortOI - longOI)) / shortOI;
+			} else {
+				d.longReceive += (rate * shortOI) / longOI;
+			}
+		}
 	}
 
 	/// @dev Seconds of (from, to] in which the vault oracle priced the quote token (all of them while
@@ -740,70 +834,40 @@ contract vAMM is Initializable, UUPSUpgradeable, Ownable2StepUpgradeable, IVAMM 
 		require(gasleft() >= gasBefore / 2, "probe out of gas");
 	}
 
-	/// @dev Accrue funding for the elapsed period using current mark price and cached oracle price.
-	/// Called before every reserve change to make the cumulative index a true time-integral.
-	/// Uses two separate indices scaled by OI ratio. A receiver earns at most the paying rate per
-	/// unit, so total paid == total received + surplus, the surplus being tracked per paying unit.
+	/// @dev Brings funding up to date before a reserve change, so the cumulative indices are a true
+	///      time-integral of the mark. ClearingHouse settles funding before every trade, so this is a
+	///      no-op in practice; if it is not, it accrues over the same live seconds as a settlement
+	///      (the index cache is only refreshed by settlements).
 	function _accrueFunding() internal {
-		_accrueFundingUntil(uint64(block.timestamp));
+		if (block.timestamp > lastFundingTimestamp) _accrueTo(block.timestamp, _indexPrice());
 	}
 
-	/// @dev Accrues funding from lastFundingTimestamp to `nowTs` (at most block.timestamp) and moves
-	///      the clock to `nowTs`.
-	function _accrueFundingUntil(uint64 nowTs) internal {
+	/// @dev Accrues the funding of the live seconds of (lastFundingTimestamp, `to`] (_fundingSegments)
+	///      and moves the clock to now. Uses two separate indices scaled by OI ratio; a receiver earns
+	///      at most the paying rate per unit, so total paid == total received + surplus.
+	function _accrueTo(uint256 to, uint256 price) internal {
 		if (swapsPaused) return;
-
-		uint64 lastTs = lastFundingTimestamp;
-		if (nowTs <= lastTs) return;
-		if (_cachedIndexPriceX18 == 0) return;
-
-		liveFundingSeconds += _cappedElapsed(lastTs, nowTs);
-
-		// Skip accrual if either side has no OI (nothing to balance)
-		if (totalLongOI == 0 || totalShortOI == 0) {
-			lastFundingTimestamp = nowTs;
-			return;
+		uint64 nowTs = uint64(block.timestamp);
+		if (nowTs <= lastFundingTimestamp) return;
+		if (to > lastFundingTimestamp) {
+			IndexSegment[] memory segs = _fundingSegments(price, to);
+			(FundingDeltas memory d, uint256 live) = _fundingDeltas(segs);
+			// Part of the interval was an index or quote outage: its seconds are left out
+			uint256 found;
+			for (uint256 i = 0; i < segs.length; i++) found += segs[i].liveSeconds;
+			if (found < MAX_FUNDING_ELAPSED && found < to - lastFundingTimestamp) emit FundingSkipped(nowTs);
+			liveFundingSeconds += live;
+			_cumulativeLongPayPerUnitX18 += d.longPay;
+			_cumulativeLongReceivePerUnitX18 += d.longReceive;
+			_cumulativeShortPayPerUnitX18 += d.shortPay;
+			_cumulativeShortReceivePerUnitX18 += d.shortReceive;
+			_cumulativeLongSurplusPerUnitX18 += d.longSurplus;
+			_cumulativeShortSurplusPerUnitX18 += d.shortSurplus;
 		}
-
-		uint256 markX18 = getMarkPrice();
-		uint256 indexPriceX18 = _cachedIndexPriceX18;
-
-		uint256 timeElapsed = nowTs - lastTs;
-		if (timeElapsed > MAX_FUNDING_ELAPSED) {
-			timeElapsed = MAX_FUNDING_ELAPSED;
-		}
-
-		int256 fundingRateX18 = _fundingRateX18(markX18, indexPriceX18, timeElapsed);
-
-		if (fundingRateX18 > 0) {
-			// Longs pay shorts
-			uint256 rate = uint256(fundingRateX18);
-			_cumulativeLongPayPerUnitX18 += rate;
-			if (totalLongOI > totalShortOI) {
-				// Receivers earn the paying rate; the excess is surplus, spread over the paying units
-				// (rounded down, so the booked surplus never exceeds what payers pay).
-				_cumulativeShortReceivePerUnitX18 += rate;
-				_cumulativeLongSurplusPerUnitX18 += (rate * (totalLongOI - totalShortOI)) / totalLongOI;
-			} else {
-				_cumulativeShortReceivePerUnitX18 += (rate * totalLongOI) / totalShortOI;
-			}
-		} else if (fundingRateX18 < 0) {
-			// Shorts pay longs
-			uint256 rate = uint256(-fundingRateX18);
-			_cumulativeShortPayPerUnitX18 += rate;
-			if (totalShortOI > totalLongOI) {
-				_cumulativeLongReceivePerUnitX18 += rate;
-				_cumulativeShortSurplusPerUnitX18 += (rate * (totalShortOI - totalLongOI)) / totalShortOI;
-			} else {
-				_cumulativeLongReceivePerUnitX18 += (rate * totalShortOI) / totalLongOI;
-			}
-		}
-
 		lastFundingTimestamp = nowTs;
 	}
 
-	/// @dev Accrue funding at the current cached oracle price over the time it could be settled in,
-	///      then refresh the oracle cache.
+	/// @dev Accrue funding over the time it could be settled in, then refresh the oracle cache.
 	function _pokeFundingInternal() internal {
 		if (swapsPaused) return;
 
@@ -812,19 +876,7 @@ contract vAMM is Initializable, UUPSUpgradeable, Ownable2StepUpgradeable, IVAMM 
 
 		// Read the index first: funding accrues only while the index oracle is live.
 		uint256 price = _indexPrice();
-
-		uint64 lastTs = lastFundingTimestamp;
-		if (uint64(block.timestamp) > lastTs) {
-			uint256 live = _liveElapsed(price > 0);
-			if (live < block.timestamp - lastTs) {
-				// Part of the interval was an index or quote outage (over or not): accrue the live
-				// seconds and advance the clock past the rest, so outage time is never charged to
-				// payers and the live time around it is not dropped.
-				_skipFunding(lastTs + uint64(live));
-			} else {
-				_accrueFunding();
-			}
-		}
+		_accrueTo(block.timestamp, price);
 		if (price > 0) _cachedIndexPriceX18 = price;
 
 		// Derive the signed funding rate delta from the long pay index change

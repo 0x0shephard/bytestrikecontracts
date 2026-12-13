@@ -816,10 +816,10 @@ contract AuditFixesPart2Round15_45IndexTest is Round15FundingClockBase {
         settleFunding(address(0));
         _assertAccrued(200);
 
-        // an update that arrives in time leaves no outage behind
+        // an update that arrives in time does not erase the outage before it
         underlying.updatePrice(ASSET, INDEX);
         (since, until) = multi.lastPriceOutage();
-        assertEq(since, 0);
-        assertEq(until, 0);
+        assertEq(since, staleFrom);
+        assertEq(until, staleFrom + 600);
     }
 }

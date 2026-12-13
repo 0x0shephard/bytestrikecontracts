@@ -23,10 +23,16 @@ contract MultiAssetOracle is Ownable2Step {
 
     /// @notice Mapping from assetId to last update timestamp
     mapping(bytes32 => uint256) public lastUpdated;
-    /// @notice lastUpdated of the price the latest update replaced (0 right after registration). Lets
-    ///         an adapter with a staleness bound tell whether, and since when, the previous price was
-    ///         stale when the latest one arrived.
-    mapping(bytes32 => uint256) public previousUpdated;
+    /// @dev One price an asset was registered or updated with, and when.
+    struct PriceUpdate {
+        uint256 price;
+        uint64 at;
+    }
+    /// @dev Every price of an asset, oldest first. The adapters read their outage history and funding
+    ///      settlement its index history from it.
+    mapping(bytes32 => PriceUpdate[]) internal _priceUpdates;
+    /// @dev Where the list of an asset's current registration starts: a removed asset's prices are skipped.
+    mapping(bytes32 => uint256) internal _priceUpdatesFrom;
 
     /// @notice Mapping to track registered assets
     mapping(bytes32 => bool) public registeredAssets;
@@ -58,6 +64,7 @@ contract MultiAssetOracle is Ownable2Step {
         registeredAssets[assetId] = true;
         prices[assetId] = initialPrice;
         lastUpdated[assetId] = block.timestamp;
+        _recordPriceUpdate(assetId, initialPrice);
 
         emit AssetRegistered(assetId, initialPrice);
         emit PriceUpdated(assetId, initialPrice, block.timestamp);
@@ -69,7 +76,7 @@ contract MultiAssetOracle is Ownable2Step {
         delete registeredAssets[assetId];
         delete prices[assetId];
         delete lastUpdated[assetId];
-        delete previousUpdated[assetId];
+        _priceUpdatesFrom[assetId] = _priceUpdates[assetId].length;
 
         emit AssetRemoved(assetId);
     }
@@ -83,8 +90,8 @@ contract MultiAssetOracle is Ownable2Step {
         if (newPrice == 0) revert InvalidPrice();
 
         prices[assetId] = newPrice;
-        previousUpdated[assetId] = lastUpdated[assetId];
         lastUpdated[assetId] = block.timestamp;
+        _recordPriceUpdate(assetId, newPrice);
 
         emit PriceUpdated(assetId, newPrice, block.timestamp);
     }
@@ -103,14 +110,39 @@ contract MultiAssetOracle is Ownable2Step {
             if (newPrice == 0) revert InvalidPrice();
 
             prices[assetId] = newPrice;
-            previousUpdated[assetId] = lastUpdated[assetId];
             lastUpdated[assetId] = block.timestamp;
+            _recordPriceUpdate(assetId, newPrice);
 
             emit PriceUpdated(assetId, newPrice, block.timestamp);
         }
     }
 
+    /// @dev Lists a price. A second one in the same second (also within one batch) replaces the
+    ///      first, which no reader could see, so each listed price was current from its own second on.
+    function _recordPriceUpdate(bytes32 assetId, uint256 price) internal {
+        PriceUpdate[] storage list = _priceUpdates[assetId];
+        uint256 n = list.length;
+        if (n > _priceUpdatesFrom[assetId] && list[n - 1].at == block.timestamp) {
+            list[n - 1].price = price;
+        } else {
+            list.push(PriceUpdate(price, uint64(block.timestamp)));
+        }
+    }
+
     // --- View Functions ---
+
+    /// @notice How many prices the asset's current registration has been set to.
+    function priceUpdateCount(bytes32 assetId) external view returns (uint256) {
+        return _priceUpdates[assetId].length - _priceUpdatesFrom[assetId];
+    }
+
+    /// @notice The price at position `i` of the asset's current registration (0 is the oldest).
+    /// @return at When it was set.
+    /// @return price The price.
+    function priceUpdateAt(bytes32 assetId, uint256 i) external view returns (uint256 at, uint256 price) {
+        PriceUpdate storage u = _priceUpdates[assetId][_priceUpdatesFrom[assetId] + i];
+        return (u.at, u.price);
+    }
 
     /// @notice Get the price for a registered asset
     /// @param assetId The asset identifier

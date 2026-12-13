@@ -31,3 +31,19 @@ interface IOracleOutage {
     ///         type(uint256).max while it still is unreadable, or 0 when no such period is known.
     function lastPriceOutage() external view returns (uint256 since, uint256 until);
 }
+
+/// @notice Optional extension of an index oracle: every price it published, oldest first. Funding
+///         settlement uses it to price each stretch since the last settlement at the index that was
+///         current in it, and to leave out every stretch in which the index could not be read.
+interface IOracleHistory {
+    /// @return How many updates the oracle lists for its price (0 for none).
+    function priceUpdateCount() external view returns (uint256);
+
+    /// @notice The update at position `i` (0 is the oldest). It is current from `at` until the next
+    ///         update's `at`, and getPrice() returns it while block.timestamp <= `readableUntil`.
+    /// @return at When the price became current for readers.
+    /// @return price The price from then on.
+    /// @return readableUntil The last moment getPrice() could return it (type(uint256).max without a
+    ///         staleness bound); it may be earlier than `at` when the price was stale on arrival.
+    function priceUpdateAt(uint256 i) external view returns (uint256 at, uint256 price, uint256 readableUntil);
+}

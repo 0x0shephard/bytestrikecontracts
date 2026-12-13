@@ -100,13 +100,17 @@ contract CuOracle is Ownable2Step {
     mapping(bytes32 => address) public commitOwners; // Who made each asset's pending commit
     mapping(bytes32 => uint256) public ownerAnchorPrices; // Owner's last revealed price per asset
     mapping(bytes32 => uint256) public slotTimestamps; // When each asset's pending commit slot was first taken by its maker
-    /// @notice When each asset's latest price was revealed. A price is stamped with its commit time,
-    ///         so this is when it replaced the previous one for readers.
-    mapping(bytes32 => uint256) public revealedAt;
-    /// @notice lastUpdatedAt of the price the latest reveal replaced (0 if there was none). With
-    ///         revealedAt it lets an adapter with a staleness bound tell whether, and since when, the
-    ///         previous price was stale when the latest one arrived.
-    mapping(bytes32 => uint256) public previousUpdatedAt;
+    /// @dev One revealed price: when it reached readers (its reveal) and the commit time it is stamped with.
+    struct PriceUpdate {
+        uint256 price;
+        uint64 revealedAt;
+        uint64 stampedAt;
+    }
+    /// @dev Every reveal of an asset, oldest first. The adapters read their outage history and funding
+    ///      settlement its index history from it.
+    mapping(bytes32 => PriceUpdate[]) internal _priceUpdates;
+    /// @dev Where the list of an asset's current registration starts: a removed asset's reveals are skipped.
+    mapping(bytes32 => uint256) internal _priceUpdatesFrom;
 
     // --- Modifiers ---
     modifier onlyAllowedRole() {
@@ -220,10 +224,7 @@ contract CuOracle is Ownable2Step {
         delete commitTimestamps[_assetId];
         delete slotTimestamps[_assetId];
 
-        // Keep when the replaced price was stamped and when this one arrives, for the adapters'
-        // outage history
-        previousUpdatedAt[_assetId] = latestPrices[_assetId].price != 0 ? latestPrices[_assetId].lastUpdatedAt : 0;
-        revealedAt[_assetId] = block.timestamp;
+        _recordPriceUpdate(_assetId, _price, commitTime);
 
         // Update the price using commit time (when price was observed, not reveal time)
         latestPrices[_assetId] = PriceData({
@@ -372,13 +373,48 @@ contract CuOracle is Ownable2Step {
         delete lastCommitTimestamp[_assetId];
         delete latestPrices[_assetId];
         delete ownerAnchorPrices[_assetId];
-        delete revealedAt[_assetId];
-        delete previousUpdatedAt[_assetId];
+        _priceUpdatesFrom[_assetId] = _priceUpdates[_assetId].length;
 
         emit AssetRemoved(_assetId);
     }
 
+    /**
+     * @notice How many prices the asset's current registration has had revealed.
+     */
+    function priceUpdateCount(bytes32 _assetId) external view returns (uint256) {
+        return _priceUpdates[_assetId].length - _priceUpdatesFrom[_assetId];
+    }
+
+    /**
+     * @notice The reveal at position `_i` of the asset's current registration (0 is the oldest).
+     * @return revealedAt When the price reached readers.
+     * @return price The price.
+     * @return stampedAt The commit time the price is stamped with (lastUpdatedAt).
+     */
+    function priceUpdateAt(bytes32 _assetId, uint256 _i)
+        external
+        view
+        returns (uint256 revealedAt, uint256 price, uint256 stampedAt)
+    {
+        PriceUpdate storage u = _priceUpdates[_assetId][_priceUpdatesFrom[_assetId] + _i];
+        return (u.revealedAt, u.price, u.stampedAt);
+    }
+
     // --- Internal Functions ---
+
+    /**
+     * @dev Lists a reveal. A second reveal in the same second replaces the first, which no reader
+     * could see, so each listed price was current for readers from its own second on.
+     */
+    function _recordPriceUpdate(bytes32 _assetId, uint256 _price, uint256 _stampedAt) internal {
+        PriceUpdate[] storage list = _priceUpdates[_assetId];
+        uint256 n = list.length;
+        if (n > _priceUpdatesFrom[_assetId] && list[n - 1].revealedAt == block.timestamp) {
+            list[n - 1] = PriceUpdate(_price, uint64(block.timestamp), uint64(_stampedAt));
+        } else {
+            list.push(PriceUpdate(_price, uint64(block.timestamp), uint64(_stampedAt)));
+        }
+    }
 
     /**
      * @dev Rejects a commit cadence longer than the smallest staleness bound of the live-market

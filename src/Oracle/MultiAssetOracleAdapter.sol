@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.28;
 
-import {IOracle, IOracleAvailability, IOracleOutage} from "../Interfaces/IOracle.sol";
+import {IOracle} from "../Interfaces/IOracle.sol";
+import {IndexHistoryAdapter} from "./IndexHistoryAdapter.sol";
 import {MultiAssetOracle} from "./MultiAssetOracle.sol";
 
 /**
@@ -10,7 +11,7 @@ import {MultiAssetOracle} from "./MultiAssetOracle.sol";
  * @dev Each vAMM requires an IOracle that returns a single price. This adapter wraps the
  *      MultiAssetOracle for a specific assetId, allowing multiple markets to share one oracle contract.
  */
-contract MultiAssetOracleAdapter is IOracle, IOracleAvailability, IOracleOutage {
+contract MultiAssetOracleAdapter is IOracle, IndexHistoryAdapter {
     // --- Errors ---
     error MultiAssetOracleAdapter_OracleZeroAddress();
     error MultiAssetOracleAdapter_AssetIdZero();
@@ -64,35 +65,19 @@ contract MultiAssetOracleAdapter is IOracle, IOracleAvailability, IOracleOutage 
         return getPrice();
     }
 
-    /// @notice When getPrice stopped being readable: lastUpdated + maxAge once the price is stale,
-    ///         0 while it is readable, without a staleness bound, or when the asset has no price
-    ///         (not registered or removed).
-    /// @dev Lets funding settlement accrue the live time before an index outage and skip only the
-    ///      outage itself, as CuOracleAdapter does. The symbol is ignored, as in getPrice(string).
-    function priceUnavailableSince(string memory) external view override returns (uint256) {
-        if (maxAge == 0) return 0;
-        uint256 updatedAt = oracle.lastUpdated(assetId);
-        if (updatedAt == 0 || oracle.prices(assetId) == 0) return 0;
-        uint256 staleFrom = updatedAt + maxAge;
-        return staleFrom < block.timestamp ? staleFrom : 0;
+    /// @dev Outage and history reporting (IndexHistoryAdapter) read MultiAssetOracle's update list;
+    ///      an update reaches readers when it is made and is stamped with that moment.
+    function _staleAfter() internal view override returns (uint256) {
+        return maxAge;
     }
 
-    /// @notice The latest period in which getPrice was unreadable.
-    /// @dev Lets funding settlement leave out an index outage that a price update has already
-    ///      ended: the previous price went stale at its lastUpdated + maxAge and the current one
-    ///      arrived at its own lastUpdated. Reverts on a MultiAssetOracle that does not record the
-    ///      previous update; callers then fall back to priceUnavailableSince.
-    /// @return since Start of the period (0 when unknown).
-    /// @return until When the price became readable again, type(uint256).max while it is unreadable,
-    ///         0 when no outage is known (also without a staleness bound).
-    function lastPriceOutage() external view override returns (uint256 since, uint256 until) {
-        if (maxAge == 0) return (0, 0);
-        uint256 updatedAt = oracle.lastUpdated(assetId);
-        if (updatedAt == 0 || oracle.prices(assetId) == 0) return (0, type(uint256).max);
-        if (updatedAt + maxAge < block.timestamp) return (updatedAt + maxAge, type(uint256).max);
-        uint256 previous = oracle.previousUpdated(assetId);
-        if (previous != 0 && previous + maxAge < updatedAt) return (previous + maxAge, updatedAt);
-        return (0, 0);
+    function _historyCount() internal view override returns (uint256) {
+        return oracle.priceUpdateCount(assetId);
+    }
+
+    function _historyAt(uint256 i) internal view override returns (uint256 at, uint256 price, uint256 stampedAt) {
+        (at, price) = oracle.priceUpdateAt(assetId, i);
+        stampedAt = at;
     }
 
     // --- View Functions ---
