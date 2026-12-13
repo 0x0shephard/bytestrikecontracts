@@ -7,10 +7,9 @@ import {CuOracleAdapter} from "../src/Oracle/CuOracleAdapter.sol";
 import {MultiAssetOracle} from "../src/Oracle/MultiAssetOracle.sol";
 import {MultiAssetOracleAdapter} from "../src/Oracle/MultiAssetOracleAdapter.sol";
 
-/// @notice Finding 45, round 32: index outages are read from the oracles' update lists (reporting)
-///         and running totals (funding), so later updates never erase one, a price stale on arrival
-///         never counts as readable, and every outage since the last settlement is left out of
-///         funding and the holding fee.
+/// @notice Finding 45, round 32: funding reads index outages from the oracles' update lists, so later
+///         updates never erase one, a price stale on arrival never counts as readable, and every
+///         outage since the last settlement is left out of funding and the holding fee.
 contract AuditFixesPart2Round32_45MultiTest is Round15FundingClockBase {
     bytes32 internal constant ASSET = keccak256("GPU_HOURLY");
     uint256 internal constant MAX_AGE = 1 days;
@@ -24,7 +23,6 @@ contract AuditFixesPart2Round32_45MultiTest is Round15FundingClockBase {
         underlying = new MultiAssetOracle();
         underlying.setMarketRegistry(address(marketRegistry));
         underlying.registerAsset(ASSET, INDEX);
-        underlying.trackStaleBound(ASSET, MAX_AGE);
         adapter = new MultiAssetOracleAdapter(address(underlying), ASSET, MAX_AGE);
         u0 = underlying.lastUpdated(ASSET);
         _openPositions();
@@ -48,9 +46,6 @@ contract AuditFixesPart2Round32_45MultiTest is Round15FundingClockBase {
         uint256 u1 = u0 + MAX_AGE + 20 minutes;
         _updateAt(u1);
         _updateAt(u1 + 1 minutes);
-        (uint256 since, uint256 until) = adapter.lastPriceOutage();
-        assertEq(since, u0 + MAX_AGE, "outage start kept");
-        assertEq(until, u1, "outage end kept");
 
         vm.warp(u1 + 2 minutes);
         _assertPending(27 minutes);
@@ -61,7 +56,6 @@ contract AuditFixesPart2Round32_45MultiTest is Round15FundingClockBase {
     /// @dev Two outages in one interval, each followed by more updates, are both left out
     function test_TwoOutagesInOneIntervalAreBothSkipped() public {
         MultiAssetOracleAdapter tight = new MultiAssetOracleAdapter(address(underlying), ASSET, 10 minutes);
-        underlying.trackStaleBound(ASSET, 10 minutes);
         uint256 t = u0 + 1 hours;
         _updateAt(t);
         vm.prank(admin);
@@ -75,9 +69,6 @@ contract AuditFixesPart2Round32_45MultiTest is Round15FundingClockBase {
         _updateAt(t + 35 minutes);
         _updateAt(t + 40 minutes);
         vm.warp(t + 42 minutes);
-        (uint256 since, uint256 until) = tight.lastPriceOutage();
-        assertEq(since, t + 30 minutes);
-        assertEq(until, t + 35 minutes);
 
         uint256 expected = 10 minutes + 15 minutes + 7 minutes;
         _assertPending(expected);
@@ -85,12 +76,9 @@ contract AuditFixesPart2Round32_45MultiTest is Round15FundingClockBase {
         _assertAccrued(expected);
     }
 
-    /// @dev An adapter reports the current outage from the last price readable on arrival
-    function test_UnavailableSinceFollowsTheList() public {
-        vm.warp(u0 + MAX_AGE + 1 hours);
-        assertEq(adapter.priceUnavailableSince(""), u0 + MAX_AGE);
+    /// @dev The adapter lists each update with the span its bound makes it readable in
+    function test_AdapterListsUpdatesWithTheirReadableSpan() public {
         _updateAt(u0 + MAX_AGE + 2 hours);
-        assertEq(adapter.priceUnavailableSince(""), 0);
         assertEq(adapter.priceUpdateCount(), 2);
         (uint256 at, uint256 price, uint256 readableUntil) = adapter.priceUpdateAt(1);
         assertEq(at, u0 + MAX_AGE + 2 hours);
@@ -114,7 +102,6 @@ contract AuditFixesPart2Round32_45CuTest is Round15FundingClockBase {
         vm.startPrank(admin);
         cuOracle = new CuOracle(admin, 1);
         cuOracle.registerAsset(ASSET);
-        cuOracle.trackStaleBound(ASSET, MAX_AGE);
         cuOracle.setMarketRegistry(address(marketRegistry));
         vm.stopPrank();
         adapter = new CuOracleAdapter(address(cuOracle), ASSET, MAX_AGE);
@@ -150,19 +137,14 @@ contract AuditFixesPart2Round32_45CuTest is Round15FundingClockBase {
         _reveal(c0 + 50 minutes);
         vm.expectRevert(CuOracleAdapter.CuOracleAdapter_PriceStale.selector);
         adapter.getPrice();
-        (uint256 since, uint256 until) = adapter.lastPriceOutage();
-        assertEq(since, c0 + 30 minutes);
-        assertEq(until, type(uint256).max);
-        assertEq(adapter.priceUnavailableSince(""), c0 + 30 minutes);
+        (uint256 at,, uint256 readableUntil) = adapter.priceUpdateAt(1);
+        assertLt(readableUntil, at, "stale on arrival");
 
         _commit(c0 + 55 minutes);
         _reveal(c0 + 60 minutes);
         assertEq(adapter.getPrice(), INDEX);
 
         vm.warp(c0 + 65 minutes);
-        (since, until) = adapter.lastPriceOutage();
-        assertEq(since, c0 + 30 minutes, "outage starts when the last readable price went stale");
-        assertEq(until, c0 + 60 minutes);
 
         _assertPending(10 minutes);
         settleFunding(address(0));

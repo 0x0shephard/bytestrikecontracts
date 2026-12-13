@@ -11,6 +11,7 @@ import {vAMM} from "../src/vAMM.sol";
 import {IMarketRegistry} from "../src/Interfaces/IMarketRegistry.sol";
 import {ERC1967Proxy} from "@openzeppelin/contracts/proxy/ERC1967/ERC1967Proxy.sol";
 import {ChainGuard} from "./ChainGuard.sol";
+import {IndexWiring} from "./IndexWiring.sol";
 
 /// @title DeployH100Market
 /// @notice Deploys an H100-PERP perpetual market on BattleChain testnet.
@@ -117,6 +118,7 @@ contract DeployH100Market is Script {
         console.log("vAMM registry wired");
 
         // Register H100-PERP in MarketRegistry
+        IndexWiring.requireListable(address(h100Adapter), address(REGISTRY));
         REGISTRY.addMarket(IMarketRegistry.AddMarketConfig({
             marketId:      H100_PERP,
             vamm:          address(h100Vamm),

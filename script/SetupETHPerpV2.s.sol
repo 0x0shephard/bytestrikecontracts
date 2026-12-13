@@ -7,6 +7,7 @@ import {ClearingHouse} from "../src/ClearingHouse.sol";
 import {IMarketRegistry} from "../src/Interfaces/IMarketRegistry.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {ChainGuard} from "./ChainGuard.sol";
+import {IndexWiring} from "./IndexWiring.sol";
 
 /**
  * @title SetupETHPerpV2
@@ -71,6 +72,7 @@ contract SetupETHPerpV2 is Script {
                 insuranceFund: INSURANCE_FUND
             });
 
+            IndexWiring.requireListable(ORACLE, address(registry));
             registry.addMarket(config);
             console.log("  Market added successfully!");
         } else {

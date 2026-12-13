@@ -4,6 +4,7 @@ pragma solidity 0.8.28;
 import {Script} from "forge-std/Script.sol";
 import {console} from "forge-std/console.sol";
 import {ChainGuard} from "./ChainGuard.sol";
+import {IndexWiring} from "./IndexWiring.sol";
 
 interface IMarketRegistry {
     struct AddMarketConfig {
@@ -79,6 +80,7 @@ contract AddNewMarketWithNewVAMM is Script {
             feeBps: 10 // 0.1% fee
         });
         
+        IndexWiring.requireListable(oracleAddress, marketRegistryAddress);
         registry.addMarket(config);
         
         console.log("New market added successfully!");

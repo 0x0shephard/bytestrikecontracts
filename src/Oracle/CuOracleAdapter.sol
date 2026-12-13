@@ -45,14 +45,14 @@ contract CuOracleAdapter is IOracle, IndexHistoryAdapter {
         return getPrice();
     }
 
-    /// @dev Outage and history reporting (IndexHistoryAdapter) read CuOracle's reveal list: a price
+    /// @dev History reporting (IndexHistoryAdapter) reads CuOracle's reveal list: a price
     ///      reaches readers at its reveal and is stamped with its commit time, so one revealed more
     ///      than maxAge after its commit was never readable.
     function _staleAfter() internal view override returns (uint256) {
         return maxAge;
     }
 
-    function _totalsSource() internal view override returns (address, bytes32) {
+    function _source() internal view override returns (address, bytes32) {
         return (address(cuOracle), assetId);
     }
 

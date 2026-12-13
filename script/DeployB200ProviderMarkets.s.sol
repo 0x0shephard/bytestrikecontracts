@@ -16,6 +16,7 @@ import {ICollateralVault} from "../src/Interfaces/ICollateralVault.sol";
 import {IMarketRegistry} from "../src/Interfaces/IMarketRegistry.sol";
 import {SeedLimits} from "./SeedLimits.sol";
 import {ChainGuard} from "./ChainGuard.sol";
+import {IndexWiring} from "./IndexWiring.sol";
 
 interface IMintableToken is IERC20 {
     function mint(address to, uint256 amount) external;
@@ -126,6 +127,7 @@ contract DeployB200ProviderMarkets is B200ProviderBase {
             vammProxy = _deployVamm(adapter, spec.priceX18);
             vAMM(vammProxy).setRegistry(REGISTRY);
 
+            IndexWiring.requireListable(adapter, REGISTRY);
             MarketRegistry(REGISTRY).addMarket(IMarketRegistry.AddMarketConfig({
                 marketId: marketId,
                 vamm: vammProxy,

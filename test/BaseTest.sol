@@ -88,6 +88,8 @@ abstract contract BaseTest is Test {
         vault.setOracle(address(oracle));
 
         marketRegistry = new MarketRegistry();
+        // Index publishes notify the registry first, as the production oracles do
+        oracle.setMarketRegistry(address(marketRegistry));
 
         // Deploy ClearingHouse with proxy
         ClearingHouseLogic chLogic = new ClearingHouseLogic();

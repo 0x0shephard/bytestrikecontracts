@@ -7,10 +7,9 @@ import {MultiAssetOracleAdapter} from "../src/Oracle/MultiAssetOracleAdapter.sol
 import {UpdatableETHOracle} from "../src/Oracle/UpdatableETHOracle.sol";
 
 /// @notice Finding 83: funding prices every stretch since the last accrual at the index that was
-///         current in it (through the time-weighted average of the index over the interval's readable
-///         seconds, read from the oracle's running totals), so an index update, including the price
-///         that ends an outage, takes effect from the moment it was published instead of from the
-///         next poke.
+///         current in it, so an index update, including the price that ends an outage, takes effect
+///         from the moment it was published instead of from the next poke. The publisher pokes the
+///         markets before every publish, so each accrual normally holds a single index.
 contract AuditFixesPart2Round32_83Test is BaseTest {
     address internal carol;
 
@@ -36,8 +35,6 @@ contract AuditFixesPart2Round32_83Test is BaseTest {
 
     /// @dev Inverted first PoC: the window containing an index update accrues from the update on
     function test_OrdinaryIndexUpdateTakesEffectWhenPublished() public {
-        oracle.enableHistory();
-        vm.warp(vm.getBlockTimestamp() + 1); // the next accrual stores the first totals reading
         _balanced();
         uint256 mark = getMarkPrice();
         setOraclePrice(mark);
@@ -48,15 +45,15 @@ contract AuditFixesPart2Round32_83Test is BaseTest {
         vm.warp(t0 + 5 minutes);
         uint256 newIndex = (mark * 110) / 100;
         setOraclePrice(newIndex);
+        // the publish accrued the 5 minutes at the mark (no premium) first
+        assertEq(vamm.lastFundingTimestamp(), t0 + 5 minutes, "publish did not poke");
+        assertEq(vamm.cumulativeShortPayPerUnitX18(), shortPay0);
 
         vm.warp(t0 + 25 minutes);
         uint256 pending = vamm.currentCumulativeShortPayPerUnitX18();
         _poke();
         uint256 shortPay1 = vamm.cumulativeShortPayPerUnitX18();
-        // 5 minutes at the mark (no premium) and 20 at the new index, through their time-weighted average
-        uint256 average = (mark * 5 minutes + newIndex * 20 minutes) / 25 minutes;
-        assertEq(shortPay1 - shortPay0, _shortsPay(mark, average, 25 minutes), "20 minutes at the new index");
-        assertApproxEqAbs(shortPay1 - shortPay0, _shortsPay(mark, newIndex, 20 minutes), 1e3, "same as 20 minutes");
+        assertEq(shortPay1 - shortPay0, _shortsPay(mark, newIndex, 20 minutes), "20 minutes at the new index");
         assertEq(pending, shortPay1, "views match the poke");
 
         // the next equal window charges the full 25 minutes at the same index
@@ -65,75 +62,87 @@ contract AuditFixesPart2Round32_83Test is BaseTest {
         assertEq(vamm.cumulativeShortPayPerUnitX18() - shortPay1, _shortsPay(mark, newIndex, 25 minutes));
     }
 
-    /// @dev Several updates in one interval are each priced over their own stretch
+    /// @dev Several updates in one interval are each priced over their own stretch, also when the
+    ///      publishes' pokes failed and the accrual walks the updates
     function test_EachUpdateIsPricedOverItsOwnStretch() public {
-        oracle.enableHistory();
-        vm.warp(vm.getBlockTimestamp() + 1); // the next accrual stores the first totals reading
         _balanced();
         uint256 mark = getMarkPrice();
         setOraclePrice(mark);
         _poke();
         uint256 t0 = vm.getBlockTimestamp();
         uint256 shortPay0 = vamm.cumulativeShortPayPerUnitX18();
+        uint256 snap = vm.snapshotState();
 
-        vm.warp(t0 + 10 minutes);
-        setOraclePrice(mark * 102 / 100);
-        vm.warp(t0 + 20 minutes);
-        setOraclePrice(mark * 105 / 100);
-        vm.warp(t0 + 30 minutes);
-        _poke();
-        uint256 average = (mark * 10 minutes + (mark * 102 / 100) * 10 minutes + (mark * 105 / 100) * 10 minutes) / 30 minutes;
-        assertEq(vamm.cumulativeShortPayPerUnitX18() - shortPay0, _shortsPay(mark, average, 30 minutes));
-        uint256 perStretch = _shortsPay(mark, mark * 105 / 100, 10 minutes) + _shortsPay(mark, mark * 102 / 100, 10 minutes);
-        assertApproxEqAbs(vamm.cumulativeShortPayPerUnitX18() - shortPay0, perStretch, 1e3);
+        for (uint256 failed = 0; failed < 2; failed++) {
+            if (failed == 1) {
+                vm.revertToState(snap);
+                vm.mockCallRevert(address(vamm), abi.encodeWithSignature("onIndexPublish()"), "down");
+            }
+            vm.warp(t0 + 10 minutes);
+            setOraclePrice(mark * 102 / 100);
+            vm.warp(t0 + 20 minutes);
+            setOraclePrice(mark * 105 / 100);
+            vm.clearMockedCalls();
+            vm.warp(t0 + 30 minutes);
+            _poke();
+            uint256 perStretch =
+                _shortsPay(mark, mark * 105 / 100, 10 minutes) + _shortsPay(mark, mark * 102 / 100, 10 minutes);
+            assertEq(vamm.cumulativeShortPayPerUnitX18() - shortPay0, perStretch, "stretch not priced at its index");
+        }
     }
 
-    /// @dev Inverted second PoC: for an oracle without a list, the seconds after an outage its latest
-    ///      price ended are priced at that price
+    /// @dev Inverted second PoC: the seconds after an outage a new price ended are priced at that price
     function test_PostOutageSecondsUseTheRestoredIndex() public {
         _balanced();
         uint256 mark = getMarkPrice();
-        setOraclePrice(mark);
-        _poke();
+        bytes32 asset = keccak256("ETH_INDEX");
+        MultiAssetOracle underlying = new MultiAssetOracle();
+        underlying.setMarketRegistry(address(marketRegistry));
+        underlying.registerAsset(asset, mark);
+        MultiAssetOracleAdapter adapter = new MultiAssetOracleAdapter(address(underlying), asset, 30 minutes);
+        vm.prank(admin);
+        marketRegistry.setOracle(ETH_PERP, address(adapter));
         uint256 t0 = vm.getBlockTimestamp();
-        uint256 since = t0 + 30 minutes;
-        uint256 until = t0 + 7 hours;
 
-        vm.mockCallRevert(address(oracle), abi.encodeWithSignature("getPrice()"), "stale");
-        vm.mockCall(address(oracle), abi.encodeWithSignature("lastPriceOutage()"), abi.encode(since, type(uint256).max));
+        // stale from t0 + 30 minutes; a keeper poke in the outage
         vm.warp(t0 + 6 hours);
         _poke();
 
-        vm.warp(until);
+        // restored at t0 + 7 hours, 10% above the mark
+        vm.warp(t0 + 7 hours);
         uint256 restored = (mark * 110) / 100;
-        vm.clearMockedCalls();
-        vm.mockCall(address(oracle), abi.encodeWithSignature("getPrice()"), abi.encode(restored));
-        vm.mockCall(address(oracle), abi.encodeWithSignature("lastPriceOutage()"), abi.encode(since, until));
+        underlying.updatePrice(asset, restored);
 
         uint256 shortPayBefore = vamm.cumulativeShortPayPerUnitX18();
-        vm.warp(until + 25 minutes);
+        vm.warp(t0 + 7 hours + 25 minutes);
         _poke();
         assertEq(
             vamm.cumulativeShortPayPerUnitX18() - shortPayBefore,
             _shortsPay(mark, restored, 25 minutes),
             "post-recovery window charged at the restored index"
         );
-        vm.clearMockedCalls();
     }
 
-    /// @dev UpdatableETHOracle keeps running totals of its price over time
-    function test_UpdatableETHOracleKeepsTotals() public {
-        UpdatableETHOracle eth = new UpdatableETHOracle(5e18);
+    /// @dev UpdatableETHOracle notifies its market before every update, so funding accrues at the
+    ///      price being replaced up to the update
+    function test_UpdatableETHOracleNotifiesBeforeUpdate() public {
+        _balanced();
+        uint256 mark = getMarkPrice();
+        UpdatableETHOracle eth = new UpdatableETHOracle(mark);
+        eth.setMarketRegistry(address(marketRegistry));
+        vm.prank(admin);
+        marketRegistry.setOracle(ETH_PERP, address(eth));
         uint256 t0 = vm.getBlockTimestamp();
-        (uint256 gen, uint256 since,,, uint256 live0, uint256 ps0) = eth.indexCumulative(t0);
-        assertEq(gen, 1);
-        assertEq(since, t0);
-        vm.warp(t0 + 100);
-        eth.updatePrice(6e18);
-        eth.updatePrice(7e18); // same second: replaces the previous price, adds nothing
-        (,,,, uint256 live1, uint256 ps1) = eth.indexCumulative(t0 + 150);
-        assertEq(live1 - live0, 150);
-        assertEq(ps1 - ps0, 100 * 5e18 + 50 * 7e18);
+        uint256 shortPay0 = vamm.cumulativeShortPayPerUnitX18();
+
+        vm.warp(t0 + 10 minutes);
+        eth.updatePrice(mark * 110 / 100);
+        assertEq(vamm.lastFundingTimestamp(), t0 + 10 minutes, "update did not poke");
+        assertEq(vamm.cumulativeShortPayPerUnitX18(), shortPay0, "the replaced price charged nothing");
+        eth.updatePrice(mark * 120 / 100); // same second: replaces the previous price
+        vm.warp(t0 + 20 minutes);
+        _poke();
+        assertEq(vamm.cumulativeShortPayPerUnitX18() - shortPay0, _shortsPay(mark, mark * 120 / 100, 10 minutes));
     }
 
     /// @dev The adapters and UpdatableETHOracle forward their price lists

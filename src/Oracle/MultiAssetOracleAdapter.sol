@@ -65,13 +65,13 @@ contract MultiAssetOracleAdapter is IOracle, IndexHistoryAdapter {
         return getPrice();
     }
 
-    /// @dev Outage and history reporting (IndexHistoryAdapter) read MultiAssetOracle's update list;
+    /// @dev History reporting (IndexHistoryAdapter) reads MultiAssetOracle's update list;
     ///      an update reaches readers when it is made and is stamped with that moment.
     function _staleAfter() internal view override returns (uint256) {
         return maxAge;
     }
 
-    function _totalsSource() internal view override returns (address, bytes32) {
+    function _source() internal view override returns (address, bytes32) {
         return (address(oracle), assetId);
     }
 

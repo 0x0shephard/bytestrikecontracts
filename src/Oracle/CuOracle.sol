@@ -2,7 +2,7 @@
 pragma solidity 0.8.28;
 
 import {Ownable, Ownable2Step} from "@openzeppelin/contracts/access/Ownable2Step.sol";
-import {IndexTotals} from "./IndexTotals.sol";
+import {IIndexPublishListener} from "../Interfaces/IOracle.sol";
 
 /// @dev MarketRegistry's freshness limit for a CuOracle: the smallest positive maxAge among the
 ///      registered markets' adapters that read it (0 when there is none).
@@ -23,7 +23,7 @@ interface ICuOracleFreshness {
  * re-centres the anchor. A commitment can only be revealed by its maker or the owner, so a publisher cannot
  * consume the owner's commitment and leave the anchor behind.
  */
-contract CuOracle is Ownable2Step, IndexTotals {
+contract CuOracle is Ownable2Step {
     // --- Custom Errors ---
     error OnlyAllowedRole();
     error InvalidAddress();
@@ -67,9 +67,10 @@ contract CuOracle is Ownable2Step, IndexTotals {
     ///         allowedRoles cannot be enumerated, so a key cutover checks this to prove no publisher
     ///         outside its roster is left.
     uint256 public publisherCount;
-    /// @notice MarketRegistry whose markets read this oracle through CuOracleAdapters. The cadence
-    ///         setters keep max(minTimeInterval, minCommitRevealDelay) + minCommitRevealDelay within
-    ///         its minActiveMaxAge.
+    /// @notice MarketRegistry whose markets read this oracle through CuOracleAdapters. Every reveal
+    ///         first calls its publish hook, so those markets accrue funding at the price being
+    ///         replaced. The cadence setters keep max(minTimeInterval, minCommitRevealDelay) +
+    ///         minCommitRevealDelay within its minActiveMaxAge.
     address public marketRegistry;
 
     // --- Events ---
@@ -111,8 +112,8 @@ contract CuOracle is Ownable2Step, IndexTotals {
         uint64 revealedAt;
         uint64 stampedAt;
     }
-    /// @dev Every reveal of an asset, oldest first. The adapters read their outage history and funding
-    ///      settlement its index history from it.
+    /// @dev Every reveal of an asset, oldest first. Funding settlement reads the index history from it
+    ///      through the adapters (IOracleHistory).
     mapping(bytes32 => PriceUpdate[]) internal _priceUpdates;
     /// @dev Where the list of an asset's current registration starts: a removed asset's reveals are skipped.
     mapping(bytes32 => uint256) internal _priceUpdatesFrom;
@@ -229,8 +230,10 @@ contract CuOracle is Ownable2Step, IndexTotals {
         delete commitTimestamps[_assetId];
         delete slotTimestamps[_assetId];
 
+        // The markets reading the asset accrue funding up to now at the price being replaced, before
+        // the new one becomes visible
+        _notifyPublish(_assetId);
         _recordPriceUpdate(_assetId, _price, commitTime);
-        _publishTotals(_assetId, _price, commitTime);
 
         // Update the price using commit time (when price was observed, not reveal time)
         latestPrices[_assetId] = PriceData({
@@ -292,10 +295,10 @@ contract CuOracle is Ownable2Step, IndexTotals {
     }
 
     /**
-     * @dev Names the MarketRegistry whose markets read this oracle. MarketRegistry only accepts a
-     * CuOracleAdapter with a staleness bound when its CuOracle names that registry, and from then on
+     * @dev Names the MarketRegistry whose markets read this oracle; every reveal calls its publish
+     * hook first. MarketRegistry only lists a CuOracleAdapter whose CuOracle names it, and from then on
      * updateMinTimeInterval and updateCommitRevealDelay keep
-     * max(minTimeInterval, minCommitRevealDelay) + minCommitRevealDelay <= the smallest such bound,
+     * max(minTimeInterval, minCommitRevealDelay) + minCommitRevealDelay <= the smallest staleness bound,
      * so the earliest next reveal can always land before the current price goes stale. The registry
      * cannot be replaced while one of its markets still reads this oracle through any adapter, and
      * removeAsset refuses an asset one of its markets reads.
@@ -386,7 +389,6 @@ contract CuOracle is Ownable2Step, IndexTotals {
         delete latestPrices[_assetId];
         delete ownerAnchorPrices[_assetId];
         _priceUpdatesFrom[_assetId] = _priceUpdates[_assetId].length;
-        _restartTotals(_assetId);
 
         emit AssetRemoved(_assetId);
     }
@@ -415,25 +417,12 @@ contract CuOracle is Ownable2Step, IndexTotals {
 
     // --- Internal Functions ---
 
-    /// @dev IndexTotals: the asset's latest reveal (reaches readers at its reveal, stamped with its commit time).
-    function _latestPrice(bytes32 _assetId)
-        internal
-        view
-        override
-        returns (bool registered, uint256 at, uint256 price, uint256 stampedAt)
-    {
-        registered = supportedAssets[_assetId];
-        PriceUpdate[] storage list = _priceUpdates[_assetId];
-        uint256 n = list.length;
-        if (registered && n > _priceUpdatesFrom[_assetId]) {
-            PriceUpdate storage u = list[n - 1];
-            return (true, u.revealedAt, u.price, u.stampedAt);
-        }
-    }
-
-    /// @dev IndexTotals: only the owner names the staleness bounds to keep totals for.
-    function _authorizeTotals() internal view override {
-        _checkOwner();
+    /// @dev Calls the market registry's publish hook (IIndexPublishListener), which accrues the funding
+    ///      of every vAMM reading the asset at the current price before it is replaced. Every listed
+    ///      market's adapter reads an oracle that names its registry, so no listed market is missed.
+    function _notifyPublish(bytes32 _assetId) internal {
+        address registry = marketRegistry;
+        if (registry != address(0)) IIndexPublishListener(registry).onIndexPublish(_assetId);
     }
 
     /**

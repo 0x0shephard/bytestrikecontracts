@@ -16,6 +16,7 @@ import {IMarketRegistry} from "../src/Interfaces/IMarketRegistry.sol";
 import {ICollateralVault} from "../src/Interfaces/ICollateralVault.sol";
 import {ERC1967Proxy} from "@openzeppelin/contracts/proxy/ERC1967/ERC1967Proxy.sol";
 import {ChainGuard} from "./ChainGuard.sol";
+import {IndexWiring} from "./IndexWiring.sol";
 
 /// @title Deploy Protocol with Mock Oracle
 /// @notice Simplified deployment script using MockOracle instead of Chainlink
@@ -204,6 +205,8 @@ contract DeployWithMocks is Script {
         });
         vamm.setRegistry(address(marketRegistry)); // addMarket requires the vAMM to name the registry
         marketRegistry.setClearingHouse(address(clearingHouse)); // one-shot; addMarket checks the vAMM against it
+        oracle.setMarketRegistry(address(marketRegistry)); // index publishes notify the registry first
+        IndexWiring.requireListable(address(oracle), address(marketRegistry));
         marketRegistry.addMarket(marketConfig);
         console.log("ETH-PERP market registered");
         console.log("");

@@ -151,7 +151,6 @@ contract AuditFixesPart2Round15_72Test is BaseTest {
             // One second before the next reveal is possible the current price is still readable ...
             vm.warp(nextCommitAt + delay - 1);
             assertEq(adapter.getPrice(), PRICE);
-            assertEq(adapter.priceUnavailableSince(""), 0);
             // ... and so it is in the block the next reveal lands, which is its last readable second
             vm.warp(nextCommitAt + delay);
             assertEq(vm.getBlockTimestamp(), commitAt + MAX_AGE);

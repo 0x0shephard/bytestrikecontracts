@@ -18,6 +18,7 @@ import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {ERC1967Proxy} from "@openzeppelin/contracts/proxy/ERC1967/ERC1967Proxy.sol";
 import {SeedLimits} from "./SeedLimits.sol";
 import {ChainGuard} from "./ChainGuard.sol";
+import {IndexWiring} from "./IndexWiring.sol";
 
 /// @title SetupH100Live
 /// @notice Sets up a fully tradeable H100-PERP-LIVE market and opens a test position.
@@ -145,6 +146,7 @@ contract SetupH100Live is Script {
         // ── 8. Wire vAMM to registry (addMarket requires it) and register H100-PERP-LIVE ──
         h100Vamm.setRegistry(REGISTRY);
         console.log("vAMM registry wired");
+        IndexWiring.requireListable(H100_ADAPTER, REGISTRY);
         MarketRegistry(REGISTRY).addMarket(IMarketRegistry.AddMarketConfig({
             marketId:      H100_PERP_LIVE,
             vamm:          address(h100Vamm),

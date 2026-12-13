@@ -6,6 +6,7 @@ import "../src/Oracle/MultiAssetOracleAdapter.sol";
 import "../src/vAMM.sol";
 import "../src/MarketRegistry.sol";
 import {ChainGuard} from "./ChainGuard.sol";
+import {IndexWiring} from "./IndexWiring.sol";
 
 /**
  * @title FixH100Oracle
@@ -57,6 +58,7 @@ contract FixH100Oracle is Script {
         }
         bytes32 marketId = vm.envBytes32("MARKET_ID");
         require(registry.getMarket(marketId).vamm == H100_VAMM, "market is not the H100 vAMM");
+        IndexWiring.requireListable(address(h100Adapter), address(registry));
         registry.setOracle(marketId, address(h100Adapter));
         console.log("H100 vAMM oracle updated to:", address(h100Adapter));
         console.log("");

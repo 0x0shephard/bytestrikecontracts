@@ -105,6 +105,9 @@ abstract contract Round15FundingClockBase is BaseTest {
     uint256 internal longPayBefore;
     uint256 internal shortPayBefore;
     uint256 internal feeBefore;
+    /// @dev Wei of rounding allowed on the funding index: each stretch of an accrual is rounded down
+    ///      on its own
+    uint256 internal fundingTolerance = 64;
 
     function _openPositions() internal {
         fundAndDeposit(alice, 100_000e18);
@@ -125,9 +128,10 @@ abstract contract Round15FundingClockBase is BaseTest {
     /// @dev What the vAMM's views say the next settlement will accrue: `secs` live seconds
     function _assertPending(uint256 secs) internal view {
         assertEq(vamm.currentLiveFundingSeconds() - liveBefore, secs, "pending live seconds");
-        assertEq(
+        assertApproxEqAbs(
             vamm.currentCumulativeLongPayPerUnitX18() - longPayBefore,
             (vamm.getMarkPrice() - INDEX) * FUNDING_K * secs / (1 days * 1e18),
+            fundingTolerance,
             "pending long funding"
         );
     }
@@ -136,9 +140,10 @@ abstract contract Round15FundingClockBase is BaseTest {
     ///      the holding fee
     function _assertAccrued(uint256 secs) internal view {
         assertEq(vamm.liveFundingSeconds() - liveBefore, secs, "live seconds");
-        assertEq(
+        assertApproxEqAbs(
             vamm.cumulativeLongPayPerUnitX18() - longPayBefore,
             (vamm.getMarkPrice() - INDEX) * FUNDING_K * secs / (1 days * 1e18),
+            fundingTolerance,
             "long funding"
         );
         assertEq(vamm.cumulativeShortPayPerUnitX18(), shortPayBefore, "short funding");
@@ -661,7 +666,6 @@ contract AuditFixesPart2Round15_45IndexTest is Round15FundingClockBase {
         vm.startPrank(admin);
         cuOracle = new CuOracle(admin, 1);
         cuOracle.registerAsset(ASSET);
-        cuOracle.trackStaleBound(ASSET, MAX_AGE);
         cuOracle.setMarketRegistry(address(marketRegistry));
         vm.stopPrank();
         adapter = new CuOracleAdapter(address(cuOracle), ASSET, MAX_AGE);
@@ -694,9 +698,6 @@ contract AuditFixesPart2Round15_45IndexTest is Round15FundingClockBase {
         vm.warp(staleFrom + 300);
         vm.expectRevert(CuOracleAdapter.CuOracleAdapter_PriceStale.selector);
         adapter.getPrice();
-        (uint256 since, uint256 until) = adapter.lastPriceOutage();
-        assertEq(since, staleFrom);
-        assertEq(until, type(uint256).max);
         settleFunding(address(0));
         _assertAccrued(MAX_AGE - 1);
         _snap();
@@ -704,9 +705,6 @@ contract AuditFixesPart2Round15_45IndexTest is Round15FundingClockBase {
         // the next price is committed at +500 and revealed at +600, which ends the outage
         _publish(staleFrom + 500, staleFrom + 600);
         assertEq(adapter.getPrice(), INDEX);
-        (since, until) = adapter.lastPriceOutage();
-        assertEq(since, staleFrom);
-        assertEq(until, staleFrom + 600);
 
         // 200 seconds later a settlement accrues those 200 seconds, not the 300 of the outage that
         // no settlement saw
@@ -732,27 +730,15 @@ contract AuditFixesPart2Round15_45IndexTest is Round15FundingClockBase {
         _publish(staleFrom + 100, staleFrom + 100 + 40 minutes);
         vm.expectRevert(CuOracleAdapter.CuOracleAdapter_PriceStale.selector);
         adapter.getPrice();
-        (uint256 since, uint256 until) = adapter.lastPriceOutage();
-        assertEq(since, staleFrom, "outage restarted at the new price's stamp");
-        assertEq(until, type(uint256).max);
         settleFunding(address(0));
         _assertAccrued(MAX_AGE - 1);
     }
 
     function test_NoOutageWhilePricesArriveInTime() public {
         _publish(c0 + 10 minutes, c0 + 20 minutes);
-        (uint256 since, uint256 until) = adapter.lastPriceOutage();
-        assertEq(since, 0);
-        assertEq(until, 0);
         vm.warp(c0 + 25 minutes);
         settleFunding(address(0));
         _assertAccrued(25 minutes - 1);
-
-        CuOracleAdapter unbounded = new CuOracleAdapter(address(cuOracle), ASSET, 0);
-        vm.warp(c0 + 30 days);
-        (since, until) = unbounded.lastPriceOutage();
-        assertEq(since, 0);
-        assertEq(until, 0);
     }
 
     function test_IndexAndQuoteOutagesInOneIntervalAreBothSkipped() public {
@@ -794,7 +780,6 @@ contract AuditFixesPart2Round15_45IndexTest is Round15FundingClockBase {
         MultiAssetOracle underlying = new MultiAssetOracle();
         underlying.setMarketRegistry(address(marketRegistry));
         underlying.registerAsset(ASSET, INDEX);
-        underlying.trackStaleBound(ASSET, MAX_AGE);
         MultiAssetOracleAdapter multi = new MultiAssetOracleAdapter(address(underlying), ASSET, MAX_AGE);
         vm.prank(admin);
         marketRegistry.setOracle(ETH_PERP, address(multi));
@@ -804,9 +789,6 @@ contract AuditFixesPart2Round15_45IndexTest is Round15FundingClockBase {
         // stale from start + 30 minutes; a keeper settles 300 seconds into the outage
         uint256 staleFrom = start + MAX_AGE;
         vm.warp(staleFrom + 300);
-        (uint256 since, uint256 until) = multi.lastPriceOutage();
-        assertEq(since, staleFrom);
-        assertEq(until, type(uint256).max);
         settleFunding(address(0));
         _assertAccrued(MAX_AGE);
         _snap();
@@ -814,17 +796,8 @@ contract AuditFixesPart2Round15_45IndexTest is Round15FundingClockBase {
         // the owner updates the price at +600; a settlement 200 seconds later accrues 200 seconds
         vm.warp(staleFrom + 600);
         underlying.updatePrice(ASSET, INDEX);
-        (since, until) = multi.lastPriceOutage();
-        assertEq(since, staleFrom);
-        assertEq(until, staleFrom + 600);
         vm.warp(staleFrom + 800);
         settleFunding(address(0));
         _assertAccrued(200);
-
-        // an update that arrives in time does not erase the outage before it
-        underlying.updatePrice(ASSET, INDEX);
-        (since, until) = multi.lastPriceOutage();
-        assertEq(since, staleFrom);
-        assertEq(until, staleFrom + 600);
     }
 }

@@ -6,6 +6,7 @@ import {console} from "forge-std/console.sol";
 import {MarketRegistry} from "../src/MarketRegistry.sol";
 import {IMarketRegistry} from "../src/Interfaces/IMarketRegistry.sol";
 import {ChainGuard} from "./ChainGuard.sol";
+import {IndexWiring} from "./IndexWiring.sol";
 
 /// @notice Add ETH-PERP-V2 market with new vAMM ($3.75 price)
 /// @dev MarketRegistry doesn't support updating vAMM address, so we create a new market ID
@@ -62,6 +63,7 @@ contract UpdateMarketToNewVAMM is Script {
         });
         
         // Add the new market
+        IndexWiring.requireListable(NEW_ORACLE, address(registry));
         registry.addMarket(config);
         
         console.log("\n=== Market Added Successfully! ===");

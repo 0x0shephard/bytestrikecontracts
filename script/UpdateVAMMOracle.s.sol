@@ -6,6 +6,7 @@ import {console} from "forge-std/console.sol";
 import {IMarketRegistry} from "../src/Interfaces/IMarketRegistry.sol";
 import {MarketRegistry} from "../src/MarketRegistry.sol";
 import {ChainGuard} from "./ChainGuard.sol";
+import {IndexWiring} from "./IndexWiring.sol";
 
 interface IVAMM {
     function oracle() external view returns (address);
@@ -44,6 +45,7 @@ contract UpdateVAMMOracle is Script {
         bytes32 marketId = vm.envBytes32("MARKET_ID");
         IMarketRegistry.Market memory market = registry.getMarket(marketId);
         require(market.vamm == vammAddress, "market is not this vAMM");
+        IndexWiring.requireListable(newOracleAddress, address(registry));
         registry.setOracle(marketId, newOracleAddress);
         console.log("");
         console.log("Oracle updated successfully!");

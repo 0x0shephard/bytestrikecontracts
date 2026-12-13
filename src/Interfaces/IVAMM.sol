@@ -131,6 +131,10 @@ interface IVAMM {
     /// @notice Registry-only: moves the funding index oracle (MarketRegistry.setOracle / addMarket).
     function setOracle(address newOracle) external;
 
+    /// @notice Registry-only: the index oracle is about to publish a new price; accrues funding up to now
+    ///         at the current one (MarketRegistry.onIndexPublish).
+    function onIndexPublish() external;
+
     /// @notice Index oracle read for funding.
     function oracle() external view returns (address);
 

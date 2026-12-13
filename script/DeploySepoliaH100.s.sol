@@ -21,6 +21,7 @@ import {FeeRouter} from "../src/FeeRouter.sol";
 import {vAMM} from "../src/vAMM.sol";
 import {IMarketRegistry} from "../src/Interfaces/IMarketRegistry.sol";
 import {ICollateralVault} from "../src/Interfaces/ICollateralVault.sol";
+import {IndexWiring} from "./IndexWiring.sol";
 
 /// @title DeploySepoliaH100
 /// @notice End-to-end Sepolia deployment for the ByteStrike H100-PERP market.
@@ -179,8 +180,6 @@ contract DeploySepoliaH100 is Script {
         // Adapter implements IOracle for vAMM consumption. L-01 fix: maxAge is
         // measured against commit time, not reveal time.
         d.h100Adapter = new CuOracleAdapter(address(d.cuOracle), H100_ASSET_ID, CU_ORACLE_MAX_AGE);
-        // Running totals under the adapter's bound, which funding settlement reads
-        d.cuOracle.trackStaleBound(H100_ASSET_ID, CU_ORACLE_MAX_AGE);
 
         console.log("Phase 2 - oracles deployed");
         console.log("  Oracle (Chainlink):  ", address(d.oracle));
@@ -287,6 +286,7 @@ contract DeploySepoliaH100 is Script {
         }));
 
         // 4.3 add H100-PERP to MarketRegistry (audit L-05: defaults to paused)
+        IndexWiring.requireListable(address(d.h100Adapter), address(d.registry));
         d.registry.addMarket(IMarketRegistry.AddMarketConfig({
             marketId:      H100_PERP,
             vamm:          address(d.vamm),

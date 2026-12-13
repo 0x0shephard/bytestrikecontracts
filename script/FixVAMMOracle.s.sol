@@ -4,6 +4,7 @@ pragma solidity 0.8.28;
 import {Script} from "forge-std/Script.sol";
 import {console} from "forge-std/console.sol";
 import {ChainGuard} from "./ChainGuard.sol";
+import {IndexWiring} from "./IndexWiring.sol";
 
 interface IVAMM {
     function oracle() external view returns (address);
@@ -46,6 +47,7 @@ contract FixVAMMOracle is Script {
         vm.startBroadcast();
 
         console.log("Setting oracle...");
+        IndexWiring.requireListable(CHAINLINK_ORACLE, MARKET_REGISTRY);
         IMarketRegistryOracle(MARKET_REGISTRY).setOracle(MARKET_ID, CHAINLINK_ORACLE);
         console.log("Oracle updated!");
 

@@ -9,6 +9,7 @@ import {MarketRegistry} from "../src/MarketRegistry.sol";
 import {vAMM} from "../src/vAMM.sol";
 import {IMarketRegistry} from "../src/Interfaces/IMarketRegistry.sol";
 import {ChainGuard} from "./ChainGuard.sol";
+import {IndexWiring} from "./IndexWiring.sol";
 
 interface ICuOracleAdapterView {
     function assetId() external view returns (bytes32);
@@ -84,6 +85,7 @@ contract MigrateSepoliaAdapters12h is Script {
         }
 
         address newAdapter = address(new CuOracleAdapter(CU_ORACLE, assetId, NEW_MAX_AGE));
+        IndexWiring.requireListable(newAdapter, REGISTRY);
         MarketRegistry(REGISTRY).setOracle(spec.marketId, newAdapter);
 
         IMarketRegistry.Market memory updated = MarketRegistry(REGISTRY).getMarket(spec.marketId);

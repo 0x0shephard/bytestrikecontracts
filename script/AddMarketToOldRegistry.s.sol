@@ -5,6 +5,7 @@ import {Script} from "forge-std/Script.sol";
 import {console} from "forge-std/console.sol";
 import {IMarketRegistry} from "../src/Interfaces/IMarketRegistry.sol";
 import {ChainGuard} from "./ChainGuard.sol";
+import {IndexWiring} from "./IndexWiring.sol";
 
 /**
  * @title AddMarketToOldRegistry
@@ -61,6 +62,7 @@ contract AddMarketToOldRegistry is Script {
         console.log("  Quote Token:", config.quoteToken);
         console.log("");
 
+        IndexWiring.requireListable(config.oracle, OLD_MARKET_REGISTRY);
         IMarketRegistry(OLD_MARKET_REGISTRY).addMarket(config);
 
         console.log("Market added successfully!");

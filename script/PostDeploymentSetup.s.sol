@@ -7,6 +7,7 @@ import {CollateralVault} from "../src/CollateralVault.sol";
 import {MarketRegistry} from "../src/MarketRegistry.sol";
 import {ICollateralVault} from "../src/Interfaces/ICollateralVault.sol";
 import {IMarketRegistry} from "../src/Interfaces/IMarketRegistry.sol";
+import {IndexWiring} from "./IndexWiring.sol";
 
 /// @title PostDeploymentSetup
 /// @notice Configures ByteStrike protocol after initial deployment
@@ -104,6 +105,7 @@ contract PostDeploymentSetup is Script, DeployConfig {
 
             // Create ETH perpetual market
             bytes32 marketId = keccak256("ETH-PERP");
+            IndexWiring.requireListable(ORACLE, address(registry));
             registry.addMarket(IMarketRegistry.AddMarketConfig({
                 marketId: marketId,
                 vamm: VAMM_PROXY,

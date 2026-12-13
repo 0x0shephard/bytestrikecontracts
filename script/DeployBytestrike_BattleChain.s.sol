@@ -22,6 +22,7 @@ import { ICollateralVault } from "../src/Interfaces/ICollateralVault.sol";
 import { IMarketRegistry } from "../src/Interfaces/IMarketRegistry.sol";
 import { ERC1967Proxy } from "@openzeppelin/contracts/proxy/ERC1967/ERC1967Proxy.sol";
 import {ChainGuard} from "./ChainGuard.sol";
+import {IndexWiring} from "./IndexWiring.sol";
 
 /// @title DeployBytestrike_BattleChain
 /// @notice Full ByteStrike protocol deployment for BattleChain testnet (chain 627).
@@ -134,8 +135,6 @@ contract DeployBytestrike_BattleChain is BCScript {
         // ===== 4. CuOracleAdapter (IOracle wrapper for vAMM) =====
         // maxAge = 0 disables staleness check on testnet.
         CuOracleAdapter cuAdapter = new CuOracleAdapter(address(cuOracle), CU_ASSET_ID, 0);
-        // Running totals under the adapter's bound (none), which funding settlement reads
-        cuOracle.trackStaleBound(CU_ASSET_ID, 0);
         console.log("CuOracleAdapter deployed at:", address(cuAdapter));
 
         // ===== 5. MarketRegistry =====
@@ -228,6 +227,7 @@ contract DeployBytestrike_BattleChain is BCScript {
         // One-shot: addMarket only lists vAMMs bound to this ClearingHouse
         marketRegistry.setClearingHouse(address(clearingHouse));
         console.log("vAMM registry set to MarketRegistry");
+        IndexWiring.requireListable(address(cuAdapter), address(marketRegistry));
         marketRegistry.addMarket(IMarketRegistry.AddMarketConfig({
             marketId: CU_PERP,
             vamm: address(vamm),

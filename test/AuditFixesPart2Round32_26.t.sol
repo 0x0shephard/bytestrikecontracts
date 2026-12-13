@@ -74,23 +74,17 @@ contract AuditFixesPart2Round32_26Test is BaseTest {
         oracle.setPrice(p0 * 2);
         _pokeHourly(1);
         uint256 aliceFee = _settleAndMeasure(alice);
-        // 24 hours, the price read in each accrual's stretch: 23 hours at p0 and the spike hour, whose
-        // stretch is priced at the index cached at its start (the mock keeps no index history), p0.
+        // 24 hours, each priced at the index current in it: 23 hours at p0 and the spike hour at 2 * p0.
         // The whole day at the spike price would be about 2 * p0 * rate / 365.
-        uint256 dayAtP0 = p0 * RATE_BPS / 10_000 / 365;
-        assertApproxEqRel(aliceFee, dayAtP0, 0.01e18, "spike priced the whole period");
+        uint256 expected = (p0 * 23 hours + 2 * p0 * 1 hours) * RATE_BPS / 10_000 / 365 days;
+        assertApproxEqAbs(aliceFee, expected, 30, "spike priced the whole period");
     }
 
     /// @dev With an index oracle that lists its updates, each stretch is priced at the update current
     ///      in it, the same split funding uses.
     function test_FeeFollowsIndexHistory() public {
-        oracle.enableHistory();
         uint256 p0 = oracle.getPrice();
         address keeper = makeAddr("keeper");
-        // An accrual after the oracle starts its running totals stores the first reading (a market
-        // gets it when its oracle is set)
-        vm.warp(vm.getBlockTimestamp() + 1);
-        clearingHouse.settleFunding(ETH_PERP, keeper);
         vm.prank(admin);
         clearingHouse.setHoldingFeeRate(ETH_PERP, RATE_BPS);
         uint256 t = vm.getBlockTimestamp();

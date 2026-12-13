@@ -5,6 +5,7 @@ import {Script} from "forge-std/Script.sol";
 import {console} from "forge-std/console.sol";
 import {CuOracleAdapter} from "../src/Oracle/CuOracleAdapter.sol";
 import {ChainGuard} from "./ChainGuard.sol";
+import {IndexWiring} from "./IndexWiring.sol";
 
 interface IMarketRegistryOracle {
     function setOracle(bytes32 marketId, address newOracle) external;
@@ -50,6 +51,7 @@ contract ConfigureOraclesProperly is Script {
         // Step 1: Point the market (registry and vAMM) at a CuOracle adapter
         console.log("Step 1: Updating market oracle to a CuOracle adapter...");
         CuOracleAdapter adapter = new CuOracleAdapter(CU_ORACLE, ETH_ASSET_ID, 12 hours);
+        IndexWiring.requireListable(address(adapter), MARKET_REGISTRY);
         IMarketRegistryOracle(MARKET_REGISTRY).setOracle(MARKET_ID, address(adapter));
         console.log("  market oracle updated to:", address(adapter));
         console.log("");

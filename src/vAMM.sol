@@ -3,7 +3,7 @@ pragma solidity 0.8.28;
 
 import {IVAMM} from "./Interfaces/IVAMM.sol";
 import {Calculations} from "./Libraries/Calculations.sol";
-import {IOracle, IOracleAvailability, IOracleLiveTime, IOracleOutage, IOracleIndexCumulative} from "./Interfaces/IOracle.sol";
+import {IOracle, IOracleAvailability, IOracleLiveTime, IOracleHistory} from "./Interfaces/IOracle.sol";
 import {ICollateralVault} from "./Interfaces/ICollateralVault.sol";
 import {IClearingHouse} from "./Interfaces/IClearingHouse.sol";
 import {Initializable} from "@openzeppelin/contracts/proxy/utils/Initializable.sol";
@@ -106,16 +106,6 @@ contract vAMM is Initializable, UUPSUpgradeable, Ownable2StepUpgradeable, IVAMM 
 	///         this sum, so a position's fee is the price path's integral, whenever it is settled.
 	uint256 public liveIndexSeconds;
 
-	// ========= Index totals reading (appended storage) =========
-	/// @dev The index oracle's running totals (IOracleIndexCumulative) as read when the funding clock
-	///      last moved: the oracle and moment of the reading, the totals' generation, and the readable
-	///      seconds and price-seconds. The next accrual takes the difference from it.
-	address private _indexTotalsOracle;
-	uint64 private _indexTotalsAt;
-	uint64 private _indexTotalsGen;
-	uint192 private _indexTotalsLive;
-	uint256 private _indexTotalsPriceSeconds;
-
 	// ========= Events =========
 	event Initialized(
 		address indexed owner,
@@ -186,7 +176,6 @@ contract vAMM is Initializable, UUPSUpgradeable, Ownable2StepUpgradeable, IVAMM 
 		frMaxBpsPerHour = frMaxBpsPerHour_;
 		kFundingX18 = kFundingX18_;
 		lastFundingTimestamp = uint64(block.timestamp);
-		_storeIndexTotals(_readIndexTotals(block.timestamp));
 
 		// Seed cached oracle price for continuous funding accrual
 		try IOracle(_oracle).getPrice() returns (uint256 price) {
@@ -449,7 +438,7 @@ contract vAMM is Initializable, UUPSUpgradeable, Ownable2StepUpgradeable, IVAMM 
 	/// @dev The funding and live seconds the next accrual would add now (view mirror of _accrueTo).
 	function _pendingFunding() internal view returns (FundingDeltas memory d, uint256 live) {
 		if (swapsPaused || block.timestamp <= lastFundingTimestamp) return (d, live);
-		return _fundingDeltas(_fundingSegments(_indexPrice(), block.timestamp, _readIndexTotals(block.timestamp)));
+		return _fundingDeltas(_fundingSegments(block.timestamp, _indexPrice() > 0));
 	}
 
 	/// @dev Signed funding per unit for `timeElapsed` seconds (positive: longs pay). The magnitude
@@ -461,7 +450,7 @@ contract vAMM is Initializable, UUPSUpgradeable, Ownable2StepUpgradeable, IVAMM 
 		bool longsPay = markX18 > indexPriceX18;
 		uint256 premiumAbs = longsPay ? markX18 - indexPriceX18 : indexPriceX18 - markX18;
 
-		// Hourly clamp; frMaxBpsPerHour <= 100 and timeElapsed <= 1 hour, so it is at most index / 100
+		// Hourly clamp, linear in the time like the premium, so a stretch is clamped as the sum of its seconds
 		uint256 maxRateAbs = Calculations.mulDiv(indexPriceX18, frMaxBpsPerHour * timeElapsed, 1 hours * BPS_DENOMINATOR);
 		if (maxRateAbs > uint256(type(int256).max)) maxRateAbs = uint256(type(int256).max);
 
@@ -580,10 +569,11 @@ contract vAMM is Initializable, UUPSUpgradeable, Ownable2StepUpgradeable, IVAMM 
 	/// @notice Updates the cumulative funding index using the current mark price and oracle index price.
 	/// @dev Funding rate is clamped by frMaxBpsPerHour and accumulated into the long/short cumulative indices.
 	/// @dev Funding accrues only over the time in which ClearingHouse could settle it: the seconds
-	///      since the last accrual in which both the index and the quote token's price were readable
-	///      (_fundingSegments). The rest of the interval is skipped, wherever in it the outage lay and
-	///      whether or not it is over, so payers are never charged for time in which they could not
-	///      close, add margin or withdraw, and readable time is not dropped.
+	///      since the last accrual in which both the index and the quote token's price were readable,
+	///      each priced at the index current in it (_fundingSegments). The rest of the interval is
+	///      skipped, wherever in it the outage lay and whether or not it is over, so payers are never
+	///      charged for time in which they could not close, add margin or withdraw, and readable time
+	///      is not dropped.
 	/// @dev Caps the accrued time to 1 hour so a single update never covers more than one funding interval.
 	/// @dev ClearingHouse-only. Keepers advance funding through ClearingHouse.settleFunding.
 	/// @dev Funding for a gap past the cap is not charged, so a keeper must settle every market at least
@@ -619,11 +609,22 @@ contract vAMM is Initializable, UUPSUpgradeable, Ownable2StepUpgradeable, IVAMM 
 		if (swapsPaused) return;
 		uint64 nowTs = uint64(block.timestamp);
 		if (liveUntil > lastFundingTimestamp) _accrueTo(liveUntil < nowTs ? liveUntil : nowTs, _indexPrice());
-		if (lastFundingTimestamp != nowTs) {
-			lastFundingTimestamp = nowTs;
-			_storeIndexTotals(_readIndexTotals(nowTs));
-		}
+		if (lastFundingTimestamp != nowTs) lastFundingTimestamp = nowTs;
 		emit FundingSkipped(nowTs);
+	}
+
+	/// @notice Most index updates one accrual reads, newest first. The index publisher calls
+	///         onIndexPublish (through the market registry) before every publish, so an accrual
+	///         normally reads only the update current since the last one; the rest serve pokes that
+	///         failed. A stretch older than that many updates is not charged.
+	uint256 public constant MAX_INDEX_UPDATES_PER_ACCRUAL = 8;
+
+	/// @notice Accrues funding up to now at the current index, which the index oracle is about to
+	///         replace. Registry-only (MarketRegistry.onIndexPublish, called by the publisher before it
+	///         makes the new price visible), so each accrual interval normally holds a single index.
+	function onIndexPublish() external {
+		require(msg.sender == registry, "Not registry");
+		_pokeFundingInternal();
 	}
 
 	/// @dev Funding flush for the paths ClearingHouse does not drive (pause, oracle change, parameter
@@ -643,38 +644,8 @@ contract vAMM is Initializable, UUPSUpgradeable, Ownable2StepUpgradeable, IVAMM 
 		}
 	}
 
-	/// @dev For an index oracle that lists no update history: the index was readable over
-	///      (last, liveTo] and (liveFrom, now]: all of the interval, the part before its current outage,
-	///      or the parts around the outage its latest price ended (IOracleOutage; an index oracle
-	///      without it only reports a current outage, through IOracleAvailability, and an outage whose
-	///      start is unknown leaves nothing before it). `indexLive` tells whether it is readable now.
-	function _liveBounds(bool indexLive) internal view returns (uint256 liveTo, uint256 liveFrom) {
-		uint256 last = lastFundingTimestamp;
-		uint256 nowTs = block.timestamp;
-		liveTo = indexLive ? nowTs : last;
-		liveFrom = nowTs;
-		uint256 g = gasleft();
-		try IOracleOutage(oracle).lastPriceOutage() returns (uint256 since, uint256 until) {
-			if (since > nowTs) since = nowTs;
-			if (indexLive) {
-				// An outage that ended inside the interval
-				if (until > last && until <= nowTs) {
-					liveFrom = until;
-					liveTo = since > last ? (since < until ? since : until) : last;
-				}
-			} else if (until > nowTs && since > last) {
-				liveTo = since;
-			}
-		} catch {
-			_probeGas(g);
-			if (!indexLive) {
-				uint256 since = _unavailableSince(oracle, "");
-				if (since > last) liveTo = since;
-			}
-		}
-	}
-
-	/// @dev One stretch of an accrual interval: its live seconds and the index they are priced at.
+	/// @dev One stretch of an accrual interval with a single index: the seconds of it in which both the
+	///      index and the quote token's price were readable, and that index.
 	struct IndexSegment {
 		uint256 liveSeconds;
 		uint256 indexPriceX18;
@@ -692,148 +663,84 @@ contract vAMM is Initializable, UUPSUpgradeable, Ownable2StepUpgradeable, IVAMM 
 		uint256 indexSeconds;
 	}
 
-	/// @dev One reading of the index oracle's running totals (IOracleIndexCumulative); `ok` is false
-	///      when the oracle keeps none.
-	struct IndexTotals {
-		bool ok;
-		uint256 gen;
-		uint256 since;
-		uint256 readableUntil;
-		uint256 price;
-		uint256 liveSeconds;
-		uint256 priceSeconds;
+	/// @dev Where the quote token's price is read: the vault oracle and symbol (`bound` false while no
+	///      quote token is bound, when every second counts).
+	struct QuoteSource {
+		bool bound;
+		address oracle;
+		string symbol;
 	}
 
-	/// @dev The seconds of (lastFundingTimestamp, `to`] in which funding could be settled (the index
-	///      and the quote token's price both readable), with the index they are priced at. `price` is
-	///      the index read now (0 when unreadable), `totals` the index oracle's running totals at `to`.
-	///      An index oracle that keeps running totals (IOracleIndexCumulative) gives, as the difference
-	///      from the reading stored when the clock last moved, exactly the seconds in which the index
-	///      was readable and the sum of the index over them, however many updates and outages the
-	///      interval held: they are priced at that time-weighted average index. Without a comparable
-	///      stored reading (first accrual on these totals, or totals the oracle does not keep for this
-	///      bound) only the seconds after the current price's arrival are counted, so an outage is
-	///      never charged. An index oracle without totals falls back to _liveBounds: the seconds
-	///      after an outage its latest price ended are priced at the price read now, the rest at the
-	///      cache. The quote token's readable seconds are read once for the whole interval; where
-	///      both prices had an outage, only the seconds certain to have both readable are counted
-	///      (the index's readable seconds less the quote's unreadable ones).
-	function _fundingSegments(uint256 price, uint256 to, IndexTotals memory totals)
-		internal
-		view
-		returns (IndexSegment[] memory segs)
-	{
+	/// @dev The stretches of (lastFundingTimestamp, `to`] in which funding could be settled, newest
+	///      first, each priced at the index current in it. They come from the index oracle's price
+	///      history (IOracleHistory): update i is current from its arrival to the next one's and
+	///      readable up to its readableUntil, so the seconds after it went stale, and a price that was
+	///      stale on arrival, count for nothing. Within each stretch only the seconds in which the
+	///      quote token's price was readable count. Because the publisher pokes the vAMM before every
+	///      publish (onIndexPublish), the interval normally holds one update; after failed pokes up to
+	///      MAX_INDEX_UPDATES_PER_ACCRUAL are read, and anything older is not charged. `liveNow` tells
+	///      whether getPrice() answers now: if it does not while the history calls the current price
+	///      readable (an oracle failing outside its history), the current price's stretch is not
+	///      charged either. Every rule here can only leave seconds out, never charge one.
+	function _fundingSegments(uint256 to, bool liveNow) internal view returns (IndexSegment[] memory segs) {
 		uint256 last = lastFundingTimestamp;
-		segs = new IndexSegment[](2);
-		if (to <= last) {
-			assembly ("memory-safe") {
-				mstore(segs, 0)
-			}
-			return segs;
-		}
+		segs = new IndexSegment[](MAX_INDEX_UPDATES_PER_ACCRUAL);
 		uint256 n;
-		uint256 quoteDown = (to - last) - _quoteLiveSeconds(last, to);
-		if (totals.ok) {
-			(uint256 live, uint256 average) = _indexTotalsSince(totals, last, to);
-			if (live > quoteDown) segs[n++] = IndexSegment(live - quoteDown, average);
-		} else {
-			(uint256 liveTo, uint256 liveFrom) = _liveBounds(price > 0);
-			uint256 lo = liveFrom > last ? liveFrom : last;
-			// The seconds after an outage the latest price ended are priced at that price
-			if (to > lo && to - lo > quoteDown) {
-				segs[n++] = IndexSegment(to - lo - quoteDown, lo > last && price > 0 ? price : _cachedIndexPriceX18);
+		if (to > last) {
+			uint256 count = _indexUpdateCount();
+			QuoteSource memory q = _quoteSource();
+			uint256 end = to;
+			for (uint256 k = 0; k < count && k < MAX_INDEX_UPDATES_PER_ACCRUAL; k++) {
+				(uint256 at, uint256 price, uint256 readableUntil) = _indexUpdateAt(count - 1 - k);
+				uint256 start = at > last ? at : last;
+				uint256 hi = readableUntil < end ? readableUntil : end;
+				if (k == 0 && !liveNow && readableUntil >= block.timestamp) hi = start;
+				if (price != 0 && hi > start) {
+					uint256 live = _quoteLiveSeconds(q, start, hi);
+					if (live != 0) segs[n++] = IndexSegment(live, price);
+				}
+				if (at <= last) break;
+				if (at < end) end = at;
 			}
-			uint256 hi = liveTo < to ? liveTo : to;
-			if (hi > last && hi - last > quoteDown) segs[n++] = IndexSegment(hi - last - quoteDown, _cachedIndexPriceX18);
 		}
 		assembly ("memory-safe") {
 			mstore(segs, n)
 		}
 	}
 
-	/// @dev The index's readable seconds in (last, to] and their average index, from `totals` (read at
-	///      `to`). With a stored reading of the same totals taken at `last`, the exact difference;
-	///      otherwise only the seconds after the current price's arrival. None when that price arrived
-	///      after `to` (an accrual that stops before now), since the totals cannot be read before it.
-	function _indexTotalsSince(IndexTotals memory totals, uint256 last, uint256 to)
-		internal
-		view
-		returns (uint256 live, uint256 average)
-	{
-		if (totals.since == 0 || totals.since > to) return (0, 0);
-		uint256 priceSeconds;
-		if (
-			totals.gen != 0 && _indexTotalsOracle == oracle && _indexTotalsAt == last && _indexTotalsGen == totals.gen
-				&& totals.liveSeconds >= _indexTotalsLive && totals.priceSeconds >= _indexTotalsPriceSeconds
-		) {
-			live = totals.liveSeconds - _indexTotalsLive;
-			priceSeconds = totals.priceSeconds - _indexTotalsPriceSeconds;
-		} else {
-			uint256 from = totals.since > last ? totals.since : last;
-			uint256 end = totals.readableUntil < to ? totals.readableUntil : to;
-			if (end <= from) return (0, 0);
-			live = end - from;
-			priceSeconds = live * totals.price;
-		}
-		if (live != 0) average = priceSeconds / live;
-	}
-
-	/// @dev The index oracle's running totals at `t` (IOracleIndexCumulative); `ok` false when it keeps none.
-	function _readIndexTotals(uint256 t) internal view returns (IndexTotals memory r) {
+	/// @dev How many updates the index oracle lists (IOracleHistory), 0 if it lists none.
+	function _indexUpdateCount() internal view returns (uint256 count) {
 		uint256 g = gasleft();
-		(bool success, bytes memory ret) =
-			oracle.staticcall(abi.encodeCall(IOracleIndexCumulative.indexCumulative, (t)));
-		if (!success) {
+		try IOracleHistory(oracle).priceUpdateCount() returns (uint256 c) {
+			count = c;
+		} catch {
 			_probeGas(g);
-			return r;
 		}
-		if (ret.length < 192) return r;
-		(r.gen, r.since, r.readableUntil, r.price, r.liveSeconds, r.priceSeconds) =
-			abi.decode(ret, (uint256, uint256, uint256, uint256, uint256, uint256));
-		r.ok = true;
 	}
 
-	/// @dev Stores `r`, read when the funding clock moved to now, for the next accrual to difference.
-	function _storeIndexTotals(IndexTotals memory r) internal {
-		if (!r.ok || r.gen == 0 || r.liveSeconds > type(uint192).max || r.gen > type(uint64).max) return;
-		_indexTotalsOracle = oracle;
-		_indexTotalsAt = uint64(block.timestamp);
-		_indexTotalsGen = uint64(r.gen);
-		_indexTotalsLive = uint192(r.liveSeconds);
-		_indexTotalsPriceSeconds = r.priceSeconds;
+	/// @dev Update `i` of the index oracle's history; all zero (no seconds) if it cannot be read.
+	function _indexUpdateAt(uint256 i) internal view returns (uint256 at, uint256 price, uint256 readableUntil) {
+		uint256 g = gasleft();
+		try IOracleHistory(oracle).priceUpdateAt(i) returns (uint256 a, uint256 p, uint256 r) {
+			(at, price, readableUntil) = (a, p, r);
+		} catch {
+			_probeGas(g);
+		}
 	}
 
-	/// @dev The funding `segs` add, each stretch with its own premium, pay/receive/surplus split and
-	///      hourly clamp, the newest seconds first within one MAX_FUNDING_ELAPSED budget, and the live
-	///      seconds that budget used. Neighbouring segments at the same index are booked as one, so an
-	///      interval with one index rounds exactly as a single accrual.
+	/// @dev The funding `segs` add, each stretch booked with its own premium, pay/receive/surplus split
+	///      and hourly clamp, the newest seconds first within one MAX_FUNDING_ELAPSED budget, and the
+	///      live seconds that budget used.
 	function _fundingDeltas(IndexSegment[] memory segs) internal view returns (FundingDeltas memory d, uint256 live) {
 		bool book = totalLongOI > 0 && totalShortOI > 0;
 		uint256 markX18 = book ? getMarkPrice() : 0;
 		uint256 budget = MAX_FUNDING_ELAPSED;
-		uint256 runPrice;
-		uint256 runSeconds;
-		for (uint256 i = 0; i <= segs.length && budget > 0; i++) {
-			uint256 price;
-			uint256 secs;
-			if (i < segs.length) {
-				price = segs[i].indexPriceX18;
-				secs = segs[i].liveSeconds;
-				if (secs == 0) continue;
-				if (runSeconds == 0 || price == runPrice) {
-					runPrice = price;
-					runSeconds += secs;
-					continue;
-				}
-			}
-			if (runSeconds != 0) {
-				uint256 timeElapsed = runSeconds < budget ? runSeconds : budget;
-				budget -= timeElapsed;
-				d.indexSeconds += runPrice * timeElapsed;
-				if (book && runPrice != 0) _bookFunding(d, _fundingRateX18(markX18, runPrice, timeElapsed));
-			}
-			runPrice = price;
-			runSeconds = secs;
+		for (uint256 i = 0; i < segs.length && budget > 0; i++) {
+			uint256 secs = segs[i].liveSeconds < budget ? segs[i].liveSeconds : budget;
+			uint256 price = segs[i].indexPriceX18;
+			budget -= secs;
+			d.indexSeconds += price * secs;
+			if (book) _bookFunding(d, _fundingRateX18(markX18, price, secs));
 		}
 		live = MAX_FUNDING_ELAPSED - budget;
 	}
@@ -865,30 +772,36 @@ contract vAMM is Initializable, UUPSUpgradeable, Ownable2StepUpgradeable, IVAMM 
 		}
 	}
 
+	/// @dev The vault oracle and symbol that price the market's quote token.
+	function _quoteSource() internal view returns (QuoteSource memory q) {
+		address quote = quoteToken;
+		if (quote == address(0)) return q;
+		ICollateralVault vault = ICollateralVault(IVaultHolder(clearinghouse).vault());
+		q.bound = true;
+		q.oracle = vault.oracle();
+		q.symbol = vault.getConfig(quote).oracleSymbol;
+	}
+
 	/// @dev Seconds of (from, to] in which the vault oracle priced the quote token (all of them while
 	///      no quote token is bound yet). An oracle that keeps no history of its price's readability
 	///      (IOracleLiveTime) counts as readable throughout while it prices the token now, and
 	///      otherwise up to the moment it reports the price became unreadable (none if unknown).
-	function _quoteLiveSeconds(uint256 from, uint256 to) internal view returns (uint256) {
+	function _quoteLiveSeconds(QuoteSource memory q, uint256 from, uint256 to) internal view returns (uint256) {
 		if (to <= from) return 0;
-		address quote = quoteToken;
-		if (quote == address(0)) return to - from;
-		ICollateralVault vault = ICollateralVault(IVaultHolder(clearinghouse).vault());
-		address quoteOracle = vault.oracle();
-		string memory sym = vault.getConfig(quote).oracleSymbol;
+		if (!q.bound) return to - from;
 		uint256 g = gasleft();
-		try IOracleLiveTime(quoteOracle).priceLiveSeconds(sym, from, to, MAX_FUNDING_ELAPSED) returns (uint256 live) {
+		try IOracleLiveTime(q.oracle).priceLiveSeconds(q.symbol, from, to, MAX_FUNDING_ELAPSED) returns (uint256 live) {
 			return live < to - from ? live : to - from;
 		} catch {
 			_probeGas(g);
 		}
 		g = gasleft();
-		try IOracle(quoteOracle).getPrice(sym) returns (uint256 price) {
+		try IOracle(q.oracle).getPrice(q.symbol) returns (uint256 price) {
 			if (price > 0) return to - from;
 		} catch {
 			_probeGas(g);
 		}
-		uint256 since = _unavailableSince(quoteOracle, sym);
+		uint256 since = _unavailableSince(q.oracle, q.symbol);
 		if (since <= from) return 0;
 		return since < to ? since - from : to - from;
 	}
@@ -921,19 +834,20 @@ contract vAMM is Initializable, UUPSUpgradeable, Ownable2StepUpgradeable, IVAMM 
 
 	/// @dev Accrues the funding of the live seconds of (lastFundingTimestamp, `to`] (_fundingSegments)
 	///      and moves the clock to now. Uses two separate indices scaled by OI ratio; a receiver earns
-	///      at most the paying rate per unit, so total paid == total received + surplus.
+	///      at most the paying rate per unit, so total paid == total received + surplus. `price` is the
+	///      index read now (0 when getPrice() does not answer).
 	function _accrueTo(uint256 to, uint256 price) internal {
 		if (swapsPaused) return;
 		uint64 nowTs = uint64(block.timestamp);
-		if (nowTs <= lastFundingTimestamp) return;
-		IndexTotals memory totals = _readIndexTotals(to);
-		if (to > lastFundingTimestamp) {
-			IndexSegment[] memory segs = _fundingSegments(price, to, totals);
+		uint256 last = lastFundingTimestamp;
+		if (nowTs <= last) return;
+		if (to > last) {
+			IndexSegment[] memory segs = _fundingSegments(to, price > 0);
 			(FundingDeltas memory d, uint256 live) = _fundingDeltas(segs);
 			// Part of the interval was an index or quote outage: its seconds are left out
 			uint256 found;
 			for (uint256 i = 0; i < segs.length; i++) found += segs[i].liveSeconds;
-			if (found < MAX_FUNDING_ELAPSED && found < to - lastFundingTimestamp) emit FundingSkipped(nowTs);
+			if (found < MAX_FUNDING_ELAPSED && found < to - last) emit FundingSkipped(nowTs);
 			liveFundingSeconds += live;
 			if (d.indexSeconds != 0) liveIndexSeconds += d.indexSeconds;
 			_cumulativeLongPayPerUnitX18 += d.longPay;
@@ -944,7 +858,6 @@ contract vAMM is Initializable, UUPSUpgradeable, Ownable2StepUpgradeable, IVAMM 
 			_cumulativeShortSurplusPerUnitX18 += d.shortSurplus;
 		}
 		lastFundingTimestamp = nowTs;
-		_storeIndexTotals(to == nowTs ? totals : _readIndexTotals(nowTs));
 	}
 
 	/// @dev Accrue funding over the time it could be settled in, then refresh the oracle cache.
@@ -986,7 +899,6 @@ contract vAMM is Initializable, UUPSUpgradeable, Ownable2StepUpgradeable, IVAMM 
 			// Skip the paused interval for funding so it doesn't retroactively accrue. Only on a
 			// paused-to-unpaused transition: a redundant unpause must not erase funding owed.
 			lastFundingTimestamp = uint64(block.timestamp);
-			_storeIndexTotals(_readIndexTotals(block.timestamp));
 			// Refresh the index cached at pause time so the first accrual prices against the current index
 			try IOracle(oracle).getPrice() returns (uint256 price) {
 				if (price > 0) _cachedIndexPriceX18 = price;
@@ -1028,8 +940,6 @@ contract vAMM is Initializable, UUPSUpgradeable, Ownable2StepUpgradeable, IVAMM 
 		require(price > 0, "oracle price=0");
 		oracle = newOracle;
 		_cachedIndexPriceX18 = price;
-		// The new oracle's totals, for the first accrual on it (only used while the clock reads now)
-		_storeIndexTotals(_readIndexTotals(block.timestamp));
 		emit OracleChanged(newOracle);
 	}
 

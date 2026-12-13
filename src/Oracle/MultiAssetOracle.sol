@@ -2,7 +2,7 @@
 pragma solidity 0.8.28;
 
 import {Ownable, Ownable2Step} from "@openzeppelin/contracts/access/Ownable2Step.sol";
-import {IndexTotals} from "./IndexTotals.sol";
+import {IIndexPublishListener} from "../Interfaces/IOracle.sol";
 
 /// @dev MarketRegistry's view of which oracle assets its markets read.
 interface IMarketRegistryAssetUse {
@@ -16,7 +16,7 @@ interface IMarketRegistryAssetUse {
  *      Ownership moves in two steps (Ownable2Step) and cannot be renounced: the owner is the only
  *      price writer.
  */
-contract MultiAssetOracle is Ownable2Step, IndexTotals {
+contract MultiAssetOracle is Ownable2Step {
     // --- Errors ---
     error InvalidPrice();
     error InvalidAssetId();
@@ -38,8 +38,8 @@ contract MultiAssetOracle is Ownable2Step, IndexTotals {
         uint256 price;
         uint64 at;
     }
-    /// @dev Every price of an asset, oldest first. The adapters read their outage history and funding
-    ///      settlement its index history from it.
+    /// @dev Every price of an asset, oldest first. Funding settlement reads the index history from it
+    ///      through the adapters (IOracleHistory).
     mapping(bytes32 => PriceUpdate[]) internal _priceUpdates;
     /// @dev Where the list of an asset's current registration starts: a removed asset's prices are skipped.
     mapping(bytes32 => uint256) internal _priceUpdatesFrom;
@@ -48,7 +48,8 @@ contract MultiAssetOracle is Ownable2Step, IndexTotals {
     mapping(bytes32 => bool) public registeredAssets;
 
     /// @notice The MarketRegistry whose markets read this oracle through MultiAssetOracleAdapters.
-    ///         MarketRegistry only lists such an adapter when this names it.
+    ///         MarketRegistry only lists such an adapter when this names it, and every price update
+    ///         first calls its publish hook, so those markets accrue funding at the price being replaced.
     address public marketRegistry;
 
     // --- Events ---
@@ -80,7 +81,6 @@ contract MultiAssetOracle is Ownable2Step, IndexTotals {
         prices[assetId] = initialPrice;
         lastUpdated[assetId] = block.timestamp;
         _recordPriceUpdate(assetId, initialPrice);
-        _publishTotals(assetId, initialPrice, block.timestamp);
 
         emit AssetRegistered(assetId, initialPrice);
         emit PriceUpdated(assetId, initialPrice, block.timestamp);
@@ -113,7 +113,6 @@ contract MultiAssetOracle is Ownable2Step, IndexTotals {
         delete prices[assetId];
         delete lastUpdated[assetId];
         _priceUpdatesFrom[assetId] = _priceUpdates[assetId].length;
-        _restartTotals(assetId);
 
         emit AssetRemoved(assetId);
     }
@@ -126,10 +125,10 @@ contract MultiAssetOracle is Ownable2Step, IndexTotals {
     function updatePrice(bytes32 assetId, uint256 newPrice) external onlyOwner assetExists(assetId) {
         if (newPrice == 0) revert InvalidPrice();
 
+        _notifyPublish(assetId);
         prices[assetId] = newPrice;
         lastUpdated[assetId] = block.timestamp;
         _recordPriceUpdate(assetId, newPrice);
-        _publishTotals(assetId, newPrice, block.timestamp);
 
         emit PriceUpdated(assetId, newPrice, block.timestamp);
     }
@@ -147,10 +146,10 @@ contract MultiAssetOracle is Ownable2Step, IndexTotals {
             if (!registeredAssets[assetId]) revert AssetNotRegistered();
             if (newPrice == 0) revert InvalidPrice();
 
+            _notifyPublish(assetId);
             prices[assetId] = newPrice;
             lastUpdated[assetId] = block.timestamp;
             _recordPriceUpdate(assetId, newPrice);
-            _publishTotals(assetId, newPrice, block.timestamp);
 
             emit PriceUpdated(assetId, newPrice, block.timestamp);
         }
@@ -168,25 +167,12 @@ contract MultiAssetOracle is Ownable2Step, IndexTotals {
         }
     }
 
-    /// @dev IndexTotals: the asset's latest price (reaches readers and is stamped when it is set).
-    function _latestPrice(bytes32 assetId)
-        internal
-        view
-        override
-        returns (bool registered, uint256 at, uint256 price, uint256 stampedAt)
-    {
-        registered = registeredAssets[assetId];
-        PriceUpdate[] storage list = _priceUpdates[assetId];
-        uint256 n = list.length;
-        if (registered && n > _priceUpdatesFrom[assetId]) {
-            PriceUpdate storage u = list[n - 1];
-            return (true, u.at, u.price, u.at);
-        }
-    }
-
-    /// @dev IndexTotals: only the owner names the staleness bounds to keep totals for.
-    function _authorizeTotals() internal view override {
-        _checkOwner();
+    /// @dev Calls the market registry's publish hook (IIndexPublishListener) before a price of `assetId`
+    ///      changes, so every vAMM reading it accrues funding at the price being replaced. A market is
+    ///      only listed with an adapter whose oracle names its registry.
+    function _notifyPublish(bytes32 assetId) internal {
+        address registry = marketRegistry;
+        if (registry != address(0)) IIndexPublishListener(registry).onIndexPublish(assetId);
     }
 
     // --- View Functions ---
