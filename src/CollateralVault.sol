@@ -111,14 +111,18 @@ contract CollateralVault is ICollateralVault, IBudgetedSender, AccessControlDefa
 
     /// @notice Set the global Oracle contract used for valuation.
     /// @dev The oracle cannot be zero, and it must return a non-zero price now for the symbol of every
-    ///      registered token the vault holds: valuing a held balance through an oracle that cannot
-    ///      price it reverts top-ups, closes, liquidations and withdrawals for its holders.
+    ///      registered token the vault owes to a holder (a positive liability, totalBalances): valuing
+    ///      a credited balance through an oracle that cannot price it reverts top-ups, closes,
+    ///      liquidations and withdrawals for its holders. Which tokens need a price is read from the
+    ///      vault's own ledger, never from its raw token balance: tokens sent to the vault outside
+    ///      deposit belong to no holder and are never valued, so a plain transfer cannot make a
+    ///      migration revert.
     /// @param _oracle Oracle address implementing getPrice(symbol) returning 1e18 price.
     function setOracle(address _oracle) external onlyAllowed override {
         require(_oracle != address(0), "CV: oracle=0");
         address[] memory tokens = registeredTokens;
         for (uint256 i = 0; i < tokens.length; i++) {
-            if (IERC20(tokens[i]).balanceOf(address(this)) == 0) continue;
+            if (_liability(tokens[i]) == 0) continue;
             try Oracle(_oracle).getPrice(collateralConfigs[tokens[i]].oracleSymbol) returns (uint256 pxX18) {
                 require(pxX18 > 0, "CV: oracle price 0");
             } catch {
