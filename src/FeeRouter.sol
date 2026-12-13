@@ -21,6 +21,9 @@ interface IRouterDependencies {
 /// @notice Token-specific router that receives fees and routes to InsuranceFund.
 /// @dev Deploy one instance per quote token. Clearinghouse should transfer tokens here first, then call hooks.
 contract FeeRouter is IFeeRouter, Ownable2Step {
+	/// @dev Result of probeZeroTransfer, carried by its revert.
+	error ZeroTransferProbe(bool ok);
+
 	using SafeERC20 for IERC20;
 
 	uint256 public constant BPS_DENOMINATOR = 10_000;
@@ -120,9 +123,10 @@ contract FeeRouter is IFeeRouter, Ownable2Step {
 	///      is then pulled half first (rounded down: with a surcharge no larger than the part, the part
 	///      and its surcharge never exceed the share the router holds), which shows the surcharge, and
 	///      then what still fits, so the fee is routed instead of staying booked in the ClearingHouse.
-	///      A share of one unit has no smaller part: when its whole pull fails it stays with the
-	///      treasury. Any other failure of the fund repeats on the first half and reverts as before;
-	///      a second part that does not fit is left with the treasury.
+	///      A share of one unit has no smaller part: when its whole pull fails for want of tokens it
+	///      stays with the treasury, and any other failure of it reverts. For a larger share, any other
+	///      failure of the fund repeats on the first half and reverts as before; a second part that does
+	///      not fit is left with the treasury.
 	///      A share (or its first half) that the token delivers to the fund as nothing, e.g. dust
 	///      under a fee taken from the recipient, is refused by the fund ("IF: no tokens received");
 	///      that pull is undone and the share stays with the treasury instead of reverting the fee's
@@ -138,6 +142,15 @@ contract FeeRouter is IFeeRouter, Ownable2Step {
 			if (_nothingReceived(err)) {
 				token.forceApprove(address(fund), 0);
 				return 0;
+			}
+			// A one-unit share has no half to retry with, so its failure is classified here: it stays
+			// with the treasury only when it failed for want of tokens (the router holds less than two
+			// units and a transfer of nothing to the fund goes through). A paused or blocked token or a
+			// refusing fund fails that probe too and reverts, as it does for a larger share.
+			if (share == 1 && !(token.balanceOf(address(this)) < 2 && _zeroTransferSucceeds(address(fund)))) {
+				assembly ("memory-safe") {
+					revert(add(err, 32), mload(err))
+				}
 			}
 		}
 		pulled = share / 2;
@@ -166,6 +179,27 @@ contract FeeRouter is IFeeRouter, Ownable2Step {
 			}
 		}
 		token.forceApprove(address(fund), 0);
+	}
+
+	/// @dev Self-call of _zeroTransferSucceeds: transfers nothing from the router to `to` and always
+	///      reverts, reporting whether the transfer went through, so it leaves nothing behind.
+	function probeZeroTransfer(address to) external {
+		require(msg.sender == address(this), "FR: self only");
+		(bool success, bytes memory ret) = quoteToken.call(abi.encodeCall(IERC20.transfer, (to, 0)));
+		bool ok = success && (ret.length == 0 ? quoteToken.code.length != 0 : (ret.length >= 32 && abi.decode(ret, (bool))));
+		revert ZeroTransferProbe(ok);
+	}
+
+	/// @dev Whether a transfer of nothing from the router to `to` would go through (undone afterwards).
+	function _zeroTransferSucceeds(address to) internal returns (bool ok) {
+		try this.probeZeroTransfer(to) {}
+		catch (bytes memory r) {
+			if (r.length == 36 && bytes4(r) == ZeroTransferProbe.selector) {
+				assembly ("memory-safe") {
+					ok := mload(add(r, 36))
+				}
+			}
+		}
 	}
 
 	/// @dev True for the fund's refusal of a pull that delivered no tokens.

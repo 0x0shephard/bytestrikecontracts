@@ -359,3 +359,118 @@ contract AuditFixesPart2Round32_66SweepTest is BaseTest {
         );
     }
 }
+
+/// @dev Refuses every transfer while paused, whatever the amount
+contract Round32PausableToken is MockERC20 {
+    bool public paused;
+
+    constructor() MockERC20("Pause", "PAU", 6) {}
+
+    function setPaused(bool p) external {
+        paused = p;
+    }
+
+    function _update(address from, address to, uint256 value) internal override {
+        require(!paused || from == address(0), "paused");
+        super._update(from, to, value);
+    }
+}
+
+/// @notice Finding 66, follow-up: a failure unrelated to the budget reverts whatever the amount, also
+///         for a single unit (which has no half to retry with) and when the holder holds less than
+///         twice the amount, while a failure for want of tokens still sends nothing.
+contract AuditFixesPart2Round32_66OneUnitTest is Test {
+    address internal ch = makeAddr("ch");
+    address internal to = makeAddr("to");
+    address internal alice = makeAddr("alice");
+
+    function _vaultHolding(MockERC20 token, uint256 amount) internal returns (CollateralVault vault) {
+        vault = new CollateralVault();
+        vault.setClearinghouse(address(this));
+        vault.registerCollateral(
+            ICollateralVault.CollateralConfig({
+                token: address(token),
+                baseUnit: 1e6,
+                haircutBps: 0,
+                liqIncentiveBps: 0,
+                cap: 0,
+                accountCap: 0,
+                enabled: true,
+                depositPaused: false,
+                withdrawPaused: false,
+                oracleSymbol: "X"
+            })
+        );
+        token.mint(alice, 2 * amount); // room for a sender surcharge on the deposit
+        vm.prank(alice);
+        token.approve(address(vault), type(uint256).max);
+        vault.deposit(address(token), amount, alice);
+    }
+
+    function test_OneUnitWithdrawalToABlockedRecipientReverts() public {
+        Round32BlockingToken token = new Round32BlockingToken();
+        CollateralVault vault = _vaultHolding(token, 1);
+        token.setBlocked(to);
+        vm.expectRevert(bytes("blocked"));
+        vault.withdrawWithin(alice, address(token), 1, to);
+    }
+
+    function test_OneUnitWithdrawalOfAPausedTokenReverts() public {
+        Round32PausableToken token = new Round32PausableToken();
+        CollateralVault vault = _vaultHolding(token, 1);
+        token.setPaused(true);
+        vm.expectRevert(bytes("paused"));
+        vault.withdrawWithin(alice, address(token), 1, to);
+        // also with a balance below twice a larger amount, where the half step would have run
+        token.setPaused(false);
+        CollateralVault vault3 = _vaultHolding(token, 3);
+        token.setPaused(true);
+        vm.expectRevert(bytes("paused"));
+        vault3.withdrawWithin(alice, address(token), 3, to);
+    }
+
+    function test_OneUnitUnderASurchargeStillSendsNothing() public {
+        Round32FullSurchargeToken token = new Round32FullSurchargeToken();
+        CollateralVault vault = _vaultHolding(token, 1);
+        (uint256 received, uint256 debited) = vault.withdrawWithin(alice, address(token), 1, to);
+        assertEq(received, 0);
+        assertEq(debited, 0);
+        assertEq(vault.balanceOf(alice, address(token)), 1, "kept booked");
+    }
+
+    function test_OneUnitPayoutOfAPausedTokenReverts() public {
+        Round32PausableToken token = new Round32PausableToken();
+        InsuranceFund fund = new InsuranceFund(address(token), ch);
+        token.mint(address(this), 1);
+        token.approve(address(fund), type(uint256).max);
+        fund.donate(1);
+        token.setPaused(true);
+        vm.prank(ch);
+        vm.expectRevert(bytes("paused"));
+        fund.payout(to, 1);
+    }
+
+    function test_OneUnitFundShareOfAPausedTokenReverts() public {
+        Round32PausableToken token = new Round32PausableToken();
+        InsuranceFund fund = new InsuranceFund(address(token), ch);
+        FeeRouter router = new FeeRouter(address(token), address(fund), makeAddr("treasury"), ch, 10_000, 10_000);
+        fund.setFeeRouter(address(router), true);
+        token.mint(address(router), 1);
+        token.setPaused(true);
+        vm.prank(ch);
+        vm.expectRevert(bytes("paused"));
+        router.onTradeFee(1);
+    }
+
+    function test_OneUnitFundShareUnderASurchargeStaysWithTheTreasury() public {
+        Round32FullSurchargeToken token = new Round32FullSurchargeToken();
+        InsuranceFund fund = new InsuranceFund(address(token), ch);
+        FeeRouter router = new FeeRouter(address(token), address(fund), makeAddr("treasury"), ch, 10_000, 10_000);
+        fund.setFeeRouter(address(router), true);
+        token.mint(address(router), 1);
+        vm.prank(ch);
+        router.onTradeFee(1);
+        assertEq(fund.totalReceived(), 0);
+        assertEq(token.balanceOf(address(router)), 1);
+    }
+}

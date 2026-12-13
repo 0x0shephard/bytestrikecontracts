@@ -67,7 +67,8 @@ library BudgetedTransfer {
     }
 
     /// @dev Runs one transfer through the self-call. Returns false when it would exceed `maxLoss`
-    ///      (OverBudget) and bubbles any other failure.
+    ///      (OverBudget: it lost too much, or failed for want of tokens) and bubbles any other failure,
+    ///      so a zero half (an amount of 1) never turns a paused or blocked token into "nothing sent".
     function trySend(IERC20 token, address to, uint256 amount, uint256 maxLoss)
         private
         returns (bool ok, uint256 loss)
@@ -83,9 +84,13 @@ library BudgetedTransfer {
     }
 
     /// @notice Body of IBudgetedSender.budgetedSend: transfers `amount` and reverts with OverBudget
-    ///         when this contract's balance fell by more than `maxLoss`, or when the transfer fails
-    ///         while the balance is below twice the amount (a surcharge no larger than the amount can
-    ///         make it fail for want of tokens). Any other failure is bubbled. Returns the loss.
+    ///         when this contract's balance fell by more than `maxLoss`, or when the transfer fails for
+    ///         want of tokens: the balance is below twice the amount (a surcharge no larger than the
+    ///         amount can then exhaust it) and a transfer of nothing to the same recipient goes
+    ///         through, so the failure depends on the amount. Any other failure (a paused token, a
+    ///         blocked sender or recipient, a refused recipient) fails the zero transfer too and is
+    ///         bubbled, whatever the amount, so the caller never reads it as "nothing fits".
+    ///         Returns the loss.
     function sendCapped(address token, address to, uint256 amount, uint256 maxLoss)
         internal
         returns (uint256 loss)
@@ -94,7 +99,8 @@ library BudgetedTransfer {
         uint256 balanceBefore = IERC20(token).balanceOf(address(this));
         (bool success, bytes memory ret) = token.call(abi.encodeCall(IERC20.transfer, (to, amount)));
         if (!success || (ret.length == 0 ? token.code.length == 0 : !abi.decode(ret, (bool)))) {
-            if (balanceBefore / 2 < amount) revert OverBudget();
+            // The frame reverts either way, so the probe transfer leaves nothing behind
+            if (balanceBefore / 2 < amount && _transferSucceeds(token, to, 0)) revert OverBudget();
             if (!success) {
                 assembly ("memory-safe") {
                     revert(add(ret, 32), mload(ret))
@@ -105,5 +111,13 @@ library BudgetedTransfer {
         uint256 balanceAfter = IERC20(token).balanceOf(address(this));
         loss = balanceBefore > balanceAfter ? balanceBefore - balanceAfter : 0;
         if (loss > maxLoss) revert OverBudget();
+    }
+
+    /// @dev Whether `token.transfer(to, amount)` goes through (a call that returns false or nothing
+    ///      from an address without code counts as failed). Callers undo it by reverting.
+    function _transferSucceeds(address token, address to, uint256 amount) private returns (bool) {
+        (bool success, bytes memory ret) = token.call(abi.encodeCall(IERC20.transfer, (to, amount)));
+        if (!success) return false;
+        return ret.length == 0 ? token.code.length != 0 : (ret.length >= 32 && abi.decode(ret, (bool)));
     }
 }
