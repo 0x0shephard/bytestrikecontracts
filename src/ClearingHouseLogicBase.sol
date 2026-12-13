@@ -126,11 +126,25 @@ abstract contract ClearingHouseLogicBase {
             : h.cumulativeX18;
     }
 
+    /// @dev Holding fee a settlement charges a position up to index `feeIndex`: _holdingFeeGross less
+    ///      the position's holding fee rounding credit (holdingFeeRoundCreditX18), which the settlement
+    ///      takes off the fee first (ClearingHouseFunding._chargeHoldingFee).
+    function _holdingFeeDue(IClearingHouse.PositionView storage position, address oracle, uint256 feeIndex)
+        internal
+        view
+        returns (uint256)
+    {
+        uint256 gross = _holdingFeeGross(position, oracle, feeIndex);
+        if (gross == 0) return 0;
+        uint256 credit = position.holdingFeeRoundCreditX18;
+        return gross > credit ? gross - credit : 0;
+    }
+
     /// @dev Holding fee a position owes up to index `feeIndex`: its absolute size times the index's
     ///      growth since the position's snapshot (the index already integrates the index price over
     ///      time), rounded up. 0 if the index price cannot be read (funding settlement is then
     ///      skipped as well).
-    function _holdingFeeDue(IClearingHouse.PositionView storage position, address oracle, uint256 feeIndex)
+    function _holdingFeeGross(IClearingHouse.PositionView storage position, address oracle, uint256 feeIndex)
         internal
         view
         returns (uint256)
@@ -510,6 +524,11 @@ abstract contract ClearingHouseLogicBase {
     ///      last part paid) like any funding debit (_chargeFunding): the paid surplus share is booked
     ///      to fundingSurplus and the rest of what was paid goes into the market's pot; the unpaid
     ///      part is carried as funding debt with up to its size of the surplus share.
+    ///      The position's funding rounding credit (what earlier debits' rounding up to whole token
+    ///      units took beyond them, held in the pot) is taken off the debit first, and what this
+    ///      debit's rounding takes beyond it becomes the credit (_roundingExcessX18). The surplus share
+    ///      the credit covers is booked to fundingSurplus out of the pot. So repeated settlements of a
+    ///      position take the round-up once in total, and no caller can charge it once per call.
     function _chargeToPot(
         address account,
         bytes32 marketId,
@@ -518,11 +537,32 @@ abstract contract ClearingHouseLogicBase {
         uint256 debitX18,
         uint256 surplusX18
     ) internal {
+        uint256 credit = position.fundingRoundCreditX18;
+        if (credit != 0) {
+            uint256 used = credit < debitX18 ? credit : debitX18;
+            credit -= used;
+            debitX18 -= used;
+        }
         (uint256 paid, uint256 unpaidX18) = _chargeFunding(account, marketId, position, quoteToken, debitX18);
-        uint256 carried = surplusX18 < unpaidX18 ? surplusX18 : unpaidX18;
+        credit += _roundingExcessX18(paid, debitX18, unpaidX18, quoteToken);
+        if (credit != position.fundingRoundCreditX18) position.fundingRoundCreditX18 = credit;
+        // The surplus share is the last part of the (credited) debit paid.
+        uint256 payingSurplusX18 = surplusX18 < debitX18 ? surplusX18 : debitX18;
+        uint256 carried = payingSurplusX18 < unpaidX18 ? payingSurplusX18 : unpaidX18;
         position.fundingDebt += unpaidX18;
         position.fundingDebtSurplus += carried;
         uint256 toSurplus = _pnlToQuoteUnits(surplusX18 - carried, quoteToken, false);
+        if (toSurplus > paid) {
+            // The surplus share the credit covered comes out of the pot, which holds its units.
+            uint256 pot = fundingPot[marketId];
+            uint256 take = toSurplus - paid;
+            if (take > pot) take = pot;
+            toSurplus = paid + take;
+            if (take != 0) {
+                fundingPot[marketId] = pot - take;
+                emit IClearingHouse.FundingPotMoved(marketId, account, -int256(take), 0);
+            }
+        }
         if (toSurplus != 0) fundingSurplus[marketId] += toSurplus;
         if (paid > toSurplus) {
             fundingPot[marketId] += paid - toSurplus;
@@ -577,6 +617,20 @@ abstract contract ClearingHouseLogicBase {
             unpaidX18 -= pX18;
             if (!capped) break;
         }
+    }
+
+    /// @dev Value (1e18) by which the `paid` token units a debit of `debitX18` took exceed the part of
+    ///      it they settled (`debitX18` less `unpaidX18`): the rounding up to whole token units, under
+    ///      one unit; zero when nothing was paid or the debit was capped.
+    function _roundingExcessX18(uint256 paid, uint256 debitX18, uint256 unpaidX18, address quoteToken)
+        internal
+        view
+        returns (uint256)
+    {
+        if (paid == 0) return 0;
+        uint256 paidX18 = Calculations.mulDiv(paid, 1e18, ICollateralVault(vault).getConfig(quoteToken).baseUnit);
+        uint256 settledX18 = debitX18 - unpaidX18;
+        return paidX18 > settledX18 ? paidX18 - settledX18 : 0;
     }
 
     /// @dev The account's quote-token balance, its value (_quoteValueX18) and the backing a debit

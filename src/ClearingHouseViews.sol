@@ -215,6 +215,9 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
         r.owed = _owedPenaltyShares(account, r.quote, marketId);
         // Debt each market carries after the first pass: its unpaid funding plus its unpaid holding fee.
         uint256[] memory debt = new uint256[](n);
+        // The funding rounding credit each market's position holds as the replay goes
+        // (ClearingHouseLogicBase._chargeToPot).
+        uint256[] memory credit = new uint256[](n);
         bool[] memory sameQuote = new bool[](n);
         IMarketRegistry.Market[] memory mks = new IMarketRegistry.Market[](n);
         uint256 target;
@@ -236,17 +239,19 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
             uint256 surplus = newSurplus + p.fundingDebtSurplus;
             int256 x = funding + int256(newSurplus) + int256(fundingClaims[account][markets[i]])
                 - int256(p.fundingDebt) + int256(p.fundingDebtSurplus);
+            credit[i] = p.fundingRoundCreditX18;
             if (x > 0) {
                 surplus = _replayPotPayment(r, i, uint256(x), surplus, fundingPot[markets[i]]);
-                if (surplus != 0) debt[i] = _replayDebit(r, i, surplus);
+                if (surplus != 0) debt[i] = _replayCreditedDebit(r, i, surplus, credit);
             } else if (uint256(-x) + surplus != 0) {
-                debt[i] = _replayDebit(r, i, uint256(-x) + surplus);
+                debt[i] = _replayCreditedDebit(r, i, uint256(-x) + surplus, credit);
             }
+            // The fee is already net of the position's holding fee rounding credit (_holdingFeeDue).
             if (fee != 0) debt[i] += _replayDebit(r, i, fee);
         }
         // The retry of the markets left in debt.
         for (uint256 i = 0; i < n; i++) {
-            if (debt[i] != 0) debt[i] = _replayDebit(r, i, debt[i]);
+            if (debt[i] != 0) debt[i] = _replayCreditedDebit(r, i, debt[i], credit);
         }
         debtLeft = debt[target];
         margin = int256(_backedMargin(r, r.margin[target])) - int256(debt[target]);
@@ -263,9 +268,10 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
         if (paid > pot) paid = pot;
         if (paid == 0) return surplusX18;
         uint256 paidX18 = Calculations.mulDiv(paid, 1e18, r.baseUnit);
-        uint256 toSurplusX18 = paidX18 < surplusX18 ? paidX18 : surplusX18;
-        uint256 toSurplus = Calculations.mulDivRoundingUp(toSurplusX18, r.baseUnit, 1e18);
-        uint256 credit = toSurplus < paid ? paid - toSurplus : 0;
+        // The surplus share in whole units, rounded down; the fraction left stays uncovered.
+        uint256 toSurplus = Calculations.mulDiv(paidX18 < surplusX18 ? paidX18 : surplusX18, r.baseUnit, 1e18);
+        uint256 toSurplusX18 = Calculations.mulDiv(toSurplus, 1e18, r.baseUnit);
+        uint256 credit = paid - toSurplus;
         if (credit != 0) {
             // Margin is the value of what the balance grew by, as ClearingHouseLogicBase._credit measures it.
             uint256 before = r.bal;
@@ -320,6 +326,8 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
         uint256 reserved;
         uint256 baseUnit;
         uint256 owed;
+        // What the last uncapped replayed debit paid beyond the debit (_replayDebit)
+        uint256 excess;
         uint256[] margin;
     }
 
@@ -335,6 +343,20 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
         if (p.size == 0) return (0, 0);
         funding = _pendingFundingRaw(p, m.vamm);
         fee = _holdingFeeDue(p, m.oracle, _holdingFeeIndex(marketId, m.vamm));
+    }
+
+    /// @dev Replays ClearingHouseLogicBase._chargeToPot of `debit` against market `i`: the market's
+    ///      funding rounding credit `credit[i]` is taken off the debit first, and what the debit's
+    ///      rounding up to token units takes beyond it becomes the credit. Returns the part unpaid.
+    function _replayCreditedDebit(FundingReplay memory r, uint256 i, uint256 debit, uint256[] memory credit)
+        internal
+        view
+        returns (uint256 unpaid)
+    {
+        uint256 used = credit[i] < debit ? credit[i] : debit;
+        r.excess = 0;
+        unpaid = _replayDebit(r, i, debit - used);
+        credit[i] = credit[i] - used + r.excess;
     }
 
     /// @dev Replays ClearingHouseLogicBase._chargeFunding of `debit` against market `i` (repeated while a
@@ -357,8 +379,12 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
         if (cut > r.margin[i]) cut = r.margin[i];
         r.margin[i] -= cut;
         r.reserved = r.reserved > cut ? r.reserved - cut : 0;
+        uint256 paidX18 = Calculations.mulDiv(paid, 1e18, r.baseUnit);
         // A capped debit that paid something is charged again on the backing it left.
-        return paid < units ? _replayDebit(r, i, debit - Calculations.mulDiv(paid, 1e18, r.baseUnit)) : 0;
+        if (paid < units) return _replayDebit(r, i, debit - paidX18);
+        // The units paid beyond the debit (ClearingHouseLogicBase._roundingExcessX18)
+        r.excess = paidX18 > debit ? paidX18 - debit : 0;
+        return 0;
     }
 
     /// @notice Free quote value the account can spend or move into margin: the value of its balance

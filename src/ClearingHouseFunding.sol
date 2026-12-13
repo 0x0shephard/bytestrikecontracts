@@ -179,6 +179,10 @@ contract ClearingHouseFunding is ClearingHouseLogicBase {
     ///      collateral, the units debited credited to the market's fee router (booked for sweepFees)
     ///      or, without a router, to the funding surplus for the insurance fund. The unpaid part is carried
     ///      as funding debt with a surplus share, so once paid it goes to the insurance fund.
+    ///      The position's holding fee rounding credit (what earlier fee debits' rounding up to whole
+    ///      token units took beyond the fee, already at the destination) is taken off the fee first,
+    ///      and what this debit's rounding takes beyond it becomes the credit, so repeated settlements
+    ///      take the round-up once in total.
     function _chargeHoldingFee(
         address account,
         bytes32 marketId,
@@ -186,9 +190,17 @@ contract ClearingHouseFunding is ClearingHouseLogicBase {
         IMarketRegistry.Market memory m,
         uint256 feeX18
     ) internal {
+        uint256 credit = position.holdingFeeRoundCreditX18;
+        if (credit != 0) {
+            uint256 used = credit < feeX18 ? credit : feeX18;
+            credit -= used;
+            feeX18 -= used;
+        }
         // The fee's destination is credited the token units the payer was debited (rounded up, and
         // clamped to its balance), so no unit leaves the payer without reaching the destination.
         (uint256 units, uint256 unpaidX18) = _chargeFunding(account, marketId, position, m.quoteToken, feeX18);
+        credit += _roundingExcessX18(units, feeX18, unpaidX18, m.quoteToken);
+        if (credit != position.holdingFeeRoundCreditX18) position.holdingFeeRoundCreditX18 = credit;
         position.fundingDebt += unpaidX18;
         position.fundingDebtSurplus += unpaidX18;
         if (units == 0) return;
@@ -299,7 +311,7 @@ contract ClearingHouseFunding is ClearingHouseLogicBase {
 
         // The holding fee accrued since the last settlement, charged after funding (finding 26).
         {
-            uint256 feeX18 = _holdingFeeDue(position, m.oracle, feeIndex);
+            uint256 feeX18 = _holdingFeeGross(position, m.oracle, feeIndex);
             position.lastHoldingFeeIndexX18 = feeIndex;
             if (feeX18 != 0) _chargeHoldingFee(account, marketId, position, m, feeX18);
         }
@@ -330,11 +342,11 @@ contract ClearingHouseFunding is ClearingHouseLogicBase {
         fundingClaims[account][marketId] = dueX18 - paidX18;
         if (paid == 0) return surplusX18;
         fundingPot[marketId] = pot - paid;
-        uint256 toSurplusX18 = paidX18 < surplusX18 ? paidX18 : surplusX18;
-        // The surplus share is booked rounded up (within the payment), so its fraction of a unit is
-        // not credited to the account.
-        uint256 toSurplus = _pnlToQuoteUnits(toSurplusX18, quoteToken, true);
-        if (toSurplus > paid) toSurplus = paid;
+        // The surplus share is booked in whole units, rounded down; the fraction of a unit left is
+        // returned with the share not covered, which the caller charges as a debit (_chargeToPot),
+        // so its round-up is credited to the position instead of taken at every settlement.
+        uint256 toSurplus = _pnlToQuoteUnits(paidX18 < surplusX18 ? paidX18 : surplusX18, quoteToken, false);
+        uint256 toSurplusX18 = Calculations.mulDiv(toSurplus, 1e18, ICollateralVault(vault).getConfig(quoteToken).baseUnit);
         if (toSurplus != 0) fundingSurplus[marketId] += toSurplus;
         uint256 credit = paid - toSurplus;
         if (credit != 0) {

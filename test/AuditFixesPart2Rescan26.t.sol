@@ -98,15 +98,20 @@ contract AuditFixesPart2Rescan26Test is BaseTest {
         assertEq(clearingHouse.pendingTradeFees(address(feeRouter), address(usdc)) - pendingBefore, 1, "pending fee");
         assertEq(usdc.balanceOf(address(vault)), physicalBefore, "vault tokens moved");
 
+        // What the unit took beyond the fee is the position's credit (finding 81), so the next
+        // second's fee is paid from it and no second unit is debited.
+        uint256 credit = clearingHouse.getPosition(alice, ETH_PERP).holdingFeeRoundCreditX18;
+        assertGt(credit, 0, "no rounding credit");
         vm.warp(block.timestamp + 1);
         clearingHouse.settleFunding(ETH_PERP, alice);
-        assertEq(payerBefore - vault.balanceOf(alice, address(usdc)), 2, "repeat payer debit");
-        assertEq(vault.balanceOf(address(feeRouter), address(usdc)) - routerBefore, 2, "repeat router booking");
-        assertEq(clearingHouse.pendingTradeFees(address(feeRouter), address(usdc)) - pendingBefore, 2, "repeat pending fee");
+        assertEq(payerBefore - vault.balanceOf(alice, address(usdc)), 1, "repeat payer debit");
+        assertEq(vault.balanceOf(address(feeRouter), address(usdc)) - routerBefore, 1, "repeat router booking");
+        assertEq(clearingHouse.pendingTradeFees(address(feeRouter), address(usdc)) - pendingBefore, 1, "repeat pending fee");
+        assertLt(clearingHouse.getPosition(alice, ETH_PERP).holdingFeeRoundCreditX18, credit, "credit not used");
 
-        // The booked units reach the router.
+        // The booked unit reaches the router.
         uint256 delivered = usdc.balanceOf(address(feeRouter)) + usdc.balanceOf(address(insuranceFund));
         clearingHouse.sweepFees(address(feeRouter), address(usdc));
-        assertEq(usdc.balanceOf(address(feeRouter)) + usdc.balanceOf(address(insuranceFund)) - delivered, 2);
+        assertEq(usdc.balanceOf(address(feeRouter)) + usdc.balanceOf(address(insuranceFund)) - delivered, 1);
     }
 }

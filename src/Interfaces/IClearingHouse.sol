@@ -40,6 +40,14 @@ interface IClearingHouse {
         // penaltyCap together, however they are split and whether or not the position recovered in
         // between. Reset by the owner's next trade.
         uint256 liquidationSizeRef;
+        // What the position's funding debits, rounded up to whole quote-token units, took beyond the
+        // debits (under one unit, in quote value 1e18). The units are in the market's pot, and the
+        // position's next funding debit is reduced by this credit first, so settling a position
+        // repeatedly charges the round-up once in total, not once per settlement.
+        uint256 fundingRoundCreditX18;
+        // The same for the position's holding fee debits, whose units went to the fee's destination:
+        // the position's next holding fee is reduced by it first.
+        uint256 holdingFeeRoundCreditX18;
     }
 
     struct MarketRiskParams {
