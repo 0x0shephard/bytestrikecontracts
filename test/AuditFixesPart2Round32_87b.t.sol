@@ -19,8 +19,9 @@ contract AuditFixesPart2Round32_87bTest is Test {
         return _endsWith(path, "/DeployConfig.sol") || _endsWith(path, "/ChainGuard.sol");
     }
 
-    /// @notice Source scan: a script under script/ that holds an address literal checks the chain, and
-    ///         does so before every broadcast.
+    /// @notice Source scan: a script under script/ that holds an address literal, or reads or writes a
+    ///         deployment record under deployments/ (readFile / parseJson / writeJson), checks the chain,
+    ///         and does so before every broadcast.
     function test_Finding87_everyScriptWithFixedAddressesIsChainGuarded() public view {
         Vm.DirEntry[] memory entries = vm.readDir("./script");
         uint256 guarded;
@@ -28,9 +29,13 @@ contract AuditFixesPart2Round32_87bTest is Test {
             string memory path = entries[i].path;
             if (entries[i].isDir || !_endsWith(path, ".sol") || _exempt(path)) continue;
             bytes memory src = bytes(vm.readFile(path));
-            if (!_hasAddressLiteral(src)) continue;
             string memory s = string(src);
+            if (!_hasAddressLiteral(src) && !_usesDeploymentRecord(s)) continue;
             bool chainChecked = vm.contains(s, "ChainGuard.requireChain(") || vm.contains(s, "block.chainid !=");
+            if (!chainChecked && _usesDeploymentRecord(s)) {
+                // a record keyed by chain id (file name or content) is checked against the chain
+                chainChecked = vm.contains(s, "block.chainid");
+            }
             assertTrue(chainChecked, string.concat(path, ": fixed addresses without a chain check"));
             if (vm.contains(s, "ChainGuard.requireChain(")) {
                 uint256 broadcasts = _count(s, "vm.startBroadcast(") + _count(s, "vm.broadcast(");
@@ -62,6 +67,13 @@ contract AuditFixesPart2Round32_87bTest is Test {
         vm.chainId(11155111); // a BattleChain script refuses Sepolia too
         vm.expectRevert(WRONG_CHAIN);
         battle.run();
+    }
+
+    /// @dev Reads or writes a deployment record under deployments/: its addresses are fixed per chain
+    ///      even though the source holds no literal
+    function _usesDeploymentRecord(string memory s) internal pure returns (bool) {
+        return vm.contains(s, "deployments/")
+            && (vm.contains(s, "vm.readFile(") || vm.contains(s, "vm.parseJson") || vm.contains(s, "vm.writeJson("));
     }
 
     function _hasAddressLiteral(bytes memory src) internal pure returns (bool) {

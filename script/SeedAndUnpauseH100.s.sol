@@ -9,6 +9,7 @@ import {ClearingHouse} from "../src/ClearingHouse.sol";
 import {MarketRegistry} from "../src/MarketRegistry.sol";
 import {IClearingHouse} from "../src/Interfaces/IClearingHouse.sol";
 import {SeedLimits} from "./SeedLimits.sol";
+import {ChainGuard} from "./ChainGuard.sol";
 
 /// @title SeedAndUnpauseH100
 /// @notice Phase 5 of the Sepolia H100-PERP rollout: reveal the CuOracle price,
@@ -23,6 +24,7 @@ import {SeedLimits} from "./SeedLimits.sol";
 ///      with slippage limits a few bps from the expected fill (SeedLimits). Enforcement is switched
 ///      back off at the end if it was off before.
 ///
+/// @dev Sepolia only (ChainGuard): it acts on the addresses in deployments/sepolia.json.
 /// @dev Sign as the deployer (oracle owner, ClearingHouse owner; unpauses market) via `--account <keystore-name>`.
 /// @dev Required env vars:
 ///        SEED_LONG_PK    - seed long wallet (already funded with USDC by Phase 1)
@@ -47,6 +49,8 @@ contract SeedAndUnpauseH100 is Script {
     // before each seed trade.
 
     function run() external {
+        // The addresses below come from the committed Sepolia deployment record: refuse any other chain
+        ChainGuard.requireChain(ChainGuard.SEPOLIA);
         uint256 seedLongPk  = vm.envUint("SEED_LONG_PK");
         uint256 seedShortPk = vm.envUint("SEED_SHORT_PK");
         bytes32 nonce       = vm.envBytes32("H100_NONCE");
@@ -78,6 +82,7 @@ contract SeedAndUnpauseH100 is Script {
         bool allowlistWasEnforced = ch.allowlistEnforced();
 
         // ── Step 0: only the seed wallets may deposit or open until both seeds land ──
+        ChainGuard.requireChain(ChainGuard.SEPOLIA);
         vm.startBroadcast();
         address[] memory seeds = new address[](2);
         seeds[0] = seedLong;
@@ -88,12 +93,14 @@ contract SeedAndUnpauseH100 is Script {
         console.log("Step 0: trader allowlist enforced with the seed wallets listed");
 
         // ── Step 1: deployer reveals oracle price ─────────────────────────────
+        ChainGuard.requireChain(ChainGuard.SEPOLIA);
         vm.startBroadcast();
         CuOracle(cuOracle).updatePrices(H100_ASSET_ID, INITIAL_PRICE_X18, nonce);
         vm.stopBroadcast();
         console.log("Step 1: oracle price revealed at $4.22");
 
         // ── Step 2: seed long opens long ──────────────────────────────────────
+        ChainGuard.requireChain(ChainGuard.SEPOLIA);
         vm.startBroadcast(seedLongPk);
         IERC20(usdc).approve(vault, SEED_DEPOSIT_USDC);
         ClearingHouse(payable(chAddr)).deposit(usdc, SEED_DEPOSIT_USDC);
@@ -109,6 +116,7 @@ contract SeedAndUnpauseH100 is Script {
         console.log("  entry price: ", longPos.entryPriceX18);
 
         // ── Step 3: seed short opens short ────────────────────────────────────
+        ChainGuard.requireChain(ChainGuard.SEPOLIA);
         vm.startBroadcast(seedShortPk);
         IERC20(usdc).approve(vault, SEED_DEPOSIT_USDC);
         ClearingHouse(payable(chAddr)).deposit(usdc, SEED_DEPOSIT_USDC);
@@ -124,6 +132,7 @@ contract SeedAndUnpauseH100 is Script {
         console.log("  entry price: ", shortPos.entryPriceX18);
 
         // ── Step 4: deployer opens the market to everyone ─────────────────────
+        ChainGuard.requireChain(ChainGuard.SEPOLIA);
         vm.startBroadcast();
         if (MarketRegistry(registryAddr).isPaused(H100_PERP)) {
             MarketRegistry(registryAddr).pauseMarket(H100_PERP, false);

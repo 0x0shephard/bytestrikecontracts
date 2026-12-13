@@ -9,6 +9,8 @@ import {VerifyProtocolKeyState} from "../script/VerifyProtocolKeyState.s.sol";
 import {CuOracle} from "../src/Oracle/CuOracle.sol";
 import {FeeRouter} from "../src/FeeRouter.sol";
 import {InsuranceFund} from "../src/InsuranceFund.sol";
+import {SeedAndUnpauseH100} from "../script/SeedAndUnpauseH100.s.sol";
+import {DeployMockTokens} from "../script/DeployMockTokens.s.sol";
 
 /// @dev Answers every ownership and role query the end-state checks make with whatever it is told,
 ///      like a decoy deployed at a stale default address
@@ -132,5 +134,23 @@ contract AuditFixesPart2Round32_87Test is CutoverFixture {
         AcceptMultisigOwnership accept = new AcceptMultisigOwnership();
         vm.expectRevert(bytes("OLD_ADMIN not set"));
         accept.execute(c);
+    }
+
+    /// @notice SeedAndUnpauseH100 takes its addresses from the committed deployments/sepolia.json (no
+    ///         address literal) and broadcasts owner actions on them. It now refuses any chain but
+    ///         Sepolia before reading the record or sending anything, and checks the chain before every
+    ///         broadcast; DeployMockTokens, which writes the Sepolia token record, does the same.
+    function test_Finding87_deploymentRecordScriptsAreChainGuarded() public {
+        string memory src = vm.readFile("script/SeedAndUnpauseH100.s.sol");
+        assertTrue(vm.contains(src, "deployments/sepolia.json"));
+        assertTrue(vm.contains(src, "ChainGuard.requireChain(ChainGuard.SEPOLIA)"), "chain guard");
+
+        assertEq(block.chainid, 31337);
+        SeedAndUnpauseH100 seed = new SeedAndUnpauseH100();
+        vm.expectRevert(bytes("ChainGuard: wrong chain for this script"));
+        seed.run();
+        DeployMockTokens tokens = new DeployMockTokens();
+        vm.expectRevert(bytes("ChainGuard: wrong chain for this script"));
+        tokens.run();
     }
 }
