@@ -8,6 +8,7 @@ import {IFeeRouter} from "./Interfaces/IFeeRouter.sol";
 import {IClearingHouse} from "./Interfaces/IClearingHouse.sol";
 import {IOracleHistory, IIndexSource, IIndexPublishListener, IIndexPublisher} from "./Interfaces/IOracle.sol";
 import {AccessControlDefaultAdminRules} from "@openzeppelin/contracts/access/extensions/AccessControlDefaultAdminRules.sol";
+import {AdminHandoverRules} from "./Libraries/AdminHandoverRules.sol";
 import {AccessControlEnumerable} from "@openzeppelin/contracts/access/extensions/AccessControlEnumerable.sol";
 import {AccessControl} from "@openzeppelin/contracts/access/AccessControl.sol";
 import {IAccessControl} from "@openzeppelin/contracts/access/IAccessControl.sol";
@@ -34,8 +35,10 @@ interface ICuOracleCadence {
 /// @title MarketRegistry
 /// @notice Registers, updates, and pauses perpetual markets (vAMM + Oracle + params) keyed by marketId.
 /// @dev Uses AccessControlDefaultAdminRules for role-separated permissions with a two-step, delayed
-///      default admin transfer. Events are inherited from the interface.
-contract MarketRegistry is IMarketRegistry, IIndexPublishListener, AccessControlDefaultAdminRules, AccessControlEnumerable {
+///      default admin transfer. While that transfer is pending the outgoing default admin has no
+///      powers at all (AdminHandoverRules); the market, parameter and pause guardian roles keep
+///      working, so markets can still be paused in an emergency. Events are inherited from the interface.
+contract MarketRegistry is IMarketRegistry, IIndexPublishListener, AdminHandoverRules, AccessControlEnumerable {
     // marketId => Market data
     mapping(bytes32 MarketId => Market) public markets;
     /// @notice Whether a vAMM already backs a registered market (a vAMM serves exactly one market).
@@ -93,7 +96,7 @@ contract MarketRegistry is IMarketRegistry, IIndexPublishListener, AccessControl
     /// @dev Helper modifier: either MARKET_ADMIN or DEFAULT_ADMIN.
     modifier onlyAllowed() {
         require(
-            hasRole(MARKET_ADMIN_ROLE, msg.sender) || hasRole(DEFAULT_ADMIN_ROLE, msg.sender),
+            hasRole(MARKET_ADMIN_ROLE, msg.sender) || _isActiveAdmin(msg.sender),
             "Not market admin"
         );
         _;
@@ -157,6 +160,10 @@ contract MarketRegistry is IMarketRegistry, IIndexPublishListener, AccessControl
         returns (bool)
     {
         return super._revokeRole(role, account);
+    }
+
+    function _checkRole(bytes32 role, address account) internal view override(AccessControl, AdminHandoverRules) {
+        super._checkRole(role, account);
     }
 
     function _setRoleAdmin(bytes32 role, bytes32 adminRole) internal override(AccessControl, AccessControlDefaultAdminRules) {
@@ -464,12 +471,12 @@ contract MarketRegistry is IMarketRegistry, IIndexPublishListener, AccessControl
         require(market.vamm != address(0), "No such market");
         if (paused) {
             require(
-                hasRole(PAUSE_GUARDIAN_ROLE, msg.sender) || hasRole(DEFAULT_ADMIN_ROLE, msg.sender),
+                hasRole(PAUSE_GUARDIAN_ROLE, msg.sender) || _isActiveAdmin(msg.sender),
                 "No pause role"
             );
         } else {
             require(
-                hasRole(MARKET_ADMIN_ROLE, msg.sender) || hasRole(DEFAULT_ADMIN_ROLE, msg.sender),
+                hasRole(MARKET_ADMIN_ROLE, msg.sender) || _isActiveAdmin(msg.sender),
                 "No unpause role"
             );
         }

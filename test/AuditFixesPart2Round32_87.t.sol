@@ -71,7 +71,8 @@ contract AuditFixesPart2Round32_87Test is CutoverFixture {
         CutoverBase.Config memory c = _config();
         c.clearingHouse = address(new Decoy87(mainMs));
         vm.expectRevert(bytes("registry.clearingHouse != CLEARING_HOUSE"));
-        cutover.execute(c);
+        c.snapshot = cutover.execute(c);
+        _keep(c.snapshot);
         vm.expectRevert(bytes("registry.clearingHouse != CLEARING_HOUSE"));
         verifier.execute(c);
     }
@@ -80,7 +81,8 @@ contract AuditFixesPart2Round32_87Test is CutoverFixture {
         CutoverBase.Config memory c = _config();
         c.collateralOracle = address(new Decoy87(oracleMs));
         vm.expectRevert(bytes("vault.oracle != COLLATERAL_ORACLE"));
-        cutover.execute(c);
+        c.snapshot = cutover.execute(c);
+        _keep(c.snapshot);
     }
 
     function test_Finding87_envRouterFundAndCuOracleMustBeTheMarkets() public {
@@ -93,17 +95,20 @@ contract AuditFixesPart2Round32_87Test is CutoverFixture {
 
         c.feeRouter = address(strayRouter);
         vm.expectRevert(bytes("FEE_ROUTER is not a market router"));
-        cutover.execute(c);
+        c.snapshot = cutover.execute(c);
+        _keep(c.snapshot);
 
         c = _config();
         c.insuranceFund = address(strayFund);
         vm.expectRevert(bytes("INSURANCE_FUND is not a market fund"));
-        cutover.execute(c);
+        c.snapshot = cutover.execute(c);
+        _keep(c.snapshot);
 
         c = _config();
         c.cuOracle = address(strayCu);
         vm.expectRevert(bytes("CU_ORACLE is not read by any market"));
-        cutover.execute(c);
+        c.snapshot = cutover.execute(c);
+        _keep(c.snapshot);
     }
 
     function test_Finding87_addressWithoutCodeOrMissingRefused() public {

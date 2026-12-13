@@ -70,7 +70,7 @@ contract AuditFixesPart2Round32_86Test is CutoverFixture {
     ///         the run's end-state check passes only once they are gone.
     function test_Finding86_cutoverRevokesForeignGrants() public {
         _grantEverything(deployer, attacker);
-        cutover.execute(_config());
+        _keep(cutover.execute(_config()));
         _assertNothingLeft(attacker);
         assertFalse(clearingHouse.whitelistedLiquidators(liquidator), "old keeper kept");
         assertTrue(clearingHouse.whitelistedLiquidators(keeper), "new keeper missing");
@@ -80,23 +80,40 @@ contract AuditFixesPart2Round32_86Test is CutoverFixture {
         verifier.execute(_config());
     }
 
-    /// @notice The old key keeps its authority until acceptance, so grants it makes after the cutover
-    ///         run are swept by the acceptance script. The script signer plays the multisig here.
+    /// @notice Grants the retiring key tries to make after the cutover run are refused: the funds and
+    ///         the ClearingHouse freeze their owner levers while their transfer is pending, and the
+    ///         registry and vault freeze the default admin while its transfer is pending. (This test used
+    ///         to let those grants through and rely on the acceptance to sweep them.) The acceptance
+    ///         still sweeps a grantee it finds.
     function test_Finding86_acceptanceSweepsGrantsMadeAfterTheCutover() public {
-        cutover.execute(_config());
+        _keep(cutover.execute(_config()));
+        vm.startPrank(deployer);
+        vm.expectRevert(abi.encodeWithSignature("OwnershipHandoverPending()"));
+        insuranceFund2.setAuthorized(attacker, true);
+        vm.expectRevert(abi.encodeWithSignature("OwnershipHandoverPending()"));
+        clearingHouse.setWhitelistedLiquidator(attacker, true);
+        vm.expectRevert(abi.encodeWithSignature("OwnershipHandoverPending()"));
+        clearingHouse.setAllowlistManager(attacker);
+        bytes32 marketAdmin = marketRegistry.MARKET_ADMIN_ROLE();
+        vm.expectRevert(abi.encodeWithSignature("AdminHandoverPending()"));
+        marketRegistry.grantRole(marketAdmin, attacker);
+        bytes32 vaultAdmin = vault.VAULT_ADMIN_ROLE();
+        vm.expectRevert(abi.encodeWithSignature("AdminHandoverPending()"));
+        vault.grantRole(vaultAdmin, attacker);
+        vm.stopPrank();
         _multisigsAcceptByHand();
 
-        // mainMs now plays the retiring key and hands everything to the script signer
+        // mainMs now plays the retiring key and hands everything to the script signer, after granting
+        // an attacker everything while its levers were still live
+        _grantEverything(mainMs, attacker);
         address[] memory main = _mainOwnables();
         vm.startPrank(mainMs);
         for (uint256 i = 0; i < main.length; i++) IOwnable2StepT(main[i]).transferOwnership(deployer);
-        marketRegistry.beginDefaultAdminTransfer(deployer);
-        vault.beginDefaultAdminTransfer(deployer);
         marketRegistry.grantRole(marketRegistry.MARKET_ADMIN_ROLE(), deployer);
         vault.grantRole(vault.VAULT_ADMIN_ROLE(), deployer);
+        marketRegistry.beginDefaultAdminTransfer(deployer);
+        vault.beginDefaultAdminTransfer(deployer);
         vm.stopPrank();
-        // ... and grants an attacker everything before the signer accepts
-        _grantEverything(mainMs, attacker);
         _warpPastAdminDelay();
 
         CutoverBase.Config memory c = _config();
@@ -104,6 +121,8 @@ contract AuditFixesPart2Round32_86Test is CutoverFixture {
         c.mainAdmin = deployer;
         c.riskParamAdmin = deployer;
         c.acceptOracles = false;
+        // the handover by hand records its own snapshot, as MultisigKeyCutover would
+        c.snapshot = cutover.stateSnapshot(c, cutover.cutoverTargets(c));
         new AcceptMultisigOwnership().execute(c);
         _assertNothingLeft(attacker);
         assertFalse(marketRegistry.hasRole(marketRegistry.MARKET_ADMIN_ROLE(), mainMs), "old admin kept");
@@ -111,7 +130,7 @@ contract AuditFixesPart2Round32_86Test is CutoverFixture {
 
     /// @notice A grantee left after acceptance fails the verifier.
     function test_Finding86_verifierFailsOnAnyRemainingGrantee() public {
-        cutover.execute(_config());
+        _keep(cutover.execute(_config()));
         _multisigsAcceptByHand();
         verifier.execute(_config());
 

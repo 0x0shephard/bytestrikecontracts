@@ -94,6 +94,7 @@ interface ICutoverFundBindings {
 ///      freeze while a transfer is pending, and the transfer cannot be cancelled for a week
 interface ICutoverHandover {
     function handoverStartedAt() external view returns (uint256);
+    function HANDOVER_CANCEL_DELAY() external view returns (uint256);
 }
 
 /// @dev The settings the retiring key could otherwise have moved during the window
@@ -109,6 +110,17 @@ interface ICutoverCuOracleParams {
     function maxCommitAge() external view returns (uint256);
 }
 
+/// @dev MultiAssetOracle / UpdatableETHOracle: a publisher whose rights survive a handover
+interface ICutoverIndexPublisher {
+    function publisher() external view returns (address);
+    function setPublisher(address publisher) external;
+}
+
+/// @dev A market's index oracle (or adapter)
+interface ICutoverIndexPrice {
+    function getPrice() external view returns (uint256);
+}
+
 interface ICutoverOracleRegistry {
     function marketRegistry() external view returns (address);
 }
@@ -116,6 +128,90 @@ interface ICutoverOracleRegistry {
 interface ICutoverVammBindings {
     function registry() external view returns (address);
     function clearinghouse() external view returns (address);
+}
+
+// ------------------------------------------------------------------------------------------
+// Settings recorded in the cutover snapshot (CutoverBase.stateSnapshot)
+// ------------------------------------------------------------------------------------------
+
+interface ISnapClearingHouse {
+    function vault() external view returns (address);
+    function marketRegistry() external view returns (address);
+    function allowlistManager() external view returns (address);
+    function allowlistEnforced() external view returns (bool);
+    function whitelistedLiquidatorCount() external view returns (uint256);
+    function whitelistedLiquidatorAt(uint256 index) external view returns (address);
+    function marketRiskParams(bytes32 marketId)
+        external
+        view
+        returns (uint256, uint256, uint256, uint256, uint256, uint256);
+    function openInterestCaps(bytes32 marketId) external view returns (uint128, uint128);
+    function holdingFees(bytes32 marketId) external view returns (uint256 rateBpsPerYear, uint256, uint256);
+    function liquidationPriceBandBps(bytes32 marketId) external view returns (uint256);
+}
+
+interface ISnapVamm {
+    function clearinghouse() external view returns (address);
+    function registry() external view returns (address);
+    function oracle() external view returns (address);
+    function quoteToken() external view returns (address);
+    function feeBps() external view returns (uint16);
+    function frMaxBpsPerHour() external view returns (uint256);
+    function kFundingX18() external view returns (uint256);
+    function minReserveBase() external view returns (uint256);
+    function minReserveQuote() external view returns (uint256);
+    function getLiquidity() external view returns (uint128);
+}
+
+interface ISnapRouter {
+    function clearinghouse() external view returns (address);
+    function insuranceFund() external view returns (address);
+    function treasuryAdmin() external view returns (address);
+    function tradeToFundBps() external view returns (uint16);
+    function liqToFundBps() external view returns (uint16);
+}
+
+interface ISnapFund {
+    function clearinghouse() external view returns (address);
+    function quoteToken() external view returns (address);
+    function isRouter(address router) external view returns (bool);
+    function authorizedCount() external view returns (uint256);
+    function authorizedAt(uint256 index) external view returns (address);
+}
+
+interface ISnapCuOracle {
+    function maxPriceMoveBps() external view returns (uint256);
+    function minTimeInterval() external view returns (uint256);
+    function minCommitRevealDelay() external view returns (uint256);
+    function maxCommitAge() external view returns (uint256);
+    function publisherCount() external view returns (uint256);
+}
+
+interface ISnapVault {
+    function oracle() external view returns (address);
+    function clearinghouse() external view returns (address);
+    function registeredTokens(uint256 index) external view returns (address);
+    function getConfig(address token) external view returns (ISnapVault.CollateralConfig memory);
+
+    struct CollateralConfig {
+        address token;
+        uint256 baseUnit;
+        uint16 haircutBps;
+        uint16 liqIncentiveBps;
+        uint256 cap;
+        uint256 accountCap;
+        bool enabled;
+        bool depositPaused;
+        bool withdrawPaused;
+        string oracleSymbol;
+    }
+}
+
+interface ISnapCollateralOracle {
+    function priceFeeds(string calldata symbol) external view returns (address);
+    function baseUnits(string calldata symbol) external view returns (uint256);
+    function priceStalePeriods(string calldata symbol) external view returns (uint256);
+    function sequencerUptimeFeed() external view returns (address);
 }
 
 /// @notice Shared configuration and discovery for MultisigKeyCutover, AcceptMultisigOwnership and
@@ -167,6 +263,22 @@ abstract contract CutoverBase is Script {
         address[] ownerlessOracles;
         /// @dev The router and CuOracle settings the multisigs expect to accept (EXPECT_PARAMS)
         ExpectedParams expected;
+        /// @dev Where MultisigKeyCutover writes, and the later scripts read, the snapshot
+        ///      (CUTOVER_SNAPSHOT, default deployments/cutover-snapshot-<chainid>.json)
+        string snapshotPath;
+        /// @dev The state MultisigKeyCutover recorded when it started the handovers. Required by
+        ///      AcceptMultisigOwnership and VerifyProtocolKeyState, which fail on any difference.
+        Snapshot snapshot;
+        /// @dev Optional independent pins: the implementation every proxy must run (EXPECT_CH_IMPL,
+        ///      EXPECT_VAMM_IMPL; zero = not pinned)
+        address expectChImpl;
+        address expectVammImpl;
+    }
+
+    /// @notice A recorded value per setting: `values[i]` is the hash of what `labels[i]` names.
+    struct Snapshot {
+        string[] labels;
+        bytes32[] values;
     }
 
     /// @notice Router splits and CuOracle parameters to require on acceptance and verification. With
@@ -241,6 +353,11 @@ abstract contract CutoverBase is Script {
             c.expected.minCommitRevealDelay = vm.envUint("EXPECT_CU_MIN_COMMIT_REVEAL_DELAY");
             c.expected.maxCommitAge = vm.envUint("EXPECT_CU_MAX_COMMIT_AGE");
         }
+        c.snapshotPath = vm.envOr(
+            "CUTOVER_SNAPSHOT", string.concat("deployments/cutover-snapshot-", vm.toString(block.chainid), ".json")
+        );
+        c.expectChImpl = vm.envOr("EXPECT_CH_IMPL", address(0));
+        c.expectVammImpl = vm.envOr("EXPECT_VAMM_IMPL", address(0));
     }
 
     /// @notice Every registered market id, read from the registry. When MARKET_IDS is set it must
@@ -600,6 +717,15 @@ abstract contract CutoverBase is Script {
         }
     }
 
+    /// @dev The registry/vault freezes its default admin while a default admin transfer is pending
+    ///      (AdminHandoverRules); refuses one without that freeze
+    function _requireAdminFreeze(address target, string memory label) internal view {
+        try ICutoverHandover(target).HANDOVER_CANCEL_DELAY() returns (uint256) {}
+        catch {
+            revert(string.concat(label, ": default admin does not freeze during the handover; redeploy it"));
+        }
+    }
+
     /// @dev Prints every router's splits and every CuOracle's parameters, and with EXPECT_PARAMS requires
     ///      them to equal the expected values
     function _checkParams(Config memory c, Targets memory t) internal view {
@@ -625,6 +751,327 @@ abstract contract CutoverBase is Script {
                 require(o.minTimeInterval() == e.minTimeInterval, "CuOracle minTimeInterval differs");
                 require(o.minCommitRevealDelay() == e.minCommitRevealDelay, "CuOracle minCommitRevealDelay differs");
                 require(o.maxCommitAge() == e.maxCommitAge, "CuOracle maxCommitAge differs");
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------------------------------
+    // State snapshot. MultisigKeyCutover records every setting an owner or admin can change on the
+    // handed-over contracts when it starts the handovers; AcceptMultisigOwnership (before it accepts
+    // anything) and VerifyProtocolKeyState recompute it and fail on any difference, naming the
+    // setting. The contracts already refuse every owner/admin call from the retiring key while a
+    // handover is pending; the snapshot proves it on the deployed state, so a lever nobody thought
+    // of, or a contract version without the freeze, cannot slip through.
+    // Pause flags (market pause, vault deposit/withdraw pause) are not recorded: they stay usable by
+    // the pause guardian and vault admin multisigs during the window for emergencies.
+    // ------------------------------------------------------------------------------------------
+
+    /// @dev ERC-1967 implementation slot
+    bytes32 internal constant IMPLEMENTATION_SLOT = 0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc;
+
+    /// @notice The implementation behind an ERC-1967 proxy
+    function implementationOf(address proxy) public view returns (address) {
+        return address(uint160(uint256(vm.load(proxy, IMPLEMENTATION_SLOT))));
+    }
+
+    /// @notice Every owner/admin-settable value of the handed-over contracts, one entry per setting.
+    /// @dev Proxies: the ERC-1967 implementation and its code hash (the ClearingHouse's logic, funding,
+    ///      liquidation and views modules are immutables of its implementation, so the code hash pins
+    ///      them). ClearingHouse: vault, registry, allowlist manager and enforcement, liquidator
+    ///      roster, and per market the risk parameters, open interest caps, holding fee rate and
+    ///      liquidation price band. vAMMs: bindings, fee and funding parameters, minimum reserves and
+    ///      liquidity. Registry: ClearingHouse and every market's config (pause excluded). Routers:
+    ///      bindings, treasury admin and splits. Funds: bindings, payout grantees and which of the
+    ///      routers may push fees. CuOracles: parameters, registry and publisher count. Index oracles:
+    ///      registry. Vault: oracle, ClearingHouse and every collateral config (pause flags excluded).
+    ///      Collateral Oracle: the feed, base unit and stale period of every collateral symbol, and the
+    ///      sequencer uptime feed.
+    function stateSnapshot(Config memory c, Targets memory t) public view returns (Snapshot memory s) {
+        address[] memory tokens = _vaultTokens(c.vault);
+        uint256 cap = 16 + 7 * t.marketIds.length + t.routers.length + t.funds.length + t.cuOracles.length
+            + t.oracles.length + 2 * tokens.length;
+        s.labels = new string[](cap);
+        s.values = new bytes32[](cap);
+        uint256 n;
+
+        ISnapClearingHouse ch = ISnapClearingHouse(c.clearingHouse);
+        address chImpl = implementationOf(c.clearingHouse);
+        n = _put(s, n, "ClearingHouse implementation", bytes32(uint256(uint160(chImpl))));
+        n = _put(s, n, "ClearingHouse implementation code (and modules)", chImpl.codehash);
+        n = _put(
+            s,
+            n,
+            "ClearingHouse vault/registry/allowlist",
+            keccak256(abi.encode(ch.vault(), ch.marketRegistry(), ch.allowlistManager(), ch.allowlistEnforced()))
+        );
+        n = _put(s, n, "ClearingHouse liquidator roster", _liquidatorRosterHash(ch));
+
+        for (uint256 i = 0; i < t.marketIds.length; i++) {
+            bytes32 id = t.marketIds[i];
+            string memory mid = vm.toString(id);
+            n = _put(s, n, string.concat("ClearingHouse market ", mid), _chMarketHash(ch, id));
+            n = _put(s, n, string.concat("MarketRegistry market ", mid), _registryMarketHash(c.registry, id));
+            address vamm = t.vamms[i];
+            address vImpl = implementationOf(vamm);
+            string memory va = vm.toString(vamm);
+            n = _put(s, n, string.concat("vAMM ", va, " implementation"), bytes32(uint256(uint160(vImpl))));
+            n = _put(s, n, string.concat("vAMM ", va, " implementation code"), vImpl.codehash);
+            n = _put(s, n, string.concat("vAMM ", va, " config"), _vammHash(vamm));
+        }
+        n = _put(s, n, "MarketRegistry clearingHouse", bytes32(uint256(uint160(IMarketRegistry(c.registry).clearingHouse()))));
+
+        for (uint256 i = 0; i < t.routers.length; i++) {
+            ISnapRouter r = ISnapRouter(t.routers[i]);
+            n = _put(
+                s,
+                n,
+                string.concat("FeeRouter ", vm.toString(t.routers[i])),
+                keccak256(abi.encode(r.clearinghouse(), r.insuranceFund(), r.treasuryAdmin(), r.tradeToFundBps(), r.liqToFundBps()))
+            );
+        }
+        for (uint256 i = 0; i < t.funds.length; i++) {
+            n = _put(s, n, string.concat("InsuranceFund ", vm.toString(t.funds[i])), _fundHash(t.funds[i], t.routers));
+        }
+        for (uint256 i = 0; i < t.cuOracles.length; i++) {
+            ISnapCuOracle o = ISnapCuOracle(t.cuOracles[i]);
+            n = _put(
+                s,
+                n,
+                string.concat("CuOracle ", vm.toString(t.cuOracles[i])),
+                keccak256(
+                    abi.encode(
+                        o.maxPriceMoveBps(),
+                        o.minTimeInterval(),
+                        o.minCommitRevealDelay(),
+                        o.maxCommitAge(),
+                        _registryOf(t.cuOracles[i]),
+                        _publisherCount(t.cuOracles[i])
+                    )
+                )
+            );
+        }
+        for (uint256 i = 0; i < t.oracles.length; i++) {
+            n = _put(
+                s,
+                n,
+                string.concat("Index oracle ", vm.toString(t.oracles[i])),
+                keccak256(abi.encode(_registryOf(t.oracles[i]), indexPublisherOf(t.oracles[i])))
+            );
+        }
+
+        ISnapVault v = ISnapVault(c.vault);
+        n = _put(s, n, "CollateralVault oracle/clearinghouse", keccak256(abi.encode(v.oracle(), v.clearinghouse())));
+        ISnapCollateralOracle co = ISnapCollateralOracle(c.collateralOracle);
+        n = _put(s, n, "Collateral Oracle sequencer uptime feed", bytes32(uint256(uint160(co.sequencerUptimeFeed()))));
+        for (uint256 i = 0; i < tokens.length; i++) {
+            ISnapVault.CollateralConfig memory cfg = v.getConfig(tokens[i]);
+            n = _put(
+                s,
+                n,
+                string.concat("CollateralVault collateral ", vm.toString(tokens[i])),
+                keccak256(
+                    abi.encode(
+                        cfg.token, cfg.baseUnit, cfg.haircutBps, cfg.liqIncentiveBps, cfg.cap, cfg.accountCap, cfg.enabled, cfg.oracleSymbol
+                    )
+                )
+            );
+            n = _put(
+                s,
+                n,
+                string.concat("Collateral Oracle feed ", cfg.oracleSymbol),
+                keccak256(
+                    abi.encode(
+                        co.priceFeeds(cfg.oracleSymbol), co.baseUnits(cfg.oracleSymbol), co.priceStalePeriods(cfg.oracleSymbol)
+                    )
+                )
+            );
+        }
+        string[] memory labels = s.labels;
+        bytes32[] memory values = s.values;
+        assembly {
+            mstore(labels, n)
+            mstore(values, n)
+        }
+    }
+
+    /// @notice Requires the state to equal the snapshot MultisigKeyCutover recorded, and every proxy to
+    ///         run EXPECT_CH_IMPL / EXPECT_VAMM_IMPL when set. Reverts naming the first setting that
+    ///         differs.
+    function requireSnapshotUnchanged(Config memory c, Targets memory t) public view {
+        _requireExpectedImplementations(c, t);
+        require(
+            c.snapshot.labels.length != 0,
+            "cutover snapshot missing: pass the file MultisigKeyCutover wrote (CUTOVER_SNAPSHOT)"
+        );
+        Snapshot memory current = stateSnapshot(c, t);
+        require(
+            current.labels.length == c.snapshot.labels.length && c.snapshot.values.length == c.snapshot.labels.length,
+            "cutover snapshot: the recorded contract or market set changed"
+        );
+        for (uint256 i = 0; i < current.labels.length; i++) {
+            require(
+                keccak256(bytes(current.labels[i])) == keccak256(bytes(c.snapshot.labels[i])),
+                string.concat("cutover snapshot: setting set differs at ", c.snapshot.labels[i])
+            );
+            require(
+                current.values[i] == c.snapshot.values[i],
+                string.concat("cutover snapshot: changed since the cutover: ", current.labels[i])
+            );
+        }
+        console.log("Cutover snapshot matches:", current.labels.length, "settings");
+    }
+
+    /// @dev Every proxy runs the pinned implementation, when one is pinned
+    function _requireExpectedImplementations(Config memory c, Targets memory t) internal view {
+        if (c.expectChImpl != address(0)) {
+            require(implementationOf(c.clearingHouse) == c.expectChImpl, "ClearingHouse implementation != EXPECT_CH_IMPL");
+        }
+        if (c.expectVammImpl != address(0)) {
+            for (uint256 i = 0; i < t.vamms.length; i++) {
+                require(implementationOf(t.vamms[i]) == c.expectVammImpl, "vAMM implementation != EXPECT_VAMM_IMPL");
+            }
+        }
+    }
+
+    /// @notice Writes a snapshot to `path` as JSON (chainId, labels, values).
+    function writeSnapshot(Snapshot memory s, string memory path) public {
+        string memory obj = "cutoverSnapshot";
+        vm.serializeUint(obj, "chainId", block.chainid);
+        vm.serializeString(obj, "labels", s.labels);
+        string memory json = vm.serializeBytes32(obj, "values", s.values);
+        vm.writeJson(json, path);
+        console.log("Cutover snapshot written:", path);
+    }
+
+    /// @notice Reads a snapshot written by writeSnapshot; it must have been taken on this chain.
+    function readSnapshot(string memory path) public view returns (Snapshot memory s) {
+        require(vm.exists(path), string.concat("cutover snapshot not found: ", path));
+        string memory json = vm.readFile(path);
+        require(vm.parseJsonUint(json, ".chainId") == block.chainid, "cutover snapshot is for another chain");
+        s.labels = vm.parseJsonStringArray(json, ".labels");
+        s.values = vm.parseJsonBytes32Array(json, ".values");
+    }
+
+    function _put(Snapshot memory s, uint256 n, string memory label, bytes32 value) private pure returns (uint256) {
+        s.labels[n] = label;
+        s.values[n] = value;
+        return n + 1;
+    }
+
+    function _liquidatorRosterHash(ISnapClearingHouse ch) private view returns (bytes32) {
+        uint256 count = ch.whitelistedLiquidatorCount();
+        address[] memory list = new address[](count);
+        for (uint256 i = 0; i < count; i++) list[i] = ch.whitelistedLiquidatorAt(i);
+        return keccak256(abi.encode(list));
+    }
+
+    function _chMarketHash(ISnapClearingHouse ch, bytes32 id) private view returns (bytes32) {
+        (uint256 imr, uint256 mmr, uint256 pen, uint256 penCap, uint256 maxSize, uint256 minSize) = ch.marketRiskParams(id);
+        (uint128 gross, uint128 net) = ch.openInterestCaps(id);
+        (uint256 holdingRate,,) = ch.holdingFees(id);
+        return keccak256(
+            abi.encode(imr, mmr, pen, penCap, maxSize, minSize, gross, net, holdingRate, ch.liquidationPriceBandBps(id))
+        );
+    }
+
+    function _registryMarketHash(address registry, bytes32 id) private view returns (bytes32) {
+        IMarketRegistry.Market memory m = IMarketRegistry(registry).getMarket(id);
+        return keccak256(
+            abi.encode(m.vamm, m.feeBps, m.oracle, m.feeRouter, m.insuranceFund, m.baseAsset, m.quoteToken, m.baseUnit)
+        );
+    }
+
+    function _vammHash(address vamm) private view returns (bytes32) {
+        ISnapVamm v = ISnapVamm(vamm);
+        return keccak256(
+            abi.encode(
+                v.clearinghouse(),
+                v.registry(),
+                v.oracle(),
+                v.quoteToken(),
+                v.feeBps(),
+                v.frMaxBpsPerHour(),
+                v.kFundingX18(),
+                v.minReserveBase(),
+                v.minReserveQuote(),
+                v.getLiquidity()
+            )
+        );
+    }
+
+    function _fundHash(address fund, address[] memory routers) private view returns (bytes32) {
+        ISnapFund f = ISnapFund(fund);
+        uint256 count = f.authorizedCount();
+        address[] memory grantees = new address[](count);
+        for (uint256 i = 0; i < count; i++) grantees[i] = f.authorizedAt(i);
+        bool[] memory pushers = new bool[](routers.length);
+        for (uint256 i = 0; i < routers.length; i++) pushers[i] = f.isRouter(routers[i]);
+        return keccak256(abi.encode(f.clearinghouse(), f.quoteToken(), grantees, pushers));
+    }
+
+    /// @dev The vault's registered collateral tokens (registeredTokens has no length getter)
+    function _vaultTokens(address vault) private view returns (address[] memory list) {
+        list = new address[](64);
+        uint256 n;
+        for (; n < 64; n++) {
+            try ISnapVault(vault).registeredTokens(n) returns (address token) {
+                list[n] = token;
+            } catch {
+                break;
+            }
+        }
+        require(n < 64, "too many collateral tokens to snapshot");
+        _truncate(list, n);
+    }
+
+    function _registryOf(address oracle) private view returns (address) {
+        try ICutoverOracleRegistry(oracle).marketRegistry() returns (address r) {
+            return r;
+        } catch {
+            return address(0);
+        }
+    }
+
+    function _publisherCount(address cuOracle) private view returns (uint256) {
+        try ISnapCuOracle(cuOracle).publisherCount() returns (uint256 count) {
+            return count;
+        } catch {
+            return type(uint256).max;
+        }
+    }
+
+    /// @notice The publisher of an index oracle (MultiAssetOracle / UpdatableETHOracle), zero when it
+    ///         has none
+    function indexPublisherOf(address oracle) public view returns (address) {
+        try ICutoverIndexPublisher(oracle).publisher() returns (address p) {
+            return p;
+        } catch {
+            return address(0);
+        }
+    }
+
+    /// @dev Every index oracle with a publisher publishes through ORACLE_PUBLISHER: its prices keep
+    ///      flowing while the owner levers are frozen, and the retiring key cannot publish
+    function _requireIndexPublishers(Targets memory t, address publisher) internal view {
+        for (uint256 i = 0; i < t.oracles.length; i++) {
+            try ICutoverIndexPublisher(t.oracles[i]).publisher() returns (address p) {
+                require(p == publisher, "Index oracle: publisher is not ORACLE_PUBLISHER");
+            } catch {}
+        }
+    }
+
+    /// @dev Every market's index (the registry's oracle and the vAMM's funding oracle) is readable
+    ///      now, so no market goes into the handover with a stale price
+    function _requireIndexesReadable(Config memory c, Targets memory t) internal view {
+        for (uint256 i = 0; i < t.marketIds.length; i++) {
+            IMarketRegistry.Market memory m = IMarketRegistry(c.registry).getMarket(t.marketIds[i]);
+            address[2] memory indexes = [m.oracle, ICutoverVammOracle(m.vamm).oracle()];
+            for (uint256 k = 0; k < 2; k++) {
+                try ICutoverIndexPrice(indexes[k]).getPrice() returns (uint256 price) {
+                    require(price != 0, "market index reads zero: publish a fresh price first");
+                } catch {
+                    revert("market index not readable: publish a fresh price first");
+                }
             }
         }
     }

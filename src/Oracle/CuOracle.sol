@@ -122,6 +122,12 @@ contract CuOracle is HandoverOwnable {
     /// @dev Where the list of an asset's current registration starts: a removed asset's reveals are skipped.
     mapping(bytes32 => uint256) internal _priceUpdatesFrom;
 
+    /// @dev A handover freezes the owner's own commit and reveal rights, so a granted publisher must
+    ///      exist first: prices keep flowing through it while the owner levers are frozen
+    function _requirePublishingSurvivesHandover() internal view override {
+        if (publisherCount == 0) revert OnlyAllowedRole();
+    }
+
     // --- Modifiers ---
     modifier onlyAllowedRole() {
         if (msg.sender != _activeOwner() && !allowedRoles[msg.sender]) revert OnlyAllowedRole();

@@ -36,6 +36,9 @@ contract AuditFixesPart2KeyCutoverTest is BaseTest {
         vm.warp(block.timestamp + 10);
         cuOracle.updatePrices(asset, INITIAL_ETH_PRICE, bytes32(uint256(1)));
         marketRegistry.setOracle(ETH_PERP, address(new CuOracleAdapter(address(cuOracle), asset, 0)));
+        // A CuOracle hands over only with a publisher outside the owner levers; the deployer key is the
+        // publisher the cutover retires
+        cuOracle.grantRole(DEFAULT_SENDER);
         vm.stopPrank();
     }
 
@@ -58,12 +61,12 @@ contract AuditFixesPart2KeyCutoverTest is BaseTest {
         insuranceFund.transferOwnership(to);
         cuOracle.transferOwnership(to);
         collateralOracle.transferOwnership(to);
-        marketRegistry.beginDefaultAdminTransfer(to);
-        vault.beginDefaultAdminTransfer(to);
         bytes32[3] memory regRoles =
             [marketRegistry.MARKET_ADMIN_ROLE(), marketRegistry.PARAM_ADMIN_ROLE(), marketRegistry.PAUSE_GUARDIAN_ROLE()];
         for (uint256 i; i < 3; i++) marketRegistry.grantRole(regRoles[i], to);
         vault.grantRole(vault.VAULT_ADMIN_ROLE(), to);
+        marketRegistry.beginDefaultAdminTransfer(to);
+        vault.beginDefaultAdminTransfer(to);
         vm.stopPrank();
 
         _warpPastAdminDelay();
@@ -107,7 +110,11 @@ contract AuditFixesPart2KeyCutoverTest is BaseTest {
         vm.setEnv("MARKET_IDS", vm.toString(ETH_PERP));
         // The keeper that stays whitelisted; every other liquidator is removed
         vm.setEnv("NEW_LIQUIDATOR", vm.toString(liquidator));
+        // Where the cutover writes its snapshot and the later scripts read it
+        vm.setEnv("CUTOVER_SNAPSHOT", SNAPSHOT_PATH);
     }
+
+    string internal constant SNAPSHOT_PATH = "deployments/.cutover-snapshot-keycutover-test.json";
 
     /// @notice Findings 29 and 30: the cutover hands over the collateral Oracle by default and every vAMM
     /// resolved from MarketRegistry; nothing moves in one step (ClearingHouse is left pending, the
@@ -119,8 +126,9 @@ contract AuditFixesPart2KeyCutoverTest is BaseTest {
         _setEnv(mainMs, oracleMs, deployer);
         VerifyProtocolKeyState verifier = new VerifyProtocolKeyState();
 
-        // Before the cutover the verifier fails.
-        vm.expectRevert(bytes("vAMM not owned by main admin"));
+        // Before the cutover the verifier fails: there is no snapshot yet
+        if (vm.exists(SNAPSHOT_PATH)) vm.removeFile(SNAPSHOT_PATH);
+        vm.expectRevert(bytes(string.concat("cutover snapshot not found: ", SNAPSHOT_PATH)));
         verifier.run();
 
         // Cutover: TRANSFER_COLLATERAL_ORACLE is not set, so the collateral Oracle moves by default.
@@ -172,10 +180,10 @@ contract AuditFixesPart2KeyCutoverTest is BaseTest {
         vamm.transferOwnership(deployer);
         feeRouter.transferOwnership(deployer);
         insuranceFund.transferOwnership(deployer);
-        marketRegistry.beginDefaultAdminTransfer(deployer);
-        vault.beginDefaultAdminTransfer(deployer);
         marketRegistry.grantRole(marketRegistry.MARKET_ADMIN_ROLE(), deployer);
         vault.grantRole(vault.VAULT_ADMIN_ROLE(), deployer);
+        marketRegistry.beginDefaultAdminTransfer(deployer);
+        vault.beginDefaultAdminTransfer(deployer);
         vm.stopPrank();
         vm.startPrank(oracleMs);
         cuOracle.transferOwnership(deployer);
@@ -207,5 +215,6 @@ contract AuditFixesPart2KeyCutoverTest is BaseTest {
         assertEq(vault.defaultAdmin(), deployer, "vault default admin not accepted");
         assertFalse(marketRegistry.hasRole(marketRegistry.MARKET_ADMIN_ROLE(), mainMs), "old market admin kept");
         assertFalse(vault.hasRole(vault.VAULT_ADMIN_ROLE(), mainMs), "old vault admin kept");
+        vm.removeFile(SNAPSHOT_PATH);
     }
 }

@@ -2,7 +2,7 @@
 pragma solidity 0.8.28;
 
 import {console} from "forge-std/console.sol";
-import {CutoverBase} from "./CutoverBase.sol";
+import {CutoverBase, ICutoverIndexPublisher} from "./CutoverBase.sol";
 
 interface IAccessControlled {
     function DEFAULT_ADMIN_ROLE() external view returns (bytes32);
@@ -122,6 +122,26 @@ interface IClearingHouseAdmin is IOwnableDirect {
 /// - TRANSFER_COLLATERAL_ORACLE defaults to true (Oracle.sol is Ownable2Step); set false only for a legacy
 ///   deployment whose collateral Oracle cannot transfer ownership
 ///
+/// The handover window (after this run, before the multisigs accept): every handed-over Ownable contract
+/// (ClearingHouse and every vAMM included, upgrades included, the collateral Oracle, funds, routers and
+/// oracles) freezes its owner levers while its transfer is pending (HandoverOwnable /
+/// HandoverOwnableUpgradeable), and the registry and vault freeze their default admin powers while the
+/// default admin transfer is pending (AdminHandoverRules). The retiring key cannot redirect a transfer for
+/// 7 days; it can take one back at once (for a mistyped address), but the levers then stay frozen until
+/// 7 days after its start. Prices keep flowing: CuOracle publishers and the ORACLE_PUBLISHER this run
+/// names on every MultiAssetOracle / UpdatableETHOracle are not owner levers, and the run first requires
+/// every market's index to be readable. Emergencies stay covered: PAUSE_GUARDIAN_MULTISIG can pause
+/// markets and MAIN_ADMIN_MULTISIG (vault admin, market admin) can pause collateral and unpause markets
+/// throughout, and the multisigs can accept at any time (the registry/vault default admin after its
+/// 1-day delay), which ends the freeze.
+/// The run records a snapshot of every owner/admin-settable value of the handed-over contracts
+/// (CutoverBase.stateSnapshot: proxy implementations and code hashes, ClearingHouse modules and market
+/// risk settings, vAMM parameters, registry market configs, router splits, fund grants, oracle
+/// publishers and parameters, vault collateral configs, collateral feeds and stale periods) and writes
+/// it to CUTOVER_SNAPSHOT (default deployments/cutover-snapshot-<chainid>.json). AcceptMultisigOwnership
+/// and VerifyProtocolKeyState require it and fail on any difference. EXPECT_CH_IMPL / EXPECT_VAMM_IMPL
+/// optionally pin the proxies' implementations independently.
+///
 /// The run ends with end-state checks and reverts unless every handed-over contract (each market's
 /// vAMM, router, fund and index oracle owner included) is owned by, or pending to, its new owner and
 /// the multisigs hold (or, for a default admin with transfer rules, are pending to receive) the
@@ -133,7 +153,10 @@ contract MultisigKeyCutover is CutoverBase {
     }
 
     /// @notice The whole cutover from an explicit configuration (run() reads it from the environment).
-    function execute(Config memory c) public {
+    /// @return snap The state recorded once every handover has started (also written to
+    ///         c.snapshotPath when set), which AcceptMultisigOwnership and VerifyProtocolKeyState require
+    ///         to be unchanged
+    function execute(Config memory c) public returns (Snapshot memory snap) {
         _requireNonZero(c.mainAdmin, "MAIN_ADMIN_MULTISIG");
         _requireNonZero(c.oracleAdmin, "ORACLE_ADMIN_MULTISIG");
         _requireNonZero(c.oraclePublisher, "ORACLE_PUBLISHER");
@@ -153,12 +176,17 @@ contract MultisigKeyCutover is CutoverBase {
 
         Targets memory t = cutoverTargets(c);
         requireConsistent(c, t);
+        _requireExpectedImplementations(c, t);
+        // No market may enter the handover with a stale index: publish first
+        _requireIndexesReadable(c, t);
         address[] memory retiring = retiringPublishers(c);
 
         vm.startBroadcast();
 
         _cutoverMarketRegistry(c.registry, c.mainAdmin, c.riskParamAdmin, c.pauseGuardian);
         _cutoverCollateralVault(c.vault, c.mainAdmin);
+        // Every change comes before the transfer that freezes the contract it touches
+        _revokeForeignGrants(c, t);
         _cutoverClearingHouse(c.clearingHouse, c.mainAdmin, c.oldLiquidator, c.newLiquidator);
         for (uint256 i = 0; i < t.routers.length; i++) _cutoverFeeRouter(t.routers[i], c.mainAdmin, c.treasury);
         for (uint256 i = 0; i < t.funds.length; i++) _cutoverInsuranceFund(t.funds[i], c.mainAdmin);
@@ -167,20 +195,25 @@ contract MultisigKeyCutover is CutoverBase {
             _cutoverCuOracle(t.cuOracles[i], c.oracleAdmin, c.oraclePublisher, retiring);
         }
         for (uint256 i = 0; i < t.oracles.length; i++) {
+            _handOverIndexPublisher(t.oracles[i], c.oraclePublisher);
             _transferDirectOwner("Index oracle pending owner", t.oracles[i], c.oracleAdmin);
         }
-        _revokeForeignGrants(c, t);
         if (c.transferCollateralOracle) {
             _transferDirectOwner("Collateral Oracle", c.collateralOracle, c.oracleAdmin);
         } else {
             console.log("WARNING: Collateral Oracle transfer skipped (TRANSFER_COLLATERAL_ORACLE=false).");
         }
+        // Last: the registry and vault default admin transfers. Once started, the default admin can no
+        // longer grant or revoke anything (AdminHandoverRules), so every role change above comes first.
+        _handOverDefaultAdmin(c.registry, c.mainAdmin, "MarketRegistry");
+        _handOverDefaultAdmin(c.vault, c.mainAdmin, "CollateralVault");
 
         vm.stopBroadcast();
 
         // End-state checks: fail the run if anything is still controlled by the old admin.
         _requireRolesHandedOff(c.registry, c.vault, c.mainAdmin);
         _requireHandedOff(c.clearingHouse, c.mainAdmin, "ClearingHouse not handed off");
+        _requireFrozenHandover(c.clearingHouse, c.mainAdmin, "ClearingHouse");
         for (uint256 i = 0; i < t.routers.length; i++) {
             _requireHandedOff(t.routers[i], c.mainAdmin, "FeeRouter not handed off");
             _requireFrozenHandover(t.routers[i], c.mainAdmin, "FeeRouter");
@@ -188,9 +221,11 @@ contract MultisigKeyCutover is CutoverBase {
         }
         for (uint256 i = 0; i < t.funds.length; i++) {
             _requireHandedOff(t.funds[i], c.mainAdmin, "InsuranceFund not handed off");
+            _requireFrozenHandover(t.funds[i], c.mainAdmin, "InsuranceFund");
         }
         for (uint256 i = 0; i < t.vamms.length; i++) {
             _requireHandedOff(t.vamms[i], c.mainAdmin, "vAMM not handed off");
+            _requireFrozenHandover(t.vamms[i], c.mainAdmin, "vAMM");
             _requireVammBindings(t.vamms[i], c.registry, c.clearingHouse);
         }
         _requireNoForeignGrants(c, t);
@@ -203,14 +238,22 @@ contract MultisigKeyCutover is CutoverBase {
             _requireHandedOff(t.oracles[i], c.oracleAdmin, "Index oracle not handed off");
             _requireFrozenHandover(t.oracles[i], c.oracleAdmin, "Index oracle");
         }
+        _requireIndexPublishers(t, c.oraclePublisher);
         if (c.transferCollateralOracle) {
             _requireHandedOff(c.collateralOracle, c.oracleAdmin, "Collateral Oracle not handed off");
+            _requireFrozenHandover(c.collateralOracle, c.oracleAdmin, "Collateral Oracle");
         }
 
         _checkParams(c, t);
 
+        // Record every owner/admin-settable value as handed over; the acceptance and the verifier fail
+        // on any difference
+        snap = stateSnapshot(c, t);
+        if (bytes(c.snapshotPath).length != 0) writeSnapshot(snap, c.snapshotPath);
+
         console.log("Cutover submission complete. The old admin keeps its registry/vault roles for now.");
-        console.log("Routers and oracles are frozen until accepted; their transfers cannot be cancelled for 7 days.");
+        console.log("Every owner lever (upgrades included) is frozen until accepted; transfers cannot be cancelled for 7 days.");
+        console.log("Keep the snapshot file: AcceptMultisigOwnership and VerifyProtocolKeyState require it unchanged.");
         console.log("Next: main multisig runs AcceptMultisigOwnership (OLD_ADMIN set) to accept ClearingHouse,");
         console.log("vAMMs, fee routers, insurance funds and the registry/vault default admin, then revoke the old admin.");
         console.log("CuOracles, index oracles and the Collateral Oracle must be accepted by the oracle admin multisig.");
@@ -253,12 +296,10 @@ contract MultisigKeyCutover is CutoverBase {
         address pauseGuardian
     ) internal {
         IMarketRegistryRoles r = IMarketRegistryRoles(registry);
-        bytes32 defaultAdmin = r.DEFAULT_ADMIN_ROLE();
         bytes32 marketAdmin = r.MARKET_ADMIN_ROLE();
         bytes32 paramAdmin = r.PARAM_ADMIN_ROLE();
         bytes32 pauseRole = r.PAUSE_GUARDIAN_ROLE();
 
-        _handOverDefaultAdmin(r, defaultAdmin, mainAdmin, "MarketRegistry DEFAULT_ADMIN_ROLE");
         _grantRoleIfMissing(r, marketAdmin, mainAdmin, "MarketRegistry MARKET_ADMIN_ROLE");
         _grantRoleIfMissing(r, paramAdmin, riskParamAdmin, "MarketRegistry PARAM_ADMIN_ROLE");
         _grantRoleIfMissing(r, pauseRole, pauseGuardian, "MarketRegistry PAUSE_GUARDIAN_ROLE");
@@ -269,30 +310,24 @@ contract MultisigKeyCutover is CutoverBase {
 
     function _cutoverCollateralVault(address vault, address mainAdmin) internal {
         ICollateralVaultRoles v = ICollateralVaultRoles(vault);
-        bytes32 defaultAdmin = v.DEFAULT_ADMIN_ROLE();
         bytes32 vaultAdmin = v.VAULT_ADMIN_ROLE();
 
-        _handOverDefaultAdmin(v, defaultAdmin, mainAdmin, "CollateralVault DEFAULT_ADMIN_ROLE");
         _grantRoleIfMissing(v, vaultAdmin, mainAdmin, "CollateralVault VAULT_ADMIN_ROLE");
 
         // Revoked by mainAdmin in AcceptMultisigOwnership, as above.
     }
 
-    /// @dev With AccessControlDefaultAdminRules the default admin moves only through a delayed two-step
-    ///      transfer, which is started here; a legacy AccessControl deployment grants the role (the
-    ///      old admin keeps its own until the multisig revokes it).
-    function _handOverDefaultAdmin(IAccessControlled target, bytes32 role, address mainAdmin, string memory label)
-        internal
-    {
-        try IDefaultAdminRules(address(target)).defaultAdmin() returns (address current) {
-            if (current == mainAdmin) return;
-            (address pending,) = IDefaultAdminRules(address(target)).pendingDefaultAdmin();
-            if (pending != mainAdmin) {
-                IDefaultAdminRules(address(target)).beginDefaultAdminTransfer(mainAdmin);
-                console.log("default admin transfer started", label, mainAdmin);
-            }
-        } catch {
-            _grantRoleIfMissing(target, role, mainAdmin, label);
+    /// @dev Starts the delayed two-step default admin transfer (AccessControlDefaultAdminRules). The
+    ///      registry/vault must freeze the outgoing default admin while it is pending (AdminHandoverRules):
+    ///      a deployment without that freeze would leave the retiring key every admin power until the
+    ///      multisig accepts, so it stops the run.
+    function _handOverDefaultAdmin(address target, address mainAdmin, string memory label) internal {
+        _requireAdminFreeze(target, label);
+        if (IDefaultAdminRules(target).defaultAdmin() == mainAdmin) return;
+        (address pending,) = IDefaultAdminRules(target).pendingDefaultAdmin();
+        if (pending != mainAdmin) {
+            IDefaultAdminRules(target).beginDefaultAdminTransfer(mainAdmin);
+            console.log("default admin transfer started", label, mainAdmin);
         }
     }
 
@@ -320,6 +355,18 @@ contract MultisigKeyCutover is CutoverBase {
             console.log("FeeRouter treasuryAdmin set:", treasury);
         }
         _transferDirectOwner("FeeRouter pending owner", feeRouter, mainAdmin);
+    }
+
+    /// @dev A MultiAssetOracle / UpdatableETHOracle publishes through ORACLE_PUBLISHER from now on: its
+    ///      rights are not owner levers, so prices keep flowing during the handover, and the retiring
+    ///      key stops publishing
+    function _handOverIndexPublisher(address oracle, address oraclePublisher) internal {
+        try ICutoverIndexPublisher(oracle).publisher() returns (address current) {
+            if (current != oraclePublisher) {
+                ICutoverIndexPublisher(oracle).setPublisher(oraclePublisher);
+                console.log("Index oracle publisher set:", oracle, oraclePublisher);
+            }
+        } catch {}
     }
 
     function _cutoverInsuranceFund(address insuranceFund, address mainAdmin) internal {

@@ -13,11 +13,12 @@ interface IMarketRegistryIndexUse {
 /**
  * @title UpdatableETHOracle
  * @notice Simple oracle that returns ETH index price with owner update capability
- * @dev Ownership moves in two steps (Ownable2Step) and cannot be renounced: the owner is the only
- *      price writer. It publishes its own price (IIndexSource, asset bytes32(0)) and notifies its
- *      market registry before every update, so the markets reading it accrue funding at the price
- *      being replaced. While a transfer is pending the outgoing owner can neither publish nor change
- *      anything (HandoverOwnable).
+ * @dev Ownership moves in two steps (Ownable2Step) and cannot be renounced. The price is written by
+ *      the publisher (and by the owner while its levers are live). It publishes its own price
+ *      (IIndexSource, asset bytes32(0)) and notifies its market registry before every update, so the
+ *      markets reading it accrue funding at the price being replaced. While a transfer is pending the
+ *      outgoing owner can neither publish nor change anything (HandoverOwnable), and the publisher
+ *      keeps publishing.
  */
 contract UpdatableETHOracle is IOracle, IOracleHistory, IIndexSource, HandoverOwnable {
     error InvalidPrice();
@@ -44,9 +45,37 @@ contract UpdatableETHOracle is IOracle, IOracleHistory, IIndexSource, HandoverOw
 
     constructor(uint256 _initialPrice) Ownable(msg.sender) {
         if (_initialPrice == 0) revert InvalidPrice();
+        publisher = msg.sender;
+        emit PublisherSet(msg.sender);
         ethPrice = _initialPrice;
         _recordPriceUpdate(_initialPrice);
         emit PriceUpdated(_initialPrice, block.timestamp);
+    }
+
+    /// @notice The price publisher, besides the owner. Its rights are not owner levers: it keeps
+    ///         publishing while an ownership transfer is pending or cooling down, so a handover (or a
+    ///         mistyped one) never stops prices, while the outgoing owner cannot publish in that window.
+    ///         Starts as the deployer; the owner replaces it with setPublisher.
+    address public publisher;
+
+    event PublisherSet(address indexed publisher);
+    error NotPublisher();
+
+    /// @dev The publisher, or the owner while its levers are live
+    modifier onlyPublisher() {
+        if (msg.sender != publisher && msg.sender != _activeOwner()) revert NotPublisher();
+        _;
+    }
+
+    /// @dev A handover freezes the owner's own publishing, so a publisher must be named first
+    function _requirePublishingSurvivesHandover() internal view override {
+        if (publisher == address(0)) revert NotPublisher();
+    }
+
+    /// @notice Names the price publisher (zero: the owner alone)
+    function setPublisher(address _publisher) external onlyActiveOwner {
+        publisher = _publisher;
+        emit PublisherSet(_publisher);
     }
 
     /// @inheritdoc IOracle
@@ -72,9 +101,9 @@ contract UpdatableETHOracle is IOracle, IOracleHistory, IIndexSource, HandoverOw
         emit MarketRegistrySet(_marketRegistry);
     }
 
-    /// @notice Update the ETH price (owner only)
+    /// @notice Update the ETH price (publisher, or the owner while its levers are live)
     /// @param _newPrice New price in 1e18 format (e.g., 3.79e18 for $3.79)
-    function updatePrice(uint256 _newPrice) external onlyActiveOwner {
+    function updatePrice(uint256 _newPrice) external onlyPublisher {
         if (_newPrice == 0) revert InvalidPrice();
         // The markets reading this oracle accrue funding up to now at the price being replaced
         address registry = marketRegistry;
@@ -85,7 +114,7 @@ contract UpdatableETHOracle is IOracle, IOracleHistory, IIndexSource, HandoverOw
     }
 
     /// @inheritdoc IIndexSource
-    function indexSource() external view override returns (address publisher, bytes32 assetId) {
+    function indexSource() external view override returns (address source, bytes32 assetId) {
         return (address(this), bytes32(0));
     }
 
@@ -112,7 +141,7 @@ contract UpdatableETHOracle is IOracle, IOracleHistory, IIndexSource, HandoverOw
         }
     }
 
-    /// @notice Disabled: renouncing would permanently remove the oracle's only price writer.
+    /// @notice Disabled: renouncing would permanently remove the oracle's administrator.
     function renounceOwnership() public pure override {
         revert("Oracle: renounce disabled");
     }

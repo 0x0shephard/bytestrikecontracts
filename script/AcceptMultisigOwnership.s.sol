@@ -88,12 +88,20 @@ interface IAcceptClearingHouse {
 ///   could grant publishers until now) and require ORACLE_PUBLISHER to be the only publisher
 ///   When the two multisigs differ, run once per signer with the other flag set to false.
 ///
+/// - CUTOVER_SNAPSHOT (default deployments/cutover-snapshot-<chainid>.json): the snapshot MultisigKeyCutover
+///   wrote. Required: before accepting anything, every recorded setting (proxy implementations and code
+///   hashes, ClearingHouse modules and market settings, vAMM parameters, registry market configs, router
+///   splits, fund grants, oracle publishers and parameters, vault collateral configs, collateral feeds)
+///   must be unchanged, or the run stops naming the setting. EXPECT_CH_IMPL / EXPECT_VAMM_IMPL, when set,
+///   pin the proxies' implementations as well.
+///
 /// Every accepted contract is checked to be owned by its expected owner before the run ends.
 contract AcceptMultisigOwnership is CutoverBase {
     function run() external {
         // OLD_ADMIN has no default here: it must be named explicitly
         Config memory c = loadConfig(address(0));
         if (c.oracleAdmin == address(0)) c.oracleAdmin = c.mainAdmin;
+        c.snapshot = readSnapshot(c.snapshotPath);
         execute(c);
     }
 
@@ -114,15 +122,26 @@ contract AcceptMultisigOwnership is CutoverBase {
         // transfers (their owner levers freeze while a transfer is pending, and the transfer cannot be
         // cancelled for a week): require that freeze, and the settings the signers expect
         if (c.acceptMain) {
+            _requireAdminFreeze(c.registry, "MarketRegistry");
+            _requireAdminFreeze(c.vault, "CollateralVault");
+            _requireFrozenHandover(c.clearingHouse, c.mainAdmin, "ClearingHouse");
             for (uint256 i = 0; i < t.routers.length; i++) _requireFrozenHandover(t.routers[i], c.mainAdmin, "FeeRouter");
+            for (uint256 i = 0; i < t.funds.length; i++) _requireFrozenHandover(t.funds[i], c.mainAdmin, "InsuranceFund");
+            for (uint256 i = 0; i < t.vamms.length; i++) _requireFrozenHandover(t.vamms[i], c.mainAdmin, "vAMM");
         }
         if (c.acceptOracles) {
             for (uint256 i = 0; i < t.cuOracles.length; i++) {
                 _requireFrozenHandover(t.cuOracles[i], c.oracleAdmin, "CuOracle");
             }
             for (uint256 i = 0; i < t.oracles.length; i++) _requireFrozenHandover(t.oracles[i], c.oracleAdmin, "Index oracle");
+            if (c.transferCollateralOracle) {
+                _requireFrozenHandover(c.collateralOracle, c.oracleAdmin, "Collateral Oracle");
+            }
         }
         _checkParams(c, t);
+        // Nothing an owner or admin can set (implementations, modules, feeds, market, vault, router and
+        // fund configs) may differ from what the cutover recorded
+        requireSnapshotUnchanged(c, t);
 
         vm.startBroadcast();
 
@@ -155,6 +174,8 @@ contract AcceptMultisigOwnership is CutoverBase {
                 _requirePublishers(t.cuOracles[i], c.oraclePublisher, retiring);
             }
             for (uint256 i = 0; i < t.oracles.length; i++) _acceptIfPending(t.oracles[i], c.oracleAdmin, "Index oracle");
+            if (t.oracles.length != 0) _requireNonZero(c.oraclePublisher, "ORACLE_PUBLISHER");
+            _requireIndexPublishers(t, c.oraclePublisher);
             _acceptIfPending(c.collateralOracle, c.oracleAdmin, "Collateral Oracle");
         }
 

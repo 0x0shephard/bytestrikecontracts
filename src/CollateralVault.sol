@@ -5,6 +5,7 @@ import {IClearingHouse} from "./Interfaces/IClearingHouse.sol";
 import {ICollateralVault} from "./Interfaces/ICollateralVault.sol";
 import {Oracle} from "./Oracle/Oracle.sol";
 import {AccessControlDefaultAdminRules} from "@openzeppelin/contracts/access/extensions/AccessControlDefaultAdminRules.sol";
+import {AdminHandoverRules} from "./Libraries/AdminHandoverRules.sol";
 import {AccessControlEnumerable} from "@openzeppelin/contracts/access/extensions/AccessControlEnumerable.sol";
 import {AccessControl} from "@openzeppelin/contracts/access/AccessControl.sol";
 import {IAccessControl} from "@openzeppelin/contracts/access/IAccessControl.sol";
@@ -22,7 +23,9 @@ import {BudgetedTransfer, IBudgetedSender} from "./Libraries/BudgetedTransfer.so
 /// - Admins configure per-token risk params, caps, and per-token pause flags.
 /// - Only Clearinghouse can move funds out (withdrawFor / seize / sweepFees).
 /// - Valuation helpers call an external Oracle by symbol and apply haircuts.
-contract CollateralVault is ICollateralVault, IBudgetedSender, AccessControlDefaultAdminRules, AccessControlEnumerable {
+/// - While a default admin transfer is pending the outgoing default admin has no powers at all
+///   (AdminHandoverRules); VAULT_ADMIN_ROLE holders keep working, so a token can still be paused.
+contract CollateralVault is ICollateralVault, IBudgetedSender, AdminHandoverRules, AccessControlEnumerable {
 
     using SafeERC20 for IERC20;
 
@@ -93,7 +96,7 @@ contract CollateralVault is ICollateralVault, IBudgetedSender, AccessControlDefa
 
     /// @dev Allow DEFAULT_ADMIN_ROLE or VAULT_ADMIN_ROLE.
     modifier onlyAllowed() {
-        require(hasRole(DEFAULT_ADMIN_ROLE, msg.sender) || hasRole(VAULT_ADMIN_ROLE, msg.sender), "CV: not allowed");
+        require(_isActiveAdmin(msg.sender) || hasRole(VAULT_ADMIN_ROLE, msg.sender), "CV: not allowed");
         _;  
     }
 
@@ -160,6 +163,10 @@ contract CollateralVault is ICollateralVault, IBudgetedSender, AccessControlDefa
         returns (bool)
     {
         return super._revokeRole(role, account);
+    }
+
+    function _checkRole(bytes32 role, address account) internal view override(AccessControl, AdminHandoverRules) {
+        super._checkRole(role, account);
     }
 
     function _setRoleAdmin(bytes32 role, bytes32 adminRole) internal override(AccessControl, AccessControlDefaultAdminRules) {

@@ -7,7 +7,7 @@ import {IMarketRegistry} from "./Interfaces/IMarketRegistry.sol";
 import {IVAMM} from "./Interfaces/IVAMM.sol";
 import {IOracle} from "./Interfaces/IOracle.sol";
 import {Calculations} from "./Libraries/Calculations.sol";
-import {Ownable2StepUpgradeable} from "@openzeppelin/contracts-upgradeable/access/Ownable2StepUpgradeable.sol";
+import {HandoverOwnableUpgradeable} from "./Libraries/HandoverOwnableUpgradeable.sol";
 import {Initializable} from "@openzeppelin/contracts/proxy/utils/Initializable.sol";
 import {UUPSUpgradeable} from "@openzeppelin/contracts/proxy/utils/UUPSUpgradeable.sol";
 import {ReentrancyGuardTransient} from "@openzeppelin/contracts/utils/ReentrancyGuardTransient.sol";
@@ -18,7 +18,7 @@ import {ClearingHouseLiquidation} from "./ClearingHouseLiquidation.sol";
 
 /// @notice The central contract for managing user positions, margin, and trade settlement for perpetual vAMM markets.
 /// @dev It interacts with various components like the CollateralVault, MarketRegistry, and vAMMs.
-contract ClearingHouse is Initializable, Ownable2StepUpgradeable, UUPSUpgradeable, ReentrancyGuardTransient, IClearingHouse {
+contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgradeable, ReentrancyGuardTransient, IClearingHouse {
     using Calculations for uint256;
     using EnumerableSet for EnumerableSet.AddressSet;
 
@@ -238,9 +238,17 @@ contract ClearingHouse is Initializable, Ownable2StepUpgradeable, UUPSUpgradeabl
     event FundingSurplusSwept(bytes32 indexed marketId, address indexed insuranceFund, uint256 amount);
 
     /// @notice Modifier to restrict access to admin roles.
+    /// @dev The owner, only while no ownership transfer is pending or cooling down after being taken
+    ///      back (HandoverOwnableUpgradeable): from transferOwnership until acceptOwnership every admin
+    ///      setter and upgrades revert, so the outgoing key cannot change what the new owner accepts.
     modifier onlyAdmin() {
-        if (!(owner() == msg.sender)) revert NotAdmin();
+        _checkAdmin();
         _;
+    }
+
+    function _checkAdmin() internal view {
+        if (owner() != msg.sender) revert NotAdmin();
+        if (_handoverFrozen()) revert OwnershipHandoverPending();
     }
 
     /// @notice Modifier to restrict access to whitelisted liquidators.
@@ -249,9 +257,12 @@ contract ClearingHouse is Initializable, Ownable2StepUpgradeable, UUPSUpgradeabl
         _;
     }
 
-    /// @notice Modifier to restrict access to the allowlist manager or the owner.
+    /// @notice Modifier to restrict access to the allowlist manager or the owner (the owner only while
+    ///         its levers are not frozen by a handover).
     modifier onlyAllowlistManager() {
-        if (msg.sender != allowlistManager && msg.sender != owner()) revert NotAllowlistManager();
+        if (msg.sender != allowlistManager && (msg.sender != owner() || _handoverFrozen())) {
+            revert NotAllowlistManager();
+        }
         _;
     }
 
@@ -294,8 +305,8 @@ contract ClearingHouse is Initializable, Ownable2StepUpgradeable, UUPSUpgradeabl
 
     /// @notice Disabled: renouncing would permanently remove upgrade and risk-parameter authority.
     /// @dev Ownership moves in two steps (transferOwnership, then acceptOwnership by the new owner);
-    ///      the pending owner lives in Ownable2StepUpgradeable's namespaced slot, so the proxy's
-    ///      sequential storage layout is unchanged.
+    ///      the pending owner lives in Ownable2StepUpgradeable's namespaced slot and the handover start
+    ///      in HandoverOwnableUpgradeable's, so the proxy's sequential storage layout is unchanged.
     function renounceOwnership() public pure override {
         revert RenounceOwnershipDisabled();
     }

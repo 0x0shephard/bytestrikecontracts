@@ -1,0 +1,77 @@
+// SPDX-License-Identifier: MIT
+pragma solidity 0.8.28;
+
+import {AccessControlDefaultAdminRules} from "@openzeppelin/contracts/access/extensions/AccessControlDefaultAdminRules.sol";
+
+/// @title AdminHandoverRules
+/// @notice AccessControlDefaultAdminRules whose default admin powers freeze while a default admin
+///         transfer is pending, as HandoverOwnable does for an owner.
+/// @dev Between beginDefaultAdminTransfer and acceptDefaultAdminTransfer the outgoing admin still holds
+///      DEFAULT_ADMIN_ROLE. Here every check of that role (onlyRole(DEFAULT_ADMIN_ROLE): granting and
+///      revoking the roles it administers, changing the delay, and the contract's own `_isActiveAdmin`
+///      checks) fails in that window, so what the new admin accepts is what was configured when the
+///      transfer started. Holders of the other roles (market, parameter, pause guardian, vault admin)
+///      keep acting, so a pause guardian or vault admin granted before the transfer can still pause in
+///      an emergency.
+///      A transfer to a wrong address can be cancelled at once, but the default admin powers then stay
+///      frozen until HANDOVER_CANCEL_DELAY after the cancelled transfer's schedule, whoever is admin by
+///      then; redirecting a pending transfer straight to another admin is refused for the same delay.
+///      Naming the pending admin again changes nothing.
+abstract contract AdminHandoverRules is AccessControlDefaultAdminRules {
+    /// @notice How long after a transfer's schedule the default admin powers stay frozen (and the
+    ///         transfer cannot be redirected)
+    uint256 public constant HANDOVER_CANCEL_DELAY = 7 days;
+
+    /// @notice Until when the default admin powers stay frozen after a transfer was cancelled
+    uint256 public adminHandoverCooldownUntil;
+
+    error AdminHandoverPending();
+    error HandoverNotCancellable();
+
+    /// @notice Starts a default admin transfer. While one is pending, naming the same admin again does
+    ///         nothing, and naming another one is refused until HANDOVER_CANCEL_DELAY after its schedule
+    ///         (cancel it first).
+    function beginDefaultAdminTransfer(address newAdmin) public virtual override {
+        _requireDefaultAdminForHandover();
+        (address pending, uint48 schedule) = pendingDefaultAdmin();
+        if (pending != address(0)) {
+            if (newAdmin == pending) return;
+            if (block.timestamp < uint256(schedule) + HANDOVER_CANCEL_DELAY) revert HandoverNotCancellable();
+        }
+        _beginDefaultAdminTransfer(newAdmin);
+    }
+
+    /// @notice Cancels a pending default admin transfer. The default admin powers stay frozen until
+    ///         HANDOVER_CANCEL_DELAY after its schedule.
+    function cancelDefaultAdminTransfer() public virtual override {
+        _requireDefaultAdminForHandover();
+        (address pending, uint48 schedule) = pendingDefaultAdmin();
+        if (pending != address(0)) {
+            uint256 frozenUntil = uint256(schedule) + HANDOVER_CANCEL_DELAY;
+            if (frozenUntil > adminHandoverCooldownUntil) adminHandoverCooldownUntil = frozenUntil;
+        }
+        _cancelDefaultAdminTransfer();
+    }
+
+    /// @dev DEFAULT_ADMIN_ROLE does not pass while a default admin transfer is pending or cooling down
+    function _checkRole(bytes32 role, address account) internal view virtual override {
+        if (role == DEFAULT_ADMIN_ROLE && _adminHandoverFrozen()) revert AdminHandoverPending();
+        super._checkRole(role, account);
+    }
+
+    /// @dev `account` holds DEFAULT_ADMIN_ROLE and its powers are not frozen by a handover
+    function _isActiveAdmin(address account) internal view returns (bool) {
+        return hasRole(DEFAULT_ADMIN_ROLE, account) && !_adminHandoverFrozen();
+    }
+
+    function _adminHandoverFrozen() internal view returns (bool) {
+        (address pending,) = pendingDefaultAdmin();
+        return pending != address(0) || block.timestamp < adminHandoverCooldownUntil;
+    }
+
+    function _requireDefaultAdminForHandover() private view {
+        if (!hasRole(DEFAULT_ADMIN_ROLE, msg.sender)) {
+            revert AccessControlUnauthorizedAccount(msg.sender, DEFAULT_ADMIN_ROLE);
+        }
+    }
+}

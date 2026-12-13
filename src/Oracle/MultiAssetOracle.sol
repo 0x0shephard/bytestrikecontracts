@@ -14,9 +14,10 @@ interface IMarketRegistryAssetUse {
  * @title MultiAssetOracle
  * @notice Simple oracle that stores index prices for multiple assets with owner update capability
  * @dev Each asset is identified by a bytes32 assetId. Prices are stored in 1e18 format.
- *      Ownership moves in two steps (Ownable2Step) and cannot be renounced: the owner is the only
- *      price writer. While a transfer is pending the outgoing owner can neither publish nor change
- *      anything (HandoverOwnable), so the new owner accepts the prices as they were handed over.
+ *      Ownership moves in two steps (Ownable2Step) and cannot be renounced. Prices are written by the
+ *      publisher (and by the owner while its levers are live). While a transfer is pending the outgoing
+ *      owner can neither publish nor change anything (HandoverOwnable), and the publisher keeps
+ *      publishing, so a handover never leaves the index stale.
  */
 contract MultiAssetOracle is HandoverOwnable {
     // --- Errors ---
@@ -67,7 +68,37 @@ contract MultiAssetOracle is HandoverOwnable {
     }
 
     // --- Constructor ---
-    constructor() Ownable(msg.sender) {}
+    constructor() Ownable(msg.sender) {
+        publisher = msg.sender;
+        emit PublisherSet(msg.sender);
+    }
+
+    /// @notice The price publisher, besides the owner. Its rights are not owner levers: it keeps
+    ///         publishing while an ownership transfer is pending or cooling down, so a handover (or a
+    ///         mistyped one) never stops prices, while the outgoing owner cannot publish in that window.
+    ///         Starts as the deployer; the owner replaces it with setPublisher.
+    address public publisher;
+
+    event PublisherSet(address indexed publisher);
+    error NotPublisher();
+
+    /// @dev The publisher, or the owner while its levers are live
+    modifier onlyPublisher() {
+        if (msg.sender != publisher && msg.sender != _activeOwner()) revert NotPublisher();
+        _;
+    }
+
+    /// @dev A handover freezes the owner's own publishing, so a publisher must be named first
+    function _requirePublishingSurvivesHandover() internal view override {
+        if (publisher == address(0)) revert NotPublisher();
+    }
+
+    /// @notice Names the price publisher (zero: the owner alone)
+    function setPublisher(address _publisher) external onlyActiveOwner {
+        publisher = _publisher;
+        emit PublisherSet(_publisher);
+    }
+
 
     // --- Asset Management ---
 
@@ -121,10 +152,10 @@ contract MultiAssetOracle is HandoverOwnable {
 
     // --- Price Updates ---
 
-    /// @notice Update the price for a registered asset (owner only)
+    /// @notice Update the price for a registered asset (publisher, or the owner while its levers are live)
     /// @param assetId The asset identifier
     /// @param newPrice New price in 1e18 format (e.g., 3.79e18 for $3.79)
-    function updatePrice(bytes32 assetId, uint256 newPrice) external onlyActiveOwner assetExists(assetId) {
+    function updatePrice(bytes32 assetId, uint256 newPrice) external onlyPublisher assetExists(assetId) {
         if (newPrice == 0) revert InvalidPrice();
 
         _notifyPublish(assetId);
@@ -138,7 +169,7 @@ contract MultiAssetOracle is HandoverOwnable {
     /// @notice Batch update prices for multiple assets
     /// @param assetIds Array of asset identifiers
     /// @param newPrices Array of new prices in 1e18 format
-    function batchUpdatePrices(bytes32[] calldata assetIds, uint256[] calldata newPrices) external onlyActiveOwner {
+    function batchUpdatePrices(bytes32[] calldata assetIds, uint256[] calldata newPrices) external onlyPublisher {
         require(assetIds.length == newPrices.length, "Length mismatch");
 
         for (uint256 i = 0; i < assetIds.length; i++) {
@@ -216,7 +247,7 @@ contract MultiAssetOracle is HandoverOwnable {
 
     // --- Ownership ---
 
-    /// @notice Disabled: renouncing would permanently remove the oracle's only price writer.
+    /// @notice Disabled: renouncing would permanently remove the oracle's administrator.
     function renounceOwnership() public pure override {
         revert("Oracle: renounce disabled");
     }

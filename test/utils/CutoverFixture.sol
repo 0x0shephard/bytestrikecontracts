@@ -52,6 +52,10 @@ abstract contract CutoverFixture is BaseTest {
 
     uint256 internal _now;
 
+    /// @dev The snapshot the last cutover recorded (abi-encoded labels and values), passed to the
+    ///      acceptance and the verifier by _config()
+    bytes internal _snapBlob;
+
     function setUp() public virtual override {
         super.setUp();
         deployer = DEFAULT_SENDER;
@@ -92,6 +96,13 @@ abstract contract CutoverFixture is BaseTest {
         cuOracle.registerAsset(B200_ASSET);
         cuOracle.setMarketRegistry(address(marketRegistry));
         vamm5 = _addMarket(B200_PERP, address(new CuOracleAdapter(address(cuOracle), B200_ASSET, 0)), 5e18, address(feeRouter), address(insuranceFund));
+
+        // Every market's index has a price: the cutover refuses to start a handover on a stale index
+        cuOracle2.commitPrice(A100_ASSET, keccak256(abi.encodePacked(uint256(3e18), bytes32(uint256(1)))));
+        cuOracle.commitPrice(B200_ASSET, keccak256(abi.encodePacked(uint256(5e18), bytes32(uint256(1)))));
+        vm.warp(block.timestamp + 10);
+        cuOracle2.updatePrices(A100_ASSET, 3e18, bytes32(uint256(1)));
+        cuOracle.updatePrices(B200_ASSET, 5e18, bytes32(uint256(1)));
         vm.stopPrank();
     }
 
@@ -167,14 +178,18 @@ abstract contract CutoverFixture is BaseTest {
         address[] memory main = _mainOwnables();
         address[] memory oracles = _oracleOwnables();
         vm.startPrank(admin);
+        // A CuOracle hands over only with a publisher outside the owner levers; the deployer key is
+        // the publisher the cutover retires
+        cuOracle.grantRole(deployer);
+        cuOracle2.grantRole(deployer);
         for (uint256 i = 0; i < main.length; i++) IOwnable2StepT(main[i]).transferOwnership(deployer);
         for (uint256 i = 0; i < oracles.length; i++) IOwnable2StepT(oracles[i]).transferOwnership(deployer);
-        marketRegistry.beginDefaultAdminTransfer(deployer);
-        vault.beginDefaultAdminTransfer(deployer);
         marketRegistry.grantRole(marketRegistry.MARKET_ADMIN_ROLE(), deployer);
         marketRegistry.grantRole(marketRegistry.PARAM_ADMIN_ROLE(), deployer);
         marketRegistry.grantRole(marketRegistry.PAUSE_GUARDIAN_ROLE(), deployer);
         vault.grantRole(vault.VAULT_ADMIN_ROLE(), deployer);
+        marketRegistry.beginDefaultAdminTransfer(deployer);
+        vault.beginDefaultAdminTransfer(deployer);
         vm.stopPrank();
 
         _warpPastAdminDelay();
@@ -212,6 +227,14 @@ abstract contract CutoverFixture is BaseTest {
         c.acceptOracles = true;
         c.ownerlessOracles = new address[](1);
         c.ownerlessOracles[0] = address(oracle);
+        if (_snapBlob.length != 0) {
+            (c.snapshot.labels, c.snapshot.values) = abi.decode(_snapBlob, (string[], bytes32[]));
+        }
+    }
+
+    /// @dev Keeps the snapshot a cutover returned for later _config() calls
+    function _keep(CutoverBase.Snapshot memory s) internal {
+        _snapBlob = abi.encode(s.labels, s.values);
     }
 
     /// @dev The multisigs accept every pending handover by hand and the main multisig revokes the

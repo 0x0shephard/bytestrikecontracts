@@ -60,10 +60,15 @@ interface IVerifyClearingHouse is IVerifyOwnable {
 ///      CuOracle's only publisher, the allowlist manager is ALLOWLIST_MANAGER (default zero) and every
 ///      vAMM names this registry and ClearingHouse. Prints every router's splits and every CuOracle's
 ///      parameters, and with EXPECT_PARAMS=true requires the EXPECT_* values (see AcceptMultisigOwnership).
+///      Every MultiAssetOracle / UpdatableETHOracle must publish through ORACLE_PUBLISHER. Requires the
+///      snapshot MultisigKeyCutover wrote (CUTOVER_SNAPSHOT) and fails on any recorded setting that
+///      differs from it (run it right after the acceptance), and on a proxy implementation other than
+///      EXPECT_CH_IMPL / EXPECT_VAMM_IMPL when set.
 contract VerifyProtocolKeyState is CutoverBase {
     function run() external view {
         // OLD_ADMIN has no default: it must name the key actually being retired
         Config memory c = loadConfig(address(0));
+        c.snapshot = readSnapshot(c.snapshotPath);
         execute(c);
     }
 
@@ -101,7 +106,10 @@ contract VerifyProtocolKeyState is CutoverBase {
         for (uint256 i = 0; i < t.cuOracles.length; i++) {
             _requirePublishersRetired(t.cuOracles[i], c.oraclePublisher, c.oldAdmin, retiring);
         }
+        if (t.oracles.length != 0) _requireNonZero(c.oraclePublisher, "ORACLE_PUBLISHER");
+        _requireIndexPublishers(t, c.oraclePublisher);
         _checkParams(c, t);
+        requireSnapshotUnchanged(c, t);
         console.log("Cutover end state verified.");
     }
 

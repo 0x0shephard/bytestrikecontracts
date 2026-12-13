@@ -8,7 +8,7 @@ import {ICollateralVault} from "./Interfaces/ICollateralVault.sol";
 import {IClearingHouse} from "./Interfaces/IClearingHouse.sol";
 import {Initializable} from "@openzeppelin/contracts/proxy/utils/Initializable.sol";
 import {UUPSUpgradeable} from "@openzeppelin/contracts/proxy/utils/UUPSUpgradeable.sol";
-import {Ownable2StepUpgradeable} from "@openzeppelin/contracts-upgradeable/access/Ownable2StepUpgradeable.sol";
+import {HandoverOwnableUpgradeable} from "./Libraries/HandoverOwnableUpgradeable.sol";
 
 
 /// @dev ClearingHouse's vault getter, read by the funding accruals to value the quote token.
@@ -18,7 +18,10 @@ interface IVaultHolder {
 
 /// @title vAMM (Uniswap v2-style, constant product, no ticks)
 /// @notice Virtual reserves X/Y, fee-on-input swaps, funding, and simple admin. CH-only entry.
-contract vAMM is Initializable, UUPSUpgradeable, Ownable2StepUpgradeable, IVAMM {
+/// @dev Every owner function and upgrades revert while an ownership transfer is pending
+///      (HandoverOwnableUpgradeable), so an outgoing owner cannot change the market before the new
+///      owner accepts.
+contract vAMM is Initializable, UUPSUpgradeable, HandoverOwnableUpgradeable, IVAMM {
 	using Calculations for uint256;
 
 	// ========= Roles =========
@@ -548,7 +551,7 @@ contract vAMM is Initializable, UUPSUpgradeable, Ownable2StepUpgradeable, IVAMM 
 
 	/// @notice Updates the virtual liquidity scalar used for fee growth accounting.
 	/// @dev Restricted to the owner; reverts if set to zero.
-	function setLiquidity(uint128 newLiquidity) external onlyOwner {
+	function setLiquidity(uint128 newLiquidity) external onlyActiveOwner {
 		require(newLiquidity > 0, "L=0");
 		require(_feeGrowthGlobalX128 == 0, "Fees already accruing");
 		_liquidity = newLiquidity; // does not change price; used for fee index scaling
@@ -564,7 +567,7 @@ contract vAMM is Initializable, UUPSUpgradeable, Ownable2StepUpgradeable, IVAMM 
 		uint16 feeBps_,
 		uint256 frMaxBpsPerHour_,
 		uint256 kFundingX18_
-	) external onlyOwner {
+	) external onlyActiveOwner {
 		// Settle accumulated funding under current parameters before applying new ones
 		_flushFunding();
 		require(feeBps_ == 0, "vAMM fee must be 0");
@@ -1004,7 +1007,7 @@ contract vAMM is Initializable, UUPSUpgradeable, Ownable2StepUpgradeable, IVAMM 
 	/// @dev Must be the ClearingHouse's own registry, so the vAMM owner cannot rebind a live market's pause
 	///      flag and funding oracle to a registry the ClearingHouse does not read.
 	/// @param newRegistry The ClearingHouse's market registry.
-	function setRegistry(address newRegistry) external onlyOwner {
+	function setRegistry(address newRegistry) external onlyActiveOwner {
 		require(newRegistry != address(0), "Registry=0");
 		require(newRegistry == IClearingHouse(clearinghouse).marketRegistry(), "Registry mismatch");
 		registry = newRegistry;
@@ -1033,7 +1036,7 @@ contract vAMM is Initializable, UUPSUpgradeable, Ownable2StepUpgradeable, IVAMM 
 	///      floors after resetReserves, not before.
 	/// @param minBase_ Minimum base reserve (1e18 units)
 	/// @param minQuote_ Minimum quote reserve (1e18 units)
-	function setMinReserves(uint256 minBase_, uint256 minQuote_) external onlyOwner {
+	function setMinReserves(uint256 minBase_, uint256 minQuote_) external onlyActiveOwner {
 		require(minBase_ <= reserveBase * MAX_FLOOR_BPS / BPS_DENOMINATOR, "minBase too close to reserve");
 		require(minQuote_ <= reserveQuote * MAX_FLOOR_BPS / BPS_DENOMINATOR, "minQuote too close to reserve");
 		minReserveBase = minBase_;
@@ -1057,7 +1060,7 @@ contract vAMM is Initializable, UUPSUpgradeable, Ownable2StepUpgradeable, IVAMM 
 	/// @param newPriceX18 Target mark price (quote per base, 1e18); clamped between the mark and the live
 	///        index, then to within 10% of the current mark
 	/// @param newBaseReserve New base reserve amount (1e18 units)
-	function resetReserves(uint256 newPriceX18, uint256 newBaseReserve) external onlyOwner {
+	function resetReserves(uint256 newPriceX18, uint256 newBaseReserve) external onlyActiveOwner {
 		require(newPriceX18 > 0, "price=0");
 		require(newBaseReserve > 0, "base=0");
 		require(totalLongOI == totalShortOI, "Net OI open");
@@ -1141,7 +1144,7 @@ contract vAMM is Initializable, UUPSUpgradeable, Ownable2StepUpgradeable, IVAMM 
 		return (reserveBase, reserveQuote);
 	}
 
-	function _authorizeUpgrade(address newImplementation) internal override onlyOwner {}
+	function _authorizeUpgrade(address newImplementation) internal override onlyActiveOwner {}
 
 	/// @notice Disabled: renouncing would permanently remove upgrade and repair authority
 	///         (setOracle via the registry aside, resetReserves, setMinReserves, setParams).

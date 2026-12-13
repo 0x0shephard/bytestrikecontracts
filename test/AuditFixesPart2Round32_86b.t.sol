@@ -42,7 +42,7 @@ contract AuditFixesPart2Round32_86bTest is CutoverFixture {
 
     /// @dev As above; `grantFirst` is granted publisher on the second CuOracle before the handover
     function _rehandToSigner(address grantFirst) internal returns (CutoverBase.Config memory c) {
-        cutover.execute(_config());
+        _keep(cutover.execute(_config()));
         _multisigsAcceptByHand();
         if (grantFirst != address(0)) {
             vm.prank(oracleMs);
@@ -52,10 +52,10 @@ contract AuditFixesPart2Round32_86bTest is CutoverFixture {
         address[] memory oracles = _oracleOwnables();
         vm.startPrank(mainMs);
         for (uint256 i = 0; i < main.length; i++) IOwnable2StepT(main[i]).transferOwnership(deployer);
-        marketRegistry.beginDefaultAdminTransfer(deployer);
-        vault.beginDefaultAdminTransfer(deployer);
         marketRegistry.grantRole(marketRegistry.MARKET_ADMIN_ROLE(), deployer);
         vault.grantRole(vault.VAULT_ADMIN_ROLE(), deployer);
+        marketRegistry.beginDefaultAdminTransfer(deployer);
+        vault.beginDefaultAdminTransfer(deployer);
         vm.stopPrank();
         vm.startPrank(oracleMs);
         for (uint256 i = 0; i < oracles.length; i++) IOwnable2StepT(oracles[i]).transferOwnership(deployer);
@@ -67,13 +67,16 @@ contract AuditFixesPart2Round32_86bTest is CutoverFixture {
         c.riskParamAdmin = deployer;
         c.oracleAdmin = deployer;
         c.oldOraclePublisher = oracleMs;
+        // the second handover records its own snapshot, as MultisigKeyCutover would
+        c.snapshot = cutover.stateSnapshot(c, cutover.cutoverTargets(c));
+        _keep(c.snapshot);
     }
 
     /// @notice The old key can no longer repoint a router's treasury share after the cutover (the
     ///         router's owner levers freeze while its transfer is pending), and the verifier still
     ///         refuses a treasury moved by anyone else.
     function test_Finding30_routerTreasuryMovedInTheWindow() public {
-        cutover.execute(_config());
+        _keep(cutover.execute(_config()));
         vm.prank(deployer); // still the router's owner until the multisig accepts
         vm.expectRevert(abi.encodeWithSignature("OwnershipHandoverPending()"));
         feeRouter2.setTreasuryAdmin(attacker);
@@ -101,7 +104,7 @@ contract AuditFixesPart2Round32_86bTest is CutoverFixture {
     ///         handover is caught by the verifier and, when on the roster, revoked by the acceptance,
     ///         while one off the roster stops the acceptance.
     function test_Finding30_publisherGrantedInTheWindow() public {
-        cutover.execute(_config());
+        _keep(cutover.execute(_config()));
         vm.prank(deployer);
         vm.expectRevert(abi.encodeWithSignature("OwnershipHandoverPending()"));
         cuOracle2.grantRole(attacker);
@@ -139,7 +142,8 @@ contract AuditFixesPart2Round32_86bTest is CutoverFixture {
         CutoverBase.Config memory c = _config();
         c.oldLiquidators = new address[](1);
         c.oldLiquidators[0] = hidden;
-        cutover.execute(c);
+        c.snapshot = cutover.execute(c);
+        _keep(c.snapshot);
         assertFalse(clearingHouse.whitelistedLiquidators(hidden), "pre-upgrade liquidator kept");
         assertFalse(clearingHouse.whitelistedLiquidators(deployer), "old admin kept as liquidator");
         _multisigsAcceptByHand();
@@ -148,7 +152,7 @@ contract AuditFixesPart2Round32_86bTest is CutoverFixture {
 
     function test_Finding86_verifierChecksRetiredLiquidatorsByMapping() public {
         address hidden = makeAddr("preUpgradeLiquidator");
-        cutover.execute(_config());
+        _keep(cutover.execute(_config()));
         _multisigsAcceptByHand();
         _whitelistOutsideRoster(hidden);
         // the roster still lists NEW_LIQUIDATOR alone

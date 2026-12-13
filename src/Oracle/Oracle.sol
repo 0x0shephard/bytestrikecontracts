@@ -3,7 +3,8 @@ pragma solidity 0.8.28;
 
 //@dev - having same stale time period for uptime and price staleness check
 
-import {Ownable, Ownable2Step} from "@openzeppelin/contracts/access/Ownable2Step.sol";
+import {Ownable} from "@openzeppelin/contracts/access/Ownable2Step.sol";
+import {HandoverOwnable} from "../Libraries/HandoverOwnable.sol";
 import {AggregatorV3Interface, AggregatorInterface} from "./Interfaces/AggregatorV3Interface.sol";
 
 // --- Errors ---
@@ -23,8 +24,11 @@ error Oracle_ProbeOutOfGas();
  * @title Oracle
  * @dev This contract retrieves asset prices using Chainlink Price Feeds.
  * It includes a check for L2 sequencer uptime to prevent stale prices.
+ * Every owner function (feeds, base units, sequencer feed, stale periods) reverts while an ownership
+ * transfer is pending (HandoverOwnable), so an outgoing owner cannot repoint a feed before the new
+ * owner accepts.
  */
-contract Oracle is Ownable2Step {
+contract Oracle is HandoverOwnable {
     mapping(string => AggregatorV3Interface) public priceFeeds;
     mapping(string => uint256) public baseUnits;
     /// @notice Maximum age of a price update per feed. There is no default: a feed whose period was
@@ -595,7 +599,7 @@ contract Oracle is Ownable2Step {
      */
     function setPriceFeed(string memory _tokenSymbol, address _priceFeedAddress)
         external
-        onlyOwner
+        onlyActiveOwner
         keepsPriceRecovery(_tokenSymbol)
     {
         if (_priceFeedAddress == address(0) || _priceFeedAddress.code.length == 0) revert Oracle_InvalidAddress();
@@ -632,7 +636,7 @@ contract Oracle is Ownable2Step {
      * @param _tokenSymbol The symbol of the token (e.g., "ETH").
      * @param _baseUnit The base unit of the token.
      */
-    function setBaseUnit(string memory _tokenSymbol, uint256 _baseUnit) external onlyOwner {
+    function setBaseUnit(string memory _tokenSymbol, uint256 _baseUnit) external onlyActiveOwner {
         baseUnits[_tokenSymbol] = _baseUnit;
         emit BaseUnitSet(_tokenSymbol, _baseUnit);
     }
@@ -642,7 +646,7 @@ contract Oracle is Ownable2Step {
      * @dev Find addresses in the Chainlink documentation. Set to address(0) to disable.
      * @param _uptimeFeedAddress The address of the uptime feed contract.
      */
-    function setSequencerUptimeFeed(address _uptimeFeedAddress) external onlyOwner {
+    function setSequencerUptimeFeed(address _uptimeFeedAddress) external onlyActiveOwner {
         // Zero disables the check; any other address must be a contract that answers latestRoundData.
         if (_uptimeFeedAddress != address(0)) {
             if (_uptimeFeedAddress.code.length == 0) revert Oracle_InvalidAddress();
@@ -687,7 +691,7 @@ contract Oracle is Ownable2Step {
      */
     function setPriceStalePeriodForToken(string memory _tokenSymbol, uint256 _stalePeriod)
         external
-        onlyOwner
+        onlyActiveOwner
         keepsPriceRecovery(_tokenSymbol)
     {
         priceStalePeriods[_tokenSymbol] = _stalePeriod;

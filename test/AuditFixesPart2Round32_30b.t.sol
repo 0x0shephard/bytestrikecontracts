@@ -10,7 +10,8 @@ import {HandoverOwnable} from "../src/Libraries/HandoverOwnable.sol";
 
 /// @notice Finding 30, follow-up: between the cutover and the acceptance the retiring key still owns
 ///         every router and oracle. Their owner levers now freeze while the transfer is pending
-///         (HandoverOwnable), the transfer cannot be cancelled or redirected for a week, and the
+///         (HandoverOwnable), the transfer cannot be redirected for a week (taking it back keeps them
+///         frozen until then), and the
 ///         acceptance and the verifier print and (with EXPECT_PARAMS) require the router splits and the
 ///         CuOracle parameters.
 contract AuditFixesPart2Round32_30bTest is CutoverFixture {
@@ -43,7 +44,7 @@ contract AuditFixesPart2Round32_30bTest is CutoverFixture {
         (uint16 tradeBps, uint16 liqBps) = (feeRouter.tradeToFundBps(), feeRouter.liqToFundBps());
         vm.prank(deployer);
         feeRouter2.setSplits(tradeBps, liqBps);
-        cutover.execute(_config());
+        _keep(cutover.execute(_config()));
 
         vm.startPrank(deployer);
         vm.expectRevert(PENDING);
@@ -66,16 +67,25 @@ contract AuditFixesPart2Round32_30bTest is CutoverFixture {
         cuOracle2.revokeRole(publisher);
         vm.expectRevert(abi.encodeWithSignature("OnlyAllowedRole()"));
         cuOracle.commitPrice(B200_ASSET, keccak256("x"));
-        vm.expectRevert(PENDING);
+        // the index oracles publish through ORACLE_PUBLISHER now; the old key cannot
+        vm.expectRevert(abi.encodeWithSignature("NotPublisher()"));
         multiOracle.updatePrice(H100_ASSET, 5e18);
-        vm.expectRevert(PENDING);
+        vm.expectRevert(abi.encodeWithSignature("NotPublisher()"));
         updatableOracle.updatePrice(2100e18);
-        // nor cancel or redirect the transfer to reopen them
+        vm.expectRevert(PENDING);
+        multiOracle.setPublisher(deployer);
+        // nor redirect the transfer to reopen them
         vm.expectRevert(HandoverOwnable.HandoverNotCancellable.selector);
-        feeRouter.transferOwnership(address(0));
+        feeRouter.transferOwnership(makeAddr("elsewhere"));
         vm.expectRevert(HandoverOwnable.HandoverNotCancellable.selector);
-        cuOracle.transferOwnership(deployer);
+        cuOracle.transferOwnership(makeAddr("elsewhere"));
         vm.stopPrank();
+
+        // the index oracles' publisher keeps publishing through the window
+        vm.prank(publisher);
+        multiOracle.updatePrice(H100_ASSET, 5e18);
+        vm.prank(publisher);
+        updatableOracle.updatePrice(2100e18);
 
         // the publisher handed over keeps its rights through the window
         vm.prank(publisher);
@@ -94,7 +104,7 @@ contract AuditFixesPart2Round32_30bTest is CutoverFixture {
         cuOracle.commitPrice(B200_ASSET, keccak256(abi.encodePacked(uint256(9e18), nonce)));
         vm.prank(deployer);
         cuOracle.grantRole(publisher);
-        cutover.execute(_config());
+        _keep(cutover.execute(_config()));
         vm.warp(block.timestamp + 2);
         vm.prank(deployer);
         vm.expectRevert(abi.encodeWithSignature("OnlyAllowedRole()"));
@@ -106,7 +116,7 @@ contract AuditFixesPart2Round32_30bTest is CutoverFixture {
     /// @notice A week after the start, the outgoing owner may cancel; the acceptance then stops
     ///         instead of accepting a contract that could have changed
     function test_CancelledHandoverStopsTheAcceptance() public {
-        cutover.execute(_config());
+        _keep(cutover.execute(_config()));
         vm.warp(block.timestamp + 7 days);
         vm.startPrank(deployer);
         feeRouter2.transferOwnership(address(0));
@@ -118,9 +128,33 @@ contract AuditFixesPart2Round32_30bTest is CutoverFixture {
         accept.execute(c);
     }
 
+    /// @notice Taking a transfer back at once (for a mistyped address) does not reopen the levers: they
+    ///         stay frozen until a week after the start, and the acceptance stops
+    function test_ImmediateCancelKeepsTheLeversFrozen() public {
+        _keep(cutover.execute(_config()));
+        uint256 startedAt = feeRouter2.handoverStartedAt();
+        vm.startPrank(deployer);
+        feeRouter2.transferOwnership(address(0));
+        assertEq(IOwnable2StepT(address(feeRouter2)).pendingOwner(), address(0));
+        assertEq(feeRouter2.handoverCooldownUntil(), startedAt + 7 days);
+        vm.expectRevert(PENDING);
+        feeRouter2.setSplits(0, 0);
+        vm.expectRevert(PENDING);
+        feeRouter2.setTreasuryAdmin(deployer);
+        vm.stopPrank();
+        AcceptMultisigOwnership accept = new AcceptMultisigOwnership();
+        CutoverBase.Config memory c = _config();
+        vm.expectRevert(bytes("FeeRouter: no handover pending"));
+        accept.execute(c);
+
+        vm.warp(startedAt + 7 days);
+        vm.prank(deployer);
+        feeRouter2.setSplits(0, 0);
+    }
+
     /// @notice With EXPECT_PARAMS the acceptance and the verifier require the expected values
     function test_ExpectedParamsRequired() public {
-        cutover.execute(_config());
+        _keep(cutover.execute(_config()));
         _multisigsAcceptByHand();
         vm.startPrank(mainMs);
         feeRouter.setSplits(1000, 2000);
@@ -133,6 +167,9 @@ contract AuditFixesPart2Round32_30bTest is CutoverFixture {
         verifier.execute(c);
         vm.prank(mainMs);
         feeRouter2.setSplits(1000, 2000);
+        // the splits now match EXPECT_*, but a setting changed after the cutover (here by the new
+        // owner) also differs from the cutover's snapshot
+        vm.expectRevert(bytes(string.concat("cutover snapshot: changed since the cutover: FeeRouter ", vm.toString(address(feeRouter)))));
         verifier.execute(c);
 
         c.expected.maxCommitAge += 1;
@@ -142,7 +179,7 @@ contract AuditFixesPart2Round32_30bTest is CutoverFixture {
 
     /// @notice A pending transfer can be re-confirmed to the same owner, and accepted
     function test_SamePendingOwnerAndAcceptance() public {
-        cutover.execute(_config());
+        _keep(cutover.execute(_config()));
         uint256 startedAt = feeRouter.handoverStartedAt();
         vm.warp(block.timestamp + 1 days);
         vm.prank(deployer);
