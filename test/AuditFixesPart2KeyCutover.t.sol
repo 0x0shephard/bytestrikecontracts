@@ -96,6 +96,8 @@ contract AuditFixesPart2KeyCutoverTest is BaseTest {
         vm.setEnv("MARKET_IDS", vm.toString(ETH_PERP));
         // The base market's index is a mock without an owner: the operator lists it as ownerless
         vm.setEnv("OWNERLESS_ORACLES", vm.toString(address(oracle)));
+        // The keeper that stays whitelisted; every other liquidator is removed
+        vm.setEnv("NEW_LIQUIDATOR", vm.toString(liquidator));
     }
 
     /// @notice Findings 29 and 30: the cutover hands over the collateral Oracle by default and every vAMM

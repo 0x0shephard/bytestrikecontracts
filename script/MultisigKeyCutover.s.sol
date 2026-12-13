@@ -55,6 +55,8 @@ interface ICuOraclePublisherCount {
 interface IClearingHouseAdmin is IOwnableDirect {
     function whitelistedLiquidators(address liquidator) external view returns (bool);
     function setWhitelistedLiquidator(address liquidator, bool allowed) external;
+    function allowlistManager() external view returns (address);
+    function setAllowlistManager(address manager) external;
 }
 
 /// @notice Moves ByteStrike admin authority away from a single deployer EOA.
@@ -75,6 +77,7 @@ interface IClearingHouseAdmin is IOwnableDirect {
 /// - ORACLE_PUBLISHER
 /// - TREASURY_MULTISIG
 /// - PAUSE_GUARDIAN_MULTISIG
+/// - NEW_LIQUIDATOR: the only liquidator left whitelisted
 ///
 /// Every market is read from MarketRegistry.marketIds, and for each market the run hands over its vAMM,
 /// its fee router and its insurance fund (to MAIN_ADMIN_MULTISIG; every router's treasuryAdmin is set to
@@ -98,7 +101,16 @@ interface IClearingHouseAdmin is IOwnableDirect {
 ///   before ownership is handed over, and the run reverts unless all of them are unauthorized
 ///   afterwards. A CuOracle that reports publisherCount must end with ORACLE_PUBLISHER as its only
 ///   publisher, so a key missing from the roster fails the run there.
-/// - OLD_LIQUIDATOR, NEW_LIQUIDATOR
+/// - OLD_LIQUIDATOR (kept for existing runbooks; every liquidator but NEW_LIQUIDATOR is removed anyway)
+/// - ALLOWLIST_MANAGER: the ClearingHouse allowlist manager afterwards (default zero: the owner alone)
+///
+/// Besides the old admin's own holdings, the run revokes what that key granted to other addresses, read
+/// from the contracts' enumerations: payout authorizations on every insurance fund (the ClearingHouse
+/// keeps its own), whitelisted liquidators (NEW_LIQUIDATOR stays), the allowlist manager, and holders of
+/// the MarketRegistry / CollateralVault roles (the multisigs stay). It also requires every vAMM to name
+/// MARKET_REGISTRY and CLEARING_HOUSE. The old admin keeps its own registry/vault roles and its pending
+/// ownerships until the multisig accepts, so AcceptMultisigOwnership repeats the sweep and
+/// VerifyProtocolKeyState fails on any grantee left.
 /// - TRANSFER_COLLATERAL_ORACLE defaults to true (Oracle.sol is Ownable2Step); set false only for a legacy
 ///   deployment whose collateral Oracle cannot transfer ownership
 ///
@@ -120,6 +132,7 @@ contract MultisigKeyCutover is CutoverBase {
         _requireNonZero(c.treasury, "TREASURY_MULTISIG");
         _requireNonZero(c.pauseGuardian, "PAUSE_GUARDIAN_MULTISIG");
         _requireNonZero(c.riskParamAdmin, "RISK_PARAM_MULTISIG");
+        _requireNonZero(c.newLiquidator, "NEW_LIQUIDATOR");
 
         console.log("Multisig key cutover");
         console.log("old admin:", c.oldAdmin);
@@ -147,6 +160,7 @@ contract MultisigKeyCutover is CutoverBase {
         for (uint256 i = 0; i < t.oracles.length; i++) {
             _transferDirectOwner("Index oracle pending owner", t.oracles[i], c.oracleAdmin);
         }
+        _revokeForeignGrants(c, t);
         if (c.transferCollateralOracle) {
             _transferDirectOwner("Collateral Oracle", c.collateralOracle, c.oracleAdmin);
         } else {
@@ -165,7 +179,11 @@ contract MultisigKeyCutover is CutoverBase {
         for (uint256 i = 0; i < t.funds.length; i++) {
             _requireHandedOff(t.funds[i], c.mainAdmin, "InsuranceFund not handed off");
         }
-        for (uint256 i = 0; i < t.vamms.length; i++) _requireHandedOff(t.vamms[i], c.mainAdmin, "vAMM not handed off");
+        for (uint256 i = 0; i < t.vamms.length; i++) {
+            _requireHandedOff(t.vamms[i], c.mainAdmin, "vAMM not handed off");
+            _requireVammBindings(t.vamms[i], c.registry, c.clearingHouse);
+        }
+        _requireNoForeignGrants(c, t);
         for (uint256 i = 0; i < t.cuOracles.length; i++) {
             _requireHandedOff(t.cuOracles[i], c.oracleAdmin, "CuOracle not handed off");
             _requirePublishersRetired(t.cuOracles[i], c.oraclePublisher, retiring);
@@ -181,6 +199,34 @@ contract MultisigKeyCutover is CutoverBase {
         console.log("Next: main multisig runs AcceptMultisigOwnership (OLD_ADMIN set) to accept ClearingHouse,");
         console.log("vAMMs, fee routers, insurance funds and the registry/vault default admin, then revoke the old admin.");
         console.log("CuOracles, index oracles and the Collateral Oracle must be accepted by the oracle admin multisig.");
+    }
+
+    /// @dev Revokes what the old key granted to other addresses, read from each contract's enumeration:
+    ///      payout authorizations on every fund (the ClearingHouse keeps its own), every whitelisted
+    ///      liquidator but NEW_LIQUIDATOR, an allowlist manager other than ALLOWLIST_MANAGER, and
+    ///      registry/vault role holders other than the multisigs and the old admin (whose own roles the
+    ///      main multisig revokes on acceptance).
+    function _revokeForeignGrants(Config memory c, Targets memory t) internal {
+        for (uint256 i = 0; i < t.funds.length; i++) _revokeFundGrantees(t.funds[i], c.clearingHouse);
+        _revokeLiquidators(c.clearingHouse, c.newLiquidator);
+        if (IClearingHouseAdmin(c.clearingHouse).allowlistManager() != c.allowlistManager) {
+            IClearingHouseAdmin(c.clearingHouse).setAllowlistManager(c.allowlistManager);
+        }
+        IMarketRegistryRoles r = IMarketRegistryRoles(c.registry);
+        _revokeRoleExtras(c.registry, r.MARKET_ADMIN_ROLE(), c.mainAdmin, c.oldAdmin);
+        _revokeRoleExtras(c.registry, r.PARAM_ADMIN_ROLE(), c.riskParamAdmin, c.oldAdmin);
+        _revokeRoleExtras(c.registry, r.PAUSE_GUARDIAN_ROLE(), c.pauseGuardian, c.oldAdmin);
+        _revokeRoleExtras(c.vault, ICollateralVaultRoles(c.vault).VAULT_ADMIN_ROLE(), c.mainAdmin, c.oldAdmin);
+    }
+
+    function _requireNoForeignGrants(Config memory c, Targets memory t) internal view {
+        for (uint256 i = 0; i < t.funds.length; i++) _requireFundGrantees(t.funds[i], c.clearingHouse);
+        _requireClearingHouseGrants(c.clearingHouse, c.newLiquidator, c.allowlistManager);
+        IMarketRegistryRoles r = IMarketRegistryRoles(c.registry);
+        _requireNoExtraHolder(c.registry, r.MARKET_ADMIN_ROLE(), c.mainAdmin, c.oldAdmin);
+        _requireNoExtraHolder(c.registry, r.PARAM_ADMIN_ROLE(), c.riskParamAdmin, c.oldAdmin);
+        _requireNoExtraHolder(c.registry, r.PAUSE_GUARDIAN_ROLE(), c.pauseGuardian, c.oldAdmin);
+        _requireNoExtraHolder(c.vault, ICollateralVaultRoles(c.vault).VAULT_ADMIN_ROLE(), c.mainAdmin, c.oldAdmin);
     }
 
     function _cutoverMarketRegistry(

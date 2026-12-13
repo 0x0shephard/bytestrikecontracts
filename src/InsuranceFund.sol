@@ -5,6 +5,7 @@ import {IInsuranceFund} from "./Interfaces/IInsuranceFund.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
 import {Ownable2Step, Ownable} from "@openzeppelin/contracts/access/Ownable2Step.sol";
+import {EnumerableSet} from "@openzeppelin/contracts/utils/structs/EnumerableSet.sol";
 import {BudgetedTransfer, IBudgetedSender} from "./Libraries/BudgetedTransfer.sol";
 
 /// @dev MarketRegistry dependency records the fund reads before revoking a permission.
@@ -31,12 +32,14 @@ interface IFundRouterSplits {
 /// @dev Caller auth is intentionally simple: owner sets router and authorized modules (e.g., Clearinghouse).
 contract InsuranceFund is IInsuranceFund, IBudgetedSender, Ownable2Step {
     using SafeERC20 for IERC20;
+    using EnumerableSet for EnumerableSet.AddressSet;
 
     // ========= Roles / Wiring =========
     address private _clearinghouse;
     address private _quoteToken;
     mapping(address => bool) private _routers; // fee routers allowed to push fees
-    mapping(address => bool) private _authorized; // modules allowed to request payouts
+    /// @dev Modules allowed to request payouts, enumerable so a key handover can list every grantee
+    EnumerableSet.AddressSet private _authorized;
 
     // ========= Accounting =========
     uint256 private _totalReceived;
@@ -49,7 +52,7 @@ contract InsuranceFund is IInsuranceFund, IBudgetedSender, Ownable2Step {
         _quoteToken = quoteToken_;
         if (clearinghouse_ != address(0)) {
             _clearinghouse = clearinghouse_;
-            _authorized[clearinghouse_] = true;
+            _authorized.add(clearinghouse_);
             emit ClearinghouseUpdated(clearinghouse_);
             emit AuthorizedUpdated(clearinghouse_, true);
         }
@@ -80,7 +83,7 @@ contract InsuranceFund is IInsuranceFund, IBudgetedSender, Ownable2Step {
     ///      (BudgetedTransfer.sendWithin): the fund then pays what it can, possibly nothing, instead of
     ///      reverting, and the tracked balance never exceeds the tokens behind it.
     function payout(address to, uint256 amount) external override returns (uint256 paid) {
-        require(_authorized[msg.sender], "IF: not authorized");
+        require(_authorized.contains(msg.sender), "IF: not authorized");
         require(to != address(0), "IF: to=0");
         require(amount > 0, "IF: amount=0");
         uint256 budget = _totalReceived - _totalPaid;
@@ -134,7 +137,8 @@ contract InsuranceFund is IInsuranceFund, IBudgetedSender, Ownable2Step {
                 "IF: fund in use"
             );
         }
-        _authorized[caller] = allowed;
+        if (allowed) _authorized.add(caller);
+        else _authorized.remove(caller);
         emit AuthorizedUpdated(caller, allowed);
     }
 
@@ -157,7 +161,7 @@ contract InsuranceFund is IInsuranceFund, IBudgetedSender, Ownable2Step {
     ///      Only tokens that are in the fund and not yet tracked can be booked, and no more than
     ///      `amount`: other plain transfers stay untracked until the owner's `sync`.
     function onSurplusReceived(uint256 amount) external override returns (uint256 booked) {
-        require(_authorized[msg.sender], "IF: not authorized");
+        require(_authorized.contains(msg.sender), "IF: not authorized");
         uint256 tokenBalance = IERC20(_quoteToken).balanceOf(address(this));
         uint256 tracked = _totalReceived - _totalPaid;
         if (tokenBalance > tracked) {
@@ -227,7 +231,17 @@ contract InsuranceFund is IInsuranceFund, IBudgetedSender, Ownable2Step {
 
     /// @inheritdoc IInsuranceFund
     function isAuthorized(address caller) external view override returns (bool) {
-        return _authorized[caller];
+        return _authorized.contains(caller);
+    }
+
+    /// @notice Number of addresses that may request payouts.
+    function authorizedCount() external view returns (uint256) {
+        return _authorized.length();
+    }
+
+    /// @notice The `index`-th address that may request payouts (order changes on removal).
+    function authorizedAt(uint256 index) external view returns (address) {
+        return _authorized.at(index);
     }
 
     /// @inheritdoc IInsuranceFund

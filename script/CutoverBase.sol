@@ -36,6 +36,34 @@ interface ICutoverCuOracleProbe {
     function allowedRoles(address account) external view returns (bool);
 }
 
+interface ICutoverFundGrants {
+    function isAuthorized(address caller) external view returns (bool);
+    function authorizedCount() external view returns (uint256);
+    function authorizedAt(uint256 index) external view returns (address);
+    function setAuthorized(address caller, bool allowed) external;
+}
+
+interface ICutoverLiquidators {
+    function whitelistedLiquidators(address liquidator) external view returns (bool);
+    function whitelistedLiquidatorCount() external view returns (uint256);
+    function whitelistedLiquidatorAt(uint256 index) external view returns (address);
+    function setWhitelistedLiquidator(address liquidator, bool allowed) external;
+    function allowlistManager() external view returns (address);
+    function setAllowlistManager(address manager) external;
+}
+
+interface ICutoverRoles {
+    function hasRole(bytes32 role, address account) external view returns (bool);
+    function revokeRole(bytes32 role, address account) external;
+    function getRoleMemberCount(bytes32 role) external view returns (uint256);
+    function getRoleMember(bytes32 role, uint256 index) external view returns (address);
+}
+
+interface ICutoverVammBindings {
+    function registry() external view returns (address);
+    function clearinghouse() external view returns (address);
+}
+
 /// @notice Shared configuration and discovery for MultisigKeyCutover, AcceptMultisigOwnership and
 ///         VerifyProtocolKeyState.
 /// @dev Everything a market depends on is read from the registry itself, never from a hand-written
@@ -69,7 +97,10 @@ abstract contract CutoverBase is Script {
         address oldOraclePublisher;
         address[] oldOraclePublishers;
         address oldLiquidator;
+        /// @dev The only liquidator left whitelisted; every other one is removed
         address newLiquidator;
+        /// @dev The ClearingHouse allowlist manager after the cutover (zero: the owner alone)
+        address allowlistManager;
         // Contracts
         address clearingHouse;
         address vault;
@@ -116,6 +147,7 @@ abstract contract CutoverBase is Script {
         c.oldOraclePublishers = vm.envOr("OLD_ORACLE_PUBLISHERS", ",", new address[](0));
         c.oldLiquidator = vm.envOr("OLD_LIQUIDATOR", address(0));
         c.newLiquidator = vm.envOr("NEW_LIQUIDATOR", address(0));
+        c.allowlistManager = vm.envOr("ALLOWLIST_MANAGER", address(0));
 
         c.clearingHouse = vm.envOr("CLEARING_HOUSE", DEFAULT_CLEARING_HOUSE);
         c.vault = vm.envOr("COLLATERAL_VAULT", DEFAULT_VAULT);
@@ -240,6 +272,102 @@ abstract contract CutoverBase is Script {
             roster[i] = c.oldOraclePublishers[i];
         }
         roster[c.oldOraclePublishers.length] = c.oldOraclePublisher;
+    }
+
+    // ------------------------------------------------------------------------------------------
+    // What the retiring key granted to other addresses. Each set is read from the contract's own
+    // enumeration, so a grantee nobody told the scripts about is still found. The sweeps are sent by
+    // the current owner / role admin: MultisigKeyCutover sweeps before the handover, and
+    // AcceptMultisigOwnership sweeps again once the multisig holds the authority, since the old key
+    // keeps it until then. VerifyProtocolKeyState fails on any grantee left.
+    // ------------------------------------------------------------------------------------------
+
+    /// @dev Revokes every payout authorization on `fund` except the ClearingHouse's. Walks the set from
+    ///      the end because a removal moves the last entry into the freed index.
+    function _revokeFundGrantees(address fund, address clearingHouse) internal {
+        ICutoverFundGrants f = ICutoverFundGrants(fund);
+        for (uint256 i = _fundGranteeCount(f); i > 0; i--) {
+            address grantee = f.authorizedAt(i - 1);
+            if (grantee != clearingHouse) f.setAuthorized(grantee, false);
+        }
+    }
+
+    /// @dev Only the ClearingHouse may request payouts from `fund`
+    function _requireFundGrantees(address fund, address clearingHouse) internal view {
+        ICutoverFundGrants f = ICutoverFundGrants(fund);
+        require(
+            _fundGranteeCount(f) == 1 && f.isAuthorized(clearingHouse), "InsuranceFund: unexpected payout grantee"
+        );
+    }
+
+    /// @dev Removes every whitelisted liquidator except `keep`
+    function _revokeLiquidators(address clearingHouse, address keep) internal {
+        ICutoverLiquidators ch = ICutoverLiquidators(clearingHouse);
+        for (uint256 i = ch.whitelistedLiquidatorCount(); i > 0; i--) {
+            address liquidator = ch.whitelistedLiquidatorAt(i - 1);
+            if (liquidator != keep) ch.setWhitelistedLiquidator(liquidator, false);
+        }
+    }
+
+    /// @dev `keep` is the only whitelisted liquidator and the allowlist manager is the expected one
+    function _requireClearingHouseGrants(address clearingHouse, address keep, address allowlistManager)
+        internal
+        view
+    {
+        ICutoverLiquidators ch = ICutoverLiquidators(clearingHouse);
+        require(
+            ch.whitelistedLiquidatorCount() == 1 && ch.whitelistedLiquidators(keep),
+            "ClearingHouse: unexpected whitelisted liquidator"
+        );
+        require(ch.allowlistManager() == allowlistManager, "ClearingHouse: unexpected allowlist manager");
+    }
+
+    /// @dev Revokes every holder of `role` other than `keepA` and `keepB`
+    function _revokeRoleExtras(address target, bytes32 role, address keepA, address keepB) internal {
+        ICutoverRoles ac = ICutoverRoles(target);
+        for (uint256 i = _roleMemberCount(ac, role); i > 0; i--) {
+            address holder = ac.getRoleMember(role, i - 1);
+            if (holder != keepA && holder != keepB) ac.revokeRole(role, holder);
+        }
+    }
+
+    /// @dev No holder of `role` other than `keepA` or `keepB`
+    function _requireNoExtraHolder(address target, bytes32 role, address keepA, address keepB) internal view {
+        ICutoverRoles ac = ICutoverRoles(target);
+        uint256 count = _roleMemberCount(ac, role);
+        for (uint256 i = 0; i < count; i++) {
+            address holder = ac.getRoleMember(role, i);
+            require(holder == keepA || holder == keepB, "unexpected registry/vault role holder");
+        }
+    }
+
+    /// @dev `holder` is the only holder of `role`
+    function _requireSoleHolder(address target, bytes32 role, address holder, string memory err) internal view {
+        ICutoverRoles ac = ICutoverRoles(target);
+        require(_roleMemberCount(ac, role) == 1 && ac.hasRole(role, holder), err);
+    }
+
+    /// @dev The vAMM takes registry calls (pause, oracle moves) only from the registry it names, and
+    ///      trades only from its ClearingHouse: both must be the ones being handed over.
+    function _requireVammBindings(address vamm, address registry, address clearingHouse) internal view {
+        require(ICutoverVammBindings(vamm).registry() == registry, "vAMM registry is not MARKET_REGISTRY");
+        require(ICutoverVammBindings(vamm).clearinghouse() == clearingHouse, "vAMM clearinghouse is not CLEARING_HOUSE");
+    }
+
+    function _roleMemberCount(ICutoverRoles ac, bytes32 role) private view returns (uint256) {
+        try ac.getRoleMemberCount(role) returns (uint256 count) {
+            return count;
+        } catch {
+            revert("role holders are not enumerable: redeploy, or list them from RoleGranted logs");
+        }
+    }
+
+    function _fundGranteeCount(ICutoverFundGrants f) private view returns (uint256) {
+        try f.authorizedCount() returns (uint256 count) {
+            return count;
+        } catch {
+            revert("InsuranceFund payout grantees are not enumerable: redeploy the fund");
+        }
     }
 
     /// @dev Owned by `newOwner`, or pending to it

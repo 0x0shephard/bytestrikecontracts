@@ -843,6 +843,16 @@ non-privileged seed wallets (`SEED_LONG_PK`, `SEED_SHORT_PK`) from the environme
   (`MultiAssetOracle`, `UpdatableETHOracle`), or the `CuOracle` / `MultiAssetOracle` an adapter
   reads. Every CuOracle found gets the publisher handover above. An index oracle with neither an
   owner nor a known underlying oracle stops the run unless it is listed in `OWNERLESS_ORACLES`.
+  The scripts also revoke what the retiring key granted to other addresses, read from each
+  contract's own enumeration: payout authorizations on every insurance fund
+  (`InsuranceFund.authorizedCount` / `authorizedAt`; the ClearingHouse keeps its own), whitelisted
+  liquidators (`ClearingHouse.whitelistedLiquidatorCount` / `whitelistedLiquidatorAt`; only the
+  required `NEW_LIQUIDATOR` stays), the allowlist manager (set to `ALLOWLIST_MANAGER`, default
+  none), and `MarketRegistry` / `CollateralVault` role holders (`AccessControlEnumerable`; only the
+  multisigs stay). The cutover sweeps before the handover, the acceptance sweeps again once the
+  multisig holds the authority, and the verifier fails on any grantee left. A ClearingHouse proxy
+  upgraded in place only lists liquidators whitelisted after the upgrade: remove earlier ones by
+  address before the cutover.
 - **Sender-surcharge collateral.** For a collateral token that takes an extra amount from the sender
   on transfer, a withdrawal also debits that surcharge from the withdrawing account's vault balance,
   and reverts when the remaining balance cannot cover it. The protocol's own transfers of such a

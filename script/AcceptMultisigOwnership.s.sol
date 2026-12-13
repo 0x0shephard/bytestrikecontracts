@@ -33,6 +33,11 @@ interface IAcceptVaultRoles is IAcceptAccessControl {
     function VAULT_ADMIN_ROLE() external view returns (bytes32);
 }
 
+interface IAcceptClearingHouse {
+    function allowlistManager() external view returns (address);
+    function setAllowlistManager(address manager) external;
+}
+
 /// @notice Acceptance phase after MultisigKeyCutover: the multisigs accept what was handed to them and the
 ///         main multisig revokes the old admin's MarketRegistry / CollateralVault roles itself.
 /// @dev Must be executed by the pending owner. For a Safe, submit these calls from the Safe UI/transaction builder.
@@ -57,7 +62,12 @@ interface IAcceptVaultRoles is IAcceptAccessControl {
 /// - CLEARING_HOUSE, MARKET_REGISTRY, COLLATERAL_VAULT, FEE_ROUTER, INSURANCE_FUND, CU_ORACLE,
 ///   COLLATERAL_ORACLE (default to Sepolia)
 /// - ACCEPT_MAIN (default true): accept ClearingHouse, every fee router, insurance fund and vAMM and the
-///   registry/vault default admin as MAIN_ADMIN_MULTISIG, then revoke OLD_ADMIN's registry/vault roles
+///   registry/vault default admin as MAIN_ADMIN_MULTISIG, revoke OLD_ADMIN's registry/vault roles, then
+///   revoke what OLD_ADMIN granted to other addresses: payout authorizations on every insurance fund
+///   (the ClearingHouse keeps its own), whitelisted liquidators other than NEW_LIQUIDATOR, an allowlist
+///   manager other than ALLOWLIST_MANAGER and registry/vault role holders other than the multisigs, and
+///   revert if any remain. Needs NEW_LIQUIDATOR and PAUSE_GUARDIAN_MULTISIG (RISK_PARAM_MULTISIG
+///   defaults to MAIN_ADMIN_MULTISIG).
 /// - ACCEPT_ORACLES (default true): accept every CuOracle and index oracle and the collateral Oracle as
 ///   ORACLE_ADMIN_MULTISIG
 ///   When the two multisigs differ, run once per signer with the other flag set to false.
@@ -93,6 +103,7 @@ contract AcceptMultisigOwnership is CutoverBase {
             _acceptDefaultAdmin(c.vault, c.mainAdmin, "CollateralVault");
             require(c.oldAdmin != address(0), "OLD_ADMIN not set");
             if (c.oldAdmin != c.mainAdmin) _revokeOldAdmin(c.registry, c.vault, c.oldAdmin);
+            _revokeForeignGrants(c, t);
         }
         if (c.acceptOracles) {
             for (uint256 i = 0; i < t.cuOracles.length; i++) _acceptIfPending(t.cuOracles[i], c.oracleAdmin, "CuOracle");
@@ -101,6 +112,34 @@ contract AcceptMultisigOwnership is CutoverBase {
         }
 
         vm.stopBroadcast();
+    }
+
+    /// @dev What the old key granted to other addresses, revoked again now that the multisig owns the
+    ///      funds and the ClearingHouse and administers the roles: payout authorizations on every fund,
+    ///      liquidators other than NEW_LIQUIDATOR, the allowlist manager, and role holders other than
+    ///      the multisigs. The run reverts if any remain, or if a fund was not handed over.
+    function _revokeForeignGrants(Config memory c, Targets memory t) internal {
+        _requireNonZero(c.newLiquidator, "NEW_LIQUIDATOR");
+        _requireNonZero(c.pauseGuardian, "PAUSE_GUARDIAN_MULTISIG");
+        for (uint256 i = 0; i < t.funds.length; i++) {
+            require(IOwnable2StepAccept(t.funds[i]).owner() == c.mainAdmin, "InsuranceFund not owned by main admin");
+            _revokeFundGrantees(t.funds[i], c.clearingHouse);
+            _requireFundGrantees(t.funds[i], c.clearingHouse);
+        }
+        _revokeLiquidators(c.clearingHouse, c.newLiquidator);
+        if (IAcceptClearingHouse(c.clearingHouse).allowlistManager() != c.allowlistManager) {
+            IAcceptClearingHouse(c.clearingHouse).setAllowlistManager(c.allowlistManager);
+        }
+        _requireClearingHouseGrants(c.clearingHouse, c.newLiquidator, c.allowlistManager);
+
+        IAcceptRegistryRoles r = IAcceptRegistryRoles(c.registry);
+        IAcceptVaultRoles v = IAcceptVaultRoles(c.vault);
+        _revokeRoleExtras(c.registry, r.MARKET_ADMIN_ROLE(), c.mainAdmin, c.mainAdmin);
+        _revokeRoleExtras(c.registry, r.PARAM_ADMIN_ROLE(), c.riskParamAdmin, c.riskParamAdmin);
+        _revokeRoleExtras(c.registry, r.PAUSE_GUARDIAN_ROLE(), c.pauseGuardian, c.pauseGuardian);
+        _revokeRoleExtras(c.vault, v.VAULT_ADMIN_ROLE(), c.mainAdmin, c.mainAdmin);
+        _requireSoleHolder(c.registry, r.DEFAULT_ADMIN_ROLE(), c.mainAdmin, "MarketRegistry: unexpected default admin");
+        _requireSoleHolder(c.vault, v.DEFAULT_ADMIN_ROLE(), c.mainAdmin, "CollateralVault: unexpected default admin");
     }
 
     /// @dev Accepts a pending default admin transfer (AccessControlDefaultAdminRules); on a legacy

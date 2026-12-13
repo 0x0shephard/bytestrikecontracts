@@ -48,7 +48,10 @@ interface IVerifyClearingHouse is IVerifyOwnable {
 ///      market's vAMM, fee router and insurance fund are owned by MAIN_ADMIN_MULTISIG, every CuOracle,
 ///      the owned contract behind every index oracle and the collateral Oracle by ORACLE_ADMIN_MULTISIG,
 ///      and that MAIN_ADMIN_MULTISIG (not OLD_ADMIN) holds the MarketRegistry and CollateralVault admin
-///      roles.
+///      roles. Also requires PAUSE_GUARDIAN_MULTISIG and NEW_LIQUIDATOR, and asserts that nobody else holds
+///      a registry/vault role, only the ClearingHouse may request payouts from each insurance fund,
+///      NEW_LIQUIDATOR is the only whitelisted liquidator, the allowlist manager is ALLOWLIST_MANAGER
+///      (default zero) and every vAMM names this registry and ClearingHouse.
 contract VerifyProtocolKeyState is CutoverBase {
     function run() external view {
         Config memory c = loadConfig(address(0xCc624fFA5df1F3F4b30aa8abd30186a86254F406));
@@ -81,11 +84,32 @@ contract VerifyProtocolKeyState is CutoverBase {
 
         _requireOwnership(t, c.clearingHouse, c.collateralOracle, c.mainAdmin, c.oracleAdmin);
         _requireRoles(c.registry, c.vault, c.oldAdmin, c.mainAdmin);
+        _requireNoForeignGrants(c, t);
         address[] memory retiring = retiringPublishers(c);
         for (uint256 i = 0; i < t.cuOracles.length; i++) {
             _requirePublishersRetired(t.cuOracles[i], c.oraclePublisher, c.oldAdmin, retiring);
         }
         console.log("Cutover end state verified.");
+    }
+
+    /// @dev Nothing the retiring key could have granted to another address remains: every registry/vault
+    ///      role has exactly its multisig as holder, only the ClearingHouse may request payouts from each
+    ///      insurance fund, NEW_LIQUIDATOR is the only whitelisted liquidator, the allowlist manager is
+    ///      ALLOWLIST_MANAGER, and every vAMM names this registry and ClearingHouse.
+    function _requireNoForeignGrants(Config memory c, Targets memory t) internal view {
+        _requireNonZero(c.newLiquidator, "NEW_LIQUIDATOR");
+        _requireNonZero(c.pauseGuardian, "PAUSE_GUARDIAN_MULTISIG");
+        for (uint256 i = 0; i < t.funds.length; i++) _requireFundGrantees(t.funds[i], c.clearingHouse);
+        for (uint256 i = 0; i < t.vamms.length; i++) _requireVammBindings(t.vamms[i], c.registry, c.clearingHouse);
+        _requireClearingHouseGrants(c.clearingHouse, c.newLiquidator, c.allowlistManager);
+        IVerifyMarketRegistry r = IVerifyMarketRegistry(c.registry);
+        _requireSoleHolder(c.registry, r.DEFAULT_ADMIN_ROLE(), c.mainAdmin, "MarketRegistry: extra default admin");
+        _requireSoleHolder(c.registry, r.MARKET_ADMIN_ROLE(), c.mainAdmin, "MarketRegistry: market admin set differs");
+        _requireSoleHolder(c.registry, r.PARAM_ADMIN_ROLE(), c.riskParamAdmin, "MarketRegistry: param admin set differs");
+        _requireSoleHolder(c.registry, r.PAUSE_GUARDIAN_ROLE(), c.pauseGuardian, "MarketRegistry: pause guardian set differs");
+        IVerifyCollateralVault v = IVerifyCollateralVault(c.vault);
+        _requireSoleHolder(c.vault, v.DEFAULT_ADMIN_ROLE(), c.mainAdmin, "CollateralVault: extra default admin");
+        _requireSoleHolder(c.vault, v.VAULT_ADMIN_ROLE(), c.mainAdmin, "CollateralVault: vault admin set differs");
     }
 
     /// @dev Every handed-over contract is owned (not only pending) by its multisig.

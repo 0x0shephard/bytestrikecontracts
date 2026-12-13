@@ -7,6 +7,9 @@ import {IInsuranceFund} from "./Interfaces/IInsuranceFund.sol";
 import {IFeeRouter} from "./Interfaces/IFeeRouter.sol";
 import {IClearingHouse} from "./Interfaces/IClearingHouse.sol";
 import {AccessControlDefaultAdminRules} from "@openzeppelin/contracts/access/extensions/AccessControlDefaultAdminRules.sol";
+import {AccessControlEnumerable} from "@openzeppelin/contracts/access/extensions/AccessControlEnumerable.sol";
+import {AccessControl} from "@openzeppelin/contracts/access/AccessControl.sol";
+import {IAccessControl} from "@openzeppelin/contracts/access/IAccessControl.sol";
 
 
 /// @dev The clearing house a vAMM or fee router is bound to (both expose it under this name).
@@ -32,7 +35,7 @@ interface ICuOracleCadence {
 /// @notice Registers, updates, and pauses perpetual markets (vAMM + Oracle + params) keyed by marketId.
 /// @dev Uses AccessControlDefaultAdminRules for role-separated permissions with a two-step, delayed
 ///      default admin transfer. Events are inherited from the interface.
-contract MarketRegistry is IMarketRegistry, AccessControlDefaultAdminRules {
+contract MarketRegistry is IMarketRegistry, AccessControlDefaultAdminRules, AccessControlEnumerable {
     // marketId => Market data
     mapping(bytes32 MarketId => Market) public markets;
     /// @notice Whether a vAMM already backs a registered market (a vAMM serves exactly one market).
@@ -84,6 +87,60 @@ contract MarketRegistry is IMarketRegistry, AccessControlDefaultAdminRules {
     ///      (beginDefaultAdminTransfer, then acceptDefaultAdminTransfer by the new admin after the
     ///      delay); renouncing it goes through the same delayed two steps.
     constructor() AccessControlDefaultAdminRules(INITIAL_DEFAULT_ADMIN_DELAY, msg.sender) {}
+
+    // Role membership is enumerable (getRoleMemberCount, getRoleMember) so a key handover can list and
+    // revoke every holder of the roles the default admin administers. The overrides below only join
+    // AccessControlDefaultAdminRules and AccessControlEnumerable.
+
+    function supportsInterface(bytes4 interfaceId)
+        public
+        view
+        override(AccessControlDefaultAdminRules, AccessControlEnumerable)
+        returns (bool)
+    {
+        return super.supportsInterface(interfaceId);
+    }
+
+    function grantRole(bytes32 role, address account)
+        public
+        override(AccessControl, AccessControlDefaultAdminRules, IAccessControl)
+    {
+        super.grantRole(role, account);
+    }
+
+    function revokeRole(bytes32 role, address account)
+        public
+        override(AccessControl, AccessControlDefaultAdminRules, IAccessControl)
+    {
+        super.revokeRole(role, account);
+    }
+
+    function renounceRole(bytes32 role, address account)
+        public
+        override(AccessControl, AccessControlDefaultAdminRules, IAccessControl)
+    {
+        super.renounceRole(role, account);
+    }
+
+    function _grantRole(bytes32 role, address account)
+        internal
+        override(AccessControlDefaultAdminRules, AccessControlEnumerable)
+        returns (bool)
+    {
+        return super._grantRole(role, account);
+    }
+
+    function _revokeRole(bytes32 role, address account)
+        internal
+        override(AccessControlDefaultAdminRules, AccessControlEnumerable)
+        returns (bool)
+    {
+        return super._revokeRole(role, account);
+    }
+
+    function _setRoleAdmin(bytes32 role, bytes32 adminRole) internal override(AccessControl, AccessControlDefaultAdminRules) {
+        super._setRoleAdmin(role, adminRole);
+    }
 
 
     /// @notice Names the ClearingHouse proxy that trades this registry's markets. Set once: the proxy

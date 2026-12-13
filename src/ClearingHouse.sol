@@ -11,6 +11,7 @@ import {Ownable2StepUpgradeable} from "@openzeppelin/contracts-upgradeable/acces
 import {Initializable} from "@openzeppelin/contracts/proxy/utils/Initializable.sol";
 import {UUPSUpgradeable} from "@openzeppelin/contracts/proxy/utils/UUPSUpgradeable.sol";
 import {ReentrancyGuardTransient} from "@openzeppelin/contracts/utils/ReentrancyGuardTransient.sol";
+import {EnumerableSet} from "@openzeppelin/contracts/utils/structs/EnumerableSet.sol";
 import {IInsuranceFund} from "./Interfaces/IInsuranceFund.sol";
 import {IFeeRouter} from "./Interfaces/IFeeRouter.sol";
 import {ClearingHouseLiquidation} from "./ClearingHouseLiquidation.sol";
@@ -19,6 +20,7 @@ import {ClearingHouseLiquidation} from "./ClearingHouseLiquidation.sol";
 /// @dev It interacts with various components like the CollateralVault, MarketRegistry, and vAMMs.
 contract ClearingHouse is Initializable, Ownable2StepUpgradeable, UUPSUpgradeable, ReentrancyGuardTransient, IClearingHouse {
     using Calculations for uint256;
+    using EnumerableSet for EnumerableSet.AddressSet;
 
     // =========================================================================
     // Storage layout — must match ClearingHouseLogic exactly.
@@ -937,7 +939,30 @@ contract ClearingHouse is Initializable, Ownable2StepUpgradeable, UUPSUpgradeabl
     /// @notice Whitelists an address, allowing it to call liquidation functions.
     function setWhitelistedLiquidator(address liquidator, bool isWhitelisted) external onlyAdmin {
         whitelistedLiquidators[liquidator] = isWhitelisted;
+        if (isWhitelisted) _liquidatorRoster().add(liquidator);
+        else _liquidatorRoster().remove(liquidator);
         emit LiquidatorWhitelistUpdated(liquidator, isWhitelisted);
+    }
+
+    /// @notice Number of whitelisted liquidators (whitelisted through this implementation).
+    function whitelistedLiquidatorCount() external view returns (uint256) {
+        return _liquidatorRoster().length();
+    }
+
+    /// @notice The `index`-th whitelisted liquidator (order changes on removal).
+    function whitelistedLiquidatorAt(uint256 index) external view returns (address) {
+        return _liquidatorRoster().at(index);
+    }
+
+    /// @dev Roster of the whitelisted liquidators, so a key handover can list and remove every one. Kept
+    ///      in a namespaced slot: the sequential layout the logic modules mirror does not move.
+    bytes32 private constant _LIQUIDATOR_ROSTER_SLOT = keccak256("bytestrike.ClearingHouse.liquidatorRoster");
+
+    function _liquidatorRoster() private pure returns (EnumerableSet.AddressSet storage roster) {
+        bytes32 slot = _LIQUIDATOR_ROSTER_SLOT;
+        assembly {
+            roster.slot := slot
+        }
     }
 
     // =========================================================================

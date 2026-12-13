@@ -44,6 +44,7 @@ abstract contract CutoverFixture is BaseTest {
     address internal treasuryMs;
     address internal pauseMs;
     address internal publisher;
+    address internal keeper;
 
     uint256 internal _now;
 
@@ -55,6 +56,7 @@ abstract contract CutoverFixture is BaseTest {
         treasuryMs = makeAddr("treasuryMultisig");
         pauseMs = makeAddr("pauseMultisig");
         publisher = makeAddr("publisher");
+        keeper = makeAddr("keeperBot");
 
         vm.startPrank(admin);
         cuOracle = new CuOracle(admin, 1);
@@ -184,6 +186,7 @@ abstract contract CutoverFixture is BaseTest {
         c.treasury = treasuryMs;
         c.oraclePublisher = publisher;
         c.oldOraclePublisher = deployer;
+        c.newLiquidator = keeper;
         c.clearingHouse = address(clearingHouse);
         c.vault = address(vault);
         c.registry = address(marketRegistry);

@@ -1,0 +1,144 @@
+// SPDX-License-Identifier: MIT
+pragma solidity 0.8.28;
+
+import {CutoverFixture, IOwnable2StepT} from "./utils/CutoverFixture.sol";
+import {CutoverBase} from "../script/CutoverBase.sol";
+import {MultisigKeyCutover} from "../script/MultisigKeyCutover.s.sol";
+import {AcceptMultisigOwnership} from "../script/AcceptMultisigOwnership.s.sol";
+import {VerifyProtocolKeyState} from "../script/VerifyProtocolKeyState.s.sol";
+
+/// @notice Finding 86: the key cutover revokes what the retiring key granted to other addresses, read
+/// from each contract's own enumeration: payout authorizations on every insurance fund, liquidator
+/// whitelist entries, the allowlist manager and MarketRegistry / CollateralVault role holders. The
+/// acceptance repeats the sweep, and the verifier fails on any grantee left.
+contract AuditFixesPart2Round32_86Test is CutoverFixture {
+    MultisigKeyCutover internal cutover;
+    VerifyProtocolKeyState internal verifier;
+    address internal attacker;
+
+    function setUp() public override {
+        super.setUp();
+        cutover = new MultisigKeyCutover();
+        verifier = new VerifyProtocolKeyState();
+        attacker = makeAddr("attacker");
+        _handAllToDeployer();
+    }
+
+    /// @dev Every grant the key holding `from`'s authority can make to `to`
+    function _grantEverything(address from, address to) internal {
+        vm.startPrank(from);
+        insuranceFund.setAuthorized(to, true);
+        insuranceFund2.setAuthorized(to, true);
+        clearingHouse.setWhitelistedLiquidator(to, true);
+        clearingHouse.setAllowlistManager(to);
+        marketRegistry.grantRole(marketRegistry.MARKET_ADMIN_ROLE(), to);
+        marketRegistry.grantRole(marketRegistry.PARAM_ADMIN_ROLE(), to);
+        marketRegistry.grantRole(marketRegistry.PAUSE_GUARDIAN_ROLE(), to);
+        vault.grantRole(vault.VAULT_ADMIN_ROLE(), to);
+        vm.stopPrank();
+    }
+
+    function _assertNothingLeft(address who) internal view {
+        assertFalse(insuranceFund.isAuthorized(who), "fund payout grant kept");
+        assertFalse(insuranceFund2.isAuthorized(who), "market fund payout grant kept");
+        assertFalse(clearingHouse.whitelistedLiquidators(who), "liquidator kept");
+        assertTrue(clearingHouse.allowlistManager() != who, "allowlist manager kept");
+        assertFalse(marketRegistry.hasRole(marketRegistry.MARKET_ADMIN_ROLE(), who), "market admin kept");
+        assertFalse(marketRegistry.hasRole(marketRegistry.PARAM_ADMIN_ROLE(), who), "param admin kept");
+        assertFalse(marketRegistry.hasRole(marketRegistry.PAUSE_GUARDIAN_ROLE(), who), "pause guardian kept");
+        assertFalse(vault.hasRole(vault.VAULT_ADMIN_ROLE(), who), "vault admin kept");
+    }
+
+    function test_Finding86_enumerationsListEveryGrantee() public {
+        _grantEverything(deployer, attacker);
+        assertEq(insuranceFund2.authorizedCount(), 2);
+        assertEq(insuranceFund2.authorizedAt(1), attacker);
+        assertEq(clearingHouse.whitelistedLiquidatorCount(), 2, "base liquidator and attacker");
+        assertEq(clearingHouse.whitelistedLiquidatorAt(1), attacker);
+        assertEq(marketRegistry.getRoleMemberCount(marketRegistry.PARAM_ADMIN_ROLE()), 2);
+        assertEq(vault.getRoleMemberCount(vault.VAULT_ADMIN_ROLE()), 2);
+
+        vm.startPrank(deployer);
+        insuranceFund2.setAuthorized(attacker, false);
+        clearingHouse.setWhitelistedLiquidator(attacker, false);
+        vm.stopPrank();
+        assertEq(insuranceFund2.authorizedCount(), 1);
+        assertEq(clearingHouse.whitelistedLiquidatorCount(), 1);
+    }
+
+    /// @notice Grants the retiring key made to another address are all revoked by the cutover, and
+    ///         the run's end-state check passes only once they are gone.
+    function test_Finding86_cutoverRevokesForeignGrants() public {
+        _grantEverything(deployer, attacker);
+        cutover.execute(_config());
+        _assertNothingLeft(attacker);
+        assertFalse(clearingHouse.whitelistedLiquidators(liquidator), "old keeper kept");
+        assertTrue(clearingHouse.whitelistedLiquidators(keeper), "new keeper missing");
+        assertTrue(insuranceFund.isAuthorized(address(clearingHouse)), "ClearingHouse payout grant lost");
+
+        _multisigsAcceptByHand();
+        verifier.execute(_config());
+    }
+
+    /// @notice The old key keeps its authority until acceptance, so grants it makes after the cutover
+    ///         run are swept by the acceptance script. The script signer plays the multisig here.
+    function test_Finding86_acceptanceSweepsGrantsMadeAfterTheCutover() public {
+        cutover.execute(_config());
+        _multisigsAcceptByHand();
+
+        // mainMs now plays the retiring key and hands everything to the script signer
+        address[] memory main = _mainOwnables();
+        vm.startPrank(mainMs);
+        for (uint256 i = 0; i < main.length; i++) IOwnable2StepT(main[i]).transferOwnership(deployer);
+        marketRegistry.beginDefaultAdminTransfer(deployer);
+        vault.beginDefaultAdminTransfer(deployer);
+        marketRegistry.grantRole(marketRegistry.MARKET_ADMIN_ROLE(), deployer);
+        vault.grantRole(vault.VAULT_ADMIN_ROLE(), deployer);
+        vm.stopPrank();
+        // ... and grants an attacker everything before the signer accepts
+        _grantEverything(mainMs, attacker);
+        _warpPastAdminDelay();
+
+        CutoverBase.Config memory c = _config();
+        c.oldAdmin = mainMs;
+        c.mainAdmin = deployer;
+        c.riskParamAdmin = deployer;
+        c.acceptOracles = false;
+        new AcceptMultisigOwnership().execute(c);
+        _assertNothingLeft(attacker);
+        assertFalse(marketRegistry.hasRole(marketRegistry.MARKET_ADMIN_ROLE(), mainMs), "old admin kept");
+    }
+
+    /// @notice A grantee left after acceptance fails the verifier.
+    function test_Finding86_verifierFailsOnAnyRemainingGrantee() public {
+        cutover.execute(_config());
+        _multisigsAcceptByHand();
+        verifier.execute(_config());
+
+        vm.prank(mainMs);
+        insuranceFund2.setAuthorized(attacker, true);
+        vm.expectRevert(bytes("InsuranceFund: unexpected payout grantee"));
+        verifier.execute(_config());
+        vm.prank(mainMs);
+        insuranceFund2.setAuthorized(attacker, false);
+
+        vm.prank(mainMs);
+        clearingHouse.setWhitelistedLiquidator(attacker, true);
+        vm.expectRevert(bytes("ClearingHouse: unexpected whitelisted liquidator"));
+        verifier.execute(_config());
+        vm.prank(mainMs);
+        clearingHouse.setWhitelistedLiquidator(attacker, false);
+
+        vm.startPrank(mainMs);
+        vault.grantRole(vault.VAULT_ADMIN_ROLE(), attacker);
+        vm.stopPrank();
+        vm.expectRevert(bytes("CollateralVault: vault admin set differs"));
+        verifier.execute(_config());
+        vm.startPrank(mainMs);
+        vault.revokeRole(vault.VAULT_ADMIN_ROLE(), attacker);
+        marketRegistry.grantRole(marketRegistry.PAUSE_GUARDIAN_ROLE(), attacker);
+        vm.stopPrank();
+        vm.expectRevert(bytes("MarketRegistry: pause guardian set differs"));
+        verifier.execute(_config());
+    }
+}
