@@ -13,6 +13,11 @@ contract MockOracle is IOracle {
 
     event PriceUpdated(uint256 oldPrice, uint256 newPrice);
 
+    /// @dev Opt-in update list (IOracleHistory), for tests that move the index between settlements
+    bool public historyEnabled;
+    uint256[] private _historyAt;
+    uint256[] private _historyPrice;
+
     constructor(uint256 initialPrice, uint8 decimals_) {
         _price = initialPrice;
         _decimals = decimals_;
@@ -21,7 +26,33 @@ contract MockOracle is IOracle {
     function setPrice(uint256 newPrice) external {
         uint256 oldPrice = _price;
         _price = newPrice;
+        if (historyEnabled) _record(newPrice);
         emit PriceUpdated(oldPrice, newPrice);
+    }
+
+    /// @notice Starts listing updates (IOracleHistory) from the current price on.
+    function enableHistory() external {
+        historyEnabled = true;
+        _record(_price);
+    }
+
+    function _record(uint256 price) internal {
+        uint256 n = _historyAt.length;
+        if (n > 0 && _historyAt[n - 1] == block.timestamp) {
+            _historyPrice[n - 1] = price;
+        } else {
+            _historyAt.push(block.timestamp);
+            _historyPrice.push(price);
+        }
+    }
+
+    function priceUpdateCount() external view returns (uint256) {
+        require(historyEnabled, "no history");
+        return _historyAt.length;
+    }
+
+    function priceUpdateAt(uint256 i) external view returns (uint256, uint256, uint256) {
+        return (_historyAt[i], _historyPrice[i], type(uint256).max);
     }
 
     function setSymbolPrice(string memory sym, uint256 price) external {

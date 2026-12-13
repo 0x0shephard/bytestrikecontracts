@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.28;
 
-import {IOracle} from "../Interfaces/IOracle.sol";
+import {IOracle, IOracleHistory} from "../Interfaces/IOracle.sol";
 import {Ownable, Ownable2Step} from "@openzeppelin/contracts/access/Ownable2Step.sol";
 
 /**
@@ -10,16 +10,26 @@ import {Ownable, Ownable2Step} from "@openzeppelin/contracts/access/Ownable2Step
  * @dev Ownership moves in two steps (Ownable2Step) and cannot be renounced: the owner is the only
  *      price writer.
  */
-contract UpdatableETHOracle is IOracle, Ownable2Step {
+contract UpdatableETHOracle is IOracle, IOracleHistory, Ownable2Step {
     error InvalidPrice();
 
     uint256 public ethPrice; // Price in 1e18 format
+
+    /// @dev One price the oracle was set to, and when.
+    struct PriceUpdate {
+        uint256 price;
+        uint64 at;
+    }
+    /// @dev Every price the oracle was set to, oldest first, so funding settlement can price each
+    ///      stretch since its last accrual at the price that was current in it.
+    PriceUpdate[] internal _priceUpdates;
 
     event PriceUpdated(uint256 indexed newPrice, uint256 timestamp);
 
     constructor(uint256 _initialPrice) Ownable(msg.sender) {
         if (_initialPrice == 0) revert InvalidPrice();
         ethPrice = _initialPrice;
+        _recordPriceUpdate(_initialPrice);
         emit PriceUpdated(_initialPrice, block.timestamp);
     }
 
@@ -38,7 +48,31 @@ contract UpdatableETHOracle is IOracle, Ownable2Step {
     function updatePrice(uint256 _newPrice) external onlyOwner {
         if (_newPrice == 0) revert InvalidPrice();
         ethPrice = _newPrice;
+        _recordPriceUpdate(_newPrice);
         emit PriceUpdated(_newPrice, block.timestamp);
+    }
+
+    /// @inheritdoc IOracleHistory
+    function priceUpdateCount() external view override returns (uint256) {
+        return _priceUpdates.length;
+    }
+
+    /// @inheritdoc IOracleHistory
+    /// @dev The price has no staleness bound, so it stays readable until the next update.
+    function priceUpdateAt(uint256 i) external view override returns (uint256 at, uint256 price, uint256 readableUntil) {
+        PriceUpdate storage u = _priceUpdates[i];
+        return (u.at, u.price, type(uint256).max);
+    }
+
+    /// @dev Lists a price. A second one in the same second replaces the first, which no reader could
+    ///      see, so each listed price was current from its own second on.
+    function _recordPriceUpdate(uint256 price) internal {
+        uint256 n = _priceUpdates.length;
+        if (n > 0 && _priceUpdates[n - 1].at == block.timestamp) {
+            _priceUpdates[n - 1].price = price;
+        } else {
+            _priceUpdates.push(PriceUpdate(price, uint64(block.timestamp)));
+        }
     }
 
     /// @notice Disabled: renouncing would permanently remove the oracle's only price writer.

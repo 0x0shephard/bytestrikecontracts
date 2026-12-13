@@ -669,13 +669,15 @@ contract vAMM is Initializable, UUPSUpgradeable, Ownable2StepUpgradeable, IVAMM 
 
 	/// @dev The seconds of (lastFundingTimestamp, `to`] in which funding could be settled (the index
 	///      and the quote token's price both readable), split by the index update in force, newest
-	///      first. `price` is the index read now (0 when unreadable).
+	///      first, each priced at that update. `price` is the index read now (0 when unreadable).
 	///      An index oracle that lists its updates (IOracleHistory) gives, for every update since the
-	///      last accrual, the span in which it was current and the moment it went stale, so every
-	///      index outage in the interval is left out, however many there were and whatever updates
-	///      followed them. The walk stops once the segments cover MAX_FUNDING_ELAPSED, the most one
-	///      accrual charges, or after MAX_INDEX_SEGMENTS updates.
-	///      One that does not falls back to _liveBounds.
+	///      last accrual, the span in which it was current, its price and the moment it went stale,
+	///      so every stretch is priced at the index current in it (not at the index cached at the last
+	///      accrual) and every index outage in the interval is left out, however many there were and
+	///      whatever updates followed them. The walk stops once the segments cover
+	///      MAX_FUNDING_ELAPSED, the most one accrual charges, or after MAX_INDEX_SEGMENTS updates.
+	///      One that does not falls back to _liveBounds: the seconds after an outage its latest price
+	///      ended are priced at the price read now, the rest at the cache.
 	function _fundingSegments(uint256 price, uint256 to) internal view returns (IndexSegment[] memory segs) {
 		uint256 last = lastFundingTimestamp;
 		segs = new IndexSegment[](MAX_INDEX_SEGMENTS + 2);
@@ -693,7 +695,7 @@ contract vAMM is Initializable, UUPSUpgradeable, Ownable2StepUpgradeable, IVAMM 
 				uint256 hi = readableUntil < end ? readableUntil : end;
 				if (hi > lo) {
 					uint256 live = _quoteLiveSeconds(lo, hi);
-					segs[n++] = IndexSegment(live, _segmentPrice(updated));
+					segs[n++] = IndexSegment(live, updated);
 					covered += live;
 				}
 				if (at <= last) break;
@@ -702,23 +704,16 @@ contract vAMM is Initializable, UUPSUpgradeable, Ownable2StepUpgradeable, IVAMM 
 		} else {
 			(uint256 liveTo, uint256 liveFrom) = _liveBounds(price > 0);
 			uint256 lo = liveFrom > last ? liveFrom : last;
-			if (to > lo) segs[n++] = IndexSegment(_quoteLiveSeconds(lo, to), _afterOutagePrice(price));
+			// The seconds after an outage the latest price ended are priced at that price
+			if (to > lo) {
+				segs[n++] = IndexSegment(_quoteLiveSeconds(lo, to), lo > last && price > 0 ? price : _cachedIndexPriceX18);
+			}
 			uint256 hi = liveTo < to ? liveTo : to;
 			if (hi > last) segs[n++] = IndexSegment(_quoteLiveSeconds(last, hi), _cachedIndexPriceX18);
 		}
 		assembly ("memory-safe") {
 			mstore(segs, n)
 		}
-	}
-
-	/// @dev The index a listed update's seconds are priced at.
-	function _segmentPrice(uint256) internal view returns (uint256) {
-		return _cachedIndexPriceX18;
-	}
-
-	/// @dev The index the seconds after an ended outage are priced at, for an oracle without history.
-	function _afterOutagePrice(uint256) internal view returns (uint256) {
-		return _cachedIndexPriceX18;
 	}
 
 	/// @dev How many updates the index oracle lists (IOracleHistory), and whether it lists any.
