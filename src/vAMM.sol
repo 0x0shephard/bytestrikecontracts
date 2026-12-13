@@ -966,14 +966,17 @@ contract vAMM is Initializable, UUPSUpgradeable, Ownable2StepUpgradeable, IVAMM 
 
 	/// @notice Emergency function to reset reserves if they become depleted
 	/// @dev Only callable by owner. Use to rescue vAMM from broken state.
-	/// Price change is limited to MAX_PRICE_CHANGE_BPS (10%) per call to prevent instant liquidations:
-	/// a target further from the mark at execution is clamped to that limit, so the call is one step of
-	/// at most 10% toward the target (pass the index itself) and a trade landing first cannot revert it
-	/// or make it move the mark away from the target.
+	/// The target is first bounded by the mark and the index read at execution, so the step only moves
+	/// the mark toward the live index and never past it, whatever index the target was taken from; while
+	/// the index cannot be read the mark is kept. Price change is then limited to MAX_PRICE_CHANGE_BPS
+	/// (10%) per call to prevent instant liquidations: a target further from the mark at execution is
+	/// clamped to that limit, so the call is one step of at most 10% toward the target (pass the index
+	/// itself) and a trade landing first cannot revert it or make it move the mark away from the target.
 	/// Only allowed while long and short open interest are equal: with a net open position, a change
 	/// of depth or price changes what the net side gets back on exit, and no account pays for it.
 	/// Mark is otherwise brought to the index by funding, not by resets.
-	/// @param newPriceX18 Target mark price (quote per base, 1e18); clamped to within 10% of the current mark
+	/// @param newPriceX18 Target mark price (quote per base, 1e18); clamped between the mark and the live
+	///        index, then to within 10% of the current mark
 	/// @param newBaseReserve New base reserve amount (1e18 units)
 	function resetReserves(uint256 newPriceX18, uint256 newBaseReserve) external onlyOwner {
 		require(newPriceX18 > 0, "price=0");
@@ -981,8 +984,20 @@ contract vAMM is Initializable, UUPSUpgradeable, Ownable2StepUpgradeable, IVAMM 
 		require(totalLongOI == totalShortOI, "Net OI open");
 		require(block.timestamp >= lastResetTimestamp + RESET_COOLDOWN, "Reset cooldown active");
 
-		// Check price change is within allowed limits to prevent instant liquidations
+		// The step only moves the mark toward the index read now, never away from it or past it: a
+		// target fixed when the call was built cannot move the mark away from an index that has since
+		// moved. While the index cannot be read, the mark is kept and only the depth changes.
 		uint256 currentPrice = getMarkPrice();
+		{
+			uint256 indexNow = _indexPrice();
+			uint256 lo = indexNow < currentPrice ? indexNow : currentPrice;
+			uint256 hi = indexNow > currentPrice ? indexNow : currentPrice;
+			if (indexNow == 0) (lo, hi) = (currentPrice, currentPrice);
+			if (newPriceX18 < lo) newPriceX18 = lo;
+			if (newPriceX18 > hi) newPriceX18 = hi;
+		}
+
+		// Check price change is within allowed limits to prevent instant liquidations
 		uint256 priceDiff = newPriceX18 > currentPrice
 			? newPriceX18 - currentPrice
 			: currentPrice - newPriceX18;

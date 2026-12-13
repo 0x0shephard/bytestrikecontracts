@@ -4,6 +4,7 @@ pragma solidity 0.8.28;
 import {Script} from "forge-std/Script.sol";
 import {console} from "forge-std/console.sol";
 import {vAMM} from "../src/vAMM.sol";
+import {IOracle} from "../src/Interfaces/IOracle.sol";
 import {ERC1967Proxy} from "@openzeppelin/contracts/proxy/ERC1967/ERC1967Proxy.sol";
 
 /// @title Upgrade vAMM with Reserve Protection
@@ -17,8 +18,8 @@ contract UpgradeVAMMWithReserveProtection is Script {
     uint256 constant MIN_RESERVE_BASE = 10_000_000e18;  // 10M GPU-HRS minimum
     uint256 constant MIN_RESERVE_QUOTE = 37_900_000e18; // 37.9M USDC minimum (at $3.79 price)
 
-    // New reserves to reset to (10x larger than before)
-    uint256 constant NEW_PRICE_X18 = 3_79e16; // $3.79
+    // New reserves to reset to (10x larger than before). The target price is the index read from the
+    // vAMM's own oracle when the script runs; resetReserves bounds it by the index again at execution.
     uint256 constant NEW_BASE_RESERVE = 1_000_000_000e18; // 1 billion GPU-HRS
 
     function run() external {
@@ -46,13 +47,14 @@ contract UpgradeVAMMWithReserveProtection is Script {
         // Reset reserves to rescue from depleted state
         console.log("");
         console.log("Resetting reserves to rescue vAMM...");
-        console.log("  New Price: $3.79");
+        uint256 indexPriceX18 = IOracle(proxy.oracle()).getPrice();
+        console.log("  New Price (index):", indexPriceX18);
         console.log("  New Base Reserve:", NEW_BASE_RESERVE / 1e18, "GPU-HRS");
-        uint256 newQuoteReserve = (NEW_BASE_RESERVE * NEW_PRICE_X18) / 1e18;
+        uint256 newQuoteReserve = (NEW_BASE_RESERVE * indexPriceX18) / 1e18;
         console.log("  New Quote Reserve:", newQuoteReserve / 1e18, "USDC");
 
         // resetReserves reverts while long and short open interest differ (audit finding 2).
-        proxy.resetReserves(NEW_PRICE_X18, NEW_BASE_RESERVE);
+        proxy.resetReserves(indexPriceX18, NEW_BASE_RESERVE);
         console.log("Reserves reset successfully!");
 
         // Set minimum reserves after the reset: a floor may take at most half of the live reserve
