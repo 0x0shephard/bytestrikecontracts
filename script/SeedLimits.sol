@@ -19,11 +19,20 @@ library SeedLimits {
     /// @notice Room left between the expected fill and the limit (0.1%).
     uint256 internal constant SEED_SLIPPAGE_BPS = 10;
     uint256 internal constant BPS = 10_000;
+    /// @notice How long after the script reads its limits a seed trade may still execute.
+    uint256 internal constant SEED_DEADLINE_SECONDS = 10 minutes;
 
     /// @notice The vAMM of a registered market.
     function vammOf(address registry, bytes32 marketId) internal view returns (address vamm) {
         vamm = IMarketRegistry(registry).getMarket(marketId).vamm;
         require(vamm != address(0), "SeedLimits: market not found");
+    }
+
+    /// @notice Deadline for a seed trade (ClearingHouse.openPosition with a deadline): a trade included
+    ///         later than SEED_DEADLINE_SECONDS after the script ran reverts instead of executing
+    ///         against an index its limits were not read at.
+    function deadline() internal view returns (uint256) {
+        return block.timestamp + SEED_DEADLINE_SECONDS;
     }
 
     /// @notice The trade fee rate of a registered market, in bps.

@@ -97,7 +97,7 @@ contract SeedAndUnpauseH100 is Script {
         vm.startBroadcast(seedLongPk);
         IERC20(usdc).approve(vault, SEED_DEPOSIT_USDC);
         ClearingHouse(payable(chAddr)).deposit(usdc, SEED_DEPOSIT_USDC);
-        ClearingHouse(payable(chAddr)).openPosition(H100_PERP, true, SEED_SIZE, SeedLimits.longMaxQuoteIn(vamm, SEED_SIZE, SeedLimits.feeBpsOf(registryAddr, H100_PERP)));
+        ClearingHouse(payable(chAddr)).openPosition(H100_PERP, true, SEED_SIZE, SeedLimits.longMaxQuoteIn(vamm, SEED_SIZE, SeedLimits.feeBpsOf(registryAddr, H100_PERP)), SeedLimits.deadline());
         ClearingHouse(payable(chAddr)).addMargin(H100_PERP, SEED_MARGIN_X18);
         vm.stopBroadcast();
 
@@ -112,7 +112,7 @@ contract SeedAndUnpauseH100 is Script {
         vm.startBroadcast(seedShortPk);
         IERC20(usdc).approve(vault, SEED_DEPOSIT_USDC);
         ClearingHouse(payable(chAddr)).deposit(usdc, SEED_DEPOSIT_USDC);
-        ClearingHouse(payable(chAddr)).openPosition(H100_PERP, false, SEED_SIZE, SeedLimits.shortMinQuoteOut(vamm, SEED_SIZE, SeedLimits.feeBpsOf(registryAddr, H100_PERP)));
+        ClearingHouse(payable(chAddr)).openPosition(H100_PERP, false, SEED_SIZE, SeedLimits.shortMinQuoteOut(vamm, SEED_SIZE, SeedLimits.feeBpsOf(registryAddr, H100_PERP)), SeedLimits.deadline());
         ClearingHouse(payable(chAddr)).addMargin(H100_PERP, SEED_MARGIN_X18);
         vm.stopBroadcast();
 

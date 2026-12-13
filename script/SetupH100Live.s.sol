@@ -178,7 +178,7 @@ contract SetupH100Live is Script {
         // ── 12. Open long position: 1 H100 GPU hour ──────────────────────────
         // Limit a few bps from the expected fill, so a trade sequenced ahead of it reverts it
         ClearingHouse(payable(CH)).openPosition(
-            H100_PERP_LIVE, true, POSITION_SIZE, SeedLimits.longMaxQuoteIn(address(h100Vamm), POSITION_SIZE, SeedLimits.feeBpsOf(REGISTRY, H100_PERP_LIVE))
+            H100_PERP_LIVE, true, POSITION_SIZE, SeedLimits.longMaxQuoteIn(address(h100Vamm), POSITION_SIZE, SeedLimits.feeBpsOf(REGISTRY, H100_PERP_LIVE)), SeedLimits.deadline()
         );
         console.log("Opened LONG 1 H100 GPU hour on H100-PERP-LIVE");
 

@@ -310,7 +310,13 @@ function authorizedAt(uint256 index) external view returns (address);
 
 #### 1. Opening a Position
 ```
-User calls: clearingHouse.openPosition(marketId, isLong, size, amountLimit)
+User calls: clearingHouse.openPosition(marketId, isLong, size, amountLimit, deadline)
+
+The trade reverts with DeadlineExpired when it executes after `deadline`: amountLimit bounds the
+fill, but the index the trade's margin and fill loss are measured at is read at execution, so a
+transaction included late (sequencer downtime, the delayed inbox) must not execute against an index
+the trader never saw. The four-argument form without a deadline is kept for existing integrations
+and never expires; frontends and scripts should pass a deadline.
 
 Flow:
 1. Settle any pending funding for user
@@ -337,7 +343,8 @@ Flow:
 
 #### 2. Closing a Position
 ```
-User calls: clearingHouse.closePosition(marketId, size, amountLimit)
+User calls: clearingHouse.closePosition(marketId, size, amountLimit, deadline)
+(DeadlineExpired after `deadline`; the three-argument form never expires)
 
 Flow:
 1. Settle pending funding

@@ -150,6 +150,7 @@ contract ClearingHouse is Initializable, Ownable2StepUpgradeable, UUPSUpgradeabl
     // Custom errors
     error AmountZero();
     error BelowMinSize();
+    error DeadlineExpired();
     error ExceedsMarginTopUp();
     error ExceedsMaxSize();
     error ExceedsMaxGrossOI();
@@ -555,13 +556,35 @@ contract ClearingHouse is Initializable, Ownable2StepUpgradeable, UUPSUpgradeabl
         return false;
     }
 
-    /// @notice Opens a new position or increases an existing one in a perpetual market.
+    /// @notice Opens a new position or increases an existing one in a perpetual market, if executed
+    ///         no later than `deadline`.
+    /// @dev The index the trade's margin and loss are measured at is read at execution, and a fill
+    ///      inside amountLimit says nothing about it: a transaction included late (sequencer downtime,
+    ///      the delayed inbox) would execute against an index the trader never saw. `deadline` bounds
+    ///      when it may execute (DeadlineExpired after it).
+    /// @param deadline Last timestamp at which the trade may execute.
+    function openPosition(bytes32 marketId, bool isLong, uint128 size, uint256 amountLimit, uint256 deadline)
+        external
+        override
+        onlyAllowedTrader
+        nonReentrant
+    {
+        if (block.timestamp > deadline) revert DeadlineExpired();
+        _openPosition(marketId, isLong, size, amountLimit);
+    }
+
+    /// @notice Opens a new position or increases an existing one in a perpetual market, with no
+    ///         deadline (kept for existing integrations; prefer the overload taking a deadline).
     /// @param marketId The ID of the perpetual market.
     /// @param isLong True for a long position, false for a short position.
     /// @param size The amount of base asset to trade.
     /// @param amountLimit For longs (buying base): max quote to spend, trade fee included. For shorts
     ///        (selling base): min quote to receive, net of the trade fee. 0 = no limit.
     function openPosition(bytes32 marketId, bool isLong, uint128 size, uint256 amountLimit) external override onlyAllowedTrader nonReentrant {
+        _openPosition(marketId, isLong, size, amountLimit);
+    }
+
+    function _openPosition(bytes32 marketId, bool isLong, uint128 size, uint256 amountLimit) internal {
         // Settle funding for all active markets and the target market to ensure margin values are current
         _settleAccountFunding(msg.sender, marketId, 0);
 
@@ -660,6 +683,21 @@ contract ClearingHouse is Initializable, Ownable2StepUpgradeable, UUPSUpgradeabl
     /// @param amountLimit For closing longs (selling base): min quote to receive, net of the trade fee.
     ///        For closing shorts (buying base): max quote to spend, trade fee included. 0 = no limit.
     function closePosition(bytes32 marketId, uint128 size, uint256 amountLimit) external override nonReentrant {
+        _closePosition(marketId, size, amountLimit);
+    }
+
+    /// @notice closePosition, if executed no later than `deadline` (DeadlineExpired after it), so a
+    ///         close included late does not fill against a mark and index the trader never saw.
+    function closePosition(bytes32 marketId, uint128 size, uint256 amountLimit, uint256 deadline)
+        external
+        override
+        nonReentrant
+    {
+        if (block.timestamp > deadline) revert DeadlineExpired();
+        _closePosition(marketId, size, amountLimit);
+    }
+
+    function _closePosition(bytes32 marketId, uint128 size, uint256 amountLimit) internal {
         _settleAccountFunding(msg.sender, marketId, 1);
         if (_isLiquidatable(msg.sender, marketId)) revert PositionLiquidatable();
         IMarketRegistry.Market memory m = IMarketRegistry(marketRegistry).getMarket(marketId);
