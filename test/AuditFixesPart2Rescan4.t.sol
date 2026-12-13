@@ -174,10 +174,12 @@ contract AuditFixesPart2Rescan4Test is BaseTest {
         uint256 topup = (topupX18 + 1e12 - 1) / 1e12;
         emit log_named_uint("topup", topup);
         uint256 badBefore = clearingHouse.totalBadDebt();
-        // The owed share is booked at the haircut value of the protocol's units (finding 4), so the
-        // episode end collects the fewest units worth it after the 1% haircut.
+        // The owed share is booked at the haircut value of the protocol's units (finding 4), and the
+        // episode end collects the fewest units worth it after the 1% haircut, but never more than
+        // the units it was booked from. The quote price has fallen since the booking (at par), so
+        // the cap binds: the protocol gets its booked units, the inversion at par.
         uint256 owedGross = (a.liquidationPenaltyOwed * 10_000 + 9_899) / 9_900;
-        uint256 penaltyUnits = (owedGross * U + oracle.getPrice("USDC") - 1) / oracle.getPrice("USDC");
+        uint256 penaltyUnits = (owedGross * U + 1e18 - 1) / 1e18;
         // No settleFunding(B) first: the top-up itself settles the sibling before the episode closes,
         // so the whole owed share is collected against the updated backing.
         vm.recordLogs();

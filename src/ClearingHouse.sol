@@ -131,6 +131,9 @@ contract ClearingHouse is Initializable, Ownable2StepUpgradeable, UUPSUpgradeabl
     /// @dev Sum of deferredKeeperShares' values per account and quote token, kept out of free
     ///      collateral like owed protocol penalty shares.
     mapping(address account => mapping(address quoteToken => uint256 valueX18)) internal _deferredKeeperTotal; // slot 26
+    /// @dev Token units the protocol's owed penalty share of each position was booked from
+    ///      (PositionView.liquidationPenaltyOwed is their value): the episode end collects no more.
+    mapping(address account => mapping(bytes32 marketId => uint256 units)) internal liquidationPenaltyOwedUnits; // slot 27
 
     /// @notice Band used when a market has none set: 5%.
     uint256 public constant DEFAULT_LIQUIDATION_PRICE_BAND_BPS = 500;

@@ -483,7 +483,10 @@ Flow:
    protocol income, never a loss to anyone else, and is not recorded as bad debt).
    The owed share is booked at the value the balance checks give its token units (the haircut,
    par-capped quote value) and collected as the fewest units worth it, so every check that keeps
-   it out of free collateral reserves exactly what its units are worth.
+   it out of free collateral reserves exactly what its units are worth. The units are booked with
+   it, and the collection never takes more of them: if the quote price has fallen since, the
+   protocol receives the units it was allocated, so the keeper's and the protocol's shares never
+   take more than the units the penalty was converted to.
    While an episode is open its owed share stays out of the free collateral the account can
    spend: a later penalty (the keeper's share of a later call included), addMargin, a voluntary trade's realized loss, fee or margin
    reservation, and a funding or holding-fee debit (including the funding debt a voluntary

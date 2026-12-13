@@ -49,6 +49,7 @@ abstract contract ClearingHouseLogicBase {
     mapping(bytes32 => uint256) internal holdingFeeIndexSecondsAt; // slot 24
     mapping(address => mapping(address => mapping(address => IClearingHouse.KeeperShare))) internal deferredKeeperShares; // slot 25
     mapping(address => mapping(address => uint256)) internal _deferredKeeperTotal; // slot 26
+    mapping(address => mapping(bytes32 => uint256)) internal liquidationPenaltyOwedUnits; // slot 27
 
     uint256 internal constant BPS_DENOMINATOR = 10_000;
     /// @dev Mirrors ClearingHouse.DEFAULT_LIQUIDATION_PRICE_BAND_BPS and MIN_LIQUIDATION_BAND_BPS.

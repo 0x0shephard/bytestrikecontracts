@@ -170,4 +170,35 @@ contract AuditFixesPart2Round32_4Test is BaseTest {
         // The raw value of those units is more than what was booked
         assertLt(owed, belowKeeper * 10_000 / 9_900 - 1, "owed at the raw value");
     }
+
+    /// @dev If the quote price falls after an owed share was booked, the episode end collects at most
+    ///      the units the share was booked from: the fewest units worth its value at the lower price
+    ///      would be more, and the keeper's and protocol's shares would then take more than the units
+    ///      the penalty was converted to.
+    function test_FallingQuotePriceDoesNotOverCollectOwedShare() public {
+        fundAndDeposit(alice, 3_000e18);
+        vm.prank(alice);
+        clearingHouse.openPosition(ETH_PERP, true, SIZE, 0);
+        setOraclePrice(1_930e18);
+        assertTrue(isLiquidatable(alice));
+        uint256 keeperBefore = vault.balanceOf(liquidator, address(usdc));
+        _liquidate(alice, SIZE / 2);
+        uint256 keeperUnits = vault.balanceOf(liquidator, address(usdc)) - keeperBefore;
+        uint256 owed = getPosition(alice).liquidationPenaltyOwed;
+        assertGt(owed, 0, "no owed share");
+
+        // The quote token falls to 0.8 and the position recovers
+        oracle.setSymbolPrice("USDC", 0.8e18);
+        setOraclePrice(INITIAL_ETH_PRICE);
+        assertFalse(isLiquidatable(alice), "still liquidatable");
+        uint256 before = vault.balanceOf(alice, address(usdc));
+        clearingHouse.settleFunding(ETH_PERP, alice);
+        assertEq(getPosition(alice).liquidationPenaltyOwed, 0, "episode not ended");
+        uint256 collected = before - vault.balanceOf(alice, address(usdc));
+        assertGt(collected, 0, "nothing collected");
+        // The protocol's units are units / 2, at most the keeper's units - units / 2
+        assertLe(collected, keeperUnits, "collected more than the protocol's units");
+        // The fewest units worth the share at 0.8 would be about owed / 0.8
+        assertLt(collected, owed * 10 / 9, "collected at the lower price");
+    }
 }
