@@ -310,7 +310,7 @@ function authorizedAt(uint256 index) external view returns (address);
 
 #### 1. Opening a Position
 ```
-User calls: clearingHouse.openPosition(marketId, isLong, size, priceLimit)
+User calls: clearingHouse.openPosition(marketId, isLong, size, amountLimit)
 
 Flow:
 1. Settle any pending funding for user
@@ -320,8 +320,11 @@ Flow:
 5. Execute swap on vAMM:
    - Long: Buy base (size), pay quote
    - Short: Sell base (size), receive quote
-6. Apply slippage check against priceLimit
-7. Calculate fees: (size * executionPrice * feeBps / 10000)
+6. Apply the slippage check against amountLimit, all in: a long's quote plus the trade fee may not
+   exceed it, a short's quote less the trade fee may not fall below it (0 = no limit). The fee is
+   the one step 7 charges, at the market's rate read in the same transaction, so a fee raised
+   while the trade is in flight refuses the trade instead of charging past the limit
+7. Calculate fees: (quote exchanged * feeBps / 10000, rounded up)
 8. Update position state:
    - size += deltaSize (positive for long, negative for short)
    - Update entry price (weighted average for same-direction increase)
@@ -334,7 +337,7 @@ Flow:
 
 #### 2. Closing a Position
 ```
-User calls: clearingHouse.closePosition(marketId, size, priceLimit)
+User calls: clearingHouse.closePosition(marketId, size, amountLimit)
 
 Flow:
 1. Settle pending funding
@@ -347,7 +350,8 @@ Flow:
 4. Execute reverse swap on vAMM:
    - Long closing: Sell base, receive quote
    - Short closing: Buy base, pay quote
-5. Apply slippage check
+5. Apply the slippage check against amountLimit with the trade fee, as for an open (closing a long:
+   quote less fee at least amountLimit; closing a short: quote plus fee at most amountLimit)
 6. Calculate realized PnL:
    - Long: (exitPrice - entryPrice) * closedSize / 1e18
    - Short: (entryPrice - exitPrice) * closedSize / 1e18

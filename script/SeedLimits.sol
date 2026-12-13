@@ -7,7 +7,8 @@ import {Calculations} from "../src/Libraries/Calculations.sol";
 
 /// @title SeedLimits
 /// @notice Slippage limits for a market's seed trades, a few bps from the fill expected at the vAMM's
-///         reserves when the script runs.
+///         reserves when the script runs, with the market's trade fee included: ClearingHouse applies a
+///         trade's limit to the quote plus the fee (buying base) or the quote less the fee (selling base).
 /// @dev A new market is open to everyone as soon as its index price is revealed, and the seed wallets
 ///      trade in separate transactions after it. A limit far from the expected fill lets anyone who
 ///      trades ahead of a seed trade make it fill at that limit and take the difference. With these
@@ -25,6 +26,11 @@ library SeedLimits {
         require(vamm != address(0), "SeedLimits: market not found");
     }
 
+    /// @notice The trade fee rate of a registered market, in bps.
+    function feeBpsOf(address registry, bytes32 marketId) internal view returns (uint256) {
+        return IMarketRegistry(registry).getMarket(marketId).feeBps;
+    }
+
     /// @notice Quote a long of `size` base pays at the vAMM's current reserves (vAMM fee is 0).
     function expectedLongQuoteIn(address vamm, uint128 size) internal view returns (uint256) {
         (uint256 x, uint256 y) = IVAMM(vamm).getReserves();
@@ -38,13 +44,19 @@ library SeedLimits {
         return Calculations.mulDiv(y, size, x + size);
     }
 
-    /// @notice maxQuoteIn for a seed long: the expected fill plus SEED_SLIPPAGE_BPS.
-    function longMaxQuoteIn(address vamm, uint128 size) internal view returns (uint256) {
-        return Calculations.mulDiv(expectedLongQuoteIn(vamm, size), BPS + SEED_SLIPPAGE_BPS, BPS);
+    /// @notice maxQuoteIn for a seed long: the expected fill plus the trade fee at `feeBps` (rounded up,
+    ///         as ClearingHouse charges it), plus SEED_SLIPPAGE_BPS.
+    function longMaxQuoteIn(address vamm, uint128 size, uint256 feeBps) internal view returns (uint256) {
+        uint256 quote = expectedLongQuoteIn(vamm, size);
+        quote += Calculations.mulDivRoundingUp(quote, feeBps, BPS);
+        return Calculations.mulDiv(quote, BPS + SEED_SLIPPAGE_BPS, BPS);
     }
 
-    /// @notice minQuoteOut for a seed short: the expected fill minus SEED_SLIPPAGE_BPS.
-    function shortMinQuoteOut(address vamm, uint128 size) internal view returns (uint256) {
-        return Calculations.mulDivRoundingUp(expectedShortQuoteOut(vamm, size), BPS - SEED_SLIPPAGE_BPS, BPS);
+    /// @notice minQuoteOut for a seed short: the expected fill less the trade fee at `feeBps` (rounded
+    ///         up), minus SEED_SLIPPAGE_BPS.
+    function shortMinQuoteOut(address vamm, uint128 size, uint256 feeBps) internal view returns (uint256) {
+        uint256 quote = expectedShortQuoteOut(vamm, size);
+        quote -= Calculations.mulDivRoundingUp(quote, feeBps, BPS);
+        return Calculations.mulDivRoundingUp(quote, BPS - SEED_SLIPPAGE_BPS, BPS);
     }
 }

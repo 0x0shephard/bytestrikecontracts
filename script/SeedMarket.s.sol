@@ -102,7 +102,7 @@ contract SeedMarket is Script {
 
         // Limit a few bps from the expected fill, so a trade sequenced ahead of the seed reverts it
         address vamm = SeedLimits.vammOf(ClearingHouse(payable(CLEARING_HOUSE)).marketRegistry(), MARKET_ID);
-        IClearingHouse(CLEARING_HOUSE).openPosition(MARKET_ID, true, SEED_SIZE, SeedLimits.longMaxQuoteIn(vamm, SEED_SIZE));
+        IClearingHouse(CLEARING_HOUSE).openPosition(MARKET_ID, true, SEED_SIZE, SeedLimits.longMaxQuoteIn(vamm, SEED_SIZE, SeedLimits.feeBpsOf(ClearingHouse(payable(CLEARING_HOUSE)).marketRegistry(), MARKET_ID)));
 
         vm.stopBroadcast();
 
@@ -117,7 +117,7 @@ contract SeedMarket is Script {
         console.log("Step 3: Seed short wallet opens short position...");
         vm.startBroadcast(seedShortPk);
 
-        IClearingHouse(CLEARING_HOUSE).openPosition(MARKET_ID, false, SEED_SIZE, SeedLimits.shortMinQuoteOut(vamm, SEED_SIZE));
+        IClearingHouse(CLEARING_HOUSE).openPosition(MARKET_ID, false, SEED_SIZE, SeedLimits.shortMinQuoteOut(vamm, SEED_SIZE, SeedLimits.feeBpsOf(ClearingHouse(payable(CLEARING_HOUSE)).marketRegistry(), MARKET_ID)));
 
         vm.stopBroadcast();
 

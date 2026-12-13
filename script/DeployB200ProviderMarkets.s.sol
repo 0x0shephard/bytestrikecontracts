@@ -266,7 +266,7 @@ contract SeedB200ProviderMarkets is B200ProviderBase {
             _ensureSeedDeposit(seedLong);
             // Limit read right before the trade, a few bps from the fill expected at the current reserves
             ClearingHouse(payable(CH)).openPosition(
-                marketId, true, SEED_SIZE, SeedLimits.longMaxQuoteIn(market.vamm, SEED_SIZE)
+                marketId, true, SEED_SIZE, SeedLimits.longMaxQuoteIn(market.vamm, SEED_SIZE, market.feeBps)
             );
             ClearingHouse(payable(CH)).addMargin(marketId, SEED_MARGIN_X18);
             vm.stopBroadcast();
@@ -278,7 +278,7 @@ contract SeedB200ProviderMarkets is B200ProviderBase {
             _ensureSeedDeposit(seedShort);
             // Read after the long seed, which moved the reserves
             ClearingHouse(payable(CH)).openPosition(
-                marketId, false, SEED_SIZE, SeedLimits.shortMinQuoteOut(market.vamm, SEED_SIZE)
+                marketId, false, SEED_SIZE, SeedLimits.shortMinQuoteOut(market.vamm, SEED_SIZE, market.feeBps)
             );
             ClearingHouse(payable(CH)).addMargin(marketId, SEED_MARGIN_X18);
             vm.stopBroadcast();

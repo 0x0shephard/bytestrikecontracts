@@ -559,7 +559,8 @@ contract ClearingHouse is Initializable, Ownable2StepUpgradeable, UUPSUpgradeabl
     /// @param marketId The ID of the perpetual market.
     /// @param isLong True for a long position, false for a short position.
     /// @param size The amount of base asset to trade.
-    /// @param amountLimit For longs (buying base): max quote to spend. For shorts (selling base): min quote to receive. 0 = no limit.
+    /// @param amountLimit For longs (buying base): max quote to spend, trade fee included. For shorts
+    ///        (selling base): min quote to receive, net of the trade fee. 0 = no limit.
     function openPosition(bytes32 marketId, bool isLong, uint128 size, uint256 amountLimit) external override onlyAllowedTrader nonReentrant {
         // Settle funding for all active markets and the target market to ensure margin values are current
         _settleAccountFunding(msg.sender, marketId, 0);
@@ -656,7 +657,8 @@ contract ClearingHouse is Initializable, Ownable2StepUpgradeable, UUPSUpgradeabl
     ///      (InsufficientQuoteCollateral): only a liquidation can realize a shortfall.
     /// @param marketId The ID of the perpetual market.
     /// @param size The amount of base asset to trade for closing the position.
-    /// @param amountLimit For closing longs (selling base): min quote to receive. For closing shorts (buying base): max quote to spend. 0 = no limit.
+    /// @param amountLimit For closing longs (selling base): min quote to receive, net of the trade fee.
+    ///        For closing shorts (buying base): max quote to spend, trade fee included. 0 = no limit.
     function closePosition(bytes32 marketId, uint128 size, uint256 amountLimit) external override nonReentrant {
         _settleAccountFunding(msg.sender, marketId, 1);
         if (_isLiquidatable(msg.sender, marketId)) revert PositionLiquidatable();
@@ -684,12 +686,17 @@ contract ClearingHouse is Initializable, Ownable2StepUpgradeable, UUPSUpgradeabl
             }
         }
 
-        IVAMM vamm = IVAMM(m.vamm);
         bool closingLong = position.size > 0;
-        // If long, sell base to close; if short, buy base to close
-        (int256 baseDelta, int256 quoteDelta, uint256 avgPrice) = closingLong
-            ? vamm.sellBase(size, amountLimit)
-            : vamm.buyBase(size, amountLimit);
+        // If long, sell base to close; if short, buy base to close. Filled like an open, so amountLimit
+        // bounds the quote with the trade fee (ClearingHouseViews.fillOpen).
+        (int256 baseDelta, int256 quoteDelta,, uint256 avgPrice) = abi.decode(
+            _delegate(
+                abi.encodeWithSignature(
+                    "fillOpen(address,bytes32,bool,uint128,uint256)", msg.sender, marketId, !closingLong, size, amountLimit
+                )
+            ),
+            (int256, int256, uint256, uint256)
+        );
 
         // Store realized PnL before applying trade
         int256 oldRealizedPnL = position.realizedPnL;

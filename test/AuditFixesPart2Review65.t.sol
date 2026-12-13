@@ -18,8 +18,8 @@ contract AuditFixesPart2Review65Test is BaseTest {
         assertTrue(vm.indexOf(src, "contract SeedB200ProviderMarkets") != type(uint256).max, "seed contract gone");
         assertEq(vm.indexOf(src, "LONG_MAX_BPS"), type(uint256).max, "loose long limit still there");
         assertEq(vm.indexOf(src, "SHORT_MIN_BPS"), type(uint256).max, "loose short limit still there");
-        assertTrue(vm.indexOf(src, "SeedLimits.longMaxQuoteIn(market.vamm, SEED_SIZE)") != type(uint256).max, "long");
-        assertTrue(vm.indexOf(src, "SeedLimits.shortMinQuoteOut(market.vamm, SEED_SIZE)") != type(uint256).max, "short");
+        assertTrue(vm.indexOf(src, "SeedLimits.longMaxQuoteIn(market.vamm, SEED_SIZE, market.feeBps)") != type(uint256).max, "long");
+        assertTrue(vm.indexOf(src, "SeedLimits.shortMinQuoteOut(market.vamm, SEED_SIZE, market.feeBps)") != type(uint256).max, "short");
 
         string memory live = vm.readFile("./script/SetupH100Live.s.sol");
         assertTrue(vm.indexOf(live, "SeedLimits.longMaxQuoteIn(") != type(uint256).max, "H100 live limit");
@@ -32,7 +32,7 @@ contract AuditFixesPart2Review65Test is BaseTest {
         address v = SeedLimits.vammOf(address(marketRegistry), ETH_PERP);
 
         // Bob buys ahead of the seed long, which reads its limit at the reserves before his trade
-        uint256 maxQuoteIn = SeedLimits.longMaxQuoteIn(v, SEED_SIZE);
+        uint256 maxQuoteIn = SeedLimits.longMaxQuoteIn(v, SEED_SIZE, TRADE_FEE_BPS);
         vm.prank(bob);
         clearingHouse.openPosition(ETH_PERP, true, FRONT_RUN_SIZE, 0);
 

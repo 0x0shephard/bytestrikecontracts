@@ -410,13 +410,20 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
 
     // Trade and margin steps moved from ClearingHouse and ClearingHouseLogic for size.
 
-    /// @notice Fills an openPosition trade on the vAMM; ClearingHouse then applies it with applyTrade.
-    /// @dev Delegatecall target of ClearingHouse.openPosition. A flip (an opposite-side trade larger
+    /// @notice Fills an openPosition or closePosition trade on the vAMM; ClearingHouse then applies it
+    ///         with applyTrade.
+    /// @dev Delegatecall target of ClearingHouse.openPosition and closePosition (a close is a trade
+    ///      against the position no larger than it). A flip (an opposite-side trade larger
     ///      than the position) is filled as two swaps, the closing size first and then the rest, so
     ///      the closed position is realized at the closing swap's price and the new position entered
-    ///      at the opening swap's price, as closePosition followed by openPosition would. The caller's
-    ///      amountLimit applies to the summed quote (scaled to the filled size if a reserve floor
-    ///      clamps a leg); if the closing swap is clamped, the opening one is skipped.
+    ///      at the opening swap's price, as closePosition followed by openPosition would; if the
+    ///      closing swap is clamped, the opening one is skipped.
+    ///      The caller's amountLimit bounds what the trader pays or gets all in: buying base, the
+    ///      quote plus the market's trade fee may not exceed it; selling base, the quote less the
+    ///      trade fee may not fall below it. The fee is the one applyTrade charges on the summed quote
+    ///      (rounded up), at the rate read in this transaction, so a fee raised before the trade
+    ///      executes refuses it instead of charging past the limit. A limit is a total for `size`,
+    ///      scaled to the filled size if a reserve floor clamps the fill, as the vAMM scales it.
     ///      Returns the trade deltas, the closing swap quote of a flip (else 0) and the average price.
     function fillOpen(address account, bytes32 marketId, bool isLong, uint128 size, uint256 amountLimit)
         external
@@ -428,7 +435,7 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
         uint256 absS0 = uint256(s0 >= 0 ? s0 : -s0);
         bool adds = s0 == 0 || (s0 > 0) == isLong;
         if (adds || uint256(size) <= absS0) {
-            (baseDelta, quoteDelta, avgPriceX18) = _swap(vamm, isLong, size, amountLimit);
+            (baseDelta, quoteDelta, avgPriceX18) = _swap(vamm, isLong, size, 0);
         } else {
             (baseDelta, quoteDelta,) = _swap(vamm, isLong, uint128(absS0), 0);
             closeQuote = uint256(quoteDelta >= 0 ? quoteDelta : -quoteDelta);
@@ -437,19 +444,20 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
                 baseDelta += b2;
                 quoteDelta += q2;
             }
-            uint256 filled = uint256(baseDelta >= 0 ? baseDelta : -baseDelta);
-            uint256 totalQuote = uint256(quoteDelta >= 0 ? quoteDelta : -quoteDelta);
-            if (amountLimit != 0) {
-                // Same rule as the vAMM: a total for `size`, scaled to the filled size.
-                require(
-                    isLong
-                        ? totalQuote <= Calculations.mulDiv(amountLimit, filled, size)
-                        : totalQuote >= Calculations.mulDivRoundingUp(amountLimit, filled, size),
-                    "slippage"
-                );
-            }
-            avgPriceX18 = Calculations.mulDiv(totalQuote, 1e18, filled);
         }
+        uint256 filled = uint256(baseDelta >= 0 ? baseDelta : -baseDelta);
+        uint256 totalQuote = uint256(quoteDelta >= 0 ? quoteDelta : -quoteDelta);
+        if (amountLimit != 0) {
+            // The trade fee ClearingHouseLogic._applyTrade charges on this quote.
+            uint256 fee = Calculations.mulDivRoundingUp(totalQuote, m.feeBps, BPS_DENOMINATOR);
+            require(
+                isLong
+                    ? totalQuote + fee <= Calculations.mulDiv(amountLimit, filled, size)
+                    : totalQuote > fee && totalQuote - fee >= Calculations.mulDivRoundingUp(amountLimit, filled, size),
+                "slippage"
+            );
+        }
+        if (closeQuote != 0) avgPriceX18 = Calculations.mulDiv(totalQuote, 1e18, filled);
     }
 
     function _swap(IVAMM vamm, bool isLong, uint128 size, uint256 limit)

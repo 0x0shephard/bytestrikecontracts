@@ -213,11 +213,13 @@ interface IClearingHouse {
     /// @param marketId Bytes32 key (e.g., keccak256("H100-PERP"))
     /// @param isLong True for long (buy base), false for short (sell base)
     /// @param size Base units (1e18) to add in absolute value
-    /// @param amountLimit For longs (buying base): max quote to spend. For shorts (selling base): min quote to receive. 0 = no limit.
+    /// @param amountLimit For longs (buying base): max quote to spend, trade fee included. For shorts
+    ///        (selling base): min quote to receive, net of the trade fee. 0 = no limit.
     function openPosition(bytes32 marketId, bool isLong, uint128 size, uint256 amountLimit) external;
 
     /// @notice Close or reduce a position size in base units.
-    /// @param amountLimit For closing longs (selling base): min quote to receive. For closing shorts (buying base): max quote to spend. 0 = no limit.
+    /// @param amountLimit For closing longs (selling base): min quote to receive, net of the trade fee.
+    ///        For closing shorts (buying base): max quote to spend, trade fee included. 0 = no limit.
     function closePosition(bytes32 marketId, uint128 size, uint256 amountLimit) external;
 
     /// @notice Liquidate a portion or full position if below maintenance margin.
