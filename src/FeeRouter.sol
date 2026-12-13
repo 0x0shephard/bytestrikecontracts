@@ -5,6 +5,7 @@ import {IInsuranceFund} from "./Interfaces/IInsuranceFund.sol";
 import {IFeeRouter} from "./Interfaces/IFeeRouter.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
+import {BudgetedTransfer} from "./Libraries/BudgetedTransfer.sol";
 import {Ownable2Step, Ownable} from "@openzeppelin/contracts/access/Ownable2Step.sol";
 
 /// @dev The ClearingHouse's registry getter.
@@ -144,10 +145,18 @@ contract FeeRouter is IFeeRouter, Ownable2Step {
 				return 0;
 			}
 			// A one-unit share has no half to retry with, so its failure is classified here: it stays
-			// with the treasury only when it failed for want of tokens (the router holds less than two
-			// units and a transfer of nothing to the fund goes through). A paused or blocked token or a
-			// refusing fund fails that probe too and reverts, as it does for a larger share.
-			if (share == 1 && !(token.balanceOf(address(this)) < 2 && _zeroTransferSucceeds(address(fund)))) {
+			// with the treasury only when it failed for want of tokens: the router holds less than two
+			// units, and the token reverted with an insufficient-balance error
+			// (BudgetedTransfer.isShortageRevert) or a transfer of nothing to the fund goes through. A
+			// paused or blocked token or a refusing fund shows neither and reverts, as it does for a
+			// larger share.
+			if (
+				share == 1
+					&& !(
+						token.balanceOf(address(this)) < 2
+							&& (BudgetedTransfer.isShortageRevert(err) || _zeroTransferSucceeds(address(fund)))
+					)
+			) {
 				assembly ("memory-safe") {
 					revert(add(err, 32), mload(err))
 				}

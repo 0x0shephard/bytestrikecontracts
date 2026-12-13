@@ -85,12 +85,9 @@ library BudgetedTransfer {
 
     /// @notice Body of IBudgetedSender.budgetedSend: transfers `amount` and reverts with OverBudget
     ///         when this contract's balance fell by more than `maxLoss`, or when the transfer fails for
-    ///         want of tokens: the balance is below twice the amount (a surcharge no larger than the
-    ///         amount can then exhaust it) and a transfer of nothing to the same recipient goes
-    ///         through, so the failure depends on the amount. Any other failure (a paused token, a
-    ///         blocked sender or recipient, a refused recipient) fails the zero transfer too and is
-    ///         bubbled, whatever the amount, so the caller never reads it as "nothing fits".
-    ///         Returns the loss.
+    ///         want of tokens (isShortage). Any other failure (a paused token, a blocked sender or
+    ///         recipient, a refused recipient) is bubbled, whatever the amount, so the caller never
+    ///         reads it as "nothing fits". Returns the loss.
     function sendCapped(address token, address to, uint256 amount, uint256 maxLoss)
         internal
         returns (uint256 loss)
@@ -99,8 +96,8 @@ library BudgetedTransfer {
         uint256 balanceBefore = IERC20(token).balanceOf(address(this));
         (bool success, bytes memory ret) = token.call(abi.encodeCall(IERC20.transfer, (to, amount)));
         if (!success || (ret.length == 0 ? token.code.length == 0 : !abi.decode(ret, (bool)))) {
-            // The frame reverts either way, so the probe transfer leaves nothing behind
-            if (balanceBefore / 2 < amount && _transferSucceeds(token, to, 0)) revert OverBudget();
+            // The frame reverts either way, so a probe transfer leaves nothing behind
+            if (isShortage(token, to, amount, balanceBefore, ret)) revert OverBudget();
             if (!success) {
                 assembly ("memory-safe") {
                     revert(add(ret, 32), mload(ret))
@@ -111,6 +108,44 @@ library BudgetedTransfer {
         uint256 balanceAfter = IERC20(token).balanceOf(address(this));
         loss = balanceBefore > balanceAfter ? balanceBefore - balanceAfter : 0;
         if (loss > maxLoss) revert OverBudget();
+    }
+
+    /// @notice Whether a failed transfer of `amount` to `to`, made with `balance` held, failed for want of
+    ///         tokens: the balance is below twice the amount (a surcharge no larger than the amount can
+    ///         then exhaust it), and either the token's revert reason is an insufficient-balance error
+    ///         (OpenZeppelin's ERC20InsufficientBalance or its 4.x message, or an arithmetic underflow)
+    ///         or a smaller transfer to the same recipient goes through: nothing, or one unit when the
+    ///         amount is larger. A token that refuses zero transfers, or charges a flat surcharge on them,
+    ///         is still recognized by its revert reason or by the one-unit transfer. A paused token or a
+    ///         blocked sender or recipient fails every smaller transfer and reports none of those errors.
+    /// @dev Probes move tokens: call it only in a frame that reverts afterwards.
+    function isShortage(address token, address to, uint256 amount, uint256 balance, bytes memory reason)
+        internal
+        returns (bool)
+    {
+        if (balance / 2 >= amount) return false;
+        if (isShortageRevert(reason)) return true;
+        if (_transferSucceeds(token, to, 0)) return true;
+        return amount > 1 && _transferSucceeds(token, to, 1);
+    }
+
+    /// @notice Whether `reason` is a token's insufficient-balance revert: OpenZeppelin 5.x
+    ///         ERC20InsufficientBalance(address,uint256,uint256), the OpenZeppelin 4.x message, or a
+    ///         checked arithmetic underflow (Panic 0x11, raised by tokens that subtract the balance
+    ///         unguarded).
+    function isShortageRevert(bytes memory reason) internal pure returns (bool) {
+        if (reason.length < 4) return false;
+        bytes4 selector = bytes4(reason);
+        if (selector == 0xe450d38c) return true; // ERC20InsufficientBalance(address,uint256,uint256)
+        if (reason.length == 36 && selector == 0x4e487b71) {
+            uint256 code;
+            assembly ("memory-safe") {
+                code := mload(add(reason, 36))
+            }
+            return code == 0x11;
+        }
+        return keccak256(reason)
+            == keccak256(abi.encodeWithSignature("Error(string)", "ERC20: transfer amount exceeds balance"));
     }
 
     /// @dev Whether `token.transfer(to, amount)` goes through (a call that returns false or nothing
