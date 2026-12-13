@@ -174,7 +174,10 @@ contract AuditFixesPart2Rescan4Test is BaseTest {
         uint256 topup = (topupX18 + 1e12 - 1) / 1e12;
         emit log_named_uint("topup", topup);
         uint256 badBefore = clearingHouse.totalBadDebt();
-        uint256 penaltyUnits = (a.liquidationPenaltyOwed * U + oracle.getPrice("USDC") - 1) / oracle.getPrice("USDC");
+        // The owed share is booked at the haircut value of the protocol's units (finding 4), so the
+        // episode end collects the fewest units worth it after the 1% haircut.
+        uint256 owedGross = (a.liquidationPenaltyOwed * 10_000 + 9_899) / 9_900;
+        uint256 penaltyUnits = (owedGross * U + oracle.getPrice("USDC") - 1) / oracle.getPrice("USDC");
         // No settleFunding(B) first: the top-up itself settles the sibling before the episode closes,
         // so the whole owed share is collected against the updated backing.
         vm.recordLogs();

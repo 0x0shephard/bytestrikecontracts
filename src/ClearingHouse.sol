@@ -35,8 +35,9 @@ contract ClearingHouse is Initializable, Ownable2StepUpgradeable, UUPSUpgradeabl
 
     /// @notice Mapping of whitelisted liquidator addresses.
     mapping(address user => bool isWhitelisted) public whitelistedLiquidators; // slot 2
-    /// @notice Mapping from user address to their position in a specific market.
-    mapping(address user => mapping(bytes32 marketId => PositionView)) public positions; // slot 3
+    /// @notice Mapping from user address to their position in a specific market (read with getPosition;
+    ///         the struct has too many members for an automatic getter).
+    mapping(address user => mapping(bytes32 marketId => PositionView)) internal positions; // slot 3
     /// @notice Mapping of total margin reserved by a user across all their positions.
     mapping(address user => uint256 amount) public _totalReservedMargin; // slot 4
     /// @notice Mapping of risk parameters for each market.

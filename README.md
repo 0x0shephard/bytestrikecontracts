@@ -448,23 +448,33 @@ Flow:
    bot next to the liquidation keepers, with collateral to trade the mark back after each
    capped call.
 4. Calculate liquidation penalty:
-   penalty = min(notional * liquidationPenaltyBps / 10000, penaltyCap - alreadyCharged)
-   where alreadyCharged is the penalty the position has paid since it last became liquidatable,
-   so a liquidation split over several calls pays at most penaltyCap in total. The running
-   total resets once the position is no longer liquidatable, at the first of: a liquidation
-   that leaves it healthy or closed, a top-up (addMargin, depositMargin) that cures it, the
-   settlement before the account opens or changes a position with openPosition or withdraws
-   (every one of its positions), or a settlement of that position's own market (closePosition
-   or settleFunding on it). closePosition, settleFunding and liquidate on another market leave
-   the position's episode open. A top-up that leaves it liquidatable keeps the running total.
+   penalty = min(notional * liquidationPenaltyBps / 10000, penaltyCap * filled / sizeRef)
+   where sizeRef (PositionView.liquidationSizeRef) is the absolute size the position had at its
+   first liquidation since its owner last traded it (openPosition or closePosition). The cap is
+   shared out over that size in proportion to what each call fills, so all the liquidations
+   between two trades of the owner pay at most penaltyCap together: a liquidation split over
+   several calls pays no more than one done at once, and a position that recovers and becomes
+   liquidatable again pays the share of the cap left for the size it still has, whether or not
+   anyone settled it while it was healthy (no caller can change a penalty by choosing when to
+   settle). Only the owner's next trade starts a new sizeRef. The episode's running total
+   (PositionView.liquidationPenaltyCharged) is kept for reference and resets once the position is
+   no longer liquidatable, at the first of: a liquidation that leaves it healthy or closed, a
+   top-up (addMargin, depositMargin) that cures it, the settlement before the account opens or
+   changes a position with openPosition or withdraws (every one of its positions), or a
+   settlement of that position's own market (closePosition or settleFunding on it).
+   closePosition, settleFunding and liquidate on another market leave the position's episode
+   open. A top-up that leaves it liquidatable keeps the episode open.
    A call that leaves size open collects only the keeper's half of its penalty; the protocol's
    half stays owed on the position (PositionView.liquidationPenaltyOwed) until the episode ends,
    so the account's collateral first covers the loss of the later calls and the insurance fund
    never pays for loss that half would have covered. At the end of the episode the owed half is
    collected (free collateral, then surplus margin); what the account cannot pay is dropped (it is
    protocol income, never a loss to anyone else, and is not recorded as bad debt).
+   The owed share is booked at the value the balance checks give its token units (the haircut,
+   par-capped quote value) and collected as the fewest units worth it, so every check that keeps
+   it out of free collateral reserves exactly what its units are worth.
    While an episode is open its owed share stays out of the free collateral the account can
-   spend: a later penalty, addMargin, a voluntary trade's realized loss, fee or margin
+   spend: a later penalty (the keeper's share of a later call included), addMargin, a voluntary trade's realized loss, fee or margin
    reservation, and a funding or holding-fee debit (including the funding debt a voluntary
    close settles) on any position on the same quote token use only free collateral net of the
    owed shares. Funding the cap leaves unpaid stays on the position as funding debt; only a
@@ -612,7 +622,7 @@ if (canLiquidate) {
 | `imrBps` | Initial Margin Requirement | 1000 (10%) | 10x |
 | `mmrBps` | Maintenance Margin Requirement | 500 (5%) | Liquidation at 5% |
 | `liquidationPenaltyBps` | Penalty on liquidation | 250 (2.5%) | - |
-| `penaltyCap` | Maximum penalty in USD per liquidatable episode (all calls together) | 1000e18 ($1000) | - |
+| `penaltyCap` | Maximum penalty in USD for all liquidations of a position between two trades of its owner (shared pro rata by size filled) | 1000e18 ($1000) | - |
 | `maxPositionSize` | Maximum position per user | 0 (unlimited) | - |
 | `minPositionSize` | Minimum position size | 1e18 (1 unit) | Prevents dust |
 

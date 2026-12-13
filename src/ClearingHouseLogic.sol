@@ -187,8 +187,11 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
         if (s1 == 0 && !isLiquidation && position.liquidationPenaltyOwed != 0) revert QuoteOracleUnavailable();
         position.size = s1;
         // A voluntary trade happens only while the position is healthy: a later liquidation is a new
-        // episode with a full penalty cap.
-        if (!isLiquidation) position.liquidationPenaltyCharged = 0;
+        // episode, and the penalty cap is shared out again over the size the position then has.
+        if (!isLiquidation) {
+            position.liquidationPenaltyCharged = 0;
+            if (position.liquidationSizeRef != 0) position.liquidationSizeRef = 0;
+        }
         position.realizedPnL += realized;
 
         {

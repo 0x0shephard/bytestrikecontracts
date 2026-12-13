@@ -24,9 +24,9 @@ interface IClearingHouse {
         // Market holding fee index (HoldingFee.cumulativeX18) at the position's last settlement.
         uint256 lastHoldingFeeIndexX18;
         // Liquidation penalty charged since the position last became liquidatable, in quote value
-        // (1e18). The penalties of one liquidatable episode are capped at penaltyCap in total; reset
-        // once the position is no longer liquidatable (after a liquidation, a top-up, at a settlement
-        // or before a trade).
+        // (1e18): a running total of the current episode, reset once the position is no longer
+        // liquidatable (after a liquidation, a top-up, at a settlement or before a trade). The cap
+        // on penalties is set by liquidationSizeRef, not by this total.
         uint256 liquidationPenaltyCharged;
         // Protocol share of the liquidation penalties of the current episode, in quote value (1e18), not
         // yet collected: a liquidation call that leaves size open collects only the keeper's share, so
@@ -34,6 +34,12 @@ interface IClearingHouse {
         // ends (the position closed or no longer liquidatable); what the account cannot pay then is
         // dropped (protocol income is never insured, socialized or owed).
         uint256 liquidationPenaltyOwed;
+        // Absolute size (base, 1e18) the position had at its first liquidation since its owner last
+        // traded it, 0 if none. Each liquidation's penalty is capped at penaltyCap * filled /
+        // liquidationSizeRef, so all the liquidations between two trades of the owner pay at most
+        // penaltyCap together, however they are split and whether or not the position recovered in
+        // between. Reset by the owner's next trade.
+        uint256 liquidationSizeRef;
     }
 
     struct MarketRiskParams {

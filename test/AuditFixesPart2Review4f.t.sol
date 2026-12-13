@@ -137,9 +137,9 @@ contract AuditFixesPart2Review4fTest is BaseTest {
         clearingHouse.closePosition(MARKET_Z, ALICE_Z_SIZE, 0);
         assertEq(getPosition(alice).liquidationPenaltyOwed, owed, "ETH episode ended by the Z close");
 
-        // a keeper settles the ETH market hourly, so alice's settlement debits a day of funding at once
+        // a keeper settles the ETH market hourly, so alice's settlement debits three days of funding at once
         address keeper = makeAddr("funding keeper");
-        for (uint256 i = 0; i < 23; ++i) {
+        for (uint256 i = 0; i < 71; ++i) {
             vm.warp(vm.getBlockTimestamp() + 1 hours);
             clearingHouse.settleFunding(ETH_PERP, keeper);
         }

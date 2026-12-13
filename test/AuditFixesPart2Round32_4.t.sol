@@ -1,0 +1,173 @@
+// SPDX-License-Identifier: MIT
+pragma solidity 0.8.28;
+
+import {BaseTest} from "./BaseTest.sol";
+import {Vm} from "forge-std/Vm.sol";
+import {IClearingHouse} from "../src/Interfaces/IClearingHouse.sol";
+import {ICollateralVault} from "../src/Interfaces/ICollateralVault.sol";
+
+/// @notice Finding 4 (penalty episode accounting):
+///         - penaltyCap is shared out over the size the position had at its first liquidation since
+///           its owner last traded it, so a position that recovers and relapses unobserved still pays
+///           the share of the cap left for its size, and no settlement timing changes a penalty;
+///         - the keeper's share is never taken from free collateral that backs protocol shares
+///           earlier calls left owed;
+///         - an owed share is booked at the haircut, par-capped value of its units, the value every
+///           backing check subtracts.
+contract AuditFixesPart2Round32_4Test is BaseTest {
+    uint256 internal constant CAP = 5e18;
+    uint256 internal constant LOW_INDEX = 1_930e18;
+    uint128 internal constant SIZE = 10e18;
+
+    function _setCap(uint256 cap) internal {
+        vm.prank(admin);
+        clearingHouse.setRiskParams(
+            ETH_PERP, IMR_BPS, MMR_BPS, LIQUIDATION_PENALTY_BPS, cap, MAX_POSITION_SIZE, MIN_POSITION_SIZE
+        );
+    }
+
+    function _liquidate(address account, uint128 size) internal returns (uint256 penalty) {
+        vm.recordLogs();
+        vm.prank(liquidator);
+        clearingHouse.liquidate(account, ETH_PERP, size, 0);
+        Vm.Log[] memory logs = vm.getRecordedLogs();
+        for (uint256 i = 0; i < logs.length; i++) {
+            if (logs[i].emitter != address(clearingHouse) || logs[i].topics.length == 0) continue;
+            if (logs[i].topics[0] != IClearingHouse.LiquidationExecuted.selector) continue;
+            (,, penalty,,,) = abi.decode(logs[i].data, (uint128, uint256, uint256, uint256, uint256, uint256));
+        }
+    }
+
+    function _firstCall() internal returns (uint256 first) {
+        _setCap(CAP);
+        fundAndDeposit(alice, 2_000e18);
+        vm.prank(alice);
+        clearingHouse.openPosition(ETH_PERP, true, SIZE, 0);
+        setOraclePrice(LOW_INDEX);
+        assertTrue(isLiquidatable(alice), "long not liquidatable");
+        first = _liquidate(alice, SIZE / 2);
+        assertTrue(isLiquidatable(alice), "remainder healthy");
+        assertEq(getPosition(alice).liquidationSizeRef, SIZE, "reference size");
+    }
+
+    function _relapse(bool touchWhileHealthy) internal returns (uint256 first, uint256 second) {
+        first = _firstCall();
+        setOraclePrice(INITIAL_ETH_PRICE);
+        assertFalse(isLiquidatable(alice), "remainder not healthy");
+        if (touchWhileHealthy) clearingHouse.settleFunding(ETH_PERP, alice);
+        setOraclePrice(LOW_INDEX);
+        assertTrue(isLiquidatable(alice), "remainder not liquidatable again");
+        second = _liquidate(alice, SIZE / 2);
+        assertEq(getPosition(alice).size, 0);
+    }
+
+    /// @dev The relapse of a position no one touched while it was healthy pays the half of the cap
+    ///      its remaining half of the size carries (previously nothing: the stale episode total had
+    ///      used up the cap).
+    function test_RelapseUntouchedPaysTheCapShareOfItsSize() public {
+        (uint256 first, uint256 second) = _relapse(false);
+        assertEq(first, CAP / 2, "first call");
+        assertEq(second, CAP / 2, "relapse unpaid");
+        assertEq(first + second, CAP, "whole position pays the cap");
+    }
+
+    /// @dev Settling the healthy position in between changes nothing: no caller can move a penalty
+    ///      by choosing when to settle.
+    function test_RelapseTouchedPaysTheSame() public {
+        (uint256 first, uint256 second) = _relapse(true);
+        assertEq(first, CAP / 2);
+        assertEq(second, CAP / 2);
+    }
+
+    /// @dev Splitting a liquidation into many calls pays no more than penaltyCap in total.
+    function test_SplitLiquidationPaysAtMostTheCap() public {
+        _setCap(CAP);
+        fundAndDeposit(alice, 2_000e18);
+        vm.prank(alice);
+        clearingHouse.openPosition(ETH_PERP, true, SIZE, 0);
+        setOraclePrice(LOW_INDEX);
+        uint256 total;
+        for (uint256 i = 0; i < 10; i++) {
+            total += _liquidate(alice, SIZE / 10);
+        }
+        assertEq(getPosition(alice).size, 0);
+        assertLe(total, CAP);
+        assertApproxEqAbs(total, CAP, 10);
+    }
+
+    /// @dev The owner's next trade starts a new reference size.
+    function test_OwnerTradeResetsTheReferenceSize() public {
+        _firstCall();
+        setOraclePrice(INITIAL_ETH_PRICE);
+        fundAndDeposit(alice, 2_000e18);
+        vm.prank(alice);
+        clearingHouse.openPosition(ETH_PERP, true, 1e18, 0);
+        assertEq(getPosition(alice).liquidationSizeRef, 0, "reference kept");
+    }
+
+    // ---------------------------------------------------------------------
+    // Keeper share and owed protocol shares
+    // ---------------------------------------------------------------------
+
+    function _routerTotal() internal view returns (uint256) {
+        return usdc.balanceOf(treasury) + usdc.balanceOf(address(insuranceFund))
+            + vault.balanceOf(address(feeRouter), address(usdc));
+    }
+
+    /// @dev Alice's long, with every free unit withdrawn, is liquidated in two calls. The first leaves
+    ///      a protocol share owed; the second closes the position. The keeper's share of the second
+    ///      call comes only from free collateral above the earlier owed share, so the earlier share
+    ///      is collected in full at the episode end whenever the account still holds it.
+    function test_KeeperDoesNotTakeEarlierOwedShare() public {
+        fundAndDeposit(alice, 1_400e18);
+        vm.prank(alice);
+        clearingHouse.openPosition(ETH_PERP, true, SIZE, 0);
+        setOraclePrice(1_930e18);
+        assertTrue(isLiquidatable(alice));
+
+        _liquidate(alice, SIZE / 2);
+        uint256 owed1 = getPosition(alice).liquidationPenaltyOwed;
+        assertGt(owed1, 0, "no owed share");
+        uint256 routerBefore = _routerTotal();
+        uint256 keeperBefore = vault.balanceOf(liquidator, address(usdc));
+
+        _liquidate(alice, SIZE / 2);
+        assertEq(getPosition(alice).size, 0);
+        uint256 toRouter = _routerTotal() - routerBefore;
+        uint256 toKeeper = vault.balanceOf(liquidator, address(usdc)) - keeperBefore;
+        // The earlier owed share (18-decimal quote token at par: units == value) is paid first.
+        uint256 paidOut = toRouter + toKeeper;
+        uint256 expectedRouter = paidOut < owed1 ? paidOut : owed1;
+        assertGe(toRouter, expectedRouter, "keeper took the earlier owed share");
+    }
+
+    /// @dev Under a haircut the owed share is the haircut value of its units, which the episode end
+    ///      collects in full.
+    function test_OwedShareBookedAtHaircutValue() public {
+        vm.startPrank(admin);
+        ICollateralVault.CollateralConfig memory cfg = vault.getConfig(address(usdc));
+        cfg.haircutBps = 100;
+        vault.setCollateralParams(address(usdc), cfg);
+        vm.stopPrank();
+
+        fundAndDeposit(alice, 3_000e18);
+        vm.prank(alice);
+        clearingHouse.openPosition(ETH_PERP, true, SIZE, 0);
+        setOraclePrice(1_930e18);
+        assertTrue(isLiquidatable(alice));
+        uint256 keeperBefore = vault.balanceOf(liquidator, address(usdc));
+        _liquidate(alice, SIZE / 2);
+        uint256 keeperUnits = vault.balanceOf(liquidator, address(usdc)) - keeperBefore;
+        IClearingHouse.PositionView memory p = getPosition(alice);
+        assertGt(p.size, 0);
+        uint256 owed = p.liquidationPenaltyOwed;
+        assertGt(owed, 0);
+        // units / 2 of the penalty's units are owed (keeperUnits = units - units / 2), at the vault's
+        // haircut value (the price is par, so the par cap does not bind)
+        uint256 atKeeper = vault.getTokenValueX18(address(usdc), keeperUnits);
+        uint256 belowKeeper = vault.getTokenValueX18(address(usdc), keeperUnits - 1);
+        assertTrue(owed == atKeeper || owed == belowKeeper, "owed not at haircut value");
+        // The raw value of those units is more than what was booked
+        assertLt(owed, belowKeeper * 10_000 / 9_900 - 1, "owed at the raw value");
+    }
+}

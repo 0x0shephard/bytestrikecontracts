@@ -166,6 +166,16 @@ contract Round31Mode0EpisodeFixpointTest is BaseTest {
         assertEq(getCollateralBalance(victim), keepTotal, "balance not calibrated");
         assertTrue(clearingHouse.isLiquidatable(victim, ETH_PERP), "A not liquidatable");
         assertFalse(clearingHouse.isLiquidatable(victim, MARKET_B), "B not healthy");
+
+        // The owed shares are booked at the haircut value of their units (finding 4), so collecting
+        // B's share no longer frees the haircut on it for A's debt: the victim deposits what pays the
+        // debt and leaves a little free collateral, without a settlement. A's debt is cured by the
+        // next settlement, whose episode ends then collect both owed shares.
+        fundUser(victim, _unitsWorthHaircut(TARGET_DEBT) + 2e18);
+        vm.startPrank(victim);
+        usdc.approve(address(vault), type(uint256).max);
+        clearingHouse.deposit(address(usdc), _unitsWorthHaircut(TARGET_DEBT) + 2e18);
+        vm.stopPrank();
     }
 
     /// The withdrawal that took the collateral backing A's owed share now reverts; a withdrawal of
