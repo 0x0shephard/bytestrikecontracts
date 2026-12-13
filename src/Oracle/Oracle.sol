@@ -158,16 +158,23 @@ contract Oracle is Ownable2Step {
      *      most RESUME_LOOKBACK_ROUNDS rounds, and returns the updatedAt of the first round that ended
      *      an unreadable period: one that landed more than the stale period after the round before
      *      it, or whose previous round getPrice could not have read (non-positive answer, incomplete
-     *      or carried-over round, answer at or outside the aggregator's bounds). Only readable rounds
-     *      are walked, so a round that left the price unreadable never starts the clock. Returns 0
-     *      when no such round is found, when the latest round is itself unreadable, when no feed or
-     *      stale period is set, or when a previous round cannot be fetched (e.g. the first round of a
-     *      new aggregator phase).
+     *      or carried-over round, answer at or outside the aggregator's bounds). Each gap is judged
+     *      under the settings in force just before the later round landed (feedEpochs), as
+     *      priceLiveSeconds judges it, so a later change of the stale period never reclassifies it:
+     *      a gap read under a disabled (zero) stale period is not one this round ended, since the
+     *      change re-enabling the price is the recovery (priceRestoredAt), and the walk stops at a
+     *      round that landed before the current feed was in force, whose recoveries were recorded when
+     *      the feed changed. Only readable rounds are walked, so a round that left the price
+     *      unreadable never starts the clock. Returns 0 when no such round is found, when the latest
+     *      round is itself unreadable, when no feed or stale period is set, or when a previous round
+     *      cannot be fetched (e.g. the first round of a new aggregator phase).
      */
     function _scanResume(string memory _tokenSymbol, uint256 _within) internal view returns (uint256) {
-        uint256 stalePeriod = priceStalePeriods[_tokenSymbol];
         AggregatorV3Interface priceFeed = priceFeeds[_tokenSymbol];
-        if (stalePeriod == 0 || address(priceFeed) == address(0)) return 0;
+        if (priceStalePeriods[_tokenSymbol] == 0 || address(priceFeed) == address(0)) return 0;
+        FeedEpoch[] storage epochs = feedEpochs[_tokenSymbol];
+        // Cursor into the settings: the walk goes back in time, so it only moves back
+        uint256 k = epochs.length;
         (bool bounded, int256 minAnswer, int256 maxAnswer, ) = _answerBounds(priceFeed);
         uint80 roundId;
         uint256 updatedAt;
@@ -191,12 +198,18 @@ contract Oracle is Ownable2Step {
                 uint80, int256 prevAnswer, uint256 prevStartedAt, uint256 prevUpdatedAt, uint80 prevAnsweredInRound
             ) {
                 if (prevUpdatedAt == 0 || prevUpdatedAt > updatedAt) return 0;
-                if (
-                    !_roundReadable(
-                        roundId - 1, prevAnswer, prevStartedAt, prevAnsweredInRound, bounded, minAnswer, maxAnswer
-                    )
-                ) return updatedAt;
-                if (updatedAt - prevUpdatedAt > stalePeriod) return updatedAt;
+                // The settings the price was read with just before this round landed
+                while (k > 0 && epochs[k - 1].from >= updatedAt) k--;
+                if (k == 0 || epochs[k - 1].feed != priceFeed) return 0;
+                uint256 stalePeriod = epochs[k - 1].stalePeriod;
+                if (stalePeriod != 0) {
+                    if (
+                        !_roundReadable(
+                            roundId - 1, prevAnswer, prevStartedAt, prevAnsweredInRound, bounded, minAnswer, maxAnswer
+                        )
+                    ) return updatedAt;
+                    if (updatedAt - prevUpdatedAt > stalePeriod) return updatedAt;
+                }
                 updatedAt = prevUpdatedAt;
             } catch {
                 _requireGas(g2);
