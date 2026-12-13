@@ -825,7 +825,14 @@ non-privileged seed wallets (`SEED_LONG_PK`, `SEED_SHORT_PK`) from the environme
 - **Key cutover.** `MultisigKeyCutover` revokes `OLD_ORACLE_PUBLISHER` (default `OLD_ADMIN`) and every
   address in `OLD_ORACLE_PUBLISHERS` (comma-separated). List every retiring publisher there: on a
   CuOracle that reports `publisherCount`, the run reverts unless the new publisher is the only one
-  left.
+  left. `MultisigKeyCutover`, `AcceptMultisigOwnership` and `VerifyProtocolKeyState` read every
+  market from `MarketRegistry.marketIds` (`MARKET_IDS`, if set, must match it exactly) and hand
+  over, accept and check, for each market, its vAMM, fee router and insurance fund (main multisig;
+  every router's `treasuryAdmin` becomes `TREASURY_MULTISIG`) and the owned contract behind its index
+  and its vAMM's funding oracle (oracle multisig): the oracle itself when it has an owner
+  (`MultiAssetOracle`, `UpdatableETHOracle`), or the `CuOracle` / `MultiAssetOracle` an adapter
+  reads. Every CuOracle found gets the publisher handover above. An index oracle with neither an
+  owner nor a known underlying oracle stops the run unless it is listed in `OWNERLESS_ORACLES`.
 - **Sender-surcharge collateral.** For a collateral token that takes an extra amount from the sender
   on transfer, a withdrawal also debits that surcharge from the withdrawing account's vault balance,
   and reverts when the remaining balance cannot cover it. The protocol's own transfers of such a

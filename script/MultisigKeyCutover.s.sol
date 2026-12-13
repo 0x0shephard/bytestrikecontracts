@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.28;
 
-import {Script} from "forge-std/Script.sol";
 import {console} from "forge-std/console.sol";
-import {IMarketRegistry} from "../src/Interfaces/IMarketRegistry.sol";
+import {CutoverBase} from "./CutoverBase.sol";
 
 interface IAccessControlled {
     function DEFAULT_ADMIN_ROLE() external view returns (bytes32);
@@ -35,10 +34,6 @@ interface IOwnableDirect {
     function transferOwnership(address newOwner) external;
 }
 
-interface IOwnable2StepView {
-    function pendingOwner() external view returns (address);
-}
-
 interface IFeeRouterAdmin is IOwnableDirect {
     function treasuryAdmin() external view returns (address);
     function setTreasuryAdmin(address newTreasuryAdmin) external;
@@ -62,7 +57,7 @@ interface IClearingHouseAdmin is IOwnableDirect {
     function setWhitelistedLiquidator(address liquidator, bool allowed) external;
 }
 
-/// @notice Moves ByteStrike Sepolia admin authority away from a single deployer EOA.
+/// @notice Moves ByteStrike admin authority away from a single deployer EOA.
 /// @dev Run with the current privileged wallet. Nothing is handed over in one step: every Ownable2Step
 ///      contract (ClearingHouse included) is left pending to its new owner, and the MarketRegistry and
 ///      CollateralVault roles are granted to the multisigs while the old admin keeps its own. The
@@ -80,11 +75,19 @@ interface IClearingHouseAdmin is IOwnableDirect {
 /// - ORACLE_PUBLISHER
 /// - TREASURY_MULTISIG
 /// - PAUSE_GUARDIAN_MULTISIG
-/// - MARKET_IDS: comma-separated bytes32 ids of EVERY market (from MarketRegistry MarketAdded logs).
-///   vAMMs are resolved through MarketRegistry.getMarket; a missing id is not detected, so the list
-///   must be complete.
+///
+/// Every market is read from MarketRegistry.marketIds, and for each market the run hands over its vAMM,
+/// its fee router and its insurance fund (to MAIN_ADMIN_MULTISIG; every router's treasuryAdmin is set to
+/// TREASURY_MULTISIG) and the owned contract behind its index oracle and its vAMM's funding oracle (to
+/// ORACLE_ADMIN_MULTISIG): the oracle itself when it has an owner (MultiAssetOracle,
+/// UpdatableETHOracle, ...), or the CuOracle / MultiAssetOracle a CuOracleAdapter /
+/// MultiAssetOracleAdapter reads. Every CuOracle found that way gets the same publisher handover as
+/// CU_ORACLE. An index oracle with neither an owner nor a known underlying oracle fails the run unless
+/// it is listed in OWNERLESS_ORACLES.
 ///
 /// Optional env:
+/// - MARKET_IDS: if set, must name exactly the registry's markets (a cross-check of a runbook list)
+/// - OWNERLESS_ORACLES: comma-separated index oracles that have no owner and read no other oracle
 /// - RISK_PARAM_MULTISIG defaults to MAIN_ADMIN_MULTISIG
 /// - OLD_ADMIN defaults to broadcaster
 /// - OLD_ORACLE_PUBLISHER defaults to OLD_ADMIN
@@ -99,73 +102,53 @@ interface IClearingHouseAdmin is IOwnableDirect {
 /// - TRANSFER_COLLATERAL_ORACLE defaults to true (Oracle.sol is Ownable2Step); set false only for a legacy
 ///   deployment whose collateral Oracle cannot transfer ownership
 ///
-/// The run ends with end-state checks and reverts unless every handed-over contract is owned by, or
-/// pending to, its new owner and the multisigs hold (or, for a default admin with transfer rules, are
-/// pending to receive) the registry/vault admin roles. VerifyProtocolKeyState checks the final state
+/// The run ends with end-state checks and reverts unless every handed-over contract (each market's
+/// vAMM, router, fund and index oracle owner included) is owned by, or pending to, its new owner and
+/// the multisigs hold (or, for a default admin with transfer rules, are pending to receive) the
+/// registry/vault admin roles. VerifyProtocolKeyState checks the final state
 /// after AcceptMultisigOwnership.
-contract MultisigKeyCutover is Script {
-    address internal constant DEFAULT_CLEARING_HOUSE = 0xDf4DDD4019097B335dD507f916984A1A53E40a0d;
-    address internal constant DEFAULT_VAULT = 0x44345dFCD97973329A88aaE8c1432ea90525Ed13;
-    address internal constant DEFAULT_REGISTRY = 0x236b75D39203506ee3180Ef2E1c7460a188C43c6;
-    address internal constant DEFAULT_FEE_ROUTER = 0xBCEA366b30eb1dcAC6968AECcc215E8797553a5e;
-    address internal constant DEFAULT_INSURANCE_FUND = 0x132Ba3d3073FDa7440fb0594210C47eC19087eaD;
-    address internal constant DEFAULT_CU_ORACLE = 0x97f557594bA32e51c0eA215B1886111F24E957af;
-    address internal constant DEFAULT_COLLATERAL_ORACLE = 0x27F4970bd037c09440823755657c5fcF107532ae;
-
+contract MultisigKeyCutover is CutoverBase {
     function run() external {
-        address broadcaster = msg.sender;
+        execute(loadConfig(msg.sender));
+    }
 
-        address oldAdmin = vm.envOr("OLD_ADMIN", broadcaster);
-        address oldOraclePublisher = vm.envOr("OLD_ORACLE_PUBLISHER", oldAdmin);
-        address oldLiquidator = vm.envOr("OLD_LIQUIDATOR", address(0));
-        address newLiquidator = vm.envOr("NEW_LIQUIDATOR", address(0));
-
-        address mainAdmin = vm.envAddress("MAIN_ADMIN_MULTISIG");
-        address oracleAdmin = vm.envAddress("ORACLE_ADMIN_MULTISIG");
-        address oraclePublisher = vm.envAddress("ORACLE_PUBLISHER");
-        address treasury = vm.envAddress("TREASURY_MULTISIG");
-        address pauseGuardian = vm.envAddress("PAUSE_GUARDIAN_MULTISIG");
-        address riskParamAdmin = vm.envOr("RISK_PARAM_MULTISIG", mainAdmin);
-
-        address clearingHouse = vm.envOr("CLEARING_HOUSE", DEFAULT_CLEARING_HOUSE);
-        address vault = vm.envOr("COLLATERAL_VAULT", DEFAULT_VAULT);
-        address registry = vm.envOr("MARKET_REGISTRY", DEFAULT_REGISTRY);
-        address feeRouter = vm.envOr("FEE_ROUTER", DEFAULT_FEE_ROUTER);
-        address insuranceFund = vm.envOr("INSURANCE_FUND", DEFAULT_INSURANCE_FUND);
-        address cuOracle = vm.envOr("CU_ORACLE", DEFAULT_CU_ORACLE);
-        address collateralOracle = vm.envOr("COLLATERAL_ORACLE", DEFAULT_COLLATERAL_ORACLE);
-        bool transferCollateralOracle = vm.envOr("TRANSFER_COLLATERAL_ORACLE", true);
-
-        _requireNonZero(mainAdmin, "MAIN_ADMIN_MULTISIG");
-        _requireNonZero(oracleAdmin, "ORACLE_ADMIN_MULTISIG");
-        _requireNonZero(oraclePublisher, "ORACLE_PUBLISHER");
-        _requireNonZero(treasury, "TREASURY_MULTISIG");
-        _requireNonZero(pauseGuardian, "PAUSE_GUARDIAN_MULTISIG");
-        _requireNonZero(riskParamAdmin, "RISK_PARAM_MULTISIG");
+    /// @notice The whole cutover from an explicit configuration (run() reads it from the environment).
+    function execute(Config memory c) public {
+        _requireNonZero(c.mainAdmin, "MAIN_ADMIN_MULTISIG");
+        _requireNonZero(c.oracleAdmin, "ORACLE_ADMIN_MULTISIG");
+        _requireNonZero(c.oraclePublisher, "ORACLE_PUBLISHER");
+        _requireNonZero(c.treasury, "TREASURY_MULTISIG");
+        _requireNonZero(c.pauseGuardian, "PAUSE_GUARDIAN_MULTISIG");
+        _requireNonZero(c.riskParamAdmin, "RISK_PARAM_MULTISIG");
 
         console.log("Multisig key cutover");
-        console.log("broadcaster:", broadcaster);
-        console.log("old admin:", oldAdmin);
-        console.log("main admin multisig:", mainAdmin);
-        console.log("risk param multisig:", riskParamAdmin);
-        console.log("pause guardian multisig:", pauseGuardian);
-        console.log("oracle admin multisig:", oracleAdmin);
-        console.log("oracle publisher:", oraclePublisher);
-        console.log("treasury multisig:", treasury);
+        console.log("old admin:", c.oldAdmin);
+        console.log("main admin multisig:", c.mainAdmin);
+        console.log("risk param multisig:", c.riskParamAdmin);
+        console.log("pause guardian multisig:", c.pauseGuardian);
+        console.log("oracle admin multisig:", c.oracleAdmin);
+        console.log("oracle publisher:", c.oraclePublisher);
+        console.log("treasury multisig:", c.treasury);
+
+        Targets memory t = cutoverTargets(c);
+        address[] memory retiring = retiringPublishers(c);
 
         vm.startBroadcast();
 
-        _cutoverMarketRegistry(registry, mainAdmin, riskParamAdmin, pauseGuardian);
-        _cutoverCollateralVault(vault, mainAdmin);
-        _cutoverClearingHouse(clearingHouse, mainAdmin, oldLiquidator, newLiquidator);
-        _cutoverFeeRouter(feeRouter, mainAdmin, treasury);
-        _cutoverInsuranceFund(insuranceFund, mainAdmin);
-        address[] memory retiringPublishers = _retiringPublishers(oldOraclePublisher);
-        _cutoverCuOracle(cuOracle, oracleAdmin, oraclePublisher, retiringPublishers);
-        _cutoverVamms(registry, mainAdmin);
-
-        if (transferCollateralOracle) {
-            _transferDirectOwner("Collateral Oracle", collateralOracle, oracleAdmin);
+        _cutoverMarketRegistry(c.registry, c.mainAdmin, c.riskParamAdmin, c.pauseGuardian);
+        _cutoverCollateralVault(c.vault, c.mainAdmin);
+        _cutoverClearingHouse(c.clearingHouse, c.mainAdmin, c.oldLiquidator, c.newLiquidator);
+        for (uint256 i = 0; i < t.routers.length; i++) _cutoverFeeRouter(t.routers[i], c.mainAdmin, c.treasury);
+        for (uint256 i = 0; i < t.funds.length; i++) _cutoverInsuranceFund(t.funds[i], c.mainAdmin);
+        for (uint256 i = 0; i < t.vamms.length; i++) _transferDirectOwner("vAMM pending owner", t.vamms[i], c.mainAdmin);
+        for (uint256 i = 0; i < t.cuOracles.length; i++) {
+            _cutoverCuOracle(t.cuOracles[i], c.oracleAdmin, c.oraclePublisher, retiring);
+        }
+        for (uint256 i = 0; i < t.oracles.length; i++) {
+            _transferDirectOwner("Index oracle pending owner", t.oracles[i], c.oracleAdmin);
+        }
+        if (c.transferCollateralOracle) {
+            _transferDirectOwner("Collateral Oracle", c.collateralOracle, c.oracleAdmin);
         } else {
             console.log("WARNING: Collateral Oracle transfer skipped (TRANSFER_COLLATERAL_ORACLE=false).");
         }
@@ -173,20 +156,31 @@ contract MultisigKeyCutover is Script {
         vm.stopBroadcast();
 
         // End-state checks: fail the run if anything is still controlled by the old admin.
-        _requireRolesHandedOff(registry, vault, mainAdmin);
-        _requireHandedOff(clearingHouse, mainAdmin, "ClearingHouse not handed off");
-        _requireHandedOff(feeRouter, mainAdmin, "FeeRouter not handed off");
-        _requireHandedOff(insuranceFund, mainAdmin, "InsuranceFund not handed off");
-        _requireHandedOff(cuOracle, oracleAdmin, "CuOracle not handed off");
-        _requirePublishersRetired(cuOracle, oraclePublisher, retiringPublishers);
-        if (transferCollateralOracle) {
-            _requireHandedOff(collateralOracle, oracleAdmin, "Collateral Oracle not handed off");
+        _requireRolesHandedOff(c.registry, c.vault, c.mainAdmin);
+        _requireHandedOff(c.clearingHouse, c.mainAdmin, "ClearingHouse not handed off");
+        for (uint256 i = 0; i < t.routers.length; i++) {
+            _requireHandedOff(t.routers[i], c.mainAdmin, "FeeRouter not handed off");
+            require(IFeeRouterAdmin(t.routers[i]).treasuryAdmin() == c.treasury, "FeeRouter treasuryAdmin not handed off");
+        }
+        for (uint256 i = 0; i < t.funds.length; i++) {
+            _requireHandedOff(t.funds[i], c.mainAdmin, "InsuranceFund not handed off");
+        }
+        for (uint256 i = 0; i < t.vamms.length; i++) _requireHandedOff(t.vamms[i], c.mainAdmin, "vAMM not handed off");
+        for (uint256 i = 0; i < t.cuOracles.length; i++) {
+            _requireHandedOff(t.cuOracles[i], c.oracleAdmin, "CuOracle not handed off");
+            _requirePublishersRetired(t.cuOracles[i], c.oraclePublisher, retiring);
+        }
+        for (uint256 i = 0; i < t.oracles.length; i++) {
+            _requireHandedOff(t.oracles[i], c.oracleAdmin, "Index oracle not handed off");
+        }
+        if (c.transferCollateralOracle) {
+            _requireHandedOff(c.collateralOracle, c.oracleAdmin, "Collateral Oracle not handed off");
         }
 
         console.log("Cutover submission complete. The old admin keeps its registry/vault roles for now.");
         console.log("Next: main multisig runs AcceptMultisigOwnership (OLD_ADMIN set) to accept ClearingHouse,");
-        console.log("vAMMs, FeeRouter, InsuranceFund and the registry/vault default admin, then revoke the old admin.");
-        console.log("CuOracle and Collateral Oracle (Ownable2Step) must be accepted by the oracle admin multisig.");
+        console.log("vAMMs, fee routers, insurance funds and the registry/vault default admin, then revoke the old admin.");
+        console.log("CuOracles, index oracles and the Collateral Oracle must be accepted by the oracle admin multisig.");
     }
 
     function _cutoverMarketRegistry(
@@ -269,16 +263,12 @@ contract MultisigKeyCutover is Script {
         _transferDirectOwner("InsuranceFund pending owner", insuranceFund, mainAdmin);
     }
 
-    /// @dev The roster of CuOracle publishers to retire: OLD_ORACLE_PUBLISHERS, plus the single
-    ///      OLD_ORACLE_PUBLISHER (default OLD_ADMIN) kept for existing runbooks.
-    function _retiringPublishers(address oldOraclePublisher) internal view returns (address[] memory roster) {
-        address[] memory listed = vm.envOr("OLD_ORACLE_PUBLISHERS", ",", new address[](0));
-        roster = new address[](listed.length + 1);
-        for (uint256 i = 0; i < listed.length; i++) {
-            require(listed[i] != address(0), "OLD_ORACLE_PUBLISHERS: zero address");
-            roster[i] = listed[i];
-        }
-        roster[listed.length] = oldOraclePublisher;
+    /// @dev The roster of CuOracle publishers to retire, read from the environment (see retiringPublishers).
+    function _retiringPublishers(address oldOraclePublisher) internal view returns (address[] memory) {
+        Config memory c;
+        c.oldOraclePublisher = oldOraclePublisher;
+        c.oldOraclePublishers = vm.envOr("OLD_ORACLE_PUBLISHERS", ",", new address[](0));
+        return retiringPublishers(c);
     }
 
     /// @dev Grants the new publisher, revokes every roster address, then starts the ownership
@@ -330,34 +320,8 @@ contract MultisigKeyCutover is Script {
         }
     }
 
-    /// @dev vAMMs are resolved from MarketRegistry using MARKET_IDS, never from a literal address list.
-    function _cutoverVamms(address registry, address mainAdmin) internal {
-        address[] memory vamms = marketVamms(registry);
-        for (uint256 i = 0; i < vamms.length; i++) {
-            _transferDirectOwner("vAMM pending owner", vamms[i], mainAdmin);
-            _requireHandedOff(vamms[i], mainAdmin, "vAMM not handed off");
-        }
-    }
-
-    /// @notice Resolves the vAMM of every market id in MARKET_IDS through MarketRegistry.
-    function marketVamms(address registry) public view returns (address[] memory vamms) {
-        bytes32[] memory marketIds = vm.envBytes32("MARKET_IDS", ",");
-        require(marketIds.length != 0, "MARKET_IDS empty");
-        vamms = new address[](marketIds.length);
-        for (uint256 i = 0; i < marketIds.length; i++) {
-            address vamm = IMarketRegistry(registry).getMarket(marketIds[i]).vamm;
-            require(vamm != address(0), "MARKET_IDS: unknown market");
-            vamms[i] = vamm;
-        }
-    }
-
     function _requireHandedOff(address target, address newOwner, string memory err) internal view {
-        if (IOwnableDirect(target).owner() == newOwner) return;
-        address pending;
-        try IOwnable2StepView(target).pendingOwner() returns (address p) {
-            pending = p;
-        } catch {}
-        require(pending == newOwner, err);
+        require(_ownedOrPending(target, newOwner), err);
     }
 
     function _requireRolesHandedOff(address registry, address vault, address mainAdmin) internal view {
@@ -393,7 +357,4 @@ contract MultisigKeyCutover is Script {
         }
     }
 
-    function _requireNonZero(address value, string memory name) internal pure {
-        require(value != address(0), name);
-    }
 }

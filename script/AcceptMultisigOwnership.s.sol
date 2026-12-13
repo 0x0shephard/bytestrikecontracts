@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.28;
 
-import {Script} from "forge-std/Script.sol";
 import {console} from "forge-std/console.sol";
-import {IMarketRegistry} from "../src/Interfaces/IMarketRegistry.sol";
+import {CutoverBase} from "./CutoverBase.sol";
 
 interface IOwnable2StepAccept {
     function owner() external view returns (address);
@@ -44,72 +43,64 @@ interface IAcceptVaultRoles is IAcceptAccessControl {
 ///
 /// Required env:
 /// - MAIN_ADMIN_MULTISIG
-/// - MARKET_IDS: comma-separated bytes32 ids of every market; vAMMs are resolved through MarketRegistry
+///
+/// Markets are read from MarketRegistry.marketIds and resolved exactly as MultisigKeyCutover does
+/// (CutoverBase.cutoverTargets): every market's vAMM, fee router and insurance fund, and the owned
+/// contract behind every index oracle.
 ///
 /// Optional env:
+/// - MARKET_IDS: if set, must name exactly the registry's markets
+/// - OWNERLESS_ORACLES: as in MultisigKeyCutover
 /// - ORACLE_ADMIN_MULTISIG defaults to MAIN_ADMIN_MULTISIG
 /// - OLD_ADMIN: the admin MultisigKeyCutover handed over from; its registry/vault roles are revoked
 ///   (required with ACCEPT_MAIN unless it equals MAIN_ADMIN_MULTISIG)
 /// - CLEARING_HOUSE, MARKET_REGISTRY, COLLATERAL_VAULT, FEE_ROUTER, INSURANCE_FUND, CU_ORACLE,
 ///   COLLATERAL_ORACLE (default to Sepolia)
-/// - ACCEPT_MAIN (default true): accept ClearingHouse, FeeRouter, InsuranceFund, every vAMM and the
+/// - ACCEPT_MAIN (default true): accept ClearingHouse, every fee router, insurance fund and vAMM and the
 ///   registry/vault default admin as MAIN_ADMIN_MULTISIG, then revoke OLD_ADMIN's registry/vault roles
-/// - ACCEPT_ORACLES (default true): accept CuOracle and the collateral Oracle as ORACLE_ADMIN_MULTISIG
+/// - ACCEPT_ORACLES (default true): accept every CuOracle and index oracle and the collateral Oracle as
+///   ORACLE_ADMIN_MULTISIG
 ///   When the two multisigs differ, run once per signer with the other flag set to false.
 ///
 /// Every accepted contract is checked to be owned by its expected owner before the run ends.
-contract AcceptMultisigOwnership is Script {
-    address internal constant DEFAULT_CLEARING_HOUSE = 0xDf4DDD4019097B335dD507f916984A1A53E40a0d;
-    address internal constant DEFAULT_VAULT = 0x44345dFCD97973329A88aaE8c1432ea90525Ed13;
-    address internal constant DEFAULT_REGISTRY = 0x236b75D39203506ee3180Ef2E1c7460a188C43c6;
-    address internal constant DEFAULT_FEE_ROUTER = 0xBCEA366b30eb1dcAC6968AECcc215E8797553a5e;
-    address internal constant DEFAULT_INSURANCE_FUND = 0x132Ba3d3073FDa7440fb0594210C47eC19087eaD;
-    address internal constant DEFAULT_CU_ORACLE = 0x97f557594bA32e51c0eA215B1886111F24E957af;
-    address internal constant DEFAULT_COLLATERAL_ORACLE = 0x27F4970bd037c09440823755657c5fcF107532ae;
-
+contract AcceptMultisigOwnership is CutoverBase {
     function run() external {
-        address signer = msg.sender;
-        address mainAdmin = vm.envAddress("MAIN_ADMIN_MULTISIG");
-        address oracleAdmin = vm.envOr("ORACLE_ADMIN_MULTISIG", mainAdmin);
-        bool acceptMain = vm.envOr("ACCEPT_MAIN", true);
-        bool acceptOracles = vm.envOr("ACCEPT_ORACLES", true);
+        // OLD_ADMIN has no default here: it must be named explicitly
+        Config memory c = loadConfig(address(0));
+        if (c.oracleAdmin == address(0)) c.oracleAdmin = c.mainAdmin;
+        execute(c);
+    }
+
+    /// @notice The whole acceptance from an explicit configuration (run() reads it from the environment).
+    function execute(Config memory c) public {
+        _requireNonZero(c.mainAdmin, "MAIN_ADMIN_MULTISIG");
+        _requireNonZero(c.oracleAdmin, "ORACLE_ADMIN_MULTISIG");
 
         console.log("Accepting Ownable2Step ownership");
-        console.log("signer:", signer);
-        console.log("main admin:", mainAdmin);
-        console.log("oracle admin:", oracleAdmin);
+        console.log("main admin:", c.mainAdmin);
+        console.log("oracle admin:", c.oracleAdmin);
+
+        Targets memory t = cutoverTargets(c);
 
         vm.startBroadcast();
 
-        if (acceptMain) {
-            address registry = vm.envOr("MARKET_REGISTRY", DEFAULT_REGISTRY);
-            address vault = vm.envOr("COLLATERAL_VAULT", DEFAULT_VAULT);
-            _acceptIfPending(vm.envOr("CLEARING_HOUSE", DEFAULT_CLEARING_HOUSE), mainAdmin, "ClearingHouse");
-            _acceptIfPending(vm.envOr("FEE_ROUTER", DEFAULT_FEE_ROUTER), mainAdmin, "FeeRouter");
-            _acceptIfPending(vm.envOr("INSURANCE_FUND", DEFAULT_INSURANCE_FUND), mainAdmin, "InsuranceFund");
-            _acceptVamms(registry, mainAdmin);
-            _acceptDefaultAdmin(registry, mainAdmin, "MarketRegistry");
-            _acceptDefaultAdmin(vault, mainAdmin, "CollateralVault");
-            address oldAdmin = vm.envOr("OLD_ADMIN", address(0));
-            require(oldAdmin != address(0), "OLD_ADMIN not set");
-            if (oldAdmin != mainAdmin) _revokeOldAdmin(registry, vault, oldAdmin);
+        if (c.acceptMain) {
+            _acceptIfPending(c.clearingHouse, c.mainAdmin, "ClearingHouse");
+            for (uint256 i = 0; i < t.routers.length; i++) _acceptIfPending(t.routers[i], c.mainAdmin, "FeeRouter");
+            for (uint256 i = 0; i < t.funds.length; i++) _acceptIfPending(t.funds[i], c.mainAdmin, "InsuranceFund");
+            for (uint256 i = 0; i < t.vamms.length; i++) _acceptIfPending(t.vamms[i], c.mainAdmin, "vAMM");
+            _acceptDefaultAdmin(c.registry, c.mainAdmin, "MarketRegistry");
+            _acceptDefaultAdmin(c.vault, c.mainAdmin, "CollateralVault");
+            require(c.oldAdmin != address(0), "OLD_ADMIN not set");
+            if (c.oldAdmin != c.mainAdmin) _revokeOldAdmin(c.registry, c.vault, c.oldAdmin);
         }
-        if (acceptOracles) {
-            _acceptIfPending(vm.envOr("CU_ORACLE", DEFAULT_CU_ORACLE), oracleAdmin, "CuOracle");
-            _acceptIfPending(vm.envOr("COLLATERAL_ORACLE", DEFAULT_COLLATERAL_ORACLE), oracleAdmin, "Collateral Oracle");
+        if (c.acceptOracles) {
+            for (uint256 i = 0; i < t.cuOracles.length; i++) _acceptIfPending(t.cuOracles[i], c.oracleAdmin, "CuOracle");
+            for (uint256 i = 0; i < t.oracles.length; i++) _acceptIfPending(t.oracles[i], c.oracleAdmin, "Index oracle");
+            _acceptIfPending(c.collateralOracle, c.oracleAdmin, "Collateral Oracle");
         }
 
         vm.stopBroadcast();
-    }
-
-    function _acceptVamms(address registry, address expectedOwner) internal {
-        bytes32[] memory marketIds = vm.envBytes32("MARKET_IDS", ",");
-        require(marketIds.length != 0, "MARKET_IDS empty");
-        for (uint256 i = 0; i < marketIds.length; i++) {
-            address vamm = IMarketRegistry(registry).getMarket(marketIds[i]).vamm;
-            require(vamm != address(0), "MARKET_IDS: unknown market");
-            _acceptIfPending(vamm, expectedOwner, "vAMM");
-        }
     }
 
     /// @dev Accepts a pending default admin transfer (AccessControlDefaultAdminRules); on a legacy

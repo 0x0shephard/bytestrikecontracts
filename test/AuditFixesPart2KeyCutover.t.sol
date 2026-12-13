@@ -94,6 +94,8 @@ contract AuditFixesPart2KeyCutoverTest is BaseTest {
         vm.setEnv("CU_ORACLE", vm.toString(address(cuOracle)));
         vm.setEnv("COLLATERAL_ORACLE", vm.toString(address(collateralOracle)));
         vm.setEnv("MARKET_IDS", vm.toString(ETH_PERP));
+        // The base market's index is a mock without an owner: the operator lists it as ownerless
+        vm.setEnv("OWNERLESS_ORACLES", vm.toString(address(oracle)));
     }
 
     /// @notice Findings 29 and 30: the cutover hands over the collateral Oracle by default and every vAMM
@@ -146,10 +148,10 @@ contract AuditFixesPart2KeyCutoverTest is BaseTest {
         verifier.run();
 
         // An unknown market id fails instead of being skipped.
-        vm.setEnv("MARKET_IDS", vm.toString(keccak256("UNKNOWN")));
+        bytes32[] memory unknown = new bytes32[](1);
+        unknown[0] = keccak256("UNKNOWN");
         vm.expectRevert(bytes("MARKET_IDS: unknown market"));
-        cutover.marketVamms(address(marketRegistry));
-        vm.setEnv("MARKET_IDS", vm.toString(ETH_PERP));
+        cutover.registryMarketIds(address(marketRegistry), unknown);
 
         // Acceptance script: the multisigs hand everything to the script signer, which accepts
         // ClearingHouse, the vAMM resolved from MarketRegistry, the registry/vault default admin and,

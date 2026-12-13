@@ -1,0 +1,227 @@
+// SPDX-License-Identifier: MIT
+pragma solidity 0.8.28;
+
+import {BaseTest} from "../BaseTest.sol";
+import {ERC1967Proxy} from "@openzeppelin/contracts/proxy/ERC1967/ERC1967Proxy.sol";
+import {vAMM} from "../../src/vAMM.sol";
+import {FeeRouter} from "../../src/FeeRouter.sol";
+import {InsuranceFund} from "../../src/InsuranceFund.sol";
+import {IMarketRegistry} from "../../src/Interfaces/IMarketRegistry.sol";
+import {CuOracle} from "../../src/Oracle/CuOracle.sol";
+import {CuOracleAdapter} from "../../src/Oracle/CuOracleAdapter.sol";
+import {Oracle} from "../../src/Oracle/Oracle.sol";
+import {MultiAssetOracle} from "../../src/Oracle/MultiAssetOracle.sol";
+import {MultiAssetOracleAdapter} from "../../src/Oracle/MultiAssetOracleAdapter.sol";
+import {UpdatableETHOracle} from "../../src/Oracle/UpdatableETHOracle.sol";
+import {CutoverBase} from "../../script/CutoverBase.sol";
+
+/// @notice A local deployment with every kind of market the key cutover has to find: the base
+///         ETH-PERP market (an ownerless mock index), a market with its own fee router and insurance
+///         fund whose index is a MultiAssetOracleAdapter, a market indexed by an UpdatableETHOracle,
+///         and a market whose index is a CuOracleAdapter over a second CuOracle (not CU_ORACLE).
+/// @dev The scripts broadcast from DEFAULT_SENDER in tests, so it plays the retiring deployer key.
+abstract contract CutoverFixture is BaseTest {
+    bytes32 internal constant H100_PERP = keccak256("H100-PERP");
+    bytes32 internal constant UETH_PERP = keccak256("UETH-PERP");
+    bytes32 internal constant A100_PERP = keccak256("A100-PERP");
+    bytes32 internal constant H100_ASSET = keccak256("H100");
+    bytes32 internal constant A100_ASSET = keccak256("A100");
+
+    CuOracle internal cuOracle;
+    CuOracle internal cuOracle2;
+    Oracle internal collateralOracle;
+    MultiAssetOracle internal multiOracle;
+    UpdatableETHOracle internal updatableOracle;
+    FeeRouter internal feeRouter2;
+    InsuranceFund internal insuranceFund2;
+    vAMM internal vamm2;
+    vAMM internal vamm3;
+    vAMM internal vamm4;
+
+    address internal deployer;
+    address internal mainMs;
+    address internal oracleMs;
+    address internal treasuryMs;
+    address internal pauseMs;
+    address internal publisher;
+
+    uint256 internal _now;
+
+    function setUp() public virtual override {
+        super.setUp();
+        deployer = DEFAULT_SENDER;
+        mainMs = makeAddr("mainMultisig");
+        oracleMs = makeAddr("oracleMultisig");
+        treasuryMs = makeAddr("treasuryMultisig");
+        pauseMs = makeAddr("pauseMultisig");
+        publisher = makeAddr("publisher");
+
+        vm.startPrank(admin);
+        cuOracle = new CuOracle(admin, 1);
+        collateralOracle = new Oracle();
+
+        // Market 2: own router and fund, index read through a MultiAssetOracleAdapter
+        multiOracle = new MultiAssetOracle();
+        multiOracle.registerAsset(H100_ASSET, 4e18);
+        multiOracle.setMarketRegistry(address(marketRegistry));
+        insuranceFund2 = new InsuranceFund(address(usdc), address(clearingHouse));
+        feeRouter2 = new FeeRouter(address(usdc), address(insuranceFund2), treasury, address(clearingHouse), 5000, 5000);
+        insuranceFund2.setFeeRouter(address(feeRouter2), true);
+        vamm2 = _addMarket(H100_PERP, address(new MultiAssetOracleAdapter(address(multiOracle), H100_ASSET, 0)), 4e18, address(feeRouter2), address(insuranceFund2));
+
+        // Market 3: UpdatableETHOracle index, shared router and fund
+        updatableOracle = new UpdatableETHOracle(2000e18);
+        vamm3 = _addMarket(UETH_PERP, address(updatableOracle), 2000e18, address(feeRouter), address(insuranceFund));
+
+        // Market 4: CuOracleAdapter over a second CuOracle
+        cuOracle2 = new CuOracle(admin, 1);
+        cuOracle2.registerAsset(A100_ASSET);
+        cuOracle2.setMarketRegistry(address(marketRegistry));
+        vamm4 = _addMarket(A100_PERP, address(new CuOracleAdapter(address(cuOracle2), A100_ASSET, 0)), 3e18, address(feeRouter), address(insuranceFund));
+        vm.stopPrank();
+    }
+
+    function _addMarket(bytes32 id, address indexOracle, uint256 price, address router, address fund)
+        internal
+        returns (vAMM v)
+    {
+        bytes memory init = abi.encodeWithSelector(
+            vAMM.initialize.selector,
+            address(clearingHouse),
+            indexOracle,
+            price,
+            INITIAL_BASE_RESERVE,
+            LIQUIDITY_INDEX,
+            VAMM_FEE_BPS,
+            FUNDING_MAX_BPS_PER_HOUR,
+            FUNDING_K
+        );
+        v = vAMM(address(new ERC1967Proxy(address(new vAMM()), init)));
+        v.setRegistry(address(marketRegistry));
+        marketRegistry.addMarket(
+            IMarketRegistry.AddMarketConfig({
+                marketId: id,
+                vamm: address(v),
+                oracle: indexOracle,
+                baseAsset: address(weth),
+                quoteToken: address(usdc),
+                baseUnit: 1e18,
+                feeBps: TRADE_FEE_BPS,
+                feeRouter: router,
+                insuranceFund: fund
+            })
+        );
+    }
+
+    function _warpPastAdminDelay() internal {
+        if (_now == 0) _now = block.timestamp;
+        _now += marketRegistry.INITIAL_DEFAULT_ADMIN_DELAY() + 1;
+        vm.warp(_now);
+    }
+
+    function _mainOwnables() internal view returns (address[] memory list) {
+        list = new address[](8);
+        list[0] = address(clearingHouse);
+        list[1] = address(vamm);
+        list[2] = address(vamm2);
+        list[3] = address(vamm3);
+        list[4] = address(vamm4);
+        list[5] = address(feeRouter);
+        list[6] = address(feeRouter2);
+        list[7] = address(insuranceFund);
+        list = _append(list, address(insuranceFund2));
+    }
+
+    function _oracleOwnables() internal view returns (address[] memory list) {
+        list = new address[](5);
+        list[0] = address(cuOracle);
+        list[1] = address(cuOracle2);
+        list[2] = address(multiOracle);
+        list[3] = address(updatableOracle);
+        list[4] = address(collateralOracle);
+    }
+
+    function _append(address[] memory list, address a) internal pure returns (address[] memory out) {
+        out = new address[](list.length + 1);
+        for (uint256 i = 0; i < list.length; i++) out[i] = list[i];
+        out[list.length] = a;
+    }
+
+    /// @dev Hands every admin power `admin` holds to the deployer key, which accepts it all.
+    function _handAllToDeployer() internal {
+        address[] memory main = _mainOwnables();
+        address[] memory oracles = _oracleOwnables();
+        vm.startPrank(admin);
+        for (uint256 i = 0; i < main.length; i++) IOwnable2StepT(main[i]).transferOwnership(deployer);
+        for (uint256 i = 0; i < oracles.length; i++) IOwnable2StepT(oracles[i]).transferOwnership(deployer);
+        marketRegistry.beginDefaultAdminTransfer(deployer);
+        vault.beginDefaultAdminTransfer(deployer);
+        marketRegistry.grantRole(marketRegistry.MARKET_ADMIN_ROLE(), deployer);
+        marketRegistry.grantRole(marketRegistry.PARAM_ADMIN_ROLE(), deployer);
+        marketRegistry.grantRole(marketRegistry.PAUSE_GUARDIAN_ROLE(), deployer);
+        vault.grantRole(vault.VAULT_ADMIN_ROLE(), deployer);
+        vm.stopPrank();
+
+        _warpPastAdminDelay();
+        vm.startPrank(deployer);
+        for (uint256 i = 0; i < main.length; i++) IOwnable2StepT(main[i]).acceptOwnership();
+        for (uint256 i = 0; i < oracles.length; i++) IOwnable2StepT(oracles[i]).acceptOwnership();
+        marketRegistry.acceptDefaultAdminTransfer();
+        vault.acceptDefaultAdminTransfer();
+        marketRegistry.revokeRole(marketRegistry.MARKET_ADMIN_ROLE(), admin);
+        vault.revokeRole(vault.VAULT_ADMIN_ROLE(), admin);
+        vm.stopPrank();
+    }
+
+    /// @dev The configuration the scripts would read from the environment. The tests pass it to
+    ///      execute() instead, since the process environment is shared by tests running in parallel.
+    function _config() internal view virtual returns (CutoverBase.Config memory c) {
+        c.oldAdmin = deployer;
+        c.mainAdmin = mainMs;
+        c.oracleAdmin = oracleMs;
+        c.riskParamAdmin = mainMs;
+        c.pauseGuardian = pauseMs;
+        c.treasury = treasuryMs;
+        c.oraclePublisher = publisher;
+        c.oldOraclePublisher = deployer;
+        c.clearingHouse = address(clearingHouse);
+        c.vault = address(vault);
+        c.registry = address(marketRegistry);
+        c.feeRouter = address(feeRouter);
+        c.insuranceFund = address(insuranceFund);
+        c.cuOracle = address(cuOracle);
+        c.collateralOracle = address(collateralOracle);
+        c.transferCollateralOracle = true;
+        c.acceptMain = true;
+        c.acceptOracles = true;
+        c.ownerlessOracles = new address[](1);
+        c.ownerlessOracles[0] = address(oracle);
+    }
+
+    /// @dev The multisigs accept every pending handover by hand and the main multisig revokes the
+    ///      old key's own registry/vault roles.
+    function _multisigsAcceptByHand() internal {
+        address[] memory main = _mainOwnables();
+        address[] memory oracles = _oracleOwnables();
+        _warpPastAdminDelay();
+        vm.startPrank(mainMs);
+        for (uint256 i = 0; i < main.length; i++) IOwnable2StepT(main[i]).acceptOwnership();
+        marketRegistry.acceptDefaultAdminTransfer();
+        vault.acceptDefaultAdminTransfer();
+        marketRegistry.revokeRole(marketRegistry.MARKET_ADMIN_ROLE(), deployer);
+        marketRegistry.revokeRole(marketRegistry.PARAM_ADMIN_ROLE(), deployer);
+        marketRegistry.revokeRole(marketRegistry.PAUSE_GUARDIAN_ROLE(), deployer);
+        vault.revokeRole(vault.VAULT_ADMIN_ROLE(), deployer);
+        vm.stopPrank();
+        vm.startPrank(oracleMs);
+        for (uint256 i = 0; i < oracles.length; i++) IOwnable2StepT(oracles[i]).acceptOwnership();
+        vm.stopPrank();
+    }
+}
+
+interface IOwnable2StepT {
+    function owner() external view returns (address);
+    function pendingOwner() external view returns (address);
+    function transferOwnership(address newOwner) external;
+    function acceptOwnership() external;
+}
