@@ -105,7 +105,11 @@ interface IClearingHouseAdmin is IOwnableDirect {
 ///   before ownership is handed over, and the run reverts unless all of them are unauthorized
 ///   afterwards. A CuOracle that reports publisherCount must end with ORACLE_PUBLISHER as its only
 ///   publisher, so a key missing from the roster fails the run there.
-/// - OLD_LIQUIDATOR (kept for existing runbooks; every liquidator but NEW_LIQUIDATOR is removed anyway)
+/// - OLD_LIQUIDATOR, OLD_LIQUIDATORS (comma-separated): every liquidator the retiring key whitelisted,
+///   built from the ClearingHouse's LiquidatorWhitelisted events. The ClearingHouse roster
+///   (whitelistedLiquidatorCount/At) only lists liquidators whitelisted after the upgrade that added it,
+///   so a proxy upgraded in place can hold earlier ones it does not list: these addresses, and OLD_ADMIN,
+///   are removed and checked by mapping (whitelistedLiquidators), here, on acceptance and in the verifier.
 /// - ALLOWLIST_MANAGER: the ClearingHouse allowlist manager afterwards (default zero: the owner alone)
 ///
 /// Besides the old admin's own holdings, the run revokes what that key granted to other addresses, read
@@ -214,6 +218,7 @@ contract MultisigKeyCutover is CutoverBase {
     function _revokeForeignGrants(Config memory c, Targets memory t) internal {
         for (uint256 i = 0; i < t.funds.length; i++) _revokeFundGrantees(t.funds[i], c.clearingHouse);
         _revokeLiquidators(c.clearingHouse, c.newLiquidator);
+        _revokeRetiredLiquidators(c.clearingHouse, retiredLiquidators(c));
         if (IClearingHouseAdmin(c.clearingHouse).allowlistManager() != c.allowlistManager) {
             IClearingHouseAdmin(c.clearingHouse).setAllowlistManager(c.allowlistManager);
         }
@@ -227,6 +232,7 @@ contract MultisigKeyCutover is CutoverBase {
     function _requireNoForeignGrants(Config memory c, Targets memory t) internal view {
         for (uint256 i = 0; i < t.funds.length; i++) _requireFundGrantees(t.funds[i], c.clearingHouse);
         _requireClearingHouseGrants(c.clearingHouse, c.newLiquidator, c.allowlistManager);
+        _requireLiquidatorsRetired(c.clearingHouse, retiredLiquidators(c));
         IMarketRegistryRoles r = IMarketRegistryRoles(c.registry);
         _requireNoExtraHolder(c.registry, r.MARKET_ADMIN_ROLE(), c.mainAdmin, c.oldAdmin);
         _requireNoExtraHolder(c.registry, r.PARAM_ADMIN_ROLE(), c.riskParamAdmin, c.oldAdmin);

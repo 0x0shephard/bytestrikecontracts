@@ -54,8 +54,10 @@ interface IVerifyClearingHouse is IVerifyOwnable {
 ///      roles. Also requires PAUSE_GUARDIAN_MULTISIG, NEW_LIQUIDATOR, TREASURY_MULTISIG and (when a
 ///      market reads a CuOracle) ORACLE_PUBLISHER, and asserts that nobody else holds a registry/vault
 ///      role, every fee router's treasuryAdmin is TREASURY_MULTISIG, only the ClearingHouse may request
-///      payouts from each insurance fund, NEW_LIQUIDATOR is the only whitelisted liquidator,
-///      ORACLE_PUBLISHER is every CuOracle's only publisher, the allowlist manager is ALLOWLIST_MANAGER (default zero) and every
+///      payouts from each insurance fund, NEW_LIQUIDATOR is the only whitelisted liquidator in the roster
+///      and OLD_ADMIN, OLD_LIQUIDATOR and every OLD_LIQUIDATORS address are not whitelisted by mapping
+///      (the roster of a proxy upgraded in place misses earlier liquidators), ORACLE_PUBLISHER is every
+///      CuOracle's only publisher, the allowlist manager is ALLOWLIST_MANAGER (default zero) and every
 ///      vAMM names this registry and ClearingHouse.
 contract VerifyProtocolKeyState is CutoverBase {
     function run() external view {
@@ -104,7 +106,7 @@ contract VerifyProtocolKeyState is CutoverBase {
     /// @dev Nothing the retiring key could have granted or redirected remains: every registry/vault
     ///      role has exactly its multisig as holder, every router pays its treasury share to
     ///      TREASURY_MULTISIG, only the ClearingHouse may request payouts from each insurance fund,
-    ///      NEW_LIQUIDATOR is the only whitelisted liquidator,
+    ///      NEW_LIQUIDATOR is the only whitelisted liquidator (roster, and the retired ones by mapping),
     ///      the allowlist manager is ALLOWLIST_MANAGER, and every vAMM names this registry and ClearingHouse.
     function _requireNoForeignGrants(Config memory c, Targets memory t) internal view {
         _requireNonZero(c.newLiquidator, "NEW_LIQUIDATOR");
@@ -114,6 +116,7 @@ contract VerifyProtocolKeyState is CutoverBase {
         for (uint256 i = 0; i < t.funds.length; i++) _requireFundGrantees(t.funds[i], c.clearingHouse);
         for (uint256 i = 0; i < t.vamms.length; i++) _requireVammBindings(t.vamms[i], c.registry, c.clearingHouse);
         _requireClearingHouseGrants(c.clearingHouse, c.newLiquidator, c.allowlistManager);
+        _requireLiquidatorsRetired(c.clearingHouse, retiredLiquidators(c));
         IVerifyMarketRegistry r = IVerifyMarketRegistry(c.registry);
         _requireSoleHolder(c.registry, r.DEFAULT_ADMIN_ROLE(), c.mainAdmin, "MarketRegistry: extra default admin");
         _requireSoleHolder(c.registry, r.MARKET_ADMIN_ROLE(), c.mainAdmin, "MarketRegistry: market admin set differs");

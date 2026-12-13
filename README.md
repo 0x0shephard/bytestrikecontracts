@@ -887,8 +887,9 @@ non-privileged seed wallets (`SEED_LONG_PK`, `SEED_SHORT_PK`) from the environme
   none), and `MarketRegistry` / `CollateralVault` role holders (`AccessControlEnumerable`; only the
   multisigs stay). The cutover sweeps before the handover, the acceptance sweeps again once the
   multisig holds the authority, and the verifier fails on any grantee left. A ClearingHouse proxy
-  upgraded in place only lists liquidators whitelisted after the upgrade: remove earlier ones by
-  address before the cutover.
+  upgraded in place only lists liquidators whitelisted after the upgrade, so list every liquidator
+  the retiring key ever whitelisted in `OLD_LIQUIDATORS` (from the `LiquidatorWhitelisted` events):
+  those, `OLD_LIQUIDATOR` and `OLD_ADMIN` are removed and checked by mapping in all three scripts.
   Between the cutover and the acceptance the retiring key still owns every router, fund and oracle,
   so the acceptance sets every router's `treasuryAdmin` back to `TREASURY_MULTISIG`, repeats the
   liquidator, payout, allowlist and role sweeps, revokes the publisher roster again on every CuOracle

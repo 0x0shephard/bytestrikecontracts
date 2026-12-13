@@ -124,6 +124,10 @@ abstract contract CutoverBase is Script {
         address oldOraclePublisher;
         address[] oldOraclePublishers;
         address oldLiquidator;
+        /// @dev Every other liquidator the retiring key ever whitelisted (from the ClearingHouse's
+        ///      LiquidatorWhitelisted events). The ClearingHouse roster only lists liquidators whitelisted
+        ///      after the upgrade that added it, so these are checked one by one by mapping.
+        address[] oldLiquidators;
         /// @dev The only liquidator left whitelisted; every other one is removed
         address newLiquidator;
         /// @dev The ClearingHouse allowlist manager after the cutover (zero: the owner alone)
@@ -174,6 +178,7 @@ abstract contract CutoverBase is Script {
         c.oldOraclePublisher = vm.envOr("OLD_ORACLE_PUBLISHER", c.oldAdmin);
         c.oldOraclePublishers = vm.envOr("OLD_ORACLE_PUBLISHERS", ",", new address[](0));
         c.oldLiquidator = vm.envOr("OLD_LIQUIDATOR", address(0));
+        c.oldLiquidators = vm.envOr("OLD_LIQUIDATORS", ",", new address[](0));
         c.newLiquidator = vm.envOr("NEW_LIQUIDATOR", address(0));
         c.allowlistManager = vm.envOr("ALLOWLIST_MANAGER", address(0));
 
@@ -454,6 +459,38 @@ abstract contract CutoverBase is Script {
     function _requireVammBindings(address vamm, address registry, address clearingHouse) internal view {
         require(ICutoverVammBindings(vamm).registry() == registry, "vAMM registry is not MARKET_REGISTRY");
         require(ICutoverVammBindings(vamm).clearinghouse() == clearingHouse, "vAMM clearinghouse is not CLEARING_HOUSE");
+    }
+
+    /// @notice Liquidators that must not stay whitelisted, checked by mapping: OLD_LIQUIDATORS,
+    ///         OLD_LIQUIDATOR and OLD_ADMIN (NEW_LIQUIDATOR excluded). A ClearingHouse proxy upgraded in
+    ///         place does not list liquidators whitelisted before the upgrade in its roster, so the
+    ///         roster check alone cannot see them.
+    function retiredLiquidators(Config memory c) public pure returns (address[] memory list) {
+        list = new address[](c.oldLiquidators.length + 2);
+        uint256 n;
+        for (uint256 i = 0; i < c.oldLiquidators.length; i++) {
+            require(c.oldLiquidators[i] != address(0), "OLD_LIQUIDATORS: zero address");
+            if (c.oldLiquidators[i] != c.newLiquidator) n = _addUnique(list, n, c.oldLiquidators[i]);
+        }
+        if (c.oldLiquidator != c.newLiquidator) n = _addUnique(list, n, c.oldLiquidator);
+        if (c.oldAdmin != c.newLiquidator) n = _addUnique(list, n, c.oldAdmin);
+        _truncate(list, n);
+    }
+
+    /// @dev Removes every retired liquidator still whitelisted, by mapping (see retiredLiquidators)
+    function _revokeRetiredLiquidators(address clearingHouse, address[] memory retired) internal {
+        ICutoverLiquidators ch = ICutoverLiquidators(clearingHouse);
+        for (uint256 i = 0; i < retired.length; i++) {
+            if (ch.whitelistedLiquidators(retired[i])) ch.setWhitelistedLiquidator(retired[i], false);
+        }
+    }
+
+    /// @dev No retired liquidator is whitelisted, by mapping
+    function _requireLiquidatorsRetired(address clearingHouse, address[] memory retired) internal view {
+        ICutoverLiquidators ch = ICutoverLiquidators(clearingHouse);
+        for (uint256 i = 0; i < retired.length; i++) {
+            require(!ch.whitelistedLiquidators(retired[i]), "ClearingHouse: retired liquidator still whitelisted");
+        }
     }
 
     /// @dev Every router sends its treasury share to `treasury`

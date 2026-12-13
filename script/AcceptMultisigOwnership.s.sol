@@ -72,8 +72,9 @@ interface IAcceptClearingHouse {
 ///   undo whatever OLD_ADMIN could still change between the cutover and now: every router's
 ///   treasuryAdmin is set back to TREASURY_MULTISIG, and what it granted to other addresses is revoked:
 ///   payout authorizations on every insurance fund (the ClearingHouse keeps its own), whitelisted
-///   liquidators other than NEW_LIQUIDATOR, an allowlist manager other than ALLOWLIST_MANAGER and
-///   registry/vault role holders other than the multisigs; the run reverts if any remain. Needs TREASURY_MULTISIG,
+///   liquidators other than NEW_LIQUIDATOR (from the roster, and OLD_ADMIN, OLD_LIQUIDATOR and
+///   OLD_LIQUIDATORS by mapping), an allowlist manager other than ALLOWLIST_MANAGER and registry/vault
+///   role holders other than the multisigs; the run reverts if any remain. Needs TREASURY_MULTISIG,
 ///   NEW_LIQUIDATOR and PAUSE_GUARDIAN_MULTISIG (RISK_PARAM_MULTISIG defaults to MAIN_ADMIN_MULTISIG).
 /// - ACCEPT_ORACLES (default true): accept every CuOracle and index oracle and the collateral Oracle as
 ///   ORACLE_ADMIN_MULTISIG; on every CuOracle, revoke the retiring publisher roster again (the old key
@@ -152,6 +153,9 @@ contract AcceptMultisigOwnership is CutoverBase {
             _requireFundGrantees(t.funds[i], c.clearingHouse);
         }
         _revokeLiquidators(c.clearingHouse, c.newLiquidator);
+        address[] memory retiredKeepers = retiredLiquidators(c);
+        _revokeRetiredLiquidators(c.clearingHouse, retiredKeepers);
+        _requireLiquidatorsRetired(c.clearingHouse, retiredKeepers);
         if (IAcceptClearingHouse(c.clearingHouse).allowlistManager() != c.allowlistManager) {
             IAcceptClearingHouse(c.clearingHouse).setAllowlistManager(c.allowlistManager);
         }
