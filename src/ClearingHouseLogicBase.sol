@@ -47,6 +47,8 @@ abstract contract ClearingHouseLogicBase {
     mapping(address => mapping(bytes32 => uint256)) internal fundingClaims; // slot 22
     mapping(address => IClearingHouse.ShortfallStats) internal shortfallStats; // slot 23
     mapping(bytes32 => uint256) internal holdingFeeIndexSecondsAt; // slot 24
+    mapping(address => mapping(address => mapping(address => IClearingHouse.KeeperShare))) internal deferredKeeperShares; // slot 25
+    mapping(address => mapping(address => uint256)) internal _deferredKeeperTotal; // slot 26
 
     uint256 internal constant BPS_DENOMINATOR = 10_000;
     /// @dev Mirrors ClearingHouse.DEFAULT_LIQUIDATION_PRICE_BAND_BPS and MIN_LIQUIDATION_BAND_BPS.
@@ -104,6 +106,133 @@ abstract contract ClearingHouseLogicBase {
         fund.payout(vault, paid);
         uint256 received = IERC20(m.quoteToken).balanceOf(vault) - before;
         if (received < paid) paid = received;
+    }
+
+    // Transient caches (EIP-1153), all in ClearingHouse's context. A market's quote token never
+    // changes once listed (MarketRegistry sets it only in addMarket), so it can be cached for the
+    // whole transaction. The settlement mark records the timestamp at which an account's position
+    // in a market was last settled in this transaction (ClearingHouseFunding._settleFundingInternal).
+    bytes32 private constant _QUOTE_TAG = keccak256("ClearingHouse.quoteOf");
+    bytes32 private constant _SETTLED_TAG = keccak256("ClearingHouse.settledAt");
+    bytes32 private constant _QUOTE_PARAMS_TAG = keccak256("ClearingHouse.quoteParams");
+
+    /// @dev The market's quote token: from the transient cache, else from the registry. Views can
+    ///      read the cache but not fill it (TSTORE is not allowed in a static call); _quoteOfCaching
+    ///      fills it.
+    function _quoteOf(bytes32 marketId) internal view returns (address q) {
+        bytes32 slot = _slot2(_QUOTE_TAG, marketId);
+        assembly ("memory-safe") {
+            q := tload(slot)
+        }
+        if (q == address(0)) q = IMarketRegistry(marketRegistry).getMarket(marketId).quoteToken;
+    }
+
+    /// @dev _quoteOf, caching what it reads from the registry. Only in a state-changing context.
+    function _quoteOfCaching(bytes32 marketId) internal returns (address q) {
+        bytes32 slot = _slot2(_QUOTE_TAG, marketId);
+        assembly ("memory-safe") {
+            q := tload(slot)
+        }
+        if (q == address(0)) {
+            q = IMarketRegistry(marketRegistry).getMarket(marketId).quoteToken;
+            assembly ("memory-safe") {
+                tstore(slot, q)
+            }
+        }
+    }
+
+    /// @dev Records that the account's funding, holding fee, surplus and claim in `marketId` were
+    ///      settled up to the vAMM's clock at this timestamp.
+    function _markSettled(address account, bytes32 marketId) internal {
+        bytes32 slot = _slot2(_slot2(_SETTLED_TAG, bytes32(uint256(uint160(account)))), marketId);
+        uint256 t = block.timestamp;
+        assembly ("memory-safe") {
+            tstore(slot, t)
+        }
+    }
+
+    /// @dev True if the account's position in `marketId` was settled earlier in this transaction at
+    ///      the current timestamp: nothing has accrued since (funding, the holding fee and the surplus
+    ///      accrue only with time), so its pending funding, fee and surplus are zero.
+    function _settledNow(address account, bytes32 marketId) internal view returns (bool) {
+        bytes32 slot = _slot2(_slot2(_SETTLED_TAG, bytes32(uint256(uint160(account)))), marketId);
+        uint256 t;
+        assembly ("memory-safe") {
+            t := tload(slot)
+        }
+        return t == block.timestamp;
+    }
+
+    /// @dev keccak256(a, b), hashed in the scratch space (no memory allocated).
+    function _slot2(bytes32 a, bytes32 b) private pure returns (bytes32 h) {
+        assembly ("memory-safe") {
+            mstore(0x00, a)
+            mstore(0x20, b)
+            h := keccak256(0x00, 0x40)
+        }
+    }
+
+    /// @dev Caches `token`'s vault configuration (base unit, haircut) and its price for the rest of the
+    ///      current liquidation, which reads them many times; _clearQuoteParams ends the cache when the
+    ///      liquidation returns. Neither can change within it. A price that cannot be read is not
+    ///      cached (each read then goes to the oracle and fails as it would without the cache).
+    function _cacheQuoteParams(address token) internal {
+        ICollateralVault.CollateralConfig memory cfg = ICollateralVault(vault).getConfig(token);
+        uint256 px;
+        uint256 g = gasleft();
+        try IOracle(ICollateralVault(vault).oracle()).getPrice(cfg.oracleSymbol) returns (uint256 p) {
+            px = p;
+        } catch {
+            _probeGas(g);
+        }
+        bytes32 s = _QUOTE_PARAMS_TAG;
+        uint256 bu = cfg.baseUnit;
+        uint256 h = cfg.haircutBps;
+        assembly ("memory-safe") {
+            tstore(s, token)
+            tstore(add(s, 1), bu)
+            tstore(add(s, 2), h)
+            tstore(add(s, 3), px)
+        }
+    }
+
+    function _clearQuoteParams() internal {
+        bytes32 s = _QUOTE_PARAMS_TAG;
+        assembly ("memory-safe") {
+            tstore(s, 0)
+        }
+    }
+
+    /// @dev The cached base unit, haircut and price of `token` (_cacheQuoteParams), if cached (all 0
+    ///      otherwise).
+    function _cachedQuote(address token) internal view returns (bool hit, uint256 bu, uint256 h, uint256 px) {
+        bytes32 s = _QUOTE_PARAMS_TAG;
+        address t;
+        assembly ("memory-safe") {
+            t := tload(s)
+            bu := tload(add(s, 1))
+            h := tload(add(s, 2))
+            px := tload(add(s, 3))
+        }
+        hit = t == token && token != address(0);
+        // The other slots outlive _clearQuoteParams: a miss returns nothing from them.
+        if (!hit) (bu, h, px) = (0, 0, 0);
+    }
+
+    /// @dev The vault's base unit of `token` (cached during a liquidation).
+    function _baseUnitOf(address token) internal view returns (uint256) {
+        (bool hit, uint256 bu,,) = _cachedQuote(token);
+        return hit ? bu : ICollateralVault(vault).getConfig(token).baseUnit;
+    }
+
+    /// @dev The base unit, haircut and oracle price of `token` (cached during a liquidation); the
+    ///      oracle read reverts as the oracle does.
+    function _quoteParams(address token) internal view returns (uint256 bu, uint256 h, uint256 px) {
+        bool hit;
+        (hit, bu, h, px) = _cachedQuote(token);
+        if (hit && px != 0) return (bu, h, px);
+        ICollateralVault.CollateralConfig memory cfg = ICollateralVault(vault).getConfig(token);
+        return (cfg.baseUnit, cfg.haircutBps, IOracle(ICollateralVault(vault).oracle()).getPrice(cfg.oracleSymbol));
     }
 
     /// @dev The market's holding fee index brought up to now at its current rate, over the
@@ -166,7 +295,7 @@ abstract contract ClearingHouseLogicBase {
     ///      the holding fee accrued since its last settlement.
     function _pendingFunding(address account, bytes32 marketId) internal view returns (int256) {
         IClearingHouse.PositionView storage position = positions[account][marketId];
-        if (position.size == 0) return 0;
+        if (position.size == 0 || _settledNow(account, marketId)) return 0;
         IMarketRegistry.Market memory m = IMarketRegistry(marketRegistry).getMarket(marketId);
         return _pendingFundingRaw(position, m.vamm)
             - int256(_holdingFeeDue(position, m.oracle, _holdingFeeIndex(marketId, m.vamm)));
@@ -198,15 +327,14 @@ abstract contract ClearingHouseLogicBase {
     function _reservedMarginForToken(address account, address quoteToken) internal view returns (uint256 reserved) {
         bytes32[] memory markets = _userActiveMarkets[account];
         for (uint256 i = 0; i < markets.length; i++) {
-            IMarketRegistry.Market memory mkt = IMarketRegistry(marketRegistry).getMarket(markets[i]);
-            if (mkt.quoteToken == quoteToken) {
-                reserved += positions[account][markets[i]].margin;
-            }
+            if (_quoteOf(markets[i]) == quoteToken) reserved += positions[account][markets[i]].margin;
         }
     }
 
     /// @dev True when the vault's oracle returns a non-zero price for the quote token.
     function _quoteOracleLive(address quoteToken) internal view returns (bool) {
+        (bool hit,,, uint256 cachedPx) = _cachedQuote(quoteToken);
+        if (hit && cachedPx != 0) return true;
         ICollateralVault.CollateralConfig memory cfg = ICollateralVault(vault).getConfig(quoteToken);
         uint256 g = gasleft();
         try IOracle(ICollateralVault(vault).oracle()).getPrice(cfg.oracleSymbol) returns (uint256 priceX18) {
@@ -243,18 +371,38 @@ abstract contract ClearingHouseLogicBase {
 
     function _parValueX18(address quoteToken, uint256 amount, bool strict) private view returns (uint256) {
         if (amount == 0) return 0;
-        uint256 v = ICollateralVault(vault).getTokenValueX18(quoteToken, amount);
-        ICollateralVault.CollateralConfig memory cfg = ICollateralVault(vault).getConfig(quoteToken);
+        (bool hit, uint256 bu, uint256 h, uint256 px) = _cachedQuote(quoteToken);
+        uint256 v;
+        if (hit && px != 0) {
+            // CollateralVault.getTokenValueX18, from the cached base unit, haircut and price.
+            v = _haircutValue(px, amount, bu, h);
+        } else {
+            v = ICollateralVault(vault).getTokenValueX18(quoteToken, amount);
+            ICollateralVault.CollateralConfig memory cfg = ICollateralVault(vault).getConfig(quoteToken);
+            (bu, h) = (cfg.baseUnit, cfg.haircutBps);
+        }
         if (v == 0) {
-            if (strict && ICollateralVault(vault).getTokenValueX18(quoteToken, cfg.baseUnit) == 0) {
+            if (
+                strict
+                    && (
+                        hit && px != 0
+                            ? _haircutValue(px, bu, bu, h)
+                            : ICollateralVault(vault).getTokenValueX18(quoteToken, bu)
+                    ) == 0
+            ) {
                 revert QuoteTokenValuationUnavailable();
             }
             return 0;
         }
-        uint256 par = Calculations.mulDiv(
-            Calculations.mulDiv(1e18, amount, cfg.baseUnit), BPS_DENOMINATOR - cfg.haircutBps, BPS_DENOMINATOR
-        );
+        uint256 par = Calculations.mulDiv(Calculations.mulDiv(1e18, amount, bu), BPS_DENOMINATOR - h, BPS_DENOMINATOR);
         return v < par ? v : par;
+    }
+
+    /// @dev CollateralVault.getTokenValueX18's arithmetic: price times amount over the base unit, less
+    ///      the haircut.
+    function _haircutValue(uint256 px, uint256 amount, uint256 bu, uint256 h) private pure returns (uint256 v) {
+        v = Calculations.mulDiv(px, amount, bu);
+        if (h != 0) v = Calculations.mulDiv(v, BPS_DENOMINATOR - h, BPS_DENOMINATOR);
     }
 
     /// @dev Fewest token units _quoteValueX18 values at `valueX18` or more. It inverts the valuation's
@@ -264,12 +412,9 @@ abstract contract ClearingHouseLogicBase {
     ///      so a balance's average rate cannot size what may leave it; this can.
     function _unitsWorth(address quoteToken, uint256 valueX18) internal view returns (uint256) {
         if (valueX18 == 0) return 0;
-        ICollateralVault.CollateralConfig memory cfg = ICollateralVault(vault).getConfig(quoteToken);
-        uint256 px = IOracle(ICollateralVault(vault).oracle()).getPrice(cfg.oracleSymbol);
+        (uint256 bu, uint256 h, uint256 px) = _quoteParams(quoteToken);
         return Calculations.mulDivRoundingUp(
-            Calculations.mulDivRoundingUp(valueX18, BPS_DENOMINATOR, BPS_DENOMINATOR - cfg.haircutBps),
-            cfg.baseUnit,
-            px < 1e18 ? px : 1e18
+            Calculations.mulDivRoundingUp(valueX18, BPS_DENOMINATOR, BPS_DENOMINATOR - h), bu, px < 1e18 ? px : 1e18
         );
     }
 
@@ -317,19 +462,23 @@ abstract contract ClearingHouseLogicBase {
         return value > reserved ? value - reserved : 0;
     }
 
-    /// @dev Protocol penalty shares the account's positions on `quoteToken` still owe
-    ///      (PositionView.liquidationPenaltyOwed, collected when their liquidation episode ends).
-    ///      `marketId`'s share is counted even when the position has just left the active markets.
+    /// @dev Penalty shares the account still owes on `quoteToken`: the protocol shares its positions
+    ///      owe (PositionView.liquidationPenaltyOwed, collected when their liquidation episode ends)
+    ///      and the keeper shares deferred while a sibling's loss could not be measured
+    ///      (deferredKeeperShares, paid by ClearingHouseLiquidation.claimKeeperShare). Both stay in
+    ///      free collateral until collected. `marketId`'s share is counted even when the position has
+    ///      just left the active markets.
     function _owedPenaltyShares(address account, address quoteToken, bytes32 marketId)
         internal
         view
         returns (uint256 owed)
     {
-        owed = positions[account][marketId].liquidationPenaltyOwed;
+        owed = positions[account][marketId].liquidationPenaltyOwed + _deferredKeeperTotal[account][quoteToken];
         bytes32[] memory markets = _userActiveMarkets[account];
         for (uint256 i = 0; i < markets.length; i++) {
-            if (markets[i] != marketId && IMarketRegistry(marketRegistry).getMarket(markets[i]).quoteToken == quoteToken) {
-                owed += positions[account][markets[i]].liquidationPenaltyOwed;
+            if (markets[i] != marketId) {
+                uint256 o = positions[account][markets[i]].liquidationPenaltyOwed;
+                if (o != 0 && _quoteOf(markets[i]) == quoteToken) owed += o;
             }
         }
     }
@@ -407,10 +556,9 @@ abstract contract ClearingHouseLogicBase {
 
     function _notionalToQuoteUnits(uint256 notionalX18, address quoteToken) internal view returns (uint256) {
         if (notionalX18 == 0) return 0;
-        ICollateralVault.CollateralConfig memory cfg = ICollateralVault(vault).getConfig(quoteToken);
-        uint256 priceX18 = IOracle(ICollateralVault(vault).oracle()).getPrice(cfg.oracleSymbol);
+        (uint256 bu,, uint256 priceX18) = _quoteParams(quoteToken);
         if (!(priceX18 > 0)) revert QuoteOracleUnavailable();
-        return Calculations.mulDivRoundingUp(notionalX18, cfg.baseUnit, priceX18);
+        return Calculations.mulDivRoundingUp(notionalX18, bu, priceX18);
     }
 
     function _computeUnrealizedPnL(IClearingHouse.PositionView storage position, uint256 priceX18) internal view returns (int256) {
@@ -605,7 +753,7 @@ abstract contract ClearingHouseLogicBase {
             if (p == 0) break;
             bool capped = p < units;
             uint256 pX18 =
-                capped ? Calculations.mulDiv(p, 1e18, ICollateralVault(vault).getConfig(quoteToken).baseUnit) : unpaidX18;
+                capped ? Calculations.mulDiv(p, 1e18, _baseUnitOf(quoteToken)) : unpaidX18;
             ICollateralVault(vault).settlePnL(account, quoteToken, -int256(p));
             _reduceMargin(
                 account,
@@ -628,7 +776,7 @@ abstract contract ClearingHouseLogicBase {
         returns (uint256)
     {
         if (paid == 0) return 0;
-        uint256 paidX18 = Calculations.mulDiv(paid, 1e18, ICollateralVault(vault).getConfig(quoteToken).baseUnit);
+        uint256 paidX18 = Calculations.mulDiv(paid, 1e18, _baseUnitOf(quoteToken));
         uint256 settledX18 = debitX18 - unpaidX18;
         return paidX18 > settledX18 ? paidX18 - settledX18 : 0;
     }
@@ -675,7 +823,7 @@ abstract contract ClearingHouseLogicBase {
     /// Fees and penalties keep using the live oracle price; margin valuation uses it capped at par.
     function _pnlToQuoteUnits(uint256 amountX18, address quoteToken, bool roundUp) internal view returns (uint256) {
         if (amountX18 == 0) return 0;
-        uint256 baseUnit = ICollateralVault(vault).getConfig(quoteToken).baseUnit;
+        uint256 baseUnit = _baseUnitOf(quoteToken);
         return roundUp
             ? Calculations.mulDivRoundingUp(amountX18, baseUnit, 1e18)
             : Calculations.mulDiv(amountX18, baseUnit, 1e18);

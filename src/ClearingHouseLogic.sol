@@ -181,10 +181,19 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
         }
 
         // A voluntary close ends the healthy position's penalty episode before the trade
-        // (settleAccountFunding), collecting its owed share. A share still owed here was skipped
-        // there because the quote price could not be read; the position may not leave the active
-        // markets with it, where no backing check counts it any more.
-        if (s1 == 0 && !isLiquidation && position.liquidationPenaltyOwed != 0) revert QuoteOracleUnavailable();
+        // (settleAccountFunding), collecting its owed share. A share still owed here was kept there
+        // because a same-quote sibling's loss could not be measured, or the quote price could not be
+        // read. The position may not leave the active markets with it, where no backing check counts
+        // it any more: the close's own episode end (`kind` 3) moves it onto the unmeasured sibling,
+        // which keeps it owed and backed. Only while the quote price is unreadable does it stay, and
+        // the close waits for the price.
+        if (s1 == 0 && !isLiquidation && position.liquidationPenaltyOwed != 0) {
+            (bool ok, bytes memory ret) = address(this).call(
+                abi.encodeWithSignature("endPenaltyEpisode(address,bytes32,uint256)", account, marketId, uint256(3))
+            );
+            if (!ok) assembly ("memory-safe") { revert(add(ret, 32), mload(ret)) }
+            if (position.liquidationPenaltyOwed != 0) revert QuoteOracleUnavailable();
+        }
         position.size = s1;
         // A voluntary trade happens only while the position is healthy: a later liquidation is a new
         // episode, and the penalty cap is shared out again over the size the position then has.

@@ -51,10 +51,8 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
         }
         bytes32[] memory markets = _userActiveMarkets[account];
         for (uint256 i = 0; i < markets.length; i++) {
-            if (markets[i] == skip) continue;
-            IMarketRegistry.Market memory mk = IMarketRegistry(marketRegistry).getMarket(markets[i]);
-            if (mk.quoteToken != quoteToken) continue;
-            if (mode != 0 && !_indexReadable(mk.oracle)) {
+            if (markets[i] == skip || _quoteOf(markets[i]) != quoteToken) continue;
+            if (mode != 0 && !_indexReadable(IMarketRegistry(marketRegistry).getMarket(markets[i]).oracle)) {
                 result = 2;
                 continue;
             }
@@ -171,6 +169,17 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
     ///      (ClearingHouseFunding.settleAccountFunding, mode 2).
     function settledMargin(address account, bytes32 marketId) public view returns (uint256 debtLeft, int256 margin) {
         FundingReplay memory r;
+        // Every position of the account on the quote token was settled earlier in this transaction,
+        // at this timestamp, and carries neither funding debt nor a claim: nothing has accrued since
+        // and one settlement is final, so the replay would change nothing and the stored margin
+        // stands (backed as the balance backs it). A liquidation reads this right after its own
+        // settlement, so it does not replay every sibling again.
+        r.quote = _quoteOf(marketId);
+        if (_isMarketActive[account][marketId] && _nothingToReplay(account, r.quote)) {
+            r.bal = ICollateralVault(vault).balanceOf(account, r.quote);
+            r.reserved = _reservedMarginForToken(account, r.quote);
+            return (0, int256(_backedMargin(r, positions[account][marketId].margin)));
+        }
         {
             IClearingHouse.PositionView storage pos = positions[account][marketId];
             IMarketRegistry.Market memory own = IMarketRegistry(marketRegistry).getMarket(marketId);
@@ -191,7 +200,7 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
             if (!_quoteOracleLive(r.quote) || !_indexReadable(own.oracle)) {
                 if (targetFunding > 0) {
                     uint256 potX18 = Calculations.mulDiv(
-                        fundingPot[marketId], 1e18, ICollateralVault(vault).getConfig(r.quote).baseUnit
+                        fundingPot[marketId], 1e18, _baseUnitOf(r.quote)
                     );
                     if (uint256(targetFunding) > potX18) targetFunding = int256(potX18);
                 }
@@ -205,7 +214,7 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
         bytes32[] memory markets = _userActiveMarkets[account];
         uint256 n = markets.length;
         r.margin = new uint256[](n);
-        r.baseUnit = ICollateralVault(vault).getConfig(r.quote).baseUnit;
+        r.baseUnit = _baseUnitOf(r.quote);
         // The balance is replayed as the vault keeps it, in shares at the loss index
         // (_replayVaultMove), so every debit and credit rounds as CollateralVault's does.
         r.idx = ICollateralVault(vault).lossIndex(r.quote);
@@ -255,6 +264,21 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
         }
         debtLeft = debt[target];
         margin = int256(_backedMargin(r, r.margin[target])) - int256(debt[target]);
+    }
+
+    /// @dev True if every open position of the account on `quoteToken` was settled at this timestamp
+    ///      earlier in this transaction (_settledNow) and carries no funding debt and no claim.
+    function _nothingToReplay(address account, address quoteToken) internal view returns (bool) {
+        bytes32[] memory markets = _userActiveMarkets[account];
+        if (markets.length == 0) return false;
+        for (uint256 i = 0; i < markets.length; i++) {
+            bytes32 id = markets[i];
+            if (_quoteOf(id) != quoteToken) continue;
+            if (!_settledNow(account, id) || positions[account][id].fundingDebt != 0 || fundingClaims[account][id] != 0) {
+                return false;
+            }
+        }
+        return true;
     }
 
     /// @dev Replays ClearingHouseFunding._payFromPot of `dueX18` against market `i` with pot `pot`:

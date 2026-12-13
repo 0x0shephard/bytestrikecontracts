@@ -515,9 +515,24 @@ Flow:
    a funding settlement), so splitting a bankrupt position into capped calls, or liquidating one
    position beside a bankrupt sibling, pays neither the keeper nor the protocol out of collateral
    those losses need; the protocol share the cap drops is forgiven with the episode, never owed
-   later. A same-quote position whose index cannot be read counts as needing the whole balance:
-   the keeper's share is then zero, and an open position keeps its owed protocol share until an
-   episode end that can read every index (a fully closed one forgives it).
+   later. A same-quote position whose index cannot be read counts as needing the whole balance,
+   since its loss cannot be measured:
+     - the keeper's share is deferred, not paid: it is booked for that keeper
+       (`deferredKeeperShares(account, quoteToken, keeper)`, its value and its units), kept out of
+       free collateral like an owed protocol share, and paid when the keeper calls
+       `claimKeeperShare(account, quoteToken)` once every loss on the token can be measured, capped
+       as above (at most its booked units; what the cap drops is forgiven). Only the keeper can
+       claim it, so the account cannot pick a moment when its losses leave little room. Keepers
+       keep an incentive to liquidate during the outage, and a bankrupt sibling's loss still comes
+       first;
+     - an open position keeps its owed protocol share until an episode end that can read every
+       index;
+     - a position that closes (a voluntary full close, or a liquidation's own close) moves its owed
+       share onto the unreadable sibling (event `PenaltyShareMoved`), where it stays owed and
+       backed, junior to that sibling's loss, until that sibling's episode ends. The close is never
+       blocked by the outage and does not forgive the share. Only while the quote price itself is
+       unreadable does a voluntary full close of a position still owing a share revert
+       (`QuoteOracleUnavailable`), since the share cannot be sized.
    Liquidating a bankrupt account is therefore unpaid work for the protocol's whitelisted keepers.
 7. The account owes nothing after the liquidation: there is no liquidation debt, no debtor state,
    no backstop and no index settlement. It trades under the ordinary rules.

@@ -123,6 +123,15 @@ contract ClearingHouse is Initializable, Ownable2StepUpgradeable, UUPSUpgradeabl
     ///      Replaces holdingFeeLiveSecondsAt (slot 19, no longer read) as the holding fee's clock.
     mapping(bytes32 marketId => uint256) internal holdingFeeIndexSecondsAt; // slot 24
 
+    /// @notice Keeper shares of an account's liquidations on a quote token deferred while a sibling
+    ///         position's loss could not be measured (IClearingHouse.KeeperShare), per keeper.
+    ///         Claimed with claimKeeperShare.
+    mapping(address account => mapping(address quoteToken => mapping(address keeper => KeeperShare))) public
+        deferredKeeperShares; // slot 25
+    /// @dev Sum of deferredKeeperShares' values per account and quote token, kept out of free
+    ///      collateral like owed protocol penalty shares.
+    mapping(address account => mapping(address quoteToken => uint256 valueX18)) internal _deferredKeeperTotal; // slot 26
+
     /// @notice Band used when a market has none set: 5%.
     uint256 public constant DEFAULT_LIQUIDATION_PRICE_BAND_BPS = 500;
     /// @notice Narrowest liquidation price band a market may have, and so the smallest allowed gap
@@ -174,6 +183,7 @@ contract ClearingHouse is Initializable, Ownable2StepUpgradeable, UUPSUpgradeabl
     error InvalidOpenInterestCaps();
     error InvalidRegistry();
     error InvalidSize();
+    error LossNotMeasurable();
     error InvalidVault();
     error LiquidationPriceOutOfBand(uint256 markPriceX18, uint256 indexPriceX18);
     error LiquidationReactionWindow();
@@ -778,8 +788,11 @@ contract ClearingHouse is Initializable, Ownable2StepUpgradeable, UUPSUpgradeabl
     ///      then, only once every such balance is gone, the token's funding pots). The penalty is
     ///      collected only from what is left after that, and both its shares (the keeper's here, the
     ///      protocol's when the episode ends) only from the balance above what the account's open
-    ///      positions on the token still need (_capToLossRoom): the insurance fund never pays a
-    ///      penalty, so a bankrupt account's liquidation pays the keeper and the protocol nothing. `insurancePayout` in
+    ///      positions on the token still need (ClearingHouseLiquidation._lossRoom): the insurance fund
+    ///      never pays a penalty, so a bankrupt account's liquidation pays the keeper and the protocol
+    ///      nothing. While another position's loss on the token cannot be measured (its index is
+    ///      down), the keeper's share is deferred, not paid, and the keeper claims it with
+    ///      claimKeeperShare once every loss can be measured. `insurancePayout` in
     ///      LiquidationExecuted is what the waterfall drew from the fund in this call.
     ///      Runs in ClearingHouseLiquidation.liquidate.
     /// @param account The address of the user whose position is being liquidated.
@@ -944,25 +957,8 @@ contract ClearingHouse is Initializable, Ownable2StepUpgradeable, UUPSUpgradeabl
         _delegateTo(_liquidation, msg.data);
     }
 
-    /// @dev While the position is liquidatable, or its state cannot be read (e.g. its index is down),
-    ///      nothing changes. Otherwise the running penalty total is reset and the protocol's owed share
-    ///      of the episode's penalties is collected (_routeLiqPenalty). A public settlement (`kind` 1 or
-    ///      2) always resets the running total, so the next liquidation pays a full penalty, but leaves
-    ///      the owed share for the account's next action when the account still has funding debt
-    ///      (`kind` 2) or the share would draw surplus margin (more units than the free collateral).
-    ///      An open position whose quote price cannot be read (the oracle reverts or returns 0) keeps
-    ///      its owed share for a later call, as a funding settlement skips the outage: the share
-    ///      cannot be sized, and nothing it backs can leave meanwhile (withdraw keeps owed shares
-    ///      backed). A closed position has left the active markets, where its share would no longer
-    ///      be counted, so its episode end reverts instead (only a liquidation's own close reaches
-    ///      it, and that needs the price anyway; a voluntary close of a position still owing a share
-    ///      reverts in ClearingHouseLogic._applyTrade).
-    ///      Units of the protocol's share (1e18 quote value) are capped, as the keeper's share, at
-    ///      the balance above what the account's open positions on the quote token would lose at
-    ///      their liquidation fill bound plus their funding debt (_capToLossRoom), so a bankrupt
-    ///      sibling's losses never pay it; 0 without a fee router. While a sibling's index cannot be
-    ///      read an open position keeps its owed share for a later episode end.
-    ///      Runs in ClearingHouseLiquidation.endPenaltyEpisode.
+    /// @dev Ends the position's penalty episode if it is no longer liquidatable, collecting the
+    ///      protocol's owed share (ClearingHouseLiquidation._endPenaltyEpisode documents the rules).
     function _endPenaltyEpisode(address account, bytes32 marketId, uint256 kind) internal {
         _delegateTo(
             _liquidation,
@@ -1080,6 +1076,16 @@ contract ClearingHouse is Initializable, Ownable2StepUpgradeable, UUPSUpgradeabl
     ///      balance.
     ///      Runs in ClearingHouseLiquidation.sweepFees.
     function sweepFees(address, address) external nonReentrant {
+        _delegateTo(_liquidation, msg.data);
+    }
+
+    /// @notice Pays the caller its keeper shares of `account`'s liquidations on `quoteToken` that were
+    ///         deferred because another position's loss on the token could not be measured.
+    /// @dev Only the keeper that liquidated can claim. Reverts (LossNotMeasurable) while a position's
+    ///      loss on the token still cannot be measured. The share is capped as an undeferred one: at
+    ///      the balance above what the account's open positions on the token need; what the cap drops
+    ///      is forgiven. Runs in ClearingHouseLiquidation.claimKeeperShare.
+    function claimKeeperShare(address, address) external nonReentrant {
         _delegateTo(_liquidation, msg.data);
     }
 

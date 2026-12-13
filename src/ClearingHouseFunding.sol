@@ -80,9 +80,12 @@ contract ClearingHouseFunding is ClearingHouseLogicBase {
     /// @notice Settles funding for `account` in its active markets and in `marketId` (skipped when 0).
     /// @dev `mode` 0 (withdraw, openPosition) settles every market and ends the penalty episode of
     ///      every settled position that is no longer liquidatable; 1 (closePosition, addMargin,
-    ///      depositMargin, liquidate) and 2 (settleFunding) settle only the markets sharing
+    ///      depositMargin), 3 (liquidate) and 2 (settleFunding) settle only the markets sharing
     ///      `marketId`'s quote token, so markets on other quote tokens cannot block a close or
-    ///      liquidation, and end only `marketId`'s episode. Markets left carrying funding debt are
+    ///      liquidation, and end only `marketId`'s episode. Mode 3 (liquidate) is mode 1 without
+    ///      ending `marketId`'s episode: the liquidation needs it open, and reverts if the settled
+    ///      position is healthy, so trying to end it would only repeat the health check. Markets
+    ///      left carrying funding debt are
     ///      settled again afterwards with the free collateral left at the end. A credit in another
     ///      market is reserved as that market's margin and does not pay the debt (finding 61).
     ///      Ending an episode collects or forgives the protocol's owed share, which funding debits
@@ -101,12 +104,13 @@ contract ClearingHouseFunding is ClearingHouseLogicBase {
     ///      the same block changes nothing.
     function settleAccountFunding(address account, bytes32 marketId, uint256 mode) external {
         address quote;
-        if (mode != 0) quote = IMarketRegistry(marketRegistry).getMarket(marketId).quoteToken;
+        if (mode != 0) quote = _quoteOfCaching(marketId);
         bytes32[] memory markets = _userActiveMarkets[account];
         uint256 n = markets.length;
         bool[] memory settled = new bool[](n);
         for (uint256 i = 0; i < n; i++) {
-            if (mode == 0 || IMarketRegistry(marketRegistry).getMarket(markets[i]).quoteToken == quote) {
+            // Each market's quote token is cached for the rest of the transaction (_quoteOf).
+            if (mode == 0 || _quoteOfCaching(markets[i]) == quote) {
                 _settleFundingInternal(markets[i], account);
                 settled[i] = true;
             }
@@ -319,6 +323,7 @@ contract ClearingHouseFunding is ClearingHouseLogicBase {
         position.lastFundingPayIndex = currentPay;
         position.lastFundingReceiveIndex = currentReceive;
         position.lastFundingSurplusIndex = currentSurplus;
+        _markSettled(account, marketId);
     }
 
     /// @dev Pays up to `dueX18` of funding owed to the account in `marketId` from the market's pot
@@ -338,7 +343,7 @@ contract ClearingHouseFunding is ClearingHouseLogicBase {
         uint256 pot = fundingPot[marketId];
         uint256 paid = _pnlToQuoteUnits(dueX18, quoteToken, false);
         if (paid > pot) paid = pot;
-        uint256 paidX18 = Calculations.mulDiv(paid, 1e18, ICollateralVault(vault).getConfig(quoteToken).baseUnit);
+        uint256 paidX18 = Calculations.mulDiv(paid, 1e18, _baseUnitOf(quoteToken));
         fundingClaims[account][marketId] = dueX18 - paidX18;
         if (paid == 0) return surplusX18;
         fundingPot[marketId] = pot - paid;
@@ -346,7 +351,7 @@ contract ClearingHouseFunding is ClearingHouseLogicBase {
         // returned with the share not covered, which the caller charges as a debit (_chargeToPot),
         // so its round-up is credited to the position instead of taken at every settlement.
         uint256 toSurplus = _pnlToQuoteUnits(paidX18 < surplusX18 ? paidX18 : surplusX18, quoteToken, false);
-        uint256 toSurplusX18 = Calculations.mulDiv(toSurplus, 1e18, ICollateralVault(vault).getConfig(quoteToken).baseUnit);
+        uint256 toSurplusX18 = Calculations.mulDiv(toSurplus, 1e18, _baseUnitOf(quoteToken));
         if (toSurplus != 0) fundingSurplus[marketId] += toSurplus;
         uint256 credit = paid - toSurplus;
         if (credit != 0) {
