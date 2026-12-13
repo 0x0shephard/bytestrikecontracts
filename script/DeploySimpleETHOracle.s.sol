@@ -4,6 +4,7 @@ pragma solidity 0.8.28;
 import {Script} from "forge-std/Script.sol";
 import {console} from "forge-std/console.sol";
 import {IOracle} from "../src/Interfaces/IOracle.sol";
+import {ChainGuard} from "./ChainGuard.sol";
 
 /**
  * @title SimpleETHOracle
@@ -35,6 +36,7 @@ contract DeploySimpleETHOracle is Script {
     bytes32 constant MARKET_ID = keccak256("ETH-PERP-V2");
 
     function run() external {
+        ChainGuard.requireChain(ChainGuard.SEPOLIA);
         address deployer = msg.sender;
 
         console.log("=========================================");
@@ -45,6 +47,7 @@ contract DeploySimpleETHOracle is Script {
         console.log("ETH Price: $3.79");
         console.log("");
 
+        ChainGuard.requireChain(ChainGuard.SEPOLIA);
         vm.startBroadcast();
 
         // Deploy oracle

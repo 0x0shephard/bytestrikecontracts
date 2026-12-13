@@ -15,6 +15,7 @@ import {IClearingHouse} from "../src/Interfaces/IClearingHouse.sol";
 import {ICollateralVault} from "../src/Interfaces/ICollateralVault.sol";
 import {IMarketRegistry} from "../src/Interfaces/IMarketRegistry.sol";
 import {SeedLimits} from "./SeedLimits.sol";
+import {ChainGuard} from "./ChainGuard.sol";
 
 interface IMintableToken is IERC20 {
     function mint(address to, uint256 amount) external;
@@ -85,6 +86,7 @@ abstract contract B200ProviderBase is Script {
 
 contract DeployB200ProviderMarkets is B200ProviderBase {
     function run() external {
+        ChainGuard.requireChain(ChainGuard.SEPOLIA);
         bytes32 nonceBase = vm.envBytes32("NONCE_BASE");
         require(nonceBase != bytes32(0), "NONCE_BASE=0");
 
@@ -95,6 +97,7 @@ contract DeployB200ProviderMarkets is B200ProviderBase {
         address[] memory adapters = new address[](specs.length);
         address[] memory vamms = new address[](specs.length);
 
+        ChainGuard.requireChain(ChainGuard.SEPOLIA);
         vm.startBroadcast();
         for (uint256 i = 0; i < specs.length; i++) {
             (marketIds[i], assetIds[i], nonces[i], adapters[i], vamms[i]) = _prepareOne(specs[i], nonceBase);
@@ -207,6 +210,7 @@ contract DeployB200ProviderMarkets is B200ProviderBase {
 
 contract SeedB200ProviderMarkets is B200ProviderBase {
     function run() external {
+        ChainGuard.requireChain(ChainGuard.SEPOLIA);
         bytes32 nonceBase = vm.envBytes32("NONCE_BASE");
         require(nonceBase != bytes32(0), "NONCE_BASE=0");
 
@@ -216,6 +220,7 @@ contract SeedB200ProviderMarkets is B200ProviderBase {
         address seedLong = vm.addr(seedLongPk);
         address seedShort = vm.addr(seedShortPk);
 
+        ChainGuard.requireChain(ChainGuard.SEPOLIA);
         vm.startBroadcast();
         _fundSeedWallet(seedLong);
         _fundSeedWallet(seedShort);
@@ -251,6 +256,7 @@ contract SeedB200ProviderMarkets is B200ProviderBase {
         IMarketRegistry.Market memory market = MarketRegistry(REGISTRY).getMarket(marketId);
         require(market.vamm != address(0), "missing market");
 
+        ChainGuard.requireChain(ChainGuard.SEPOLIA);
         vm.startBroadcast();
         if (!MarketRegistry(REGISTRY).isActive(marketId)) {
             MarketRegistry(REGISTRY).pauseMarket(marketId, false);
@@ -262,6 +268,7 @@ contract SeedB200ProviderMarkets is B200ProviderBase {
 
         IClearingHouse.PositionView memory longPos = ClearingHouse(payable(CH)).getPosition(seedLong, marketId);
         if (longPos.size == 0) {
+            ChainGuard.requireChain(ChainGuard.SEPOLIA);
             vm.startBroadcast(seedLongPk);
             _ensureSeedDeposit(seedLong);
             // Limit read right before the trade, a few bps from the fill expected at the current reserves
@@ -274,6 +281,7 @@ contract SeedB200ProviderMarkets is B200ProviderBase {
 
         IClearingHouse.PositionView memory shortPos = ClearingHouse(payable(CH)).getPosition(seedShort, marketId);
         if (shortPos.size == 0) {
+            ChainGuard.requireChain(ChainGuard.SEPOLIA);
             vm.startBroadcast(seedShortPk);
             _ensureSeedDeposit(seedShort);
             // Read after the long seed, which moved the reserves

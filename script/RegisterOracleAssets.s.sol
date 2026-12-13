@@ -3,6 +3,7 @@ pragma solidity 0.8.28;
 
 import "forge-std/Script.sol";
 import "../src/Oracle/MultiAssetOracle.sol";
+import {ChainGuard} from "./ChainGuard.sol";
 
 /**
  * @title RegisterOracleAssets
@@ -20,10 +21,12 @@ contract RegisterOracleAssets is Script {
     uint256 constant H100_NON_HYPERSCALERS_PRICE = 2_946_243_092_754_190_000;
 
     function run() external {
+        ChainGuard.requireChain(ChainGuard.SEPOLIA);
 
         console.log("=== Registering Oracle Assets ===");
         console.log("MultiAssetOracle:", MULTI_ASSET_ORACLE);
 
+        ChainGuard.requireChain(ChainGuard.SEPOLIA);
         vm.startBroadcast();
 
         MultiAssetOracle oracle = MultiAssetOracle(MULTI_ASSET_ORACLE);

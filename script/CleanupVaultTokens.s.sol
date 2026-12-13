@@ -3,6 +3,7 @@ pragma solidity 0.8.28;
 
 import {Script} from "forge-std/Script.sol";
 import {console} from "forge-std/console.sol";
+import {ChainGuard} from "./ChainGuard.sol";
 
 interface ICollateralVault {
     struct CollateralConfig {
@@ -30,6 +31,7 @@ contract CleanupVaultTokens is Script {
     address constant USDC = 0x8C68933688f94BF115ad2F9C8c8e251AE5d4ade7;    // Keep enabled
 
     function run() external {
+        ChainGuard.requireChain(ChainGuard.SEPOLIA);
         address deployer = msg.sender;
         address user = deployer;
 
@@ -55,6 +57,7 @@ contract CleanupVaultTokens is Script {
         console.log("    Balance:", bal3, "(KEEP THIS)");
         console.log("");
 
+        ChainGuard.requireChain(ChainGuard.SEPOLIA);
         vm.startBroadcast();
 
         // Disable old tokens. This blocks new deposits only: existing balances keep their value, so

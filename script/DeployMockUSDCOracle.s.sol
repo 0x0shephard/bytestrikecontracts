@@ -3,6 +3,7 @@ pragma solidity 0.8.28;
 
 import {Script} from "forge-std/Script.sol";
 import {console} from "forge-std/console.sol";
+import {ChainGuard} from "./ChainGuard.sol";
 
 // Mock Price Feed that implements AggregatorV3Interface
 contract MockPriceFeed {
@@ -43,11 +44,13 @@ contract MockPriceFeed {
 
 contract DeployMockUSDCOracle is Script {
     function run() external {
+        ChainGuard.requireChain(ChainGuard.SEPOLIA);
         address deployer = msg.sender;
 
         console.log("Deploying Mock USDC Price Feed...");
         console.log("Deployer:", deployer);
 
+        ChainGuard.requireChain(ChainGuard.SEPOLIA);
         vm.startBroadcast();
 
         // Deploy mock price feed with $1.00 price (8 decimals: 100000000 = $1.00)

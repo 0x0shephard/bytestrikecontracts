@@ -6,6 +6,7 @@ import {console} from "forge-std/console.sol";
 import {ClearingHouse} from "../src/ClearingHouse.sol";
 import {ClearingHouseFunding} from "../src/ClearingHouseFunding.sol";
 import {ClearingHouseLogic} from "../src/ClearingHouseLogic.sol";
+import {ChainGuard} from "./ChainGuard.sol";
 
 /**
  * @title UpgradeClearingHouseV3
@@ -16,6 +17,7 @@ contract UpgradeClearingHouseV3 is Script {
     address constant CLEARING_HOUSE_PROXY = 0x0BE85ed0948779a01efFB6b017ae87A4E9EB7FD6;
 
     function run() external {
+        ChainGuard.requireChain(ChainGuard.SEPOLIA);
         address deployer = msg.sender;
 
         console.log("=========================================");
@@ -27,6 +29,7 @@ contract UpgradeClearingHouseV3 is Script {
         console.log("Proxy:", CLEARING_HOUSE_PROXY);
         console.log("");
 
+        ChainGuard.requireChain(ChainGuard.SEPOLIA);
         vm.startBroadcast();
 
         // Deploy new implementation

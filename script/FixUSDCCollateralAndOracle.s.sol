@@ -6,6 +6,7 @@ import {console} from "forge-std/console.sol";
 import {CollateralVault} from "../src/CollateralVault.sol";
 import {ICollateralVault} from "../src/Interfaces/ICollateralVault.sol";
 import {Oracle} from "../src/Oracle/Oracle.sol";
+import {ChainGuard} from "./ChainGuard.sol";
 
 /**
  * @title FixUSDCCollateralAndOracle
@@ -30,6 +31,7 @@ contract FixUSDCCollateralAndOracle is Script {
     address constant ORACLE = 0x7d1cc77Cb9C0a30a9aBB3d052A5542aB5E254c9c; // CuOracle used by CollateralVault
 
     function run() external {
+        ChainGuard.requireChain(ChainGuard.SEPOLIA);
         address deployer = msg.sender;
 
         console.log("=========================================");
@@ -42,6 +44,7 @@ contract FixUSDCCollateralAndOracle is Script {
         console.log("Oracle:", ORACLE);
         console.log("");
 
+        ChainGuard.requireChain(ChainGuard.SEPOLIA);
         vm.startBroadcast();
 
         CollateralVault vault = CollateralVault(COLLATERAL_VAULT);

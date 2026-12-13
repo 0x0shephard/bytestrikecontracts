@@ -5,6 +5,7 @@ import {Script} from "forge-std/Script.sol";
 import {console} from "forge-std/console.sol";
 import {MarketRegistry} from "../src/MarketRegistry.sol";
 import {IMarketRegistry} from "../src/Interfaces/IMarketRegistry.sol";
+import {ChainGuard} from "./ChainGuard.sol";
 
 /// @notice Add ETH-PERP-V2 market with new vAMM ($3.75 price)
 /// @dev MarketRegistry doesn't support updating vAMM address, so we create a new market ID
@@ -27,6 +28,7 @@ contract UpdateMarketToNewVAMM is Script {
     
     function run() external {
         
+        ChainGuard.requireChain(ChainGuard.SEPOLIA);
         vm.startBroadcast();
         
         MarketRegistry registry = MarketRegistry(MARKET_REGISTRY);

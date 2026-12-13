@@ -4,6 +4,7 @@ pragma solidity 0.8.28;
 import { BCScript } from "battlechain-lib/BCScript.sol";
 import { Contact } from "battlechain-lib/types/AgreementTypes.sol";
 import { console } from "forge-std/console.sol";
+import {ChainGuard} from "./ChainGuard.sol";
 
 interface IAttackRegistryInfo {
     struct AgreementInfo {
@@ -60,6 +61,7 @@ contract PromoteToProduction is BCScript {
     function _recoveryAddress() internal view override returns (address) { return msg.sender; }
 
     function run() external {
+        ChainGuard.requireChain(ChainGuard.BATTLECHAIN_TESTNET);
         IAttackRegistryInfo registry = IAttackRegistryInfo(_bcAttackRegistry());
         IAttackRegistryInfo.AgreementInfo memory info = registry.getAgreementInfo(AGREEMENT);
 
@@ -70,6 +72,7 @@ contract PromoteToProduction is BCScript {
         if (info.state != STATE_UNDER_ATTACK) revert WrongState(info.state, STATE_UNDER_ATTACK);
 
 
+        ChainGuard.requireChain(ChainGuard.BATTLECHAIN_TESTNET);
         vm.startBroadcast();
         registry.promote(AGREEMENT);
         vm.stopBroadcast();

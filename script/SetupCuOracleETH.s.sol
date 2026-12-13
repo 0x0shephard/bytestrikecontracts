@@ -3,6 +3,7 @@ pragma solidity 0.8.28;
 
 import {Script} from "forge-std/Script.sol";
 import {console} from "forge-std/console.sol";
+import {ChainGuard} from "./ChainGuard.sol";
 
 interface ICuOracle {
     function registerAsset(bytes32 assetId) external;
@@ -28,6 +29,7 @@ contract SetupCuOracleETH is Script {
     uint256 constant NONCE = 12345;
 
     function run() external {
+        ChainGuard.requireChain(ChainGuard.SEPOLIA);
         address deployer = msg.sender;
 
         console.log("=========================================");
@@ -40,6 +42,7 @@ contract SetupCuOracleETH is Script {
         console.log("ETH Price: $3.79");
         console.log("");
 
+        ChainGuard.requireChain(ChainGuard.SEPOLIA);
         vm.startBroadcast();
 
         // Step 1: Grant role to deployer if needed

@@ -4,6 +4,7 @@ pragma solidity 0.8.28;
 import {Script} from "forge-std/Script.sol";
 import {console} from "forge-std/console.sol";
 import {IMarketRegistry} from "../src/Interfaces/IMarketRegistry.sol";
+import {ChainGuard} from "./ChainGuard.sol";
 
 /**
  * @title AddMarketToOldRegistry
@@ -21,6 +22,7 @@ contract AddMarketToOldRegistry is Script {
     address constant ETH_ADDRESS = 0xEeeeeEeeeEeEeeEeEeEeeEEEeeeeEeeeeeeeEEeE;
 
     function run() external {
+        ChainGuard.requireChain(ChainGuard.SEPOLIA);
         address deployer = msg.sender;
 
         console.log("=========================================");
@@ -34,6 +36,7 @@ contract AddMarketToOldRegistry is Script {
         // Market ID for ETH-PERP-V2
         bytes32 marketId = 0x923fe13dd90eff0f2f8b82db89ef27daef5f899aca7fba59ebb0b01a6343bfb5;
 
+        ChainGuard.requireChain(ChainGuard.SEPOLIA);
         vm.startBroadcast();
 
         // Create market config

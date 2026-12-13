@@ -7,6 +7,7 @@ import {console} from "forge-std/console.sol";
 import {ClearingHouse} from "../src/ClearingHouse.sol";
 import {vAMM} from "../src/vAMM.sol";
 import {IClearingHouse} from "../src/Interfaces/IClearingHouse.sol";
+import {ChainGuard} from "./ChainGuard.sol";
 
 interface IPriceOracleView {
     function getPrice() external view returns (uint256);
@@ -29,6 +30,7 @@ contract DiagnoseB200Liquidatable is Script {
     }
 
     function run() external {
+        ChainGuard.requireChain(ChainGuard.SEPOLIA);
         address trader = vm.envOr("DIAG_TRADER", address(0xCc624fFA5df1F3F4b30aa8abd30186a86254F406));
         MarketSpec[] memory specs = _markets();
 

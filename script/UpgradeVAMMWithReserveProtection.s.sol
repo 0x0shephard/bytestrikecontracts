@@ -6,6 +6,7 @@ import {console} from "forge-std/console.sol";
 import {vAMM} from "../src/vAMM.sol";
 import {IOracle} from "../src/Interfaces/IOracle.sol";
 import {ERC1967Proxy} from "@openzeppelin/contracts/proxy/ERC1967/ERC1967Proxy.sol";
+import {ChainGuard} from "./ChainGuard.sol";
 
 /// @title Upgrade vAMM with Reserve Protection
 /// @notice Upgrades the vAMM implementation to add minimum reserve protection
@@ -23,6 +24,7 @@ contract UpgradeVAMMWithReserveProtection is Script {
     uint256 constant NEW_BASE_RESERVE = 1_000_000_000e18; // 1 billion GPU-HRS
 
     function run() external {
+        ChainGuard.requireChain(ChainGuard.SEPOLIA);
 
         console.log("=================================");
         console.log("Upgrading vAMM with Reserve Protection");
@@ -30,6 +32,7 @@ contract UpgradeVAMMWithReserveProtection is Script {
         console.log("Proxy Address:", VAMM_PROXY);
         console.log("");
 
+        ChainGuard.requireChain(ChainGuard.SEPOLIA);
         vm.startBroadcast();
 
         // Deploy new implementation

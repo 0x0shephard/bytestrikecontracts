@@ -10,6 +10,7 @@ import {ClearingHouse} from "../src/ClearingHouse.sol";
 import {vAMM} from "../src/vAMM.sol";
 import {IMarketRegistry} from "../src/Interfaces/IMarketRegistry.sol";
 import {ERC1967Proxy} from "@openzeppelin/contracts/proxy/ERC1967/ERC1967Proxy.sol";
+import {ChainGuard} from "./ChainGuard.sol";
 
 /// @title DeployH100Market
 /// @notice Deploys an H100-PERP perpetual market on BattleChain testnet.
@@ -65,6 +66,7 @@ contract DeployH100Market is Script {
     bytes32 constant SEED_NONCE = keccak256("h100-seed-v1");
 
     function run() external {
+        ChainGuard.requireChain(ChainGuard.BATTLECHAIN_TESTNET);
         address deployer = msg.sender;
 
         bytes32 commitment = keccak256(abi.encodePacked(INITIAL_PRICE, SEED_NONCE));
@@ -76,6 +78,7 @@ contract DeployH100Market is Script {
         console.log("Commitment:    ", vm.toString(commitment));
         console.log("");
 
+        ChainGuard.requireChain(ChainGuard.BATTLECHAIN_TESTNET);
         vm.startBroadcast();
 
         // 1. Register H100 in existing CuOracle (onlyOwner)

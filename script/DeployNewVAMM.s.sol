@@ -5,12 +5,14 @@ import {Script} from "forge-std/Script.sol";
 import {console} from "forge-std/console.sol";
 import {vAMM} from "../src/vAMM.sol";
 import {ERC1967Proxy} from "@openzeppelin/contracts/proxy/ERC1967/ERC1967Proxy.sol";
+import {ChainGuard} from "./ChainGuard.sol";
 
 /// @title DeployNewVAMM
 /// @notice Deploy a new vAMM with $3.75 initial price
 contract DeployNewVAMM is Script {
     
     function run() external {
+        ChainGuard.requireChain(ChainGuard.SEPOLIA);
         // Configuration
         address clearingHouse = 0x445Fa8890562Ec6220A60b3911C692DffaD49AcB;
         address oracle = 0x3cA2Da03e4b6dB8fe5a24c22Cf5EB2A34B59cbad;
@@ -37,6 +39,7 @@ contract DeployNewVAMM is Script {
         console.log("Quote Reserve:", initialQuoteReserve / 1e18, "tokens");
         console.log("");
         
+        ChainGuard.requireChain(ChainGuard.SEPOLIA);
         vm.startBroadcast();
         
         // 1. Deploy implementation

@@ -7,6 +7,7 @@ import {ClearingHouse} from "../src/ClearingHouse.sol";
 import {IClearingHouse} from "../src/Interfaces/IClearingHouse.sol";
 import {ICollateralVault} from "../src/Interfaces/ICollateralVault.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
+import {ChainGuard} from "./ChainGuard.sol";
 
 /**
  * @title TestDecimalFix
@@ -21,6 +22,7 @@ contract TestDecimalFix is Script {
     bytes32 constant ETH_PERP_V2 = 0x923fe13dd90eff0f2f8b82db89ef27daef5f899aca7fba59ebb0b01a6343bfb5;
 
     function run() external {
+        ChainGuard.requireChain(ChainGuard.SEPOLIA);
         address trader = msg.sender;
 
         console.log("=========================================");
@@ -52,6 +54,7 @@ contract TestDecimalFix is Script {
         console.log("  Margin:", posBefore.margin);
         console.log("");
 
+        ChainGuard.requireChain(ChainGuard.SEPOLIA);
         vm.startBroadcast();
 
         // Open a small position: 0.0001 ETH

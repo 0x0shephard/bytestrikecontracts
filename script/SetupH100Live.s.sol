@@ -70,14 +70,16 @@ contract SetupH100Live is Script {
     uint128 constant POSITION_SIZE   = 1e18;       // 1 H100 GPU hour
 
     function run() external {
+        ChainGuard.requireChain(ChainGuard.BATTLECHAIN_TESTNET);
         // Points the vault at a MockOracle anyone can set: test networks only
-        ChainGuard.requireTestnet();
+        ChainGuard.requireChain(ChainGuard.BATTLECHAIN_TESTNET);
         address deployer = msg.sender;
 
         console.log("=== SetupH100Live ===");
         console.log("Deployer:", deployer);
         console.log("H100-PERP-LIVE ID:", vm.toString(H100_PERP_LIVE));
 
+        ChainGuard.requireChain(ChainGuard.BATTLECHAIN_TESTNET);
         vm.startBroadcast();
 
         // ── 1. Mint USDC to deployer ─────────────────────────────────────────

@@ -9,6 +9,7 @@ import {CuOracle} from "../src/Oracle/CuOracle.sol";
 import {ClearingHouse} from "../src/ClearingHouse.sol";
 import {MarketRegistry} from "../src/MarketRegistry.sol";
 import {SeedLimits} from "./SeedLimits.sol";
+import {ChainGuard} from "./ChainGuard.sol";
 
 /// @title SeedMoreMarkets
 /// @notice Phase B for the batch market deployment: reveals every CuOracle price,
@@ -45,6 +46,7 @@ contract SeedMoreMarkets is Script {
     }
 
     function run() external {
+        ChainGuard.requireChain(ChainGuard.SEPOLIA);
         uint256 seedLongPk  = vm.envUint("SEED_LONG_PK");
         uint256 seedShortPk = vm.envUint("SEED_SHORT_PK");
         bytes32 nonceBase   = vm.envBytes32("NONCE_BASE");
@@ -56,6 +58,7 @@ contract SeedMoreMarkets is Script {
         console.log("============================================");
 
         // ── Phase A: deployer reveals every oracle price ──────────────────────
+        ChainGuard.requireChain(ChainGuard.SEPOLIA);
         vm.startBroadcast();
         for (uint256 i = 0; i < s.length; i++) {
             bytes32 assetId = keccak256(bytes(s[i].assetSymbol));
@@ -66,6 +69,7 @@ contract SeedMoreMarkets is Script {
         console.log("Phase A complete: all oracle prices revealed");
 
         // ── Phase B: seed_long deposits USDC ──────────────────────────────────
+        ChainGuard.requireChain(ChainGuard.SEPOLIA);
         vm.startBroadcast(seedLongPk);
         IERC20(USDC).approve(VAULT, DEPOSIT_USDC);
         ClearingHouse(payable(CH)).deposit(USDC, DEPOSIT_USDC);
@@ -73,6 +77,7 @@ contract SeedMoreMarkets is Script {
         console.log("Phase B complete: seed_long deposited 7000 USDC");
 
         // ── Phase C: seed_short deposits USDC ─────────────────────────────────
+        ChainGuard.requireChain(ChainGuard.SEPOLIA);
         vm.startBroadcast(seedShortPk);
         IERC20(USDC).approve(VAULT, DEPOSIT_USDC);
         ClearingHouse(payable(CH)).deposit(USDC, DEPOSIT_USDC);
@@ -99,17 +104,20 @@ contract SeedMoreMarkets is Script {
         address vamm = SeedLimits.vammOf(REGISTRY, marketId);
 
         // 1. Deployer unpauses the market (race window opens).
+        ChainGuard.requireChain(ChainGuard.SEPOLIA);
         vm.startBroadcast();
         MarketRegistry(REGISTRY).pauseMarket(marketId, false);
         vm.stopBroadcast();
 
         // 2. Seed long opens long, then tops up its margin.
+        ChainGuard.requireChain(ChainGuard.SEPOLIA);
         vm.startBroadcast(seedLongPk);
         ClearingHouse(payable(CH)).openPosition(marketId, true, SEED_SIZE, SeedLimits.longMaxQuoteIn(vamm, SEED_SIZE, SeedLimits.feeBpsOf(REGISTRY, marketId)), SeedLimits.deadline());
         ClearingHouse(payable(CH)).addMargin(marketId, SEED_MARGIN_X18);
         vm.stopBroadcast();
 
         // 3. Seed short opens short, then tops up its margin.
+        ChainGuard.requireChain(ChainGuard.SEPOLIA);
         vm.startBroadcast(seedShortPk);
         ClearingHouse(payable(CH)).openPosition(marketId, false, SEED_SIZE, SeedLimits.shortMinQuoteOut(vamm, SEED_SIZE, SeedLimits.feeBpsOf(REGISTRY, marketId)), SeedLimits.deadline());
         ClearingHouse(payable(CH)).addMargin(marketId, SEED_MARGIN_X18);

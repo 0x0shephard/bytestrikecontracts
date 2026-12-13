@@ -5,6 +5,7 @@ import "forge-std/Script.sol";
 import "../src/Oracle/MultiAssetOracleAdapter.sol";
 import "../src/vAMM.sol";
 import "../src/MarketRegistry.sol";
+import {ChainGuard} from "./ChainGuard.sol";
 
 /**
  * @title FixH100Oracle
@@ -26,12 +27,14 @@ contract FixH100Oracle is Script {
     uint256 constant ORACLE_MAX_AGE = 86400; // 24 hours
 
     function run() external {
+        ChainGuard.requireChain(ChainGuard.SEPOLIA);
         address deployer = msg.sender;
 
         console.log("=== Fixing H100 Oracle ===");
         console.log("Deployer:", deployer);
         console.log("");
 
+        ChainGuard.requireChain(ChainGuard.SEPOLIA);
         vm.startBroadcast();
 
         // Deploy H100 Oracle Adapter

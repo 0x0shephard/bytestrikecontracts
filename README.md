@@ -901,7 +901,9 @@ non-privileged seed wallets (`SEED_LONG_PK`, `SEED_SHORT_PK`) from the environme
   (`CutoverBase.requireConsistent`): the registry, ClearingHouse and vault name each other, the vault
   prices through `COLLATERAL_ORACLE`, every market's router, fund and vAMM belong together and to this
   ClearingHouse, and the env router, fund and CuOracle are ones the markets use. The ClearingHouse
-  upgrade scripts likewise require `CLEARING_HOUSE_PROXY`.
+  upgrade scripts likewise require `CLEARING_HOUSE_PROXY`. Every other script that acts on a
+  hard-coded testnet address checks the chain first (`ChainGuard.requireChain`, Sepolia or
+  BattleChain testnet) and checks it again before each broadcast.
 - **Sender-surcharge collateral.** For a collateral token that takes an extra amount from the sender
   on transfer, a withdrawal also debits that surcharge from the withdrawing account's vault balance,
   and reverts when the remaining balance cannot cover it. The protocol's own transfers of such a

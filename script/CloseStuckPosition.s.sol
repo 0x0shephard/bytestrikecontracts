@@ -3,6 +3,7 @@ pragma solidity 0.8.28;
 
 import {Script} from "forge-std/Script.sol";
 import {console} from "forge-std/console.sol";
+import {ChainGuard} from "./ChainGuard.sol";
 
 interface IClearingHouse {
     function closePosition(
@@ -28,6 +29,7 @@ contract CloseStuckPosition is Script {
     bytes32 constant MARKET_ID = 0x923fe13dd90eff0f2f8b82db89ef27daef5f899aca7fba59ebb0b01a6343bfb5; // H100-PERP
 
     function run() external {
+        ChainGuard.requireChain(ChainGuard.SEPOLIA);
 
         address trader = msg.sender;
 
@@ -62,6 +64,7 @@ contract CloseStuckPosition is Script {
         console.log("  Closing size:", absSize / 1e18, "GPU-HRS");
         console.log("  Price limit: Market (0 = no limit)");
 
+        ChainGuard.requireChain(ChainGuard.SEPOLIA);
         vm.startBroadcast();
 
         // Close the full position at market price (0 = no limit)

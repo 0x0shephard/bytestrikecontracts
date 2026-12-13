@@ -4,6 +4,7 @@ pragma solidity 0.8.28;
 import {Script} from "forge-std/Script.sol";
 import {console} from "forge-std/console.sol";
 import {CuOracleAdapter} from "../src/Oracle/CuOracleAdapter.sol";
+import {ChainGuard} from "./ChainGuard.sol";
 
 interface IMarketRegistryOracle {
     function setOracle(bytes32 marketId, address newOracle) external;
@@ -28,6 +29,7 @@ contract ConfigureOraclesProperly is Script {
     bytes32 constant ETH_ASSET_ID = keccak256("ETH");
 
     function run() external {
+        ChainGuard.requireChain(ChainGuard.SEPOLIA);
         address deployer = msg.sender;
 
         console.log("=========================================");
@@ -42,6 +44,7 @@ contract ConfigureOraclesProperly is Script {
         console.log("  3. Chainlink Oracle keeps USDC price");
         console.log("");
 
+        ChainGuard.requireChain(ChainGuard.SEPOLIA);
         vm.startBroadcast();
 
         // Step 1: Point the market (registry and vAMM) at a CuOracle adapter
