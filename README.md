@@ -563,7 +563,13 @@ lastFundingTimestamp = block.timestamp
 ```
 Only seconds in which both the index and the quote-token price were readable accrue (see "Oracle
 outages and setting changes"). Each stretch is booked with its own premium, direction and hourly
-clamp, so an index that crosses the mark within one accrual books both directions.
+clamp, so an index that crosses the mark within one accrual books both directions. Rounding and the
+clamp do not depend on how accruals split the time either: the vAMM remembers the funding run the last
+accrual ended in (the index, mark, open interest, `kFundingX18` and `frMaxBpsPerHour`, which fix the
+rate per second) and how many seconds of it are booked, and a stretch that continues that run books the
+formula above over the run's whole length less what was booked before. Any sequence of pokes,
+settlements and publishes therefore books exactly the same funding and `liveIndexSeconds` as one
+accrual over the same time (up to the one-hour accrual cap below).
 
 **Accrual cap and funding keeper**: one accrual covers at most `MAX_FUNDING_ELAPSED` (1 hour); the funding clock still moves to the current time, so the part of a gap past the first hour is never charged. The cap is kept because it bounds what the first settlement after an oracle outage that no settlement observed can charge. A keeper must therefore call `ClearingHouse.settleFunding(marketId, address(0))` on every market at least every 30 minutes (`script/FundingKeeper.s.sol`, run with `CLEARING_HOUSE` and a comma-separated `MARKET_IDS`). That call only moves the market's indices; it settles no account, so it neither records a payer's funding debt nor moves anything into the market's funding pot (see "Funding pots and claims"). The script has no account list: the accounts that matter are the ones whose pending funding exceeds what they can pay, which `isLiquidatable` already reports, so the liquidation keepers, which watch that view, settle them (`liquidate` settles first; a keeper that cannot liquidate yet, e.g. inside the reaction window, should call `settleFunding(marketId, account)` on them). Receivers are paid only once payers are settled, so operators should also run a per-account funding keeper: `settleFunding(marketId, account)` for every account with an open position (payers first) at the same cadence, from their indexer. While the quote-token oracle or the index is down, settlement accrues funding for the time before the outage and skips only the outage itself; an outage that ended before any settlement saw it is skipped the same way (see "Oracle outages and setting changes").
 

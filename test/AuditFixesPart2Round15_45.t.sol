@@ -105,9 +105,10 @@ abstract contract Round15FundingClockBase is BaseTest {
     uint256 internal longPayBefore;
     uint256 internal shortPayBefore;
     uint256 internal feeBefore;
-    /// @dev Wei of rounding allowed on the funding index: each stretch of an accrual is rounded down
-    ///      on its own
-    uint256 internal fundingTolerance = 64;
+    /// @dev Wei allowed between the funding booked since _snap and one rounding over its seconds: a
+    ///      funding run that started before _snap books its total less what it booked before, which
+    ///      can add the wei an accrual-by-accrual rounding would drop (finding 83)
+    uint256 internal fundingTolerance = 1;
 
     function _openPositions() internal {
         fundAndDeposit(alice, 100_000e18);

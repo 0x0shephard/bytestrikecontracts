@@ -106,6 +106,14 @@ contract vAMM is Initializable, UUPSUpgradeable, Ownable2StepUpgradeable, IVAMM 
 	///         this sum, so a position's fee is the price path's integral, whenever it is settled.
 	uint256 public liveIndexSeconds;
 
+	// ========= Funding run (appended storage) =========
+	/// @dev The funding run the last accrual ended in: how many live seconds of it are booked, and its
+	///      key (_runKeyOf: the index, mark, open interest and funding parameters that fix its rate per
+	///      second). A stretch continuing the run books the run's funding over its whole length less
+	///      what was booked before, so funding does not depend on how accruals split the time.
+	uint64 private _fundingRunSeconds;
+	uint192 private _fundingRunKey;
+
 	// ========= Events =========
 	event Initialized(
 		address indexed owner,
@@ -438,7 +446,7 @@ contract vAMM is Initializable, UUPSUpgradeable, Ownable2StepUpgradeable, IVAMM 
 	/// @dev The funding and live seconds the next accrual would add now (view mirror of _accrueTo).
 	function _pendingFunding() internal view returns (FundingDeltas memory d, uint256 live) {
 		if (swapsPaused || block.timestamp <= lastFundingTimestamp) return (d, live);
-		return _fundingDeltas(_fundingSegments(block.timestamp, _indexPrice() > 0));
+		(d, live,,) = _fundingDeltas(_fundingSegments(block.timestamp, _indexPrice() > 0));
 	}
 
 	/// @dev Signed funding per unit for `timeElapsed` seconds (positive: longs pay). The magnitude
@@ -728,21 +736,71 @@ contract vAMM is Initializable, UUPSUpgradeable, Ownable2StepUpgradeable, IVAMM 
 		}
 	}
 
-	/// @dev The funding `segs` add, each stretch booked with its own premium, pay/receive/surplus split
-	///      and hourly clamp, the newest seconds first within one MAX_FUNDING_ELAPSED budget, and the
-	///      live seconds that budget used.
-	function _fundingDeltas(IndexSegment[] memory segs) internal view returns (FundingDeltas memory d, uint256 live) {
+	/// @dev The funding `segs` (newest first) add, the live seconds they use and the funding run they
+	///      leave. Each stretch is booked with its own premium, pay/receive/surplus split and hourly
+	///      clamp. The stretches are taken oldest first, and one that continues the run before it (same
+	///      _runKeyOf) is booked as the run's funding over its whole length less what the run booked
+	///      already, so the rounding and the clamp of a stretch do not depend on how accruals split it.
+	///      Past one MAX_FUNDING_ELAPSED budget the oldest seconds are left out, and the run restarts
+	///      after them.
+	function _fundingDeltas(IndexSegment[] memory segs)
+		internal
+		view
+		returns (FundingDeltas memory d, uint256 live, uint192 runKey, uint64 runSeconds)
+	{
+		runKey = _fundingRunKey;
+		runSeconds = _fundingRunSeconds;
+		uint256 total;
+		for (uint256 i = 0; i < segs.length; i++) total += segs[i].liveSeconds;
+		live = total < MAX_FUNDING_ELAPSED ? total : MAX_FUNDING_ELAPSED;
+		uint256 drop = total - live;
 		bool book = totalLongOI > 0 && totalShortOI > 0;
-		uint256 markX18 = book ? getMarkPrice() : 0;
-		uint256 budget = MAX_FUNDING_ELAPSED;
-		for (uint256 i = 0; i < segs.length && budget > 0; i++) {
-			uint256 secs = segs[i].liveSeconds < budget ? segs[i].liveSeconds : budget;
-			uint256 price = segs[i].indexPriceX18;
-			budget -= secs;
-			d.indexSeconds += price * secs;
-			if (book) _bookFunding(d, _fundingRateX18(markX18, price, secs));
+		uint256 markX18 = getMarkPrice();
+		for (uint256 i = segs.length; i > 0; i--) {
+			uint256 price = segs[i - 1].indexPriceX18;
+			uint256 secs = segs[i - 1].liveSeconds;
+			uint192 key = _runKeyOf(markX18, price);
+			uint256 base = key == runKey ? runSeconds : 0;
+			if (drop != 0) {
+				uint256 cut = drop < secs ? drop : secs;
+				drop -= cut;
+				secs -= cut;
+				base = 0;
+			}
+			if (secs != 0) {
+				d.indexSeconds += price * secs;
+				if (book) _bookRun(d, markX18, price, base, secs);
+			}
+			runKey = key;
+			runSeconds = uint64(base + secs);
 		}
-		live = MAX_FUNDING_ELAPSED - budget;
+	}
+
+	/// @dev Identifies a funding run: the index, mark, open interest and funding parameters, which fix
+	///      the funding booked per second.
+	function _runKeyOf(uint256 markX18, uint256 price) internal view returns (uint192) {
+		return uint192(
+			uint256(keccak256(abi.encode(price, markX18, totalLongOI, totalShortOI, kFundingX18, frMaxBpsPerHour)))
+		);
+	}
+
+	/// @dev Adds `secs` more seconds of a run that has booked `base` seconds: the run's funding over
+	///      base + secs less its funding over base, each with its hourly clamp. Every part is a
+	///      non-decreasing function of the time, so no difference is negative.
+	function _bookRun(FundingDeltas memory d, uint256 markX18, uint256 price, uint256 base, uint256 secs)
+		internal
+		view
+	{
+		FundingDeltas memory hi;
+		_bookFunding(hi, _fundingRateX18(markX18, price, base + secs));
+		FundingDeltas memory lo;
+		if (base != 0) _bookFunding(lo, _fundingRateX18(markX18, price, base));
+		d.longPay += hi.longPay - lo.longPay;
+		d.longReceive += hi.longReceive - lo.longReceive;
+		d.shortPay += hi.shortPay - lo.shortPay;
+		d.shortReceive += hi.shortReceive - lo.shortReceive;
+		d.longSurplus += hi.longSurplus - lo.longSurplus;
+		d.shortSurplus += hi.shortSurplus - lo.shortSurplus;
 	}
 
 	/// @dev Adds one stretch's signed rate (positive: longs pay) to `d`. A receiver earns at most the
@@ -843,7 +901,8 @@ contract vAMM is Initializable, UUPSUpgradeable, Ownable2StepUpgradeable, IVAMM 
 		if (nowTs <= last) return;
 		if (to > last) {
 			IndexSegment[] memory segs = _fundingSegments(to, price > 0);
-			(FundingDeltas memory d, uint256 live) = _fundingDeltas(segs);
+			(FundingDeltas memory d, uint256 live, uint192 runKey, uint64 runSeconds) = _fundingDeltas(segs);
+			(_fundingRunKey, _fundingRunSeconds) = (runKey, runSeconds);
 			// Part of the interval was an index or quote outage: its seconds are left out
 			uint256 found;
 			for (uint256 i = 0; i < segs.length; i++) found += segs[i].liveSeconds;

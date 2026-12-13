@@ -109,13 +109,16 @@ contract AuditFixesPart2Round32_45PushTest is Round15FundingClockBase {
         underlying.updatePrice(ASSET, lower);
         assertEq(vamm.lastFundingTimestamp(), t + 5 minutes, "publish did not poke the market");
         assertEq(vamm.liveFundingSeconds() - live0, 5 minutes);
-        assertEq(vamm.cumulativeLongPayPerUnitX18() - pay0, _longPay(INDEX, 5 minutes), "not at the replaced price");
+        assertApproxEqAbs(
+            vamm.cumulativeLongPayPerUnitX18() - pay0, _longPay(INDEX, 5 minutes), fundingTolerance, "not at the replaced price"
+        );
 
         vm.warp(t + 8 minutes);
         settleFunding(address(0));
-        assertEq(
+        assertApproxEqAbs(
             vamm.cumulativeLongPayPerUnitX18() - pay0,
             _longPay(INDEX, 5 minutes) + _longPay(lower, 3 minutes),
+            fundingTolerance,
             "new price not current from its publish"
         );
     }
@@ -143,9 +146,13 @@ contract AuditFixesPart2Round32_45PushTest is Round15FundingClockBase {
         vm.warp(t + 24 minutes);
         uint256 expected = _longPay(INDEX, 2 minutes) + _longPay(INDEX * 99 / 100, 3 minutes)
             + _longPay(INDEX * 97 / 100, 10 minutes) + _longPay(INDEX * 96 / 100, 4 minutes);
-        assertEq(vamm.currentCumulativeLongPayPerUnitX18() - pay0, expected, "view");
+        uint256 pending = vamm.currentCumulativeLongPayPerUnitX18();
+        assertApproxEqAbs(pending - pay0, expected, fundingTolerance, "view");
         settleFunding(address(0));
-        assertEq(vamm.cumulativeLongPayPerUnitX18() - pay0, expected, "stretches not priced at their index");
+        assertEq(vamm.cumulativeLongPayPerUnitX18(), pending, "view and settlement differ");
+        assertApproxEqAbs(
+            vamm.cumulativeLongPayPerUnitX18() - pay0, expected, fundingTolerance, "stretches not priced at their index"
+        );
         assertEq(vamm.liveFundingSeconds() - live0, 19 minutes, "outage charged");
     }
 
@@ -209,7 +216,7 @@ contract AuditFixesPart2Round32_45PushTest is Round15FundingClockBase {
             settleFunding(address(0));
             totals[mode] = vamm.cumulativeLongPayPerUnitX18() - pay0;
         }
-        assertEq(totals[0], _longPay(INDEX, 7 minutes) + _longPay(lower, 2 minutes));
+        assertApproxEqAbs(totals[0], _longPay(INDEX, 7 minutes) + _longPay(lower, 2 minutes), fundingTolerance);
         assertEq(totals[1], totals[0]);
         assertEq(totals[2], totals[0]);
     }

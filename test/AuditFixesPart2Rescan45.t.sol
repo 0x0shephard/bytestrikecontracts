@@ -347,7 +347,9 @@ contract AuditFixesPart2Rescan45AdapterTest is BaseTest {
         (, uint256 feeAfter,) = clearingHouse.holdingFees(ETH_PERP);
         assertEq(uint256(vamm.lastFundingTimestamp()), staleSettleAt);
         assertEq(vamm.liveFundingSeconds(), liveBefore + LIVE_GAP, "known live seconds dropped");
-        assertEq(vamm.cumulativeLongPayPerUnitX18(), payBefore + expectedFunding, "known live funding dropped");
+        // a funding run that started before payBefore books its total less what it booked before,
+        // which can add the wei a one-off rounding of this stretch drops (finding 83)
+        assertApproxEqAbs(vamm.cumulativeLongPayPerUnitX18(), payBefore + expectedFunding, 1, "known live funding dropped");
         assertEq(feeAfter, feeBefore + expectedHolding, "known live holding fee dropped");
     }
 
