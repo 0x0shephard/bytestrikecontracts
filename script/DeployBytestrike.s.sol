@@ -9,13 +9,21 @@ import {CollateralVault} from "../src/CollateralVault.sol";
 import {InsuranceFund} from "../src/InsuranceFund.sol";
 import {FeeRouter} from "../src/FeeRouter.sol";
 import {vAMM} from "../src/vAMM.sol";
+import {ClearingHouse} from "../src/ClearingHouse.sol";
+import {ClearingHouseLogic} from "../src/ClearingHouseLogic.sol";
+import {ClearingHouseFunding} from "../src/ClearingHouseFunding.sol";
 import {ICollateralVault} from "../src/Interfaces/ICollateralVault.sol";
 import {IMarketRegistry} from "../src/Interfaces/IMarketRegistry.sol";
 import {ERC1967Proxy} from "@openzeppelin/contracts/proxy/ERC1967/ERC1967Proxy.sol";
 
 /// @title DeployBytestrike
-/// @notice Main deployment script for ByteStrike protocol on Sepolia
-/// @dev Deploys all core contracts in correct dependency order
+/// @notice Core deployment of the ByteStrike protocol for the chains DeployConfig configures (Sepolia,
+///         Arbitrum One)
+/// @dev Deploys, in dependency order, the collateral Oracle, MarketRegistry, CollateralVault, the
+///      ClearingHouse (logic, funding module, implementation and UUPS proxy), an InsuranceFund and a
+///      FeeRouter for QUOTE_TOKEN, and one vAMM proxy, and wires them to each other. It registers no
+///      collateral and adds no market: those steps are listed at the end of the run.
+///      Required env: QUOTE_TOKEN (the market quote token; no placeholder is used).
 contract DeployBytestrike is Script, DeployConfig {
 
     // Deployed contract addresses
@@ -27,13 +35,15 @@ contract DeployBytestrike is Script, DeployConfig {
     vAMM public vammImplementation;
     ERC1967Proxy public vammProxy;
     vAMM public vammProxied;
+    ClearingHouse public clearingHouse;
 
     function run() external {
         // Get configuration
         // Selected by chain id; reverts on a chain without a configuration, and on an L2 whose
         // configured sequencer uptime feed is zero
         Config memory config = getConfigForChain(block.chainid);
-        TestTokens memory tokens = getSepoliaTestTokens();
+        address quoteToken = vm.envAddress("QUOTE_TOKEN");
+        require(quoteToken.code.length != 0, "QUOTE_TOKEN has no code");
         TradingParams memory tradingParams = getDefaultTradingParams();
         VAMMParams memory vammParams = getDefaultVAMMParams();
 
@@ -77,29 +87,36 @@ contract DeployBytestrike is Script, DeployConfig {
         collateralVault.grantRole(collateralVault.VAULT_ADMIN_ROLE(), msg.sender);
         console.log("Vault admin role granted");
 
-        // Note: Clearinghouse will be set after it's deployed (placeholder for now)
-        console.log("Note: Clearinghouse must be set later via setClearinghouse()");
+        // ===== 4. Deploy ClearingHouse (UUPS proxy) and bind vault and registry to it =====
+        console.log("\n=== Deploying ClearingHouse ===");
+        ClearingHouse chImpl = new ClearingHouse(address(new ClearingHouseLogic()), address(new ClearingHouseFunding()));
+        clearingHouse = ClearingHouse(
+            address(
+                new ERC1967Proxy(
+                    address(chImpl),
+                    abi.encodeCall(ClearingHouse.initialize, (address(collateralVault), address(marketRegistry), msg.sender))
+                )
+            )
+        );
+        collateralVault.setClearinghouse(address(clearingHouse));
+        marketRegistry.setClearingHouse(address(clearingHouse));
+        console.log("ClearingHouse proxy deployed at:", address(clearingHouse));
 
-        // ===== 4. Deploy InsuranceFund (for USDC quote token) =====
+        // ===== 5. Deploy InsuranceFund for the quote token =====
         console.log("\n=== Deploying InsuranceFund ===");
-        // Note: Using address(1) as placeholder for quote token
-        // You should replace this with actual USDC token address
-        address quoteToken = tokens.usdc != address(0) ? tokens.usdc : address(1);
         console.log("Using quote token:", quoteToken);
 
-        insuranceFund = new InsuranceFund(
-            quoteToken,
-            address(0) // Clearinghouse will be set later
-        );
+        // Constructed with the ClearingHouse, which it records and authorizes for payouts
+        insuranceFund = new InsuranceFund(quoteToken, address(clearingHouse));
         console.log("InsuranceFund deployed at:", address(insuranceFund));
 
-        // ===== 5. Deploy FeeRouter =====
+        // ===== 6. Deploy FeeRouter =====
         console.log("\n=== Deploying FeeRouter ===");
         feeRouter = new FeeRouter(
             quoteToken,
             address(insuranceFund),
             config.treasuryAdmin,
-            address(0), // Clearinghouse placeholder
+            address(clearingHouse),
             tradingParams.tradeToFundBps,
             tradingParams.liqToFundBps
         );
@@ -109,7 +126,7 @@ contract DeployBytestrike is Script, DeployConfig {
         insuranceFund.setFeeRouter(address(feeRouter), true);
         console.log("FeeRouter authorized in InsuranceFund");
 
-        // ===== 6. Deploy vAMM (UUPS Proxy) =====
+        // ===== 7. Deploy vAMM (UUPS Proxy) =====
         console.log("\n=== Deploying vAMM ===");
 
         // Deploy implementation
@@ -119,7 +136,7 @@ contract DeployBytestrike is Script, DeployConfig {
         // Prepare initialization data
         bytes memory initData = abi.encodeWithSelector(
             vAMM.initialize.selector,
-            address(0), // Clearinghouse placeholder
+            address(clearingHouse),
             address(oracle),
             vammParams.initialPriceX18,
             vammParams.initialBaseReserve,
@@ -138,6 +155,7 @@ contract DeployBytestrike is Script, DeployConfig {
 
         // Get proxied instance
         vammProxied = vAMM(address(vammProxy));
+        vammProxied.setRegistry(address(marketRegistry));
         console.log("vAMM initialized with:");
         console.log("  - Initial price: 3000 ETH/USD");
         console.log("  - Base reserve: 1000 ETH");
@@ -153,6 +171,7 @@ contract DeployBytestrike is Script, DeployConfig {
         console.log("  Oracle:           ", address(oracle));
         console.log("  MarketRegistry:   ", address(marketRegistry));
         console.log("  CollateralVault:  ", address(collateralVault));
+        console.log("  ClearingHouse:    ", address(clearingHouse));
         console.log("  InsuranceFund:    ", address(insuranceFund));
         console.log("  FeeRouter:        ", address(feeRouter));
         console.log("  vAMM (proxy):     ", address(vammProxy));
@@ -163,14 +182,10 @@ contract DeployBytestrike is Script, DeployConfig {
         console.log("  Param Admin:      ", config.paramAdmin);
         console.log("  Pause Guardian:   ", config.pauseGuardian);
         console.log("\n IMPORTANT POST-DEPLOYMENT STEPS:");
-        console.log("1. Deploy or obtain test token addresses (USDC, WETH, WBTC)");
-        console.log("2. Deploy ClearingHouse contract (currently not implemented)");
-        console.log("3. Set clearinghouse in CollateralVault, FeeRouter, and vAMM; call");
-        console.log("   InsuranceFund.setAuthorized(clearingHouse, true) so it can cover bad debt");
-        console.log("   MarketRegistry.setClearingHouse(clearingHouse) (one-shot) so markets can be added");
-        console.log("4. Register collateral tokens in CollateralVault");
-        console.log("5. Add markets to MarketRegistry");
-        console.log("6. Transfer admin roles if needed");
+        console.log("1. Register collateral tokens in CollateralVault");
+        console.log("2. Set risk params on the ClearingHouse and add markets to MarketRegistry");
+        console.log("3. Whitelist liquidation keepers on the ClearingHouse");
+        console.log("4. Hand admin authority to the multisigs (MultisigKeyCutover)");
         console.log("========================================\n");
 
         // Save deployment addresses to file
@@ -207,18 +222,20 @@ contract DeployBytestrike is Script, DeployConfig {
         console.log("Price feeds, base units, stale periods and sequencer uptime feed configured");
     }
 
-    function _saveDeploymentAddresses() internal {
+    function _saveDeploymentAddresses() internal virtual {
         string memory json = "deployment";
 
         vm.serializeAddress(json, "oracle", address(oracle));
         vm.serializeAddress(json, "marketRegistry", address(marketRegistry));
         vm.serializeAddress(json, "collateralVault", address(collateralVault));
+        vm.serializeAddress(json, "clearingHouse", address(clearingHouse));
         vm.serializeAddress(json, "insuranceFund", address(insuranceFund));
         vm.serializeAddress(json, "feeRouter", address(feeRouter));
         vm.serializeAddress(json, "vammProxy", address(vammProxy));
         string memory finalJson = vm.serializeAddress(json, "vammImplementation", address(vammImplementation));
 
-        vm.writeJson(finalJson, "./deployments/sepolia-deployment.json");
-        console.log("\nDeployment addresses saved to: deployments/sepolia-deployment.json");
+        string memory path = string.concat("./deployments/deployment-", vm.toString(block.chainid), ".json");
+        vm.writeJson(finalJson, path);
+        console.log("\nDeployment addresses saved to:", path);
     }
 }

@@ -46,7 +46,9 @@ contract InsuranceFund is IInsuranceFund, IBudgetedSender, Ownable2Step {
     uint256 private _totalPaid;
 
     /// @param quoteToken_ ERC20 token used for all accounting and payouts (e.g., USDC/WETH).
-    /// @param clearinghouse_ Core clearinghouse authorized to request payouts (optional at deploy time).
+    /// @param clearinghouse_ Core clearinghouse authorized to request payouts. There is no later setter and
+    ///        MarketRegistry only lists a fund that names its ClearingHouse, so pass the proxy here; a
+    ///        fund constructed with zero can never back a market.
     constructor(address quoteToken_, address clearinghouse_) Ownable(msg.sender) {
         require(quoteToken_ != address(0), "IF: quote=0");
         _quoteToken = quoteToken_;

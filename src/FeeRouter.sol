@@ -71,8 +71,8 @@ contract FeeRouter is IFeeRouter, Ownable2Step {
 	}
 
 	/// @inheritdoc IFeeRouter
-	/// @dev Uses balance delta to support fee-on-transfer tokens. The actual received
-	/// amount may be less than `amount` parameter due to transfer fees. A zero amount (a push whose
+	/// @dev Takes no balance delta: it splits `amount` capped at the router's whole token balance, so a
+	/// fee whose transfer delivered less (or tokens already held) bound what is split. A zero amount (a push whose
 	/// sender surcharge left no room to send anything, the fee staying booked in the ClearingHouse)
 	/// routes nothing instead of reverting, so it cannot block the push of another ledger.
 	function onTradeFee(uint256 amount) external override onlyCH {
@@ -93,8 +93,8 @@ contract FeeRouter is IFeeRouter, Ownable2Step {
 	}
 
 	/// @inheritdoc IFeeRouter
-	/// @dev Uses balance delta to support fee-on-transfer tokens. The actual received
-	/// amount may be less than `amount` parameter due to transfer fees. A zero amount routes nothing
+	/// @dev Takes no balance delta: it splits `amount` capped at the router's whole token balance (see
+	/// onTradeFee). A zero amount routes nothing
 	/// (see onTradeFee).
 	function onLiquidationPenalty(uint256 amount) external override onlyCH {
 

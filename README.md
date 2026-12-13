@@ -64,26 +64,29 @@ A perpetual futures DEX for trading GPU compute pricing. Traders can hedge or sp
 
 **Key State**:
 ```solidity
-mapping(bytes32 marketId => mapping(address user => Position)) public positions;
-mapping(bytes32 marketId => RiskParams) public marketRiskParams;
+mapping(address user => mapping(bytes32 marketId => PositionView)) public positions;
+mapping(bytes32 marketId => MarketRiskParams) public marketRiskParams;
 mapping(address user => bytes32[] marketIds) private _userActiveMarkets;
 mapping(address user => mapping(bytes32 marketId => bool)) private _isMarketActive;
 ```
 
 **Position Structure**:
 ```solidity
-struct Position {
-    int256 size;              // Positive = long, negative = short
-    uint256 margin;           // Collateral backing this position
-    uint256 entryPriceX18;    // Weighted average entry price (18 decimals)
-    int256 lastFundingIndex;  // Funding index at last settlement
-    int256 realizedPnL;       // Accumulated realized profit/loss
+struct PositionView {                // IClearingHouse.PositionView (abridged)
+    int256 size;                      // Positive = long, negative = short
+    uint256 margin;                   // Collateral backing this position
+    uint256 entryPriceX18;            // Weighted average entry price (18 decimals)
+    uint256 lastFundingPayIndex;      // Pay index of the position's side at last settlement
+    uint256 lastFundingReceiveIndex;  // Receive index of the position's side at last settlement
+    int256 realizedPnL;               // Accumulated realized profit/loss
+    uint256 fundingDebt;              // Funding the account could not pay yet (see "Funding debt")
+    // ... surplus index and debt surplus share, see IClearingHouse.PositionView
 }
 ```
 
 **Risk Parameters Structure**:
 ```solidity
-struct RiskParams {
+struct MarketRiskParams {
     uint256 imrBps;                  // Initial Margin Requirement in basis points
     uint256 mmrBps;                  // Maintenance Margin Requirement in basis points
     uint256 liquidationPenaltyBps;   // Penalty charged on liquidation
@@ -94,9 +97,11 @@ struct RiskParams {
 ```
 
 **Access Control**:
-- `admin`: Can set risk parameters, pause markets, whitelist liquidators
+- `owner` (Ownable2Step): Can set risk parameters, open-interest caps, liquidation price bands and
+  holding fees, whitelist liquidators, set the allowlist manager and enforcement, and upgrade the proxy.
+  Markets are paused through `MarketRegistry`, not the ClearingHouse
 - `whitelistedLiquidator`: Can execute liquidations
-- Anyone: Can deposit, trade, withdraw (with restrictions)
+- Anyone: Can deposit, trade, withdraw (opening positions needs an allowlisted wallet while the allowlist is enforced)
 
 ---
 
@@ -113,7 +118,7 @@ struct RiskParams {
 
 **Key State**:
 ```solidity
-mapping(address user => mapping(address token => uint256)) public userBalances;
+mapping(address user => mapping(address token => uint256 shares)) internal _shares; // balances are shares of totalBalances
 mapping(address token => CollateralConfig) public collateralConfigs;
 address public clearinghouse;  // Only authorized caller for withdrawFor
 address public oracle;         // For collateral price lookup
@@ -125,7 +130,7 @@ struct CollateralConfig {
     address token;
     uint256 baseUnit;        // Token decimals (1e6 for USDC, 1e18 for ETH)
     uint16 haircutBps;       // Discount for volatile collateral (0 for stables)
-    uint16 liqIncentiveBps;  // Bonus to liquidator
+    uint16 liqIncentiveBps;  // Stored and range-checked only; no liquidation path reads it
     uint256 cap;             // Max total deposits (credited liability, totalBalances; tokens sent outside deposit do not count)
     uint256 accountCap;      // Max per-account deposits
     bool enabled;
@@ -135,12 +140,17 @@ struct CollateralConfig {
 }
 ```
 
-**Fee-on-Transfer Support**: Uses balance-delta pattern for accurate accounting with deflationary tokens:
+**Fee-on-Transfer Support**: deposits credit the vault's balance increase; `withdrawFor` reports what the
+destination received and debits any extra amount the token took from the vault (a sender-side surcharge)
+from the withdrawing account:
 ```solidity
 function withdrawFor(...) external returns (uint256 received) {
+    _debit(user, token, amount);
     uint256 balanceBefore = IERC20(token).balanceOf(to);
+    uint256 vaultBefore = IERC20(token).balanceOf(address(this));
     IERC20(token).safeTransfer(to, amount);
     received = IERC20(token).balanceOf(to) - balanceBefore;
+    // vault lost more than `amount`: the account pays the surcharge too (reverts if it cannot)
 }
 ```
 
@@ -154,22 +164,25 @@ function withdrawFor(...) external returns (uint256 received) {
 **Key State**:
 ```solidity
 struct Market {
-    bytes32 marketId;
     address vamm;
+    uint16 feeBps;
+    bool paused;
     address oracle;
+    address feeRouter;
+    address insuranceFund;
     address baseAsset;
     address quoteToken;
     uint256 baseUnit;
-    uint16 feeBps;
-    address feeRouter;
-    address insuranceFund;
-    bool paused;
 }
 mapping(bytes32 => Market) public markets;
-bytes32[] public marketIds;
+bytes32[] public marketIds;   // every registered id, in registration order (marketCount())
 ```
 
-**Access Control**: `MARKET_ADMIN_ROLE` required for adding/modifying markets.
+**Access Control** (`AccessControlDefaultAdminRules` + `AccessControlEnumerable`):
+- `addMarket`, `setOracle`, unpausing: `MARKET_ADMIN_ROLE` or `DEFAULT_ADMIN_ROLE`
+- `setMarketParams` (fee, fee router, insurance fund): `PARAM_ADMIN_ROLE` only
+- pausing: `PAUSE_GUARDIAN_ROLE` or `DEFAULT_ADMIN_ROLE`
+- `setClearingHouse` (once) and role administration: `DEFAULT_ADMIN_ROLE` (single holder, delayed two-step transfer)
 
 ---
 
@@ -182,18 +195,17 @@ bytes32[] public marketIds;
 
 **Key State**:
 ```solidity
-uint256 public baseReserve;     // Virtual base tokens (GPU hours)
-uint256 public quoteReserve;    // Virtual quote tokens (USD)
-uint128 public liquidity;       // Scaling factor for k
+uint256 private reserveBase;    // Virtual base tokens (GPU hours), read with getReserves()
+uint256 private reserveQuote;   // Virtual quote tokens (USD)
 
-// Funding rate
-int256 public cumulativeFundingPerUnitX18;  // Accumulated funding rate
-uint256 public lastFundingTime;              // Last funding calculation timestamp
-
-// TWAP
-uint256[64] public observations;  // Ring buffer for TWAP
-uint8 public observationIndex;
-uint32 public observationWindow;  // TWAP window in seconds
+// Funding: separate pay and receive indices per side, plus a surplus index per side
+uint256 private _cumulativeLongPayPerUnitX18;      // cumulativeLongPayPerUnitX18()
+uint256 private _cumulativeLongReceivePerUnitX18;  // cumulativeLongReceivePerUnitX18()
+uint256 private _cumulativeShortPayPerUnitX18;     // cumulativeShortPayPerUnitX18()
+uint256 private _cumulativeShortReceivePerUnitX18; // cumulativeShortReceivePerUnitX18()
+uint256 private _cumulativeLongSurplusPerUnitX18;  // payers' excess over receivers' credit
+uint256 private _cumulativeShortSurplusPerUnitX18;
+uint64 public lastFundingTimestamp;                // Last funding accrual
 
 // Parameters
 uint16 public feeBps;             // Swap fee, fixed at 0 (the trading fee is the market fee)
@@ -228,13 +240,7 @@ baseReserve += baseIn
 quoteReserve -= quoteOut
 ```
 
-**Funding Rate Mechanism**:
-```solidity
-// Calculated every time funding is settled
-premiumFraction = (markPrice - oraclePrice) * 1e18 / oraclePrice
-fundingRate = clamp(kFundingX18 * premiumFraction / 1e18, -frMaxBpsPerHour, +frMaxBpsPerHour)
-cumulativeFundingPerUnitX18 += fundingRate * elapsedHours
-```
+**Funding Rate Mechanism** (`vAMM._fundingRateX18`, `_bookFunding`): see "Funding Rate" below.
 
 ---
 
@@ -247,8 +253,8 @@ cumulativeFundingPerUnitX18 += fundingRate * elapsedHours
 ```solidity
 address public quoteToken;
 address public insuranceFund;
-address public treasury;
-address public clearingHouse;
+address public treasuryAdmin;   // may withdraw the treasury share (as may the owner)
+address public clearinghouse;   // the only caller of onTradeFee / onLiquidationPenalty
 uint16 public tradeToFundBps;    // % of trade fees to insurance (e.g., 5000 = 50%)
 uint16 public liqToFundBps;      // % of liquidation penalties to insurance
 ```
@@ -261,7 +267,8 @@ uint16 public liqToFundBps;      // % of liquidation penalties to insurance
    the router hook, and a fund share the token would deliver to the fund as nothing stays with the
    treasury, so neither reverts a push or a `sweepFees` of the router's other ledger
 
-**Fee-on-Transfer Support**:
+**Fee-on-Transfer Support**: the hooks take no balance delta; they split at most the router's whole
+token balance, so a fee whose transfer delivered less is split as what is held:
 ```solidity
 function onTradeFee(uint256 amount) external onlyCH {
     uint256 actualBalance = IERC20(quoteToken).balanceOf(address(this));
@@ -279,9 +286,12 @@ function onTradeFee(uint256 amount) external onlyCH {
 
 **Key State**:
 ```solidity
-address public quoteToken;
-mapping(address => bool) public isFeeRouter;
-mapping(address => bool) public isAuthorized;
+function quoteToken() external view returns (address);
+function clearinghouse() external view returns (address);   // fixed at construction, authorized for payouts
+function isRouter(address router) external view returns (bool);
+function isAuthorized(address caller) external view returns (bool);
+function authorizedCount() external view returns (uint256); // payout grantees, enumerable
+function authorizedAt(uint256 index) external view returns (address);
 ```
 
 **Responsibilities**:
@@ -498,34 +508,33 @@ Flow:
 
 **Purpose**: Keep perpetual price aligned with oracle (spot) price.
 
-**Calculation** (on each funding settlement):
+**Calculation** (on each accrual, per stretch of `elapsed` seconds priced at the index current in it):
 ```solidity
-elapsedTime = block.timestamp - lastFundingTime
-elapsedHours = elapsedTime / 3600
+// Funding per unit of base, in quote (1e18): the absolute premium over a one-day base, scaled by k,
+// clamped per hour at frMaxBpsPerHour of the index
+premiumAbs = |markPrice - indexPrice|
+maxRate    = indexPrice * frMaxBpsPerHour * elapsed / (1 hours * 10_000)
+rate       = min(premiumAbs * kFundingX18 * elapsed / (1 days * 1e18), maxRate)
 
-markPrice = vamm.getMarkPrice()
-oraclePrice = oracle.getPrice()
-
-premiumFraction = (markPrice - oraclePrice) * 1e18 / oraclePrice
-fundingRatePerHour = clamp(kFundingX18 * premiumFraction / 1e18, -frMaxBpsPerHour, +frMaxBpsPerHour)
-
-cumulativeFundingPerUnitX18 += fundingRatePerHour * elapsedHours
-lastFundingTime = block.timestamp
+// mark > index: longs pay, shorts receive (and the reverse when mark < index)
+longPayIndex     += rate
+shortReceiveIndex += longOI > shortOI ? rate : rate * longOI / shortOI
+longSurplusIndex += longOI > shortOI ? rate * (longOI - shortOI) / longOI : 0   // owed to the insurance fund
+lastFundingTimestamp = block.timestamp
 ```
-
-**Index per stretch**: the index in the formula is the one that was current in each stretch since the last settlement, not one value for the whole interval. The index oracles list every price they publish (`IOracleHistory`: `CuOracleAdapter`, `MultiAssetOracleAdapter`, `UpdatableETHOracle`), and the vAMM prices the seconds between two updates at the earlier one, with its own premium and hourly clamp, spending the one-hour budget on the newest seconds first; an update, including the price that ends an outage, takes effect from the second it was published. One accrual walks at most 32 updates (`vAMM.MAX_INDEX_SEGMENTS`); older seconds are priced at the update just before the oldest walked one, which only happens for an index published more often than about once a minute between two 30-minute keeper settlements. An index oracle without that list is priced at the index cached at the last settlement, except that the seconds after an outage it reports as ended (`IOracleOutage`) are priced at the price read now.
+Only seconds in which both the index and the quote-token price were readable accrue (see "Oracle
+outages and setting changes").
 
 **Accrual cap and funding keeper**: one accrual covers at most `MAX_FUNDING_ELAPSED` (1 hour); the funding clock still moves to the current time, so the part of a gap past the first hour is never charged. The cap is kept because it bounds what the first settlement after an oracle outage that no settlement observed can charge. A keeper must therefore call `ClearingHouse.settleFunding(marketId, address(0))` on every market at least every 30 minutes (`script/FundingKeeper.s.sol`, run with `CLEARING_HOUSE` and a comma-separated `MARKET_IDS`). That call only moves the market's indices; it settles no account, so it neither records a payer's funding debt nor moves anything into the market's funding pot (see "Funding pots and claims"). The script has no account list: the accounts that matter are the ones whose pending funding exceeds what they can pay, which `isLiquidatable` already reports, so the liquidation keepers, which watch that view, settle them (`liquidate` settles first; a keeper that cannot liquidate yet, e.g. inside the reaction window, should call `settleFunding(marketId, account)` on them). Receivers are paid only once payers are settled, so operators should also run a per-account funding keeper: `settleFunding(marketId, account)` for every account with an open position (payers first) at the same cadence, from their indexer. While the quote-token oracle or the index is down, settlement accrues funding for the time before the outage and skips only the outage itself; an outage that ended before any settlement saw it is skipped the same way (see "Oracle outages and setting changes").
 
 **Settlement for User**:
 ```solidity
-fundingDelta = cumulativeFundingPerUnitX18 - position.lastFundingIndex
-fundingPayment = position.size * fundingDelta / 1e18
-
-// Positive fundingPayment = user pays (longs when funding positive)
-// Negative fundingPayment = user receives
-position.margin -= fundingPayment  // Can go negative, triggering liquidatability
-position.lastFundingIndex = cumulativeFundingPerUnitX18
+// A long pays (longPayIndex - lastFundingPayIndex) * size and is credited
+// (longReceiveIndex - lastFundingReceiveIndex) * size; a short uses the short indices.
+// Receivers are paid from the market's funding pot; what the pot cannot pay yet is kept as a claim.
+// What a payer cannot pay is kept as fundingDebt (see below).
+position.lastFundingPayIndex = payIndex
+position.lastFundingReceiveIndex = receiveIndex
 ```
 
 **Funding debt**: a funding debit larger than what the paying position can pay (its backed margin plus the account's free collateral) is not written off. The unpaid part is kept on the position as `fundingDebt` (with its surplus share in `fundingDebtSurplus`), netted against later funding, retried at every settlement, and subtracted from equity in every margin check. A position carrying funding debt, or whose pending funding would leave it with debt, is liquidatable. A voluntary close that cannot pay it reverts; a liquidation collects it from the account's whole balance and passes what is left to the shortfall waterfall, which pays the market's pot.

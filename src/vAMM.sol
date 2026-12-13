@@ -970,7 +970,9 @@ contract vAMM is Initializable, UUPSUpgradeable, Ownable2StepUpgradeable, IVAMM 
 	/// the index cannot be read the mark is kept. Price change is then limited to MAX_PRICE_CHANGE_BPS
 	/// (10%) per call to prevent instant liquidations: a target further from the mark at execution is
 	/// clamped to that limit, so the call is one step of at most 10% toward the target (pass the index
-	/// itself) and a trade landing first cannot revert it or make it move the mark away from the target.
+	/// itself) and a trade landing first cannot make it move the mark away from the target. A trade that
+	/// lands first can still revert it through the equal open interest check below, after which the
+	/// owner resubmits.
 	/// Only allowed while long and short open interest are equal: with a net open position, a change
 	/// of depth or price changes what the net side gets back on exit, and no account pays for it.
 	/// Mark is otherwise brought to the index by funding, not by resets.

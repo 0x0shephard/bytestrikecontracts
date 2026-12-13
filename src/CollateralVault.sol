@@ -704,7 +704,8 @@ contract CollateralVault is ICollateralVault, IBudgetedSender, AccessControlDefa
         return usdX18;
     }
 
-    /// @notice Whether deposits are paused for a token.
+    /// @notice The token's depositPaused flag. Deposits (deposit, depositForMargin) are also refused while
+    ///         the token is wipedOut, which this does not report.
     function isDepositPaused(address token) external view override returns (bool) {
         return collateralConfigs[token].depositPaused;
     }
