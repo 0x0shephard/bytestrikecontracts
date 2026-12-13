@@ -123,6 +123,10 @@ contract FeeRouter is IFeeRouter, Ownable2Step {
 	///      A share of one unit has no smaller part: when its whole pull fails it stays with the
 	///      treasury. Any other failure of the fund repeats on the first half and reverts as before;
 	///      a second part that does not fit is left with the treasury.
+	///      A share (or its first half) that the token delivers to the fund as nothing, e.g. dust
+	///      under a fee taken from the recipient, is refused by the fund ("IF: no tokens received");
+	///      that pull is undone and the share stays with the treasury instead of reverting the fee's
+	///      routing, so a dust fee cannot block the sweep of the router's other ledger.
 	function _payFund(uint256 share) internal returns (uint256 pulled) {
 		if (share == 0) return 0;
 		IERC20 token = IERC20(quoteToken);
@@ -130,11 +134,25 @@ contract FeeRouter is IFeeRouter, Ownable2Step {
 		token.forceApprove(address(fund), share);
 		try fund.onFeeReceived(share) {
 			return share;
-		} catch {}
+		} catch (bytes memory err) {
+			if (_nothingReceived(err)) {
+				token.forceApprove(address(fund), 0);
+				return 0;
+			}
+		}
 		pulled = share / 2;
 		if (pulled != 0) {
 			uint256 budget = token.balanceOf(address(this));
-			fund.onFeeReceived(pulled);
+			try fund.onFeeReceived(pulled) {}
+			catch (bytes memory err) {
+				if (!_nothingReceived(err)) {
+					assembly ("memory-safe") {
+						revert(add(err, 32), mload(err))
+					}
+				}
+				token.forceApprove(address(fund), 0);
+				return 0;
+			}
 			uint256 loss = budget - token.balanceOf(address(this));
 			uint256 room = budget - loss;
 			uint256 surcharge = loss > pulled ? loss - pulled : 0;
@@ -148,6 +166,11 @@ contract FeeRouter is IFeeRouter, Ownable2Step {
 			}
 		}
 		token.forceApprove(address(fund), 0);
+	}
+
+	/// @dev True for the fund's refusal of a pull that delivered no tokens.
+	function _nothingReceived(bytes memory err) internal pure returns (bool) {
+		return keccak256(err) == keccak256(abi.encodeWithSignature("Error(string)", "IF: no tokens received"));
 	}
 
 	// ===== Admin =====

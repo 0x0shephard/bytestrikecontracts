@@ -257,6 +257,9 @@ uint16 public liqToFundBps;      // % of liquidation penalties to insurance
 1. ClearingHouse collects fee from trader
 2. ClearingHouse transfers fee to FeeRouter
 3. FeeRouter splits: `tradeToFundBps` to InsuranceFund, remainder to Treasury
+4. Dust: a fee the token delivers to the router as nothing (a fee taken from the recipient) skips
+   the router hook, and a fund share the token would deliver to the fund as nothing stays with the
+   treasury, so neither reverts a push or a `sweepFees` of the router's other ledger
 
 **Fee-on-Transfer Support**:
 ```solidity

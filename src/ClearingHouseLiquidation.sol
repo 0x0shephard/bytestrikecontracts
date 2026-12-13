@@ -645,7 +645,7 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
     ///      The amount is first capped at the router's live vault balance: a socialized liquidation
     ///      shortfall cuts that balance pro rata like any other (CollateralVault.socializeLoss), and
     ///      the part of the booked fees it took is dropped instead of making the push revert.
-    ///      Returns the amount debited.
+    ///      A receipt of zero skips the router hook. Returns the amount debited.
     function _sendFee(address feeRouter, address token, uint256 amount, bool isLiquidationPenalty)
         internal
         returns (uint256 debited)
@@ -659,6 +659,10 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
             if (isLiquidationPenalty) pendingLiqPenalties[feeRouter][token] += amount - debited;
             else pendingTradeFees[feeRouter][token] += amount - debited;
         }
+        // A ledger the token delivers to the router as nothing (dust under a fee taken from the
+        // recipient) has nothing to split: the hook is skipped, so it cannot revert the push or the
+        // sweep of the router's other ledger.
+        if (received == 0) return debited;
         if (isLiquidationPenalty) IFeeRouter(feeRouter).onLiquidationPenalty(received);
         else IFeeRouter(feeRouter).onTradeFee(received);
     }

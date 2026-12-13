@@ -66,6 +66,7 @@ contract InsuranceFund is IInsuranceFund, IBudgetedSender, Ownable2Step {
         uint256 balanceBefore = IERC20(_quoteToken).balanceOf(address(this));
         IERC20(_quoteToken).safeTransferFrom(msg.sender, address(this), amount);
         uint256 received = IERC20(_quoteToken).balanceOf(address(this)) - balanceBefore;
+        // FeeRouter matches this exact reason to keep a share delivered as nothing with the treasury.
         require(received > 0, "IF: no tokens received");
         
         _totalReceived += received;
