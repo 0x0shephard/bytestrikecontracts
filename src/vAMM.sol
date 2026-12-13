@@ -69,6 +69,10 @@ contract vAMM is Initializable, UUPSUpgradeable, Ownable2StepUpgradeable, IVAMM 
 	uint256 public constant RESET_COOLDOWN = 1 hours;
 	/// @notice Timestamp of the last resetReserves call
 	uint64 public lastResetTimestamp;
+	/// @notice Depth a reset must leave over open interest unless it keeps the current base reserve or
+	///         more: a one-sided exit of the (balanced) open interest then averages within about a
+	///         tenth of the mark, so the side that exits first cannot be made to pay the other far from it.
+	uint256 public constant MIN_RESET_DEPTH_OVER_OI = 10;
 	/// @notice Largest reserve floor, in bps of the live reserve: a floor may take at most half of it,
 	///         so trades keep real headroom above it.
 	uint256 public constant MAX_FLOOR_BPS = 5_000;
@@ -1025,6 +1029,12 @@ contract vAMM is Initializable, UUPSUpgradeable, Ownable2StepUpgradeable, IVAMM 
 		}
 		// Deep enough for every open short to buy back (OI is balanced here, so for every long too)
 		require(newBaseReserve > totalShortOI, "depth below OI");
+		// And not shallower than MIN_RESET_DEPTH_OVER_OI times open interest, unless the reset keeps the
+		// current depth or more (a rescue of a book already below that is not blocked)
+		require(
+			newBaseReserve >= reserveBase || newBaseReserve >= totalShortOI * MIN_RESET_DEPTH_OVER_OI,
+			"depth too shallow"
+		);
 		_checkReserveBounds(newBaseReserve, newQuoteReserve);
 
 		// Ensure new reserves meet minimum requirements
