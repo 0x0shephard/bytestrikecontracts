@@ -348,7 +348,8 @@ contract AuditFixesPart2FundingTest is BaseTest {
         _now = t0 + 28 minutes;
         vm.warp(_now);
         settleFunding(carol);
-        uint256 expected = cumBefore + uint256(1_000) * 1e14 * 600 / 365 days;
+        // the rate times the index over the live time (finding 26)
+        uint256 expected = cumBefore + uint256(1_000) * 1e14 * (1960e18 * 600) / (365 days * 1e18);
         (, uint256 cum, uint256 clock) = clearingHouse.holdingFees(ETH_PERP);
         assertEq(cum, expected, "live time before the stale round dropped or outage charged");
         assertEq(clock, _now, "clock not advanced past the outage");

@@ -46,6 +46,7 @@ abstract contract ClearingHouseLogicBase {
     mapping(bytes32 => uint256) internal fundingPot; // slot 21
     mapping(address => mapping(bytes32 => uint256)) internal fundingClaims; // slot 22
     mapping(address => IClearingHouse.ShortfallStats) internal shortfallStats; // slot 23
+    mapping(bytes32 => uint256) internal holdingFeeIndexSecondsAt; // slot 24
 
     uint256 internal constant BPS_DENOMINATOR = 10_000;
     /// @dev Mirrors ClearingHouse.DEFAULT_LIQUIDATION_PRICE_BAND_BPS and MIN_LIQUIDATION_BAND_BPS.
@@ -105,36 +106,46 @@ abstract contract ClearingHouseLogicBase {
         if (received < paid) paid = received;
     }
 
-    /// @dev The market's holding fee index brought up to now at its current rate, over the funding
-    ///      seconds the vAMM would have accrued by now (IVAMM.currentLiveFundingSeconds).
+    /// @dev The market's holding fee index brought up to now at its current rate, over the
+    ///      index-weighted funding seconds the vAMM would have accrued by now
+    ///      (IVAMM.currentLiveIndexSeconds).
     function _holdingFeeIndex(bytes32 marketId, address vamm) internal view returns (uint256) {
-        IClearingHouse.HoldingFee storage h = holdingFees[marketId];
-        uint256 live = IVAMM(vamm).currentLiveFundingSeconds();
-        uint256 at = holdingFeeLiveSecondsAt[marketId];
-        return live > at ? h.cumulativeX18 + h.rateBpsPerYear * 1e14 * (live - at) / 365 days : h.cumulativeX18;
+        return _holdingFeeGrowth(holdingFees[marketId], IVAMM(vamm).currentLiveIndexSeconds(), holdingFeeIndexSecondsAt[marketId]);
     }
 
-    /// @dev Holding fee a position owes up to index `feeIndex`: its absolute notional at the index
-    ///      times the index's growth since the position's snapshot, rounded up. 0 if the index price
-    ///      cannot be read (funding settlement is then skipped as well).
+    /// @dev `h`'s index grown at its rate over the index-weighted seconds from `at` to `live`
+    ///      (vAMM.liveIndexSeconds): the fee per unit of base, in quote value (1e18), is the rate times
+    ///      the index price integrated over the live funding time.
+    function _holdingFeeGrowth(IClearingHouse.HoldingFee storage h, uint256 live, uint256 at)
+        internal
+        view
+        returns (uint256)
+    {
+        return live > at
+            ? h.cumulativeX18 + Calculations.mulDiv(h.rateBpsPerYear * 1e14, live - at, 365 days * 1e18)
+            : h.cumulativeX18;
+    }
+
+    /// @dev Holding fee a position owes up to index `feeIndex`: its absolute size times the index's
+    ///      growth since the position's snapshot (the index already integrates the index price over
+    ///      time), rounded up. 0 if the index price cannot be read (funding settlement is then
+    ///      skipped as well).
     function _holdingFeeDue(IClearingHouse.PositionView storage position, address oracle, uint256 feeIndex)
         internal
         view
         returns (uint256)
     {
         if (feeIndex == position.lastHoldingFeeIndexX18 || position.size == 0) return 0;
-        uint256 indexPrice;
         uint256 g = gasleft();
         try IOracle(oracle).getPrice() returns (uint256 p) {
-            indexPrice = p;
+            if (p == 0) return 0;
         } catch {
             _probeGas(g);
             return 0;
         }
-        uint256 notional = Calculations.mulDivRoundingUp(
-            uint256(position.size > 0 ? position.size : -position.size), indexPrice, 1e18
+        return Calculations.mulDivRoundingUp(
+            uint256(position.size > 0 ? position.size : -position.size), feeIndex - position.lastHoldingFeeIndexX18, 1e18
         );
-        return Calculations.mulDivRoundingUp(notional, feeIndex - position.lastHoldingFeeIndexX18, 1e18);
     }
 
     /// @dev Funding not yet settled for a position, from the vAMM's current (accrued) indices, minus

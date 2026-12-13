@@ -40,9 +40,11 @@ contract AuditFixesPart2HoldingFeeTest is BaseTest {
         }
     }
 
-    /// @dev Index growth over `hoursCount` hourly settlements at `bps` a year.
-    function _hourly(uint256 bps, uint256 hoursCount) internal pure returns (uint256) {
-        return hoursCount * (bps * 1e14 * 1 hours / 365 days);
+    /// @dev Index growth over `hoursCount` hourly settlements at `bps` a year: the fee per unit of base
+    ///      is the rate times the index price integrated over the time (finding 26, the index is constant
+    ///      here).
+    function _hourly(uint256 bps, uint256 hoursCount) internal view returns (uint256) {
+        return hoursCount * (bps * 1e14 * oracle.getPrice() * 1 hours / (365 days * 1e18));
     }
 
     function _routerFees() internal view returns (uint256) {
@@ -57,7 +59,7 @@ contract AuditFixesPart2HoldingFeeTest is BaseTest {
     function _expectedFee(address account, uint256 cumulative) internal view returns (uint256) {
         IClearingHouse.PositionView memory p = clearingHouse.getPosition(account, ETH_PERP);
         uint256 absSize = uint256(p.size > 0 ? p.size : -p.size);
-        return _ceil(_ceil(absSize, oracle.getPrice()), cumulative - p.lastHoldingFeeIndexX18);
+        return _ceil(absSize, cumulative - p.lastHoldingFeeIndexX18);
     }
 
     function test_Finding26_DeltaNeutralPairPaysHoldingFee() public {

@@ -278,6 +278,11 @@ contract AuditFixesPart2Review45bBoundsTest is BaseTest {
         assertGt(payAtLanding, payBefore);
         assertEq(vamm.lastFundingTimestamp(), _now, "clock not advanced");
         (, uint256 feeCum,) = clearingHouse.holdingFees(ETH_PERP);
-        assertEq(feeCum - feeCumBefore, uint256(1_000) * 1e14 * 5 minutes / 365 days, "outage holding fee charged");
+        // The fee index grows by the rate times the index price over the five live minutes
+        assertEq(
+            feeCum - feeCumBefore,
+            uint256(1_000) * 1e14 * (1960e18 * 5 minutes) / (365 days * 1e18),
+            "outage holding fee charged"
+        );
     }
 }

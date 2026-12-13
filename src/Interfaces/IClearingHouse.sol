@@ -61,7 +61,9 @@ interface IClearingHouse {
     ///         the index, settled with funding and routed to the market's fee router.
     struct HoldingFee {
         uint256 rateBpsPerYear; // fee per year on notional, in bps
-        uint256 cumulativeX18; // fee accrued per unit of notional since the market's first rate (1e18 = 100%)
+        // Fee accrued per unit of base since the market's first rate, in quote value (1e18): the rate
+        // times the index price integrated over the live funding time (vAMM.liveIndexSeconds)
+        uint256 cumulativeX18;
         uint256 updatedAt; // last time cumulativeX18 was brought up to date
     }
 

@@ -118,6 +118,13 @@ interface IVAMM {
     /// @notice liveFundingSeconds including the time the next accrual would add now.
     function currentLiveFundingSeconds() external view returns (uint256);
 
+    /// @notice The index price integrated over the live funding seconds (index 1e18 times seconds):
+    ///         the holding fee's clock, so the fee follows the index over time.
+    function liveIndexSeconds() external view returns (uint256);
+
+    /// @notice liveIndexSeconds including what the next accrual would add now.
+    function currentLiveIndexSeconds() external view returns (uint256);
+
     /// @notice Optional trading pause (e.g., after lastTradeTimestamp for dated futures). Closing-only is enforced by CH.
     function pauseSwaps(bool paused) external;
 

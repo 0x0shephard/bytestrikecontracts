@@ -156,16 +156,21 @@ contract ClearingHouseFunding is ClearingHouseLogicBase {
     }
 
     /// @dev Brings the market's holding fee index up to the vAMM's funding clock: the current rate is
-    ///      accrued over the seconds funding has accrued since the last call (vAMM.liveFundingSeconds),
-    ///      so time funding skips (market paused, quote or index oracle down, gaps past the 1 hour
-    ///      cap) is never charged, and the live time a pause or other vAMM flush accrued before it
-    ///      is. Call after the vAMM's clock was moved. Returns the index.
+    ///      accrued over the index-weighted seconds funding has accrued since the last call
+    ///      (vAMM.liveIndexSeconds: each live second times the index current in it, as funding
+    ///      prices it), so the fee per unit of base is the rate times the index integrated over time
+    ///      and a position's fee does not depend on when it is settled. Time funding skips (market
+    ///      paused, quote or index oracle down, gaps past the 1 hour cap) is never charged, and the
+    ///      live time a pause or other vAMM flush accrued before it is. Call after the vAMM's clock
+    ///      was moved. Returns the index.
     function _accrueHoldingFee(bytes32 marketId, address vamm) internal returns (uint256) {
         IClearingHouse.HoldingFee storage h = holdingFees[marketId];
-        uint256 live = IVAMM(vamm).liveFundingSeconds();
-        uint256 at = holdingFeeLiveSecondsAt[marketId];
-        if (live > at) h.cumulativeX18 += h.rateBpsPerYear * 1e14 * (live - at) / 365 days;
-        holdingFeeLiveSecondsAt[marketId] = live;
+        uint256 live = IVAMM(vamm).liveIndexSeconds();
+        uint256 at = holdingFeeIndexSecondsAt[marketId];
+        if (live > at) {
+            h.cumulativeX18 = _holdingFeeGrowth(h, live, at);
+            holdingFeeIndexSecondsAt[marketId] = live;
+        }
         h.updatedAt = block.timestamp;
         return h.cumulativeX18;
     }

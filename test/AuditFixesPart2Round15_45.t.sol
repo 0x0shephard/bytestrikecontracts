@@ -143,7 +143,9 @@ abstract contract Round15FundingClockBase is BaseTest {
         );
         assertEq(vamm.cumulativeShortPayPerUnitX18(), shortPayBefore, "short funding");
         (, uint256 fee,) = clearingHouse.holdingFees(ETH_PERP);
-        assertEq(fee - feeBefore, FEE_RATE_BPS * 1e14 * secs / 365 days, "holding fee");
+        // The fee index grows by the rate times the index over the time (finding 26), up to a wei of
+        // rounding per accrual
+        assertApproxEqAbs(fee - feeBefore, FEE_RATE_BPS * 1e14 * (INDEX * secs) / (365 days * 1e18), 3, "holding fee");
     }
 }
 

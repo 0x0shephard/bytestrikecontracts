@@ -99,6 +99,13 @@ contract vAMM is Initializable, UUPSUpgradeable, Ownable2StepUpgradeable, IVAMM 
 	///         ClearingHouse's holding fee, measured in these seconds, runs on exactly the funding clock.
 	uint256 public liveFundingSeconds;
 
+	// ========= Index-weighted live funding time (appended storage) =========
+	/// @notice The index price integrated over liveFundingSeconds (1e18 quote per base unit, times
+	///         seconds): each stretch an accrual adds is weighted by the index current in it, as its
+	///         funding is (_fundingSegments). ClearingHouse's holding fee is the rate times the growth of
+	///         this sum, so a position's fee is the price path's integral, whenever it is settled.
+	uint256 public liveIndexSeconds;
+
 	// ========= Events =========
 	event Initialized(
 		address indexed owner,
@@ -481,6 +488,12 @@ contract vAMM is Initializable, UUPSUpgradeable, Ownable2StepUpgradeable, IVAMM 
 		return liveFundingSeconds + live;
 	}
 
+	/// @notice liveIndexSeconds including what the next accrual would add now.
+	function currentLiveIndexSeconds() external view returns (uint256) {
+		(FundingDeltas memory d,) = _pendingFunding();
+		return liveIndexSeconds + d.indexSeconds;
+	}
+
 	function currentCumulativeLongPayPerUnitX18() external view returns (uint256) {
 		(FundingDeltas memory d,) = _pendingFunding();
 		return _cumulativeLongPayPerUnitX18 + d.longPay;
@@ -661,6 +674,8 @@ contract vAMM is Initializable, UUPSUpgradeable, Ownable2StepUpgradeable, IVAMM 
 		uint256 shortReceive;
 		uint256 longSurplus;
 		uint256 shortSurplus;
+		// The live seconds the accrual books, each times the index it is priced at
+		uint256 indexSeconds;
 	}
 
 	/// @notice Most index updates one accrual walks back through. The seconds before the oldest walked
@@ -752,6 +767,7 @@ contract vAMM is Initializable, UUPSUpgradeable, Ownable2StepUpgradeable, IVAMM 
 			if (runSeconds != 0) {
 				uint256 timeElapsed = runSeconds < budget ? runSeconds : budget;
 				budget -= timeElapsed;
+				d.indexSeconds += runPrice * timeElapsed;
 				if (book && runPrice != 0) _bookFunding(d, _fundingRateX18(markX18, runPrice, timeElapsed));
 			}
 			runPrice = price;
@@ -856,6 +872,7 @@ contract vAMM is Initializable, UUPSUpgradeable, Ownable2StepUpgradeable, IVAMM 
 			for (uint256 i = 0; i < segs.length; i++) found += segs[i].liveSeconds;
 			if (found < MAX_FUNDING_ELAPSED && found < to - lastFundingTimestamp) emit FundingSkipped(nowTs);
 			liveFundingSeconds += live;
+			if (d.indexSeconds != 0) liveIndexSeconds += d.indexSeconds;
 			_cumulativeLongPayPerUnitX18 += d.longPay;
 			_cumulativeLongReceivePerUnitX18 += d.longReceive;
 			_cumulativeShortPayPerUnitX18 += d.shortPay;

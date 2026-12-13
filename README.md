@@ -641,14 +641,17 @@ if (canLiquidate) {
 ### Holding Fee
 - Optional per market, set by the owner with `setHoldingFeeRate(marketId, rateBpsPerYear)` (0 = off,
   at most 10,000 = 100% a year); a change applies from the moment it is set
-- Every open position pays `|size| * indexPrice * rate * time` at each funding settlement, so a
+- Every open position pays `|size| * rate * (integral of indexPrice over time)` at each funding settlement, so a
   delta-neutral pair parked on the gross OI cap pays for the capacity it blocks
 - Charged after funding, up to the position's margin plus free collateral, and booked to the market's
   fee router like a trade fee (pushed by `sweepFees`); without a router it goes to the funding
   surplus. What the balance cannot pay is carried as funding debt (the position becomes liquidatable)
   and goes to the insurance fund once paid
-- The fee runs on the vAMM's funding clock (`vAMM.liveFundingSeconds`): it is charged for exactly the
-  seconds funding accrues. Time in which funding is skipped (market paused, quote or index oracle down)
+- The fee runs on the vAMM's funding clock, weighted by the index (`vAMM.liveIndexSeconds`): each live
+  second is priced at the index current in it, the same stretches and prices funding uses, so the fee
+  per unit of base is the rate times the index integrated over time. A position's fee does not depend
+  on when it is settled (by its holder or by anyone calling `settleFunding`), only on the index path.
+  It is charged for exactly the seconds funding accrues. Time in which funding is skipped (market paused, quote or index oracle down)
   is not charged, the live time before a pause or an oracle outage still is, and a gap no settlement
   observes counts at most one hour (`MAX_FUNDING_ELAPSED`), as for funding, so the funding keeper's
   30-minute cadence also keeps the holding fee whole. A rate change first brings the market's funding

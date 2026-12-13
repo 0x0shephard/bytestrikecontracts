@@ -100,7 +100,8 @@ contract AuditFixesPart2Rescan45Test is BaseTest {
         assertEq(vamm.liveFundingSeconds() - liveBefore, 600);
         assertEq(vamm.cumulativeLongPayPerUnitX18(), earnedBeforeOutage);
         (, uint256 feeAfter,) = clearingHouse.holdingFees(ETH_PERP);
-        assertEq(feeAfter - feeBefore, uint256(1000) * 1e14 * 600 / (365 days));
+        // the rate times the index over the time (finding 26)
+        assertApproxEqAbs(feeAfter - feeBefore, uint256(1000) * 1e14 * (1960e18 * 600) / (365 days * 1e18), 3);
 
         // a payer is settled as usual once the price is back
         vm.warp(t0 + 950);
@@ -133,7 +134,7 @@ contract AuditFixesPart2Rescan45Test is BaseTest {
         assertEq(vamm.liveFundingSeconds() - liveBefore, 900);
         assertEq(vamm.cumulativeLongPayPerUnitX18(), earnedPay);
         (, uint256 feeAfter,) = clearingHouse.holdingFees(ETH_PERP);
-        assertEq(feeAfter - feeBefore, uint256(1000) * 1e14 * 900 / (365 days));
+        assertApproxEqAbs(feeAfter - feeBefore, uint256(1000) * 1e14 * (1960e18 * 900) / (365 days * 1e18), 3);
     }
 }
 
@@ -336,7 +337,8 @@ contract AuditFixesPart2Rescan45AdapterTest is BaseTest {
 
         // The 25 live minutes since the last settlement are below the one-hour cap and unclamped
         uint256 expectedFunding = (mark - INDEX_PRICE) * FUNDING_K * LIVE_GAP / (1 days * 1e18);
-        uint256 expectedHolding = 1_000 * 1e14 * LIVE_GAP / 365 days;
+        // the rate times the index over the time (finding 26)
+        uint256 expectedHolding = 1_000 * 1e14 * (INDEX_PRICE * LIVE_GAP) / (365 days * 1e18);
         assertGt(expectedFunding, 0);
         assertLt(expectedFunding, FUNDING_MAX_BPS_PER_HOUR * LIVE_GAP * INDEX_PRICE / (1 hours * 10_000));
         assertGt(expectedHolding, 0);

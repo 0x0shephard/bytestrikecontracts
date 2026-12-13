@@ -89,7 +89,8 @@ contract ClearingHouse is Initializable, Ownable2StepUpgradeable, UUPSUpgradeabl
     /// @notice Per-market holding fee rate and accrual index (see ClearingHouseFunding.setHoldingFeeRate).
     /// @dev Mirrored in ClearingHouseFunding, which accrues and charges it at funding settlement.
     mapping(bytes32 marketId => HoldingFee) public holdingFees; // slot 18
-    /// @dev vAMM.liveFundingSeconds at the market's last holding fee accrual (ClearingHouseFunding).
+    /// @dev vAMM.liveFundingSeconds at the market's last holding fee accrual before the fee followed
+    ///      the index (no longer read; see holdingFeeIndexSecondsAt).
     mapping(bytes32 marketId => uint256) internal holdingFeeLiveSecondsAt; // slot 19
 
     /// @notice Margin each position received through depositMargin and may not take out again with
@@ -117,6 +118,10 @@ contract ClearingHouse is Initializable, Ownable2StepUpgradeable, UUPSUpgradeabl
     ///         (IClearingHouse.ShortfallStats).
     /// @dev Mirrored in ClearingHouseLogicBase.
     mapping(address quoteToken => ShortfallStats) public shortfallStats; // slot 23
+
+    /// @dev vAMM.liveIndexSeconds at the market's last holding fee accrual (ClearingHouseFunding).
+    ///      Replaces holdingFeeLiveSecondsAt (slot 19, no longer read) as the holding fee's clock.
+    mapping(bytes32 marketId => uint256) internal holdingFeeIndexSecondsAt; // slot 24
 
     /// @notice Band used when a market has none set: 5%.
     uint256 public constant DEFAULT_LIQUIDATION_PRICE_BAND_BPS = 500;
