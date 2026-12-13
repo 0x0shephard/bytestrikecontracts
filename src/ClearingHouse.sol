@@ -134,6 +134,9 @@ contract ClearingHouse is Initializable, Ownable2StepUpgradeable, UUPSUpgradeabl
     /// @dev Token units the protocol's owed penalty share of each position was booked from
     ///      (PositionView.liquidationPenaltyOwed is their value): the episode end collects no more.
     mapping(address account => mapping(bytes32 marketId => uint256 units)) internal liquidationPenaltyOwedUnits; // slot 27
+    /// @dev Fraction of a token unit of each market's funding surplus share paid but not yet booked to
+    ///      fundingSurplus (it is booked in whole units); held in the pot until it adds up to a unit.
+    mapping(bytes32 marketId => uint256 valueX18) internal fundingSurplusCarryX18; // slot 28
 
     /// @notice Band used when a market has none set: 5%.
     uint256 public constant DEFAULT_LIQUIDATION_PRICE_BAND_BPS = 500;

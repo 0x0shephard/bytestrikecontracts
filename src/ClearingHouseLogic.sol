@@ -495,6 +495,10 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
     /// less the surplus share (dropped), goes through the shortfall waterfall into the market's
     /// pot (_coverShortfall with toPot). What is paid goes into the pot, the surplus share last.
     /// The voluntary cap bounds what the balance keeps (_capUnits), as in _chargeFunding.
+    /// As in _chargeToPot, the position's funding rounding credit is taken off the debt first (the
+    /// surplus share it covers is booked out of the pot, which holds the credit's units), what the
+    /// debt's rounding up takes beyond it becomes the credit, and the surplus share's fraction of a
+    /// unit is carried for the market (_bookSurplus).
     /// Returns the nominal margin a voluntary close or flip used to pay the debt (_marginUsed, on the
     /// value the debit removed), which a flip cuts from the margin it keeps.
     function _settleFundingDebt(
@@ -513,8 +517,28 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
             _chargeToPot(account, marketId, position, quoteToken, debt, surplusX18);
             return 0;
         }
+        uint256 credit = position.fundingRoundCreditX18;
+        uint256 used = credit < debt ? credit : debt;
+        debt -= used;
         uint256 owed = _pnlToQuoteUnits(debt, quoteToken, true);
-        uint256 surplusUnits = _pnlToQuoteUnits(surplusX18, quoteToken, false);
+        // The debt is paid in full (a voluntary trade reverts otherwise, a liquidation's shortfall is
+        // covered into the pot), so the units beyond it are the new credit.
+        credit = credit - used + Calculations.mulDiv(owed, 1e18, _baseUnitOf(quoteToken)) - debt;
+        if (credit != position.fundingRoundCreditX18) position.fundingRoundCreditX18 = credit;
+        uint256 surplusUnits = _bookSurplus(marketId, quoteToken, surplusX18);
+        if (surplusUnits > owed) {
+            // The surplus share the credit covered comes out of the pot, which holds its units.
+            uint256 pot = fundingPot[marketId];
+            uint256 take = surplusUnits - owed;
+            if (take > pot) take = pot;
+            if (take != 0) {
+                fundingPot[marketId] = pot - take;
+                fundingSurplus[marketId] += take;
+                emit IClearingHouse.FundingPotMoved(marketId, account, -int256(take), 0);
+            }
+            surplusUnits = owed;
+        }
+        if (owed == 0) return 0;
         if (isLiquidation) {
             _debitOrCover(account, marketId, quoteToken, owed, type(uint256).max, surplusUnits, true);
             return debt;

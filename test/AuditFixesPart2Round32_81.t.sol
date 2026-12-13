@@ -144,4 +144,40 @@ contract AuditFixesPart2Round32_81Test is BaseTest {
             aliceCharged + bobCharged
         );
     }
+
+    /// @dev Settling a payer `n` times books, in total, the same surplus share (within one unit) as
+    ///      settling it once at the end: each settlement's fraction of a unit is carried for the
+    ///      market instead of staying in the pot.
+    function testFuzz_RepeatedSettlementsMoveAtMostOneSurplusUnit(uint8 nRaw, uint16 stepRaw) public {
+        uint256 n = bound(nRaw, 2, 40);
+        // The whole period stays within the one hour funding gap cap, so both settle the same funding
+        uint256 step = bound(stepRaw, 1, 3600 / n);
+        fundAndDeposit(alice, 10_000 * U);
+        fundAndDeposit(bob, 10_000 * U);
+        address carol = makeAddr("carol");
+        fundAndDeposit(carol, 100_000 * U);
+        vm.prank(carol);
+        clearingHouse.openPosition(ETH_PERP, false, 1e18, 0);
+        vm.prank(alice);
+        clearingHouse.openPosition(ETH_PERP, true, 1e18, 0);
+        vm.prank(bob);
+        clearingHouse.openPosition(ETH_PERP, true, 1e18, 0);
+        assertGt(vamm.getMarkPrice(), oracle.getPrice());
+
+        uint256 t0 = vm.getBlockTimestamp();
+        uint256 snap = vm.snapshotState();
+        for (uint256 i = 1; i <= n; i++) {
+            vm.warp(t0 + i * step);
+            clearingHouse.settleFunding(ETH_PERP, alice);
+        }
+        uint256 surplusMany = clearingHouse.fundingSurplus(ETH_PERP);
+
+        vm.revertToState(snap);
+        vm.warp(t0 + n * step);
+        clearingHouse.settleFunding(ETH_PERP, alice);
+        uint256 surplusOnce = clearingHouse.fundingSurplus(ETH_PERP);
+
+        assertGt(surplusOnce, 0, "no surplus");
+        assertApproxEqAbs(surplusMany, surplusOnce, 1, "repeated settlements moved surplus into the pot");
+    }
 }

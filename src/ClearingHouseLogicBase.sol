@@ -50,6 +50,7 @@ abstract contract ClearingHouseLogicBase {
     mapping(address => mapping(address => mapping(address => IClearingHouse.KeeperShare))) internal deferredKeeperShares; // slot 25
     mapping(address => mapping(address => uint256)) internal _deferredKeeperTotal; // slot 26
     mapping(address => mapping(bytes32 => uint256)) internal liquidationPenaltyOwedUnits; // slot 27
+    mapping(bytes32 => uint256) internal fundingSurplusCarryX18; // slot 28
 
     uint256 internal constant BPS_DENOMINATOR = 10_000;
     /// @dev Mirrors ClearingHouse.DEFAULT_LIQUIDATION_PRICE_BAND_BPS and MIN_LIQUIDATION_BAND_BPS.
@@ -699,6 +700,9 @@ abstract contract ClearingHouseLogicBase {
     ///      debit's rounding takes beyond it becomes the credit (_roundingExcessX18). The surplus share
     ///      the credit covers is booked to fundingSurplus out of the pot. So repeated settlements of a
     ///      position take the round-up once in total, and no caller can charge it once per call.
+    ///      The surplus share is booked in whole units; the fraction of a unit below that stays in the
+    ///      pot and is carried for the market (_bookSurplus), so repeated settlements do not move a
+    ///      unit of surplus into the pot each.
     function _chargeToPot(
         address account,
         bytes32 marketId,
@@ -721,7 +725,7 @@ abstract contract ClearingHouseLogicBase {
         uint256 carried = payingSurplusX18 < unpaidX18 ? payingSurplusX18 : unpaidX18;
         position.fundingDebt += unpaidX18;
         position.fundingDebtSurplus += carried;
-        uint256 toSurplus = _pnlToQuoteUnits(surplusX18 - carried, quoteToken, false);
+        uint256 toSurplus = _bookSurplus(marketId, quoteToken, surplusX18 - carried);
         if (toSurplus > paid) {
             // The surplus share the credit covered comes out of the pot, which holds its units.
             uint256 pot = fundingPot[marketId];
@@ -738,6 +742,18 @@ abstract contract ClearingHouseLogicBase {
             fundingPot[marketId] += paid - toSurplus;
             emit IClearingHouse.FundingPotMoved(marketId, account, int256(paid - toSurplus), 0);
         }
+    }
+
+    /// @dev Whole token units of the market's surplus share to book for a paid share worth `shareX18`
+    ///      plus the fraction of a unit earlier bookings left (fundingSurplusCarryX18); the fraction
+    ///      this leaves is carried to the next booking. The carried fraction's units are in the pot:
+    ///      every caller puts what it paid beyond the units booked to the surplus there.
+    function _bookSurplus(bytes32 marketId, address quoteToken, uint256 shareX18) internal returns (uint256 units) {
+        uint256 carry = fundingSurplusCarryX18[marketId];
+        uint256 s = shareX18 + carry;
+        units = _pnlToQuoteUnits(s, quoteToken, false);
+        uint256 left = s - Calculations.mulDiv(units, 1e18, _baseUnitOf(quoteToken));
+        if (left != carry) fundingSurplusCarryX18[marketId] = left;
     }
 
     /// @dev Debits up to `debitX18` of funding (converted at the fixed PnL rate, rounded up) from the
