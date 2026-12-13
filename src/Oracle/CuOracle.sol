@@ -7,6 +7,8 @@ import {Ownable, Ownable2Step} from "@openzeppelin/contracts/access/Ownable2Step
 ///      registered markets' adapters that read it (0 when there is none).
 interface ICuOracleFreshness {
     function minActiveMaxAge(address cuOracle) external view returns (uint256);
+
+    function isOracleAssetRead(address source, bytes32 assetId) external view returns (bool);
 }
 
 /**
@@ -45,6 +47,8 @@ contract CuOracle is Ownable2Step {
     error RenounceOwnershipDisabled();
     error CadenceExceedsFreshness(uint256 cadence, uint256 smallestMaxAge);
     error MarketRegistryInUse();
+    error MarketRegistryNotSet();
+    error AssetInUse();
 
     // --- Constants ---
     uint256 public constant BPS_DENOMINATOR = 10_000;
@@ -291,7 +295,8 @@ contract CuOracle is Ownable2Step {
      * updateMinTimeInterval and updateCommitRevealDelay keep
      * max(minTimeInterval, minCommitRevealDelay) + minCommitRevealDelay <= the smallest such bound,
      * so the earliest next reveal can always land before the current price goes stale. The registry
-     * cannot be replaced while one of its markets still reads this oracle through a bounded adapter.
+     * cannot be replaced while one of its markets still reads this oracle through any adapter, and
+     * removeAsset refuses an asset one of its markets reads.
      * @param _marketRegistry The registry; its current freshness limit must already hold.
      */
     function setMarketRegistry(address _marketRegistry) external onlyOwner {
@@ -299,7 +304,7 @@ contract CuOracle is Ownable2Step {
         address current = marketRegistry;
         if (
             current != address(0) && current != _marketRegistry
-                && ICuOracleFreshness(current).minActiveMaxAge(address(this)) != 0
+                && ICuOracleFreshness(current).isOracleAssetRead(address(this), bytes32(0))
         ) revert MarketRegistryInUse();
         marketRegistry = _marketRegistry;
         _checkCadence(minTimeInterval, minCommitRevealDelay);
@@ -359,11 +364,16 @@ contract CuOracle is Ownable2Step {
     }
 
     /**
-     * @dev Removes an asset from the oracle and clears its pending data.
+     * @dev Removes an asset from the oracle and clears its pending data. Reverts while the market
+     * registry is not set, or while one of its markets' adapters reads the asset: its closes and
+     * liquidations would revert until the asset was restored.
      * @param _assetId The identifier of the asset to remove.
      */
     function removeAsset(bytes32 _assetId) external onlyOwner {
         if (!supportedAssets[_assetId]) revert AssetNotRegistered();
+        address registry = marketRegistry;
+        if (registry == address(0)) revert MarketRegistryNotSet();
+        if (ICuOracleFreshness(registry).isOracleAssetRead(address(this), _assetId)) revert AssetInUse();
 
         delete supportedAssets[_assetId];
         delete priceCommits[_assetId];

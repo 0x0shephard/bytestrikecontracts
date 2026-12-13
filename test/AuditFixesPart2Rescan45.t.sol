@@ -298,6 +298,7 @@ contract AuditFixesPart2Rescan45AdapterTest is BaseTest {
     function setUp() public override {
         super.setUp();
         underlying = new MultiAssetOracle();
+        underlying.setMarketRegistry(address(marketRegistry));
         underlying.registerAsset(ASSET_ID, INDEX_PRICE);
         adapter = new MultiAssetOracleAdapter(address(underlying), ASSET_ID, MAX_AGE);
     }
@@ -353,6 +354,7 @@ contract AuditFixesPart2Rescan45AdapterTest is BaseTest {
         vm.warp(block.timestamp + 30 days);
         assertEq(unbounded.priceUnavailableSince(""), 0);
 
+        // no market reads the asset through this registry, so the oracle may remove it
         underlying.removeAsset(ASSET_ID);
         assertEq(adapter.priceUnavailableSince(""), 0);
     }

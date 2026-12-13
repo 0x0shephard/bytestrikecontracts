@@ -136,6 +136,9 @@ contract DeployBytestrike_BattleChain is BCScript {
         // ===== 5. MarketRegistry =====
         MarketRegistry marketRegistry = new MarketRegistry();
         console.log("MarketRegistry deployed at:", address(marketRegistry));
+        // MarketRegistry only lists an adapter whose oracle names it, so the oracle can refuse to remove
+        // an asset a listed market reads
+        cuOracle.setMarketRegistry(address(marketRegistry));
 
         // ===== 6. CollateralVault =====
         CollateralVault vault = new CollateralVault();

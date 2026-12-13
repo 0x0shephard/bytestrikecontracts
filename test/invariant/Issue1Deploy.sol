@@ -74,6 +74,8 @@ abstract contract Issue1Deploy is Test {
         sys.vault = new CollateralVault();
         sys.vault.setOracle(address(sys.qOracle));
         sys.reg = new MarketRegistry();
+        // the registry only lists adapters whose oracle names it (so the oracle cannot remove a read asset)
+        sys.cu.setMarketRegistry(address(sys.reg));
         ClearingHouseLogic chLogic = new ClearingHouseLogic();
         ClearingHouse chImpl = new ClearingHouse(address(chLogic), address(new ClearingHouseFunding()));
         sys.ch = ClearingHouse(

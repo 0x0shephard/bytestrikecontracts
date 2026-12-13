@@ -789,6 +789,7 @@ contract AuditFixesPart2Round15_45IndexTest is Round15FundingClockBase {
 
     function test_MultiAssetIndexRecoverySkipsTheRestOfTheOutage() public {
         MultiAssetOracle underlying = new MultiAssetOracle();
+        underlying.setMarketRegistry(address(marketRegistry));
         underlying.registerAsset(ASSET, INDEX);
         MultiAssetOracleAdapter multi = new MultiAssetOracleAdapter(address(underlying), ASSET, MAX_AGE);
         vm.prank(admin);

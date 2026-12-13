@@ -21,6 +21,7 @@ contract AuditFixesPart2Round32_45MultiTest is Round15FundingClockBase {
     function setUp() public override {
         super.setUp();
         underlying = new MultiAssetOracle();
+        underlying.setMarketRegistry(address(marketRegistry));
         underlying.registerAsset(ASSET, INDEX);
         adapter = new MultiAssetOracleAdapter(address(underlying), ASSET, MAX_AGE);
         u0 = underlying.lastUpdated(ASSET);

@@ -47,6 +47,11 @@ contract FixH100Oracle is Script {
         // Move the H100 market (registry and vAMM) to the new oracle
         console.log("Step 2: Updating H100 market oracle...");
         MarketRegistry registry = MarketRegistry(vm.envAddress("MARKET_REGISTRY"));
+        // MarketRegistry only lists an adapter whose MultiAssetOracle names it, so the oracle can refuse
+        // to remove an asset a listed market reads (setMarketRegistry, oracle owner)
+        if (MultiAssetOracle(MULTI_ASSET_ORACLE).marketRegistry() != address(registry)) {
+            MultiAssetOracle(MULTI_ASSET_ORACLE).setMarketRegistry(address(registry));
+        }
         bytes32 marketId = vm.envBytes32("MARKET_ID");
         require(registry.getMarket(marketId).vamm == H100_VAMM, "market is not the H100 vAMM");
         registry.setOracle(marketId, address(h100Adapter));

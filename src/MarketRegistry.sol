@@ -187,12 +187,52 @@ contract MarketRegistry is IMarketRegistry, AccessControlDefaultAdminRules {
     ///      not bounded.
     function _checkOracleCadence(address oracle) private view {
         (address cuOracle, uint256 maxAge) = _cuOracleAdapter(oracle);
-        if (maxAge == 0) return;
+        if (maxAge == 0) {
+            _requireSourceNamesThis(oracle);
+            return;
+        }
         ICuOracleCadence cu = ICuOracleCadence(cuOracle);
         require(cu.marketRegistry() == address(this), "CuOracle registry mismatch");
         uint256 interval = cu.minTimeInterval();
         uint256 delay = cu.minCommitRevealDelay();
         require((interval > delay ? interval : delay) + delay <= maxAge, "Oracle cadence exceeds maxAge");
+    }
+
+    /// @dev An adapter that reads a CuOracle or MultiAssetOracle is only listed when that oracle names
+    ///      this registry, whatever the adapter's staleness bound: the oracle refuses to remove an asset
+    ///      a market reads (and to swap its registry while one does) only on the answer of the registry
+    ///      it names (isOracleAssetRead). A source that does not expose marketRegistry() is not one of
+    ///      those oracles and is not checked.
+    function _requireSourceNamesThis(address oracle) private view {
+        (address source,) = _adapterAsset(oracle);
+        if (source == address(0)) return;
+        (bool ok, bytes memory ret) = source.staticcall(abi.encodeWithSignature("marketRegistry()"));
+        if (!ok || ret.length != 32) return;
+        require(abi.decode(ret, (address)) == address(this), "Oracle registry mismatch");
+    }
+
+    /// @inheritdoc IMarketRegistry
+    function isOracleAssetRead(address source, bytes32 assetId) external view override returns (bool) {
+        uint256 n = marketIds.length;
+        for (uint256 i = 0; i < n; i++) {
+            (address src, bytes32 id) = _adapterAsset(markets[marketIds[i]].oracle);
+            if (src != address(0) && src == source && (assetId == bytes32(0) || id == assetId)) return true;
+        }
+        return false;
+    }
+
+    /// @dev The oracle contract and asset an adapter reads (CuOracleAdapter.cuOracle or
+    ///      MultiAssetOracleAdapter.oracle, and assetId), else (0, 0).
+    function _adapterAsset(address oracle) private view returns (address source, bytes32 id) {
+        (bool ok, bytes memory ret) = oracle.staticcall(abi.encodeWithSignature("cuOracle()"));
+        if (!ok || ret.length != 32) {
+            (ok, ret) = oracle.staticcall(abi.encodeWithSignature("oracle()"));
+            if (!ok || ret.length != 32) return (address(0), bytes32(0));
+        }
+        source = abi.decode(ret, (address));
+        (ok, ret) = oracle.staticcall(abi.encodeWithSignature("assetId()"));
+        if (!ok || ret.length != 32) return (address(0), bytes32(0));
+        id = abi.decode(ret, (bytes32));
     }
 
     /// @dev The CuOracle and maxAge of `oracle` when it is a CuOracleAdapter, else (0, 0).

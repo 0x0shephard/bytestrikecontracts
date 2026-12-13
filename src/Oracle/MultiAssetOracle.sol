@@ -3,6 +3,11 @@ pragma solidity 0.8.28;
 
 import {Ownable, Ownable2Step} from "@openzeppelin/contracts/access/Ownable2Step.sol";
 
+/// @dev MarketRegistry's view of which oracle assets its markets read.
+interface IMarketRegistryAssetUse {
+    function isOracleAssetRead(address source, bytes32 assetId) external view returns (bool);
+}
+
 /**
  * @title MultiAssetOracle
  * @notice Simple oracle that stores index prices for multiple assets with owner update capability
@@ -16,6 +21,10 @@ contract MultiAssetOracle is Ownable2Step {
     error InvalidAssetId();
     error AssetNotRegistered();
     error AssetAlreadyRegistered();
+    error InvalidAddress();
+    error MarketRegistryNotSet();
+    error MarketRegistryInUse();
+    error AssetInUse();
 
     // --- State Variables ---
     /// @notice Mapping from assetId to price in 1e18 format
@@ -37,10 +46,15 @@ contract MultiAssetOracle is Ownable2Step {
     /// @notice Mapping to track registered assets
     mapping(bytes32 => bool) public registeredAssets;
 
+    /// @notice The MarketRegistry whose markets read this oracle through MultiAssetOracleAdapters.
+    ///         MarketRegistry only lists such an adapter when this names it.
+    address public marketRegistry;
+
     // --- Events ---
     event PriceUpdated(bytes32 indexed assetId, uint256 indexed newPrice, uint256 timestamp);
     event AssetRegistered(bytes32 indexed assetId, uint256 initialPrice);
     event AssetRemoved(bytes32 indexed assetId);
+    event MarketRegistrySet(address indexed marketRegistry);
 
     // --- Modifiers ---
     modifier assetExists(bytes32 assetId) {
@@ -70,9 +84,29 @@ contract MultiAssetOracle is Ownable2Step {
         emit PriceUpdated(assetId, initialPrice, block.timestamp);
     }
 
-    /// @notice Remove an asset from the oracle
+    /// @notice Names the MarketRegistry whose markets read this oracle. It cannot be replaced while
+    ///         one of its markets still reads this oracle through an adapter, so a swap cannot hide a
+    ///         read from removeAsset.
+    /// @param _marketRegistry The registry
+    function setMarketRegistry(address _marketRegistry) external onlyOwner {
+        if (_marketRegistry == address(0)) revert InvalidAddress();
+        address current = marketRegistry;
+        if (
+            current != address(0) && current != _marketRegistry
+                && IMarketRegistryAssetUse(current).isOracleAssetRead(address(this), bytes32(0))
+        ) revert MarketRegistryInUse();
+        marketRegistry = _marketRegistry;
+        emit MarketRegistrySet(_marketRegistry);
+    }
+
+    /// @notice Remove an asset from the oracle. Reverts while the market registry is not set, or while
+    ///         one of its markets' adapters reads the asset: its closes and liquidations would revert
+    ///         until the asset was restored.
     /// @param assetId The asset identifier to remove
     function removeAsset(bytes32 assetId) external onlyOwner assetExists(assetId) {
+        address registry = marketRegistry;
+        if (registry == address(0)) revert MarketRegistryNotSet();
+        if (IMarketRegistryAssetUse(registry).isOracleAssetRead(address(this), assetId)) revert AssetInUse();
         delete registeredAssets[assetId];
         delete prices[assetId];
         delete lastUpdated[assetId];

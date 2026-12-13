@@ -64,6 +64,11 @@ interface IMarketRegistry {
     ///         read `cuOracle`, or 0 when there is none. CuOracle keeps its commit cadence within it.
     function minActiveMaxAge(address cuOracle) external view returns (uint256);
 
+    /// @notice Whether a registered market's oracle is an adapter that reads `assetId` of `source` (a
+    ///         CuOracle or MultiAssetOracle). `assetId` zero matches any asset of `source`. The oracles
+    ///         refuse to remove an asset, and to change their registry, while this is true.
+    function isOracleAssetRead(address source, bytes32 assetId) external view returns (bool);
+
     function addMarket(AddMarketConfig calldata config) external;
 
     function setMarketParams(

@@ -88,6 +88,9 @@ contract DeployH100Market is Script {
 
         // 3. CuOracleAdapter for H100 (maxAge=0 disables staleness check on testnet)
         CuOracleAdapter h100Adapter = new CuOracleAdapter(address(CU_ORACLE), H100_ASSET_ID, 0);
+        // MarketRegistry only lists an adapter whose CuOracle names it (CuOracle.setMarketRegistry, oracle
+        // owner), so the oracle can refuse to remove an asset a listed market reads
+        require(CU_ORACLE.marketRegistry() == address(REGISTRY), "CuOracle must name the registry first");
         console.log("H100 CuOracleAdapter: ", address(h100Adapter));
 
         // 4. New vAMM proxy — reuses the existing vAMM impl, fresh storage/state
