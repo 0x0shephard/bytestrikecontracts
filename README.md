@@ -468,12 +468,16 @@ Flow:
 6. The keeper's share and the protocol's share of the penalty are collected only from what the
    account has left after step 5: when nothing is left both are zero, the insurance fund never
    pays the keeper, and an uncollected protocol share is dropped. Both shares are also capped at
-   the balance left above what the account's open positions on the quote token would lose at the
-   index plus their funding debt (the protocol's share when its episode ends, by a liquidation,
-   a margin top-up or a funding settlement), so splitting a bankrupt position into capped calls,
-   or liquidating one position beside a bankrupt sibling, pays neither the keeper nor the
-   protocol out of collateral those losses need; the protocol share the cap drops is forgiven
-   with the episode, never owed later.
+   the balance left above what the account's open positions on the quote token would lose at
+   their liquidation fill bound (the index moved against each position by mmrBps -
+   liquidationPenaltyBps, the worst average fill a later liquidation call may get) plus their
+   funding debt (the protocol's share when its episode ends, by a liquidation, a margin top-up or
+   a funding settlement), so splitting a bankrupt position into capped calls, or liquidating one
+   position beside a bankrupt sibling, pays neither the keeper nor the protocol out of collateral
+   those losses need; the protocol share the cap drops is forgiven with the episode, never owed
+   later. A same-quote position whose index cannot be read counts as needing the whole balance:
+   the keeper's share is then zero, and an open position keeps its owed protocol share until an
+   episode end that can read every index (a fully closed one forgives it).
    Liquidating a bankrupt account is therefore unpaid work for the protocol's whitelisted keepers.
 7. The account owes nothing after the liquidation: there is no liquidation debt, no debtor state,
    no backstop and no index settlement. It trades under the ordinary rules.
@@ -774,7 +778,9 @@ non-privileged seed wallets (`SEED_LONG_PK`, `SEED_SHORT_PK`) from the environme
   loss is recognized keeps full value (first mover). Run liquidation keepers and the mark-restoring
   arbitrage promptly; the per-token withdrawal pause (`CollateralVault.setPause`) is the emergency
   tool. Fees parked on a router's vault balance are cut like any balance; `sweepFees` pays what
-  is left.
+  is left, scaling the pending trade-fee and penalty ledgers alike by the live balance over their
+  sum (as `reroutePendingFees` does), so the cut moves no value between the insurance fund and the
+  treasury.
 - **Funding keeper per account.** Receivers are paid from the pot only after payers are settled.
   Besides the market keeper (`settleFunding(marketId, address(0))`), settle every account with an
   open position (`settleFunding(marketId, account)`) at the same cadence, payers first, and

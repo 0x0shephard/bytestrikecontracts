@@ -605,6 +605,23 @@ abstract contract ClearingHouseLogicBase {
         return band < maxBand ? band : maxBand;
     }
 
+    /// @dev The pending trade-fee and penalty ledgers of `feeRouter` in `token`, cut to the router's
+    ///      live vault balance when a socialized shortfall (CollateralVault.socializeLoss) has cut it
+    ///      below their sum: both are scaled by live / (tradeFees + liqPenalties), so the cut falls on
+    ///      each ledger pro rata and the router's different splits move no value between the
+    ///      insurance fund and the treasury. The two results sum to the live balance.
+    function _livePending(address feeRouter, address token, uint256 tradeFees, uint256 liqPenalties)
+        internal
+        view
+        returns (uint256, uint256)
+    {
+        uint256 total = tradeFees + liqPenalties;
+        uint256 live = ICollateralVault(vault).balanceOf(feeRouter, token);
+        if (total <= live) return (tradeFees, liqPenalties);
+        tradeFees = Calculations.mulDiv(tradeFees, live, total);
+        return (tradeFees, live - tradeFees);
+    }
+
     /// @dev Free quote value above the reserved margin, less the protocol penalty shares still owed
     ///      on `quoteToken` (ClearingHouseViews.unowedFreeValue).
     function _unowedFreeValue(address account, address quoteToken, bytes32 marketId) internal view returns (uint256) {

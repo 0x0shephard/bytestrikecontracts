@@ -903,9 +903,10 @@ contract ClearingHouse is Initializable, Ownable2StepUpgradeable, UUPSUpgradeabl
     ///      it, and that needs the price anyway; a voluntary close of a position still owing a share
     ///      reverts in ClearingHouseLogic._applyTrade).
     ///      Units of the protocol's share (1e18 quote value) are capped, as the keeper's share, at
-    ///      the balance above what the account's open positions on the quote token would lose at the
-    ///      index plus their funding debt (_capToLossRoom), so a bankrupt sibling's losses never pay
-    ///      it; 0 without a fee router.
+    ///      the balance above what the account's open positions on the quote token would lose at
+    ///      their liquidation fill bound plus their funding debt (_capToLossRoom), so a bankrupt
+    ///      sibling's losses never pay it; 0 without a fee router. While a sibling's index cannot be
+    ///      read an open position keeps its owed share for a later episode end.
     ///      Runs in ClearingHouseLiquidation.endPenaltyEpisode.
     function _endPenaltyEpisode(address account, bytes32 marketId, uint256 kind) internal {
         _delegateTo(

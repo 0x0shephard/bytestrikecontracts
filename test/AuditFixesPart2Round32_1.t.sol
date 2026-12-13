@@ -1,0 +1,338 @@
+// SPDX-License-Identifier: MIT
+pragma solidity 0.8.28;
+
+import {BaseTest} from "./BaseTest.sol";
+import {MockOracle} from "./mocks/MockOracle.sol";
+import {vAMM} from "../src/vAMM.sol";
+import {FeeRouter} from "../src/FeeRouter.sol";
+import {IMarketRegistry} from "../src/Interfaces/IMarketRegistry.sol";
+import {IClearingHouse} from "../src/Interfaces/IClearingHouse.sol";
+import {ERC1967Proxy} from "@openzeppelin/contracts/proxy/ERC1967/ERC1967Proxy.sol";
+
+// Finding 1, round 32.
+// (1) A same-quote sibling whose index cannot be read needs the whole balance: no keeper share is
+//     paid from collateral its loss may need, and an open position keeps its owed protocol share.
+// (2) The keeper's cap reserves the open remainder's loss at the liquidation fill bound, so a
+//     liquidation split by the fill cap never sends part of the keeper's share to the waterfall.
+// (3) A socialized cut of a fee router's vault balance is shared pro rata by the trade-fee and
+//     penalty ledgers in sweepFees and reroutePendingFees.
+
+contract Round32Finding1Base is BaseTest {
+    bytes32 internal constant MARKET_B = keccak256("ETH-B-PERP");
+    MockOracle internal oracleB;
+    vAMM internal vammB;
+    address internal arb;
+
+    function setUp() public virtual override {
+        super.setUp();
+        arb = makeAddr("arb");
+        fundAndDeposit(arb, 10_000_000e18);
+    }
+
+    function _addMarketB() internal {
+        vm.startPrank(admin);
+        oracleB = new MockOracle(INITIAL_ETH_PRICE, 18);
+        bytes memory init = abi.encodeCall(
+            vAMM.initialize,
+            (
+                address(clearingHouse),
+                address(oracleB),
+                INITIAL_ETH_PRICE,
+                INITIAL_BASE_RESERVE,
+                LIQUIDITY_INDEX,
+                VAMM_FEE_BPS,
+                FUNDING_MAX_BPS_PER_HOUR,
+                FUNDING_K
+            )
+        );
+        vammB = vAMM(address(new ERC1967Proxy(address(new vAMM()), init)));
+        vammB.setRegistry(address(marketRegistry));
+        marketRegistry.addMarket(
+            IMarketRegistry.AddMarketConfig({
+                marketId: MARKET_B,
+                vamm: address(vammB),
+                oracle: address(oracleB),
+                baseAsset: address(weth),
+                quoteToken: address(usdc),
+                baseUnit: 1e18,
+                feeBps: TRADE_FEE_BPS,
+                feeRouter: address(feeRouter),
+                insuranceFund: address(insuranceFund)
+            })
+        );
+        clearingHouse.setRiskParams(
+            MARKET_B, IMR_BPS, MMR_BPS, LIQUIDATION_PENALTY_BPS, PENALTY_CAP, MAX_POSITION_SIZE, MIN_POSITION_SIZE
+        );
+        vm.stopPrank();
+    }
+
+    function _moveMarkTo(vAMM amm, bytes32 marketId, uint256 target) internal {
+        (uint256 x, uint256 y) = amm.getReserves();
+        uint256 xTarget = _sqrtBase((x * y / target) * 1e18);
+        if (xTarget == x) return;
+        vm.prank(arb);
+        clearingHouse.openPosition(marketId, xTarget < x, uint128(xTarget < x ? x - xTarget : xTarget - x), 0);
+    }
+
+    function _shortfallTotal() internal view returns (uint256) {
+        (uint256 a, uint256 b, uint256 c, uint256 d, uint256 e) = clearingHouse.shortfallStats(address(usdc));
+        return a + b + c + d + e;
+    }
+
+    function _routerHeld() internal view returns (uint256) {
+        return vault.balanceOf(address(feeRouter), address(usdc)) + usdc.balanceOf(address(feeRouter))
+            + usdc.balanceOf(address(insuranceFund)) + usdc.balanceOf(treasury);
+    }
+}
+
+contract Round32Finding1SiblingOutageTest is Round32Finding1Base {
+    bytes4 internal constant PRICE_STALE = bytes4(keccak256("CuOracleAdapter_PriceStale()"));
+
+    function setUp() public override {
+        super.setUp();
+        _addMarketB();
+    }
+
+    /// @dev Alice holds a long on ETH_PERP (A) and a deeply underwater long on MARKET_B (B), and A
+    ///      becomes liquidatable.
+    function _setup() internal {
+        _setup(true);
+    }
+
+    function _setup(bool siblingDown) internal {
+        fundAndDeposit(alice, 10_000e18);
+        vm.startPrank(alice);
+        clearingHouse.openPosition(ETH_PERP, true, 10e18, 0);
+        clearingHouse.openPosition(MARKET_B, true, 20e18, 0);
+        vm.stopPrank();
+        _moveMarkTo(vamm, ETH_PERP, INITIAL_ETH_PRICE);
+        _moveMarkTo(vammB, MARKET_B, INITIAL_ETH_PRICE);
+
+        // B's index falls far enough that its loss needs most of the balance
+        if (siblingDown) {
+            oracleB.setPrice(1_700e18);
+            _moveMarkTo(vammB, MARKET_B, 1_700e18);
+        }
+        // A's index falls until A is liquidatable
+        uint256 p = INITIAL_ETH_PRICE;
+        while (!clearingHouse.isLiquidatable(alice, ETH_PERP)) {
+            p -= 10e18;
+            setOraclePrice(p);
+        }
+        _moveMarkTo(vamm, ETH_PERP, p);
+    }
+
+    function test_UnreadableSiblingIndexPaysNoKeeperShare() public {
+        _setup();
+        uint256 keeperBefore = vault.balanceOf(liquidator, address(usdc));
+        uint256 protocolBefore = _routerHeld();
+
+        // B's index goes stale; A can still be liquidated
+        vm.mockCallRevert(address(oracleB), abi.encodeWithSignature("getPrice()"), abi.encodeWithSelector(PRICE_STALE));
+        vm.prank(liquidator);
+        clearingHouse.liquidate(alice, ETH_PERP, 10e18, 0);
+        assertEq(clearingHouse.getPosition(alice, ETH_PERP).size, 0, "A not closed");
+
+        // B's loss cannot be measured, so neither share is paid out of the balance it may need
+        assertEq(vault.balanceOf(liquidator, address(usdc)), keeperBefore, "keeper paid during sibling outage");
+        assertEq(_routerHeld(), protocolBefore, "protocol share paid during sibling outage");
+    }
+
+    function test_ReadableHealthySiblingStillPaysKeeper() public {
+        _setup(false);
+        uint256 keeperBefore = vault.balanceOf(liquidator, address(usdc));
+        vm.prank(liquidator);
+        clearingHouse.liquidate(alice, ETH_PERP, 10e18, 0);
+        assertGt(vault.balanceOf(liquidator, address(usdc)), keeperBefore, "keeper unpaid");
+    }
+
+    /// @dev A partial liquidation of A while B is unreadable keeps A's owed protocol share instead of
+    ///      forgiving it; it is collected once B's index is back.
+    function test_UnreadableSiblingKeepsOwedShareOfOpenPosition() public {
+        _setup();
+        vm.mockCallRevert(address(oracleB), abi.encodeWithSignature("getPrice()"), abi.encodeWithSelector(PRICE_STALE));
+        vm.prank(liquidator);
+        clearingHouse.liquidate(alice, ETH_PERP, 5e18, 0);
+        uint256 owed = clearingHouse.getPosition(alice, ETH_PERP).liquidationPenaltyOwed;
+        assertGt(owed, 0, "no owed share");
+        assertTrue(clearingHouse.isLiquidatable(alice, ETH_PERP), "A cured by the liquidation");
+
+        // a top-up cures A, which ends its episode while B's index is still unreadable
+        uint256 protocolBefore = _routerHeld();
+        fundAndDeposit(alice, 5_000e18);
+        vm.prank(alice);
+        clearingHouse.addMargin(ETH_PERP, 5_000e18);
+        assertFalse(clearingHouse.isLiquidatable(alice, ETH_PERP), "A still liquidatable");
+        assertEq(clearingHouse.getPosition(alice, ETH_PERP).liquidationPenaltyOwed, owed, "owed share dropped");
+        assertEq(_routerHeld(), protocolBefore, "owed share collected during sibling outage");
+
+        // once B's index is back the share is collected
+        vm.clearMockedCalls();
+        clearingHouse.settleFunding(ETH_PERP, alice);
+        assertEq(clearingHouse.getPosition(alice, ETH_PERP).liquidationPenaltyOwed, 0, "owed share not collected");
+        assertGt(_routerHeld(), protocolBefore, "owed share not routed");
+    }
+}
+
+contract Round32Finding1CappedSplitTest is Round32Finding1Base {
+    uint128 internal constant SIZE = 20e18;
+
+    function _open() internal returns (uint256 p) {
+        fundAndDeposit(alice, 3_000e18);
+        vm.prank(alice);
+        clearingHouse.openPosition(ETH_PERP, true, SIZE, 0);
+        _moveMarkTo(vamm, ETH_PERP, INITIAL_ETH_PRICE);
+        p = INITIAL_ETH_PRICE;
+        while (!clearingHouse.isLiquidatable(alice, ETH_PERP)) {
+            p -= 5e18;
+            setOraclePrice(p);
+        }
+    }
+
+    function _setIndex(uint256 p) internal {
+        setOraclePrice(p);
+        _moveMarkTo(vamm, ETH_PERP, p);
+    }
+
+    /// @dev The open remainder's loss at the liquidation fill bound (index * (1 - d) for a long).
+    function _remainderBoundLoss(uint256 p) internal view returns (uint256) {
+        IClearingHouse.PositionView memory pos = clearingHouse.getPosition(alice, ETH_PERP);
+        uint256 bound = p * (10_000 - (MMR_BPS - LIQUIDATION_PENALTY_BPS)) / 10_000;
+        if (bound >= pos.entryPriceX18) return 0;
+        return (pos.entryPriceX18 - bound) * uint256(pos.size) / 1e18;
+    }
+
+    /// @dev Dry runs the first (capped) call at index `p`: true when the balance it leaves before the
+    ///      keeper is paid lies between the remainder's loss at the index plus the full keeper share
+    ///      and its loss at the fill bound plus that share, the window where a keeper capped only by
+    ///      the loss at the index is paid from collateral the remainder's later fill needs.
+    function _inWindow(uint256 p) internal returns (bool ok, uint256 fullKeeper) {
+        uint256 snap = vm.snapshotState();
+        _setIndex(p);
+        uint256 keeper0 = vault.balanceOf(liquidator, address(usdc));
+        vm.prank(liquidator);
+        try clearingHouse.liquidate(alice, ETH_PERP, SIZE, 0) {
+            int256 left = clearingHouse.getPosition(alice, ETH_PERP).size;
+            if (left > 0) {
+                uint256 b1 = vault.balanceOf(alice, address(usdc)) + vault.balanceOf(liquidator, address(usdc)) - keeper0;
+                uint256 entry = clearingHouse.getPosition(alice, ETH_PERP).entryPriceX18;
+                uint256 needIndex = entry > p ? (entry - p) * uint256(left) / 1e18 : 0;
+                uint256 needBound = _remainderBoundLoss(p);
+                uint256 penalty = ((uint256(SIZE) - uint256(left)) * p / 1e18) * LIQUIDATION_PENALTY_BPS / 10_000;
+                fullKeeper = penalty - penalty / 2;
+                ok = b1 >= needIndex + fullKeeper + 1e18 && b1 + 1e18 < needBound + fullKeeper;
+            }
+        } catch {}
+        vm.revertToState(snap);
+    }
+
+    function test_CappedSplitNeverSendsKeeperShareToWaterfall() public {
+        uint256 p = _open();
+        bool ok;
+        uint256 fullKeeper;
+        for (uint256 i; i < 200 && !ok; i++) {
+            (ok, fullKeeper) = _inWindow(p);
+            if (!ok) p -= 1e18;
+        }
+        assertTrue(ok, "no index in the window");
+        _setIndex(p);
+
+        uint256 shortfallBefore = _shortfallTotal();
+        uint256 keeper0 = vault.balanceOf(liquidator, address(usdc));
+        vm.prank(liquidator);
+        clearingHouse.liquidate(alice, ETH_PERP, SIZE, 0);
+        uint256 keeperPaid = vault.balanceOf(liquidator, address(usdc)) - keeper0;
+        assertGt(clearingHouse.getPosition(alice, ETH_PERP).size, 0, "fill not capped");
+        // the balance left covers the remainder's loss at the fill bound
+        assertGe(vault.balanceOf(alice, address(usdc)), _remainderBoundLoss(p), "keeper paid from remainder's loss");
+        assertLt(keeperPaid, fullKeeper, "keeper share not capped");
+
+        // arbitrage restores the mark, and the remainder is liquidated at up to the bound
+        _moveMarkTo(vamm, ETH_PERP, p);
+        uint128 rest = uint128(uint256(clearingHouse.getPosition(alice, ETH_PERP).size));
+        vm.prank(liquidator);
+        clearingHouse.liquidate(alice, ETH_PERP, rest, 0);
+        assertEq(clearingHouse.getPosition(alice, ETH_PERP).size, 0, "remainder not closed");
+        assertEq(_shortfallTotal(), shortfallBefore, "waterfall paid part of the keeper's share");
+    }
+}
+
+contract Round32Finding1FeeSweepTest is BaseTest {
+    function _pauseWithdrawals(bool paused) internal {
+        vm.prank(admin);
+        vault.setPause(address(usdc), false, paused);
+    }
+
+    function _parkTradeFeeAndPenalty() internal {
+        fundAndDeposit(alice, 10_000e18);
+        fundAndDeposit(bob, 100_000e18);
+        vm.prank(alice);
+        clearingHouse.openPosition(ETH_PERP, true, 10e18, 0);
+        vm.prank(bob);
+        clearingHouse.openPosition(ETH_PERP, true, 1e18, 0);
+        _pauseWithdrawals(true);
+        vm.prank(bob);
+        clearingHouse.closePosition(ETH_PERP, 1e18, 0);
+        setOraclePrice(1_900e18);
+        vm.prank(liquidator);
+        clearingHouse.liquidate(alice, ETH_PERP, 10e18, 0);
+        _pauseWithdrawals(false);
+    }
+
+    function _cutOnePercent() internal {
+        uint256 total = vault.totalBalances(address(usdc));
+        vm.prank(address(clearingHouse));
+        vault.socializeLoss(address(usdc), total / 100);
+    }
+
+    function test_SweepAppliesCutProRata() public {
+        vm.prank(admin);
+        feeRouter.setSplits(2000, 10000);
+        _parkTradeFeeAndPenalty();
+        uint256 t = clearingHouse.pendingTradeFees(address(feeRouter), address(usdc));
+        uint256 p = clearingHouse.pendingLiqPenalties(address(feeRouter), address(usdc));
+        assertGt(t, 0);
+        assertGt(p, 0);
+
+        _cutOnePercent();
+        uint256 live = vault.balanceOf(address(feeRouter), address(usdc));
+        assertLt(live, t + p);
+        assertGt(live, t);
+
+        uint256 before = insuranceFund.totalReceived();
+        clearingHouse.sweepFees(address(feeRouter), address(usdc));
+        uint256 fundGot = insuranceFund.totalReceived() - before;
+
+        uint256 tLive = live * t / (t + p);
+        uint256 proRataFund = tLive * 2000 / 10000 + (live - tLive);
+        assertEq(fundGot, proRataFund, "cut was not applied pro rata");
+        assertEq(vault.balanceOf(address(feeRouter), address(usdc)), 0);
+        assertEq(clearingHouse.pendingTradeFees(address(feeRouter), address(usdc)), 0);
+        assertEq(clearingHouse.pendingLiqPenalties(address(feeRouter), address(usdc)), 0);
+    }
+
+    function test_RerouteAppliesCutProRata() public {
+        _parkTradeFeeAndPenalty();
+        uint256 t = clearingHouse.pendingTradeFees(address(feeRouter), address(usdc));
+        uint256 p = clearingHouse.pendingLiqPenalties(address(feeRouter), address(usdc));
+        _cutOnePercent();
+        uint256 live = vault.balanceOf(address(feeRouter), address(usdc));
+        assertLt(live, t + p);
+
+        address newRouter = _newRouter();
+        vm.prank(admin);
+        clearingHouse.reroutePendingFees(address(feeRouter), newRouter, address(usdc));
+        uint256 tLive = live * t / (t + p);
+        assertEq(clearingHouse.pendingTradeFees(newRouter, address(usdc)), tLive);
+        assertEq(clearingHouse.pendingLiqPenalties(newRouter, address(usdc)), live - tLive);
+        // the vault's share rounding after the cut can leave the moved balance one unit short
+        assertApproxEqAbs(vault.balanceOf(newRouter, address(usdc)), live, 1);
+    }
+
+    function _newRouter() internal returns (address r) {
+        vm.startPrank(admin);
+        r = address(new FeeRouter(address(usdc), address(insuranceFund), treasury, address(clearingHouse), 5000, 5000));
+        insuranceFund.setFeeRouter(r, true);
+        vm.stopPrank();
+    }
+}

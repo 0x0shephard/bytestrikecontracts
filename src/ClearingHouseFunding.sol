@@ -452,14 +452,8 @@ contract ClearingHouseFunding is ClearingHouseLogicBase {
         delete pendingTradeFees[fromRouter][token];
         delete pendingLiqPenalties[fromRouter][token];
         // A socialized shortfall may have cut the router's balance below what is booked: only what is
-        // left moves, and the rest of the booking is dropped.
-        {
-            uint256 live = ICollateralVault(vault).balanceOf(fromRouter, token);
-            if (tradeFees + liqPenalties > live) {
-                if (tradeFees > live) tradeFees = live;
-                liqPenalties = live - tradeFees;
-            }
-        }
+        // left moves, shared by the two ledgers pro rata, and the rest of the booking is dropped.
+        (tradeFees, liqPenalties) = _livePending(fromRouter, token, tradeFees, liqPenalties);
         pendingTradeFees[toRouter][token] += tradeFees;
         pendingLiqPenalties[toRouter][token] += liqPenalties;
         if (tradeFees + liqPenalties != 0) ICollateralVault(vault).seize(fromRouter, toRouter, token, tradeFees + liqPenalties);

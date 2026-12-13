@@ -131,7 +131,8 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
         // funding; what it cannot pay is not owed and the insurance fund does not top it up.
         uint256 liqIncentive = penalty - routeAmount;
         // The keeper is paid only from the balance left above what the account's open positions on
-        // the token would lose at the index, plus their funding debt (in token units at par, as a
+        // the token would lose at their liquidation fill bound (nothing while one's index cannot be
+        // read), plus their funding debt (in token units at par, as a
         // liquidation realizes them): a keeper splitting a bankrupt position into capped parts, or
         // liquidating one position of an account whose sibling is bankrupt, is never paid out of
         // collateral those losses need, which the waterfall would otherwise make good. The protocol's
@@ -431,9 +432,10 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
     ///      it, and that needs the price anyway; a voluntary close of a position still owing a share
     ///      reverts in ClearingHouseLogic._applyTrade).
     ///      Units of the protocol's share (1e18 quote value) are capped, as the keeper's share, at
-    ///      the balance above what the account's open positions on the quote token would lose at the
-    ///      index plus their funding debt (_capToLossRoom), so a bankrupt sibling's losses never pay
-    ///      it; 0 without a fee router.
+    ///      the balance above what the account's open positions on the quote token would lose at
+    ///      their liquidation fill bound plus their funding debt (_capToLossRoom), so a bankrupt
+    ///      sibling's losses never pay it; 0 without a fee router. While a sibling's index cannot be
+    ///      read an open position keeps its owed share for a later episode end.
     ///      `m` is the market when the caller has read it already, else empty (read here when needed).
     function _endPenaltyEpisode(address account, bytes32 marketId, uint256 kind, IMarketRegistry.Market memory m)
         internal
@@ -466,7 +468,11 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
                 if (position.size != 0) return;
                 revert QuoteOracleUnavailable();
             }
-            units = _capToLossRoom(account, m.quoteToken, Calculations.mulDivRoundingUp(owed, cfg.baseUnit, px));
+            uint256 need = _openLossUnits(account, m.quoteToken);
+            // A sibling whose index cannot be read needs the whole balance (_openLossUnits): an open
+            // position keeps its owed share for a later episode end instead of forgiving it.
+            if (need == type(uint256).max && position.size != 0) return;
+            units = _capToRoom(account, m.quoteToken, need, Calculations.mulDivRoundingUp(owed, cfg.baseUnit, px));
             if (kind == 1 && units > _freeUnits(account, m.quoteToken)) return;
         }
         position.liquidationPenaltyOwed = 0;
@@ -479,14 +485,29 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
     ///      waterfall would otherwise make good.
     function _capToLossRoom(address account, address quoteToken, uint256 amount) internal view returns (uint256) {
         if (amount == 0) return 0;
-        uint256 need = _openLossUnits(account, quoteToken);
+        return _capToRoom(account, quoteToken, _openLossUnits(account, quoteToken), amount);
+    }
+
+    /// @dev `amount` capped at the account's balance in `quoteToken` above `need` token units.
+    function _capToRoom(address account, address quoteToken, uint256 need, uint256 amount)
+        internal
+        view
+        returns (uint256)
+    {
         uint256 bal = ICollateralVault(vault).balanceOf(account, quoteToken);
         uint256 room = bal > need ? bal - need : 0;
         return amount < room ? amount : room;
     }
 
-    /// @dev Token units (at par, rounded up) the account's open positions on `quoteToken` would lose at
-    ///      the index, plus their funding debt; unrealized profits are not counted against the losses.
+    /// @dev Token units (at par, rounded up) the account's open positions on `quoteToken` would lose
+    ///      if liquidated now, plus their funding debt; unrealized profits are not counted against
+    ///      the losses. Each position's loss is taken at its liquidation fill bound, the index moved
+    ///      against it by mmrBps - liquidationPenaltyBps (_maxLiquidationBase): a fill capped by that
+    ///      bound leaves its remainder to later calls that may fill as far from the index, so a
+    ///      share paid now must leave room for that loss, not only the loss at the index.
+    ///      A position whose index cannot be read (no oracle, a revert or a zero price) has a loss
+    ///      that cannot be measured, so it needs the whole balance: type(uint256).max is returned
+    ///      and no share is paid while it lasts (the protocol's owed share is kept for later).
     function _openLossUnits(address account, address quoteToken) internal view returns (uint256) {
         bytes32[] memory markets = _userActiveMarkets[account];
         uint256 lossX18;
@@ -495,13 +516,23 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
             if (mk.quoteToken != quoteToken) continue;
             IClearingHouse.PositionView storage p = positions[account][markets[i]];
             lossX18 += p.fundingDebt;
-            // A market whose index cannot be read is skipped, as the other sibling walks do, so it
-            // cannot block the liquidation.
-            if (mk.oracle == address(0)) continue;
-            try IOracle(mk.oracle).getPrice() returns (uint256 px) {
-                int256 u = _computeUnrealizedPnL(p, px);
-                if (u < 0) lossX18 += uint256(-u);
-            } catch {}
+            if (p.size == 0) continue;
+            if (mk.oracle == address(0)) return type(uint256).max;
+            uint256 px;
+            uint256 g = gasleft();
+            try IOracle(mk.oracle).getPrice() returns (uint256 price) {
+                px = price;
+            } catch {
+                _probeGas(g);
+            }
+            if (px == 0) return type(uint256).max;
+            IClearingHouse.MarketRiskParams storage rp = marketRiskParams[markets[i]];
+            uint256 d = rp.mmrBps > rp.liquidationPenaltyBps ? rp.mmrBps - rp.liquidationPenaltyBps : 0;
+            px = p.size > 0
+                ? Calculations.mulDiv(px, BPS_DENOMINATOR - d, BPS_DENOMINATOR)
+                : Calculations.mulDivRoundingUp(px, BPS_DENOMINATOR + d, BPS_DENOMINATOR);
+            int256 u = _computeUnrealizedPnL(p, px);
+            if (u < 0) lossX18 += uint256(-u);
         }
         return Calculations.mulDivRoundingUp(lossX18, ICollateralVault(vault).getConfig(quoteToken).baseUnit, 1e18);
     }
@@ -584,7 +615,8 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
     /// @notice Pushes trade fees and liquidation penalty shares that stayed booked in the vault to
     ///         their fee router, which splits them.
     /// @dev Delegatecall target of ClearingHouse.sweepFees (which holds the reentrancy guard). Callable by anyone: the amounts can only go to the router. Reverts, keeping them booked,
-    ///      while the push still fails (e.g. withdrawals of the token paused). With a quote token
+    ///      while the push still fails (e.g. withdrawals of the token paused). A socialized cut of the
+    ///      router's vault balance is shared by both ledgers pro rata (_livePending). With a quote token
     ///      that takes a surcharge from the sender, the part of the booked amount the surcharge did
     ///      not leave room to send stays booked (_sendFee); the event carries what left the vault
     ///      balance.
@@ -593,6 +625,7 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
         uint256 liqPenalties = pendingLiqPenalties[feeRouter][token];
         delete pendingTradeFees[feeRouter][token];
         delete pendingLiqPenalties[feeRouter][token];
+        (tradeFees, liqPenalties) = _livePending(feeRouter, token, tradeFees, liqPenalties);
         if (tradeFees > 0) tradeFees = _sendFee(feeRouter, token, tradeFees, false);
         if (liqPenalties > 0) liqPenalties = _sendFee(feeRouter, token, liqPenalties, true);
         emit FeesSwept(feeRouter, token, tradeFees, liqPenalties);
