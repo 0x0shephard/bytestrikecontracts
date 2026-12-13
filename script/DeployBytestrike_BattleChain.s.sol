@@ -21,6 +21,7 @@ import { vAMM } from "../src/vAMM.sol";
 import { ICollateralVault } from "../src/Interfaces/ICollateralVault.sol";
 import { IMarketRegistry } from "../src/Interfaces/IMarketRegistry.sol";
 import { ERC1967Proxy } from "@openzeppelin/contracts/proxy/ERC1967/ERC1967Proxy.sol";
+import {ChainGuard} from "./ChainGuard.sol";
 
 /// @title DeployBytestrike_BattleChain
 /// @notice Full ByteStrike protocol deployment for BattleChain testnet (chain 627).
@@ -104,6 +105,8 @@ contract DeployBytestrike_BattleChain is BCScript {
     // -------------------------------------------------------------------------
 
     function run() external {
+        // Prices collateral with a MockOracle anyone can set: BattleChain testnet only
+        ChainGuard.requireChain(ChainGuard.BATTLECHAIN_TESTNET);
         address deployer = msg.sender;
 
         vm.startBroadcast();

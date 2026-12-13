@@ -8,12 +8,20 @@ import "forge-std/Script.sol";
 /// @dev Stores network-specific addresses and parameters
 contract DeployConfig is Script {
 
-    // Sepolia Chainlink Price Feed addresses
+    uint256 internal constant SEPOLIA_CHAIN_ID = 11155111;
+    uint256 internal constant ARBITRUM_ONE_CHAIN_ID = 42161;
+
+    // Chainlink feeds of one chain, with the stale period the Oracle uses for each price feed
     struct ChainlinkFeeds {
         address ethUsd;
         address usdcUsd;
         address btcUsd;
+        /// @dev L2 sequencer uptime feed. Zero only on an L1 (no sequencer); requireSequencerFeed
+        ///      refuses zero on an L2 chain
         address sequencerUptimeFeed;
+        uint256 ethStalePeriod;
+        uint256 usdcStalePeriod;
+        uint256 btcStalePeriod;
     }
 
     // Deployment configuration
@@ -28,6 +36,52 @@ contract DeployConfig is Script {
         uint256 initialBtcPrice;  // 1e18 format
     }
 
+    /// @notice The configuration of the chain being deployed to. Reverts on a chain without one, so a
+    ///         deployment never runs with another chain's feeds or without its sequencer feed.
+    function getConfigForChain(uint256 chainId) public view returns (Config memory config) {
+        if (chainId == SEPOLIA_CHAIN_ID) config = getSepoliaConfig();
+        else if (chainId == ARBITRUM_ONE_CHAIN_ID) config = getArbitrumOneConfig();
+        else revert("DeployConfig: no configuration for this chain");
+        requireSequencerFeed(chainId, config.priceFeeds.sequencerUptimeFeed);
+    }
+
+    /// @notice Whether `chainId` is a rollup with a sequencer (Arbitrum, Optimism, Base, Scroll,
+    ///         Linea, zkSync and their testnets).
+    function isL2(uint256 chainId) public pure returns (bool) {
+        return chainId == 42161 || chainId == 42170 || chainId == 421614 || chainId == 10 || chainId == 11155420
+            || chainId == 8453 || chainId == 84532 || chainId == 534352 || chainId == 534351 || chainId == 59144
+            || chainId == 59141 || chainId == 324 || chainId == 300;
+    }
+
+    /// @notice Refuses an L2 deployment without a sequencer uptime feed: without it the Oracle has no
+    ///         sequencer gate, no post-restart grace period and no liquidation reaction window after it.
+    function requireSequencerFeed(uint256 chainId, address feed) public pure {
+        require(!isL2(chainId) || feed != address(0), "DeployConfig: L2 chain needs a sequencer uptime feed");
+    }
+
+    /// @notice Arbitrum One. Stale periods have no default here: set ETH_STALE_PERIOD, USDC_STALE_PERIOD
+    ///         and BTC_STALE_PERIOD from each feed's current heartbeat (docs.chain.link) before deploying.
+    function getArbitrumOneConfig() public view returns (Config memory) {
+        return Config({
+            priceFeeds: ChainlinkFeeds({
+                ethUsd: 0x639Fe6ab55C921f74e7fac1ee960C0B6293ba612, // ETH/USD
+                usdcUsd: 0x50834F3163758fcC1Df9973b6e91f0F0F0434aD3, // USDC/USD
+                btcUsd: 0x6ce185860a4963106506C203335A2910413708e9, // BTC/USD
+                sequencerUptimeFeed: 0xFdB631F5EE196F0ed6FAa767959853A9F217697D, // L2 sequencer uptime
+                ethStalePeriod: vm.envUint("ETH_STALE_PERIOD"),
+                usdcStalePeriod: vm.envUint("USDC_STALE_PERIOD"),
+                btcStalePeriod: vm.envUint("BTC_STALE_PERIOD")
+            }),
+            deployer: address(0),
+            treasuryAdmin: address(0),
+            pauseGuardian: address(0),
+            marketAdmin: address(0),
+            paramAdmin: address(0),
+            initialEthPrice: 3000e18,
+            initialBtcPrice: 60000e18
+        });
+    }
+
     // Sepolia configuration
     function getSepoliaConfig() public pure returns (Config memory) {
         return Config({
@@ -36,7 +90,10 @@ contract DeployConfig is Script {
                 ethUsd: 0x694AA1769357215DE4FAC081bf1f309aDC325306,  // ETH/USD
                 usdcUsd: 0xA2F78ab2355fe2f984D808B5CeE7FD0A93D5270E, // USDC/USD
                 btcUsd: 0x1b44F3514812d835EB1BDB0acB33d3fA3351Ee43,  // BTC/USD
-                sequencerUptimeFeed: address(0) // No sequencer on Sepolia (L1)
+                sequencerUptimeFeed: address(0), // No sequencer on Sepolia (L1)
+                ethStalePeriod: 3600,
+                usdcStalePeriod: 3600,
+                btcStalePeriod: 3600
             }),
             deployer: address(0), // Set by msg.sender in deployment
             treasuryAdmin: address(0), // Set by msg.sender initially

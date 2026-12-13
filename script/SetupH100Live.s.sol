@@ -17,6 +17,7 @@ import {IMarketRegistry} from "../src/Interfaces/IMarketRegistry.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {ERC1967Proxy} from "@openzeppelin/contracts/proxy/ERC1967/ERC1967Proxy.sol";
 import {SeedLimits} from "./SeedLimits.sol";
+import {ChainGuard} from "./ChainGuard.sol";
 
 /// @title SetupH100Live
 /// @notice Sets up a fully tradeable H100-PERP-LIVE market and opens a test position.
@@ -69,6 +70,8 @@ contract SetupH100Live is Script {
     uint128 constant POSITION_SIZE   = 1e18;       // 1 H100 GPU hour
 
     function run() external {
+        // Points the vault at a MockOracle anyone can set: test networks only
+        ChainGuard.requireTestnet();
         address deployer = msg.sender;
 
         console.log("=== SetupH100Live ===");

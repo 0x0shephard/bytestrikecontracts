@@ -7,6 +7,7 @@ import {ERC1967Proxy} from "@openzeppelin/contracts/proxy/ERC1967/ERC1967Proxy.s
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 
 import {MockERC20} from "./MockERC20.sol";
+import {ChainGuard} from "./ChainGuard.sol";
 import {Oracle} from "../src/Oracle/Oracle.sol";
 import {CuOracle} from "../src/Oracle/CuOracle.sol";
 import {CuOracleAdapter} from "../src/Oracle/CuOracleAdapter.sol";
@@ -114,6 +115,8 @@ contract DeploySepoliaH100 is Script {
     Deployment internal d;
 
     function run() external {
+        // Deploys mock tokens and an Oracle without a sequencer uptime feed (Sepolia is an L1)
+        ChainGuard.requireChain(ChainGuard.SEPOLIA);
         d.deployer  = msg.sender;
         d.treasury  = vm.envAddress("TREASURY_ADDR");
         d.seedLong  = vm.envAddress("SEED_LONG_ADDR");

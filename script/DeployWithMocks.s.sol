@@ -15,6 +15,7 @@ import {InsuranceFund} from "../src/InsuranceFund.sol";
 import {IMarketRegistry} from "../src/Interfaces/IMarketRegistry.sol";
 import {ICollateralVault} from "../src/Interfaces/ICollateralVault.sol";
 import {ERC1967Proxy} from "@openzeppelin/contracts/proxy/ERC1967/ERC1967Proxy.sol";
+import {ChainGuard} from "./ChainGuard.sol";
 
 /// @title Deploy Protocol with Mock Oracle
 /// @notice Simplified deployment script using MockOracle instead of Chainlink
@@ -49,6 +50,8 @@ contract DeployWithMocks is Script {
     bytes32 public constant ETH_PERP_MARKET_ID = keccak256("ETH-PERP");
 
     function run() external {
+        // Prices collateral with a MockOracle anyone can set: test networks only
+        ChainGuard.requireTestnet();
         admin = vm.envOr("ADMIN_ADDRESS", tx.origin);
         treasury = vm.envOr("TREASURY_ADDRESS", tx.origin);
         initialOraclePriceX18 = vm.envOr("INITIAL_ORACLE_PRICE_X18", uint256(2000 * 1e18)); // $2000

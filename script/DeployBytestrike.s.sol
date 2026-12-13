@@ -30,7 +30,9 @@ contract DeployBytestrike is Script, DeployConfig {
 
     function run() external {
         // Get configuration
-        Config memory config = getSepoliaConfig();
+        // Selected by chain id; reverts on a chain without a configuration, and on an L2 whose
+        // configured sequencer uptime feed is zero
+        Config memory config = getConfigForChain(block.chainid);
         TestTokens memory tokens = getSepoliaTestTokens();
         TradingParams memory tradingParams = getDefaultTradingParams();
         VAMMParams memory vammParams = getDefaultVAMMParams();
@@ -41,34 +43,15 @@ contract DeployBytestrike is Script, DeployConfig {
         if (config.marketAdmin == address(0)) config.marketAdmin = msg.sender;
         if (config.paramAdmin == address(0)) config.paramAdmin = msg.sender;
 
-        console.log("Starting ByteStrike deployment on Sepolia...");
+        console.log("Starting ByteStrike deployment, chain id:", block.chainid);
         console.log("Deployer:", msg.sender);
 
         vm.startBroadcast();
 
         // ===== 1. Deploy Oracle =====
         console.log("\n=== Deploying Oracle ===");
-        oracle = new Oracle();
+        oracle = _deployOracle(config);
         console.log("Oracle deployed at:", address(oracle));
-
-        // Configure Oracle with Sepolia price feeds
-        oracle.setPriceFeed("ETH", config.priceFeeds.ethUsd);
-        oracle.setPriceFeed("USDC", config.priceFeeds.usdcUsd);
-        oracle.setPriceFeed("BTC", config.priceFeeds.btcUsd);
-        console.log("Price feeds configured");
-
-        // Set base units for tokens
-        oracle.setBaseUnit("ETH", 1e18);
-        oracle.setBaseUnit("USDC", 1e6);
-        oracle.setBaseUnit("BTC", 1e8);
-        console.log("Base units configured");
-
-        // Stale period per feed; there is no default and an unset feed cannot be read. Sepolia
-        // testnet values. On Arbitrum One set each from the feed's heartbeat (USDC/USD: 600).
-        oracle.setPriceStalePeriodForToken("ETH", 3600);
-        oracle.setPriceStalePeriodForToken("USDC", 3600);
-        oracle.setPriceStalePeriodForToken("BTC", 3600);
-        console.log("Stale periods set to 1 hour (testnet)");
 
         // ===== 2. Deploy MarketRegistry =====
         console.log("\n=== Deploying MarketRegistry ===");
@@ -192,6 +175,36 @@ contract DeployBytestrike is Script, DeployConfig {
 
         // Save deployment addresses to file
         _saveDeploymentAddresses();
+    }
+
+    /// @dev Deploys the collateral Oracle with the chain's price feeds, base units, stale periods and
+    ///      sequencer uptime feed. The uptime feed is set whenever the configuration has one and the
+    ///      deployment reverts unless the Oracle then reads it, so an L2 deployment always has the
+    ///      sequencer gate, the post-restart grace period and the liquidation reaction window.
+    function _deployOracle(Config memory config) internal returns (Oracle o) {
+        requireSequencerFeed(block.chainid, config.priceFeeds.sequencerUptimeFeed);
+        o = new Oracle();
+
+        o.setPriceFeed("ETH", config.priceFeeds.ethUsd);
+        o.setPriceFeed("USDC", config.priceFeeds.usdcUsd);
+        o.setPriceFeed("BTC", config.priceFeeds.btcUsd);
+
+        o.setBaseUnit("ETH", 1e18);
+        o.setBaseUnit("USDC", 1e6);
+        o.setBaseUnit("BTC", 1e8);
+
+        // Stale period per feed; there is no default and an unset feed cannot be read.
+        o.setPriceStalePeriodForToken("ETH", config.priceFeeds.ethStalePeriod);
+        o.setPriceStalePeriodForToken("USDC", config.priceFeeds.usdcStalePeriod);
+        o.setPriceStalePeriodForToken("BTC", config.priceFeeds.btcStalePeriod);
+
+        if (config.priceFeeds.sequencerUptimeFeed != address(0)) {
+            o.setSequencerUptimeFeed(config.priceFeeds.sequencerUptimeFeed);
+        }
+        require(
+            address(o.sequencerUptimeFeed()) == config.priceFeeds.sequencerUptimeFeed, "sequencer uptime feed not set"
+        );
+        console.log("Price feeds, base units, stale periods and sequencer uptime feed configured");
     }
 
     function _saveDeploymentAddresses() internal {

@@ -743,6 +743,16 @@ non-privileged seed wallets (`SEED_LONG_PK`, `SEED_SHORT_PK`) from the environme
 
 ### Deployment and Operations Notes
 
+- **Sequencer uptime feed (L2).** On an L2 the collateral `Oracle` must read the chain's Chainlink
+  sequencer uptime feed (`Oracle.setSequencerUptimeFeed`): without it prices are served while the
+  sequencer is down, there is no post-restart grace period and liquidation opens without the
+  reaction window. `DeployConfig.getConfigForChain` selects the configuration by chain id (Sepolia,
+  Arbitrum One with uptime feed `0xFdB631F5EE196F0ed6FAa767959853A9F217697D`; any other chain
+  reverts) and refuses an L2 whose uptime feed is zero; `DeployBytestrike` sets the feed and reverts
+  unless the Oracle reads it. On Arbitrum One set `ETH_STALE_PERIOD`, `USDC_STALE_PERIOD` and
+  `BTC_STALE_PERIOD` from each feed's heartbeat. `DeploySepoliaH100` runs only on Sepolia, and the
+  scripts that price collateral with a `MockOracle` (`DeployWithMocks`, `SetupH100Live`,
+  `DeployBytestrike_BattleChain`) only on test networks (`script/ChainGuard.sol`).
 - **Registry binding.** After deploying the ClearingHouse proxy, the registry's default admin calls
   `MarketRegistry.setClearingHouse(proxy)` once, before the first `addMarket`. The proxy must already
   read that registry, the value cannot be changed afterwards, and every market's vAMM must be
