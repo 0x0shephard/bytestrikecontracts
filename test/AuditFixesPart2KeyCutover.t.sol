@@ -147,7 +147,13 @@ contract AuditFixesPart2KeyCutoverTest is BaseTest {
         assertEq(pendingVaultAdmin, mainMs, "vault default admin not scheduled");
         assertTrue(marketRegistry.hasRole(marketRegistry.DEFAULT_ADMIN_ROLE(), deployer), "registry admin dropped early");
         assertTrue(vault.hasRole(vault.DEFAULT_ADMIN_ROLE(), deployer), "vault admin dropped early");
-        assertTrue(marketRegistry.hasRole(marketRegistry.MARKET_ADMIN_ROLE(), deployer), "old roles revoked by the cutover");
+        // The old admin's operational roles are revoked in the same run that grants them to the
+        // multisigs (this used to wait for the acceptance, leaving them usable in the window)
+        assertFalse(marketRegistry.hasRole(marketRegistry.MARKET_ADMIN_ROLE(), deployer), "old market admin kept");
+        assertFalse(marketRegistry.hasRole(marketRegistry.PARAM_ADMIN_ROLE(), deployer), "old param admin kept");
+        assertFalse(marketRegistry.hasRole(marketRegistry.PAUSE_GUARDIAN_ROLE(), deployer), "old pause guardian kept");
+        assertFalse(vault.hasRole(vault.VAULT_ADMIN_ROLE(), deployer), "old vault admin kept");
+        assertTrue(marketRegistry.hasRole(marketRegistry.PAUSE_GUARDIAN_ROLE(), makeAddr("pauseMultisig")));
 
         // Pending transfers are not a finished cutover.
         vm.expectRevert(bytes("vAMM not owned by main admin"));

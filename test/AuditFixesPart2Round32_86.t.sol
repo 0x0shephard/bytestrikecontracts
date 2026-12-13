@@ -75,6 +75,20 @@ contract AuditFixesPart2Round32_86Test is CutoverFixture {
         assertFalse(clearingHouse.whitelistedLiquidators(liquidator), "old keeper kept");
         assertTrue(clearingHouse.whitelistedLiquidators(keeper), "new keeper missing");
         assertTrue(insuranceFund.isAuthorized(address(clearingHouse)), "ClearingHouse payout grant lost");
+        // the retiring key's own registry/vault roles go in the same run (atomic handover): only the
+        // multisigs hold them, and its default admin is frozen until the multisig accepts
+        _assertNothingLeft(deployer);
+        assertEq(marketRegistry.getRoleMemberCount(marketRegistry.MARKET_ADMIN_ROLE()), 1);
+        assertEq(vault.getRoleMemberCount(vault.VAULT_ADMIN_ROLE()), 1);
+        bytes32 paramAdmin = marketRegistry.PARAM_ADMIN_ROLE();
+        vm.prank(deployer);
+        vm.expectRevert(abi.encodeWithSignature("AdminHandoverPending()"));
+        marketRegistry.grantRole(paramAdmin, deployer);
+        // the pause guardian can still pause in the window
+        vm.prank(pauseMs);
+        marketRegistry.pauseMarket(ETH_PERP, true);
+        vm.prank(mainMs);
+        marketRegistry.pauseMarket(ETH_PERP, false);
 
         _multisigsAcceptByHand();
         verifier.execute(_config());

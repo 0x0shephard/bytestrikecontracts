@@ -62,11 +62,14 @@ interface IClearingHouseAdmin is IOwnableDirect {
 /// @notice Moves ByteStrike admin authority away from a single deployer EOA.
 /// @dev Run with the current privileged wallet. Nothing is handed over in one step: every Ownable2Step
 ///      contract (ClearingHouse included) is left pending to its new owner, and the MarketRegistry and
-///      CollateralVault roles are granted to the multisigs while the old admin keeps its own. The
-///      multisig then runs AcceptMultisigOwnership, which accepts the pending ownerships (and, on a
-///      registry/vault deployed with AccessControlDefaultAdminRules, the pending default admin
-///      transfer once its delay has passed) and revokes the old admin's registry/vault roles itself,
-///      which it can only do if it really holds DEFAULT_ADMIN_ROLE (audit finding 29).
+///      CollateralVault operational roles are granted to the multisigs and revoked from the old admin in
+///      the same run, before the delayed default admin transfer starts. The old admin keeps only
+///      DEFAULT_ADMIN_ROLE, which cannot be used while its transfer is pending (AdminHandoverRules), so
+///      no role changes hands through a window. The multisig then runs AcceptMultisigOwnership, which
+///      accepts the pending ownerships and, once its delay has passed, the default admin transfer, and
+///      proves it holds DEFAULT_ADMIN_ROLE by sweeping the roles again (audit finding 29). If the
+///      multisig addresses were wrong, the old admin can cancel the default admin transfer, but its
+///      powers stay frozen until a week after the transfer's schedule.
 ///
 /// Sign with the current privileged wallet via `--account <keystore-name> --sender <address>`
 /// (or `--ledger`); no private key is read from the environment.
@@ -116,8 +119,9 @@ interface IClearingHouseAdmin is IOwnableDirect {
 /// from the contracts' enumerations: payout authorizations on every insurance fund (the ClearingHouse
 /// keeps its own), whitelisted liquidators (NEW_LIQUIDATOR stays), the allowlist manager, and holders of
 /// the MarketRegistry / CollateralVault roles (the multisigs stay). It also requires every vAMM to name
-/// MARKET_REGISTRY and CLEARING_HOUSE. The old admin keeps its own registry/vault roles and its pending
-/// ownerships until the multisig accepts, so AcceptMultisigOwnership repeats the sweep and
+/// MARKET_REGISTRY and CLEARING_HOUSE. Every sweep, the old admin's own registry/vault roles included,
+/// runs before the transfer that freezes the contract it touches, so the end-state check requires each
+/// role to be held by its multisig alone. AcceptMultisigOwnership repeats the sweep and
 /// VerifyProtocolKeyState fails on any grantee left.
 /// - TRANSFER_COLLATERAL_ORACLE defaults to true (Oracle.sol is Ownable2Step); set false only for a legacy
 ///   deployment whose collateral Oracle cannot transfer ownership
@@ -251,19 +255,18 @@ contract MultisigKeyCutover is CutoverBase {
         snap = stateSnapshot(c, t);
         if (bytes(c.snapshotPath).length != 0) writeSnapshot(snap, c.snapshotPath);
 
-        console.log("Cutover submission complete. The old admin keeps its registry/vault roles for now.");
+        console.log("Cutover submission complete. The old admin holds no registry/vault role but a frozen default admin.");
         console.log("Every owner lever (upgrades included) is frozen until accepted; transfers cannot be cancelled for 7 days.");
         console.log("Keep the snapshot file: AcceptMultisigOwnership and VerifyProtocolKeyState require it unchanged.");
         console.log("Next: main multisig runs AcceptMultisigOwnership (OLD_ADMIN set) to accept ClearingHouse,");
-        console.log("vAMMs, fee routers, insurance funds and the registry/vault default admin, then revoke the old admin.");
+        console.log("vAMMs, fee routers, insurance funds and the registry/vault default admin.");
         console.log("CuOracles, index oracles and the Collateral Oracle must be accepted by the oracle admin multisig.");
     }
 
     /// @dev Revokes what the old key granted to other addresses, read from each contract's enumeration:
     ///      payout authorizations on every fund (the ClearingHouse keeps its own), every whitelisted
-    ///      liquidator but NEW_LIQUIDATOR, an allowlist manager other than ALLOWLIST_MANAGER, and
-    ///      registry/vault role holders other than the multisigs and the old admin (whose own roles the
-    ///      main multisig revokes on acceptance).
+    ///      liquidator but NEW_LIQUIDATOR, an allowlist manager other than ALLOWLIST_MANAGER, and every
+    ///      registry/vault role holder other than the multisigs, the old admin included.
     function _revokeForeignGrants(Config memory c, Targets memory t) internal {
         for (uint256 i = 0; i < t.funds.length; i++) _revokeFundGrantees(t.funds[i], c.clearingHouse);
         _revokeLiquidators(c.clearingHouse, c.newLiquidator);
@@ -271,11 +274,13 @@ contract MultisigKeyCutover is CutoverBase {
         if (IClearingHouseAdmin(c.clearingHouse).allowlistManager() != c.allowlistManager) {
             IClearingHouseAdmin(c.clearingHouse).setAllowlistManager(c.allowlistManager);
         }
+        // The old admin's own registry/vault roles go too, in the same run that grants them to the
+        // multisigs: once the default admin transfer starts nobody can revoke them until acceptance
         IMarketRegistryRoles r = IMarketRegistryRoles(c.registry);
-        _revokeRoleExtras(c.registry, r.MARKET_ADMIN_ROLE(), c.mainAdmin, c.oldAdmin);
-        _revokeRoleExtras(c.registry, r.PARAM_ADMIN_ROLE(), c.riskParamAdmin, c.oldAdmin);
-        _revokeRoleExtras(c.registry, r.PAUSE_GUARDIAN_ROLE(), c.pauseGuardian, c.oldAdmin);
-        _revokeRoleExtras(c.vault, ICollateralVaultRoles(c.vault).VAULT_ADMIN_ROLE(), c.mainAdmin, c.oldAdmin);
+        _revokeRoleExtras(c.registry, r.MARKET_ADMIN_ROLE(), c.mainAdmin, c.mainAdmin);
+        _revokeRoleExtras(c.registry, r.PARAM_ADMIN_ROLE(), c.riskParamAdmin, c.riskParamAdmin);
+        _revokeRoleExtras(c.registry, r.PAUSE_GUARDIAN_ROLE(), c.pauseGuardian, c.pauseGuardian);
+        _revokeRoleExtras(c.vault, ICollateralVaultRoles(c.vault).VAULT_ADMIN_ROLE(), c.mainAdmin, c.mainAdmin);
     }
 
     function _requireNoForeignGrants(Config memory c, Targets memory t) internal view {
@@ -283,10 +288,12 @@ contract MultisigKeyCutover is CutoverBase {
         _requireClearingHouseGrants(c.clearingHouse, c.newLiquidator, c.allowlistManager);
         _requireLiquidatorsRetired(c.clearingHouse, retiredLiquidators(c));
         IMarketRegistryRoles r = IMarketRegistryRoles(c.registry);
-        _requireNoExtraHolder(c.registry, r.MARKET_ADMIN_ROLE(), c.mainAdmin, c.oldAdmin);
-        _requireNoExtraHolder(c.registry, r.PARAM_ADMIN_ROLE(), c.riskParamAdmin, c.oldAdmin);
-        _requireNoExtraHolder(c.registry, r.PAUSE_GUARDIAN_ROLE(), c.pauseGuardian, c.oldAdmin);
-        _requireNoExtraHolder(c.vault, ICollateralVaultRoles(c.vault).VAULT_ADMIN_ROLE(), c.mainAdmin, c.oldAdmin);
+        _requireSoleHolder(c.registry, r.MARKET_ADMIN_ROLE(), c.mainAdmin, "MarketRegistry: market admin set differs");
+        _requireSoleHolder(c.registry, r.PARAM_ADMIN_ROLE(), c.riskParamAdmin, "MarketRegistry: param admin set differs");
+        _requireSoleHolder(c.registry, r.PAUSE_GUARDIAN_ROLE(), c.pauseGuardian, "MarketRegistry: pause guardian set differs");
+        _requireSoleHolder(
+            c.vault, ICollateralVaultRoles(c.vault).VAULT_ADMIN_ROLE(), c.mainAdmin, "CollateralVault: vault admin set differs"
+        );
     }
 
     function _cutoverMarketRegistry(
@@ -304,8 +311,8 @@ contract MultisigKeyCutover is CutoverBase {
         _grantRoleIfMissing(r, paramAdmin, riskParamAdmin, "MarketRegistry PARAM_ADMIN_ROLE");
         _grantRoleIfMissing(r, pauseRole, pauseGuardian, "MarketRegistry PAUSE_GUARDIAN_ROLE");
 
-        // The old admin's roles are revoked by mainAdmin in AcceptMultisigOwnership, which proves the
-        // multisig controls DEFAULT_ADMIN_ROLE before the old admin loses it.
+        // The old admin's own roles are revoked in _revokeForeignGrants, before the default admin
+        // transfer starts. It keeps only DEFAULT_ADMIN_ROLE, frozen until the multisig accepts.
     }
 
     function _cutoverCollateralVault(address vault, address mainAdmin) internal {
@@ -314,7 +321,7 @@ contract MultisigKeyCutover is CutoverBase {
 
         _grantRoleIfMissing(v, vaultAdmin, mainAdmin, "CollateralVault VAULT_ADMIN_ROLE");
 
-        // Revoked by mainAdmin in AcceptMultisigOwnership, as above.
+        // The old admin's VAULT_ADMIN_ROLE is revoked in _revokeForeignGrants, as above.
     }
 
     /// @dev Starts the delayed two-step default admin transfer (AccessControlDefaultAdminRules). The
