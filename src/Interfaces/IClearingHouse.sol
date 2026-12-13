@@ -72,7 +72,7 @@ interface IClearingHouse {
         // Fee accrued per unit of base since the market's first rate, in quote value (1e18): the rate
         // times the index price integrated over the live funding time (vAMM.liveIndexSeconds)
         uint256 cumulativeX18;
-        uint256 updatedAt; // last time cumulativeX18 was brought up to date
+        uint256 updatedAt; // last time cumulativeX18 was brought up to date (not moved while the rate is 0)
     }
 
     /// @notice Margin a position received through depositMargin, which bypasses the vault's deposit
@@ -90,11 +90,14 @@ interface IClearingHouse {
 
     /// @notice A keeper's share of an account's liquidations on one quote token that was deferred
     ///         because a sibling position's loss could not be measured (its index was down):
-    ///         its value as the balance checks valued it when booked (1e18) and the token units it
-    ///         was booked from. Claimed with claimKeeperShare.
+    ///         its value as the balance checks valued it when booked (1e18), the token units it
+    ///         was booked from and when it was last added to. Paid to the keeper by the account's next
+    ///         settlement that can measure every loss on the token, or by claimKeeperShare (anyone);
+    ///         released DEFERRED_KEEPER_SHARE_EXPIRY after `deferredAt` if still unpaid.
     struct KeeperShare {
         uint128 valueX18;
         uint128 units;
+        uint64 deferredAt;
     }
 
     /// @notice Running totals of the liquidation shortfall waterfall for one quote token, in token
@@ -163,6 +166,8 @@ interface IClearingHouse {
     );
     /// @notice A deferred keeper share paid out (`units`; what the cap left of it).
     event KeeperShareClaimed(address indexed account, address indexed quoteToken, address indexed keeper, uint256 units);
+    /// @notice What was left unpaid of a deferred keeper share released to the account at its expiry.
+    event KeeperShareReleased(address indexed account, address indexed quoteToken, address indexed keeper, uint256 valueX18);
     event LiquidationExecuted(
         bytes32 indexed marketId,
         address indexed liquidator,
@@ -252,9 +257,9 @@ interface IClearingHouse {
     /// @param amountLimit For closing longs (selling base): min quote to receive. For closing shorts (buying base): max quote to spend. 0 = no limit.
     function liquidate(address account, bytes32 marketId, uint128 size, uint256 amountLimit) external;
 
-    /// @notice Pays the caller the keeper shares of `account`'s liquidations on `quoteToken` deferred
-    ///         while another position's loss on the token could not be measured.
-    function claimKeeperShare(address account, address quoteToken) external;
+    /// @notice Pays `keeper` its share of `account`'s liquidations on `quoteToken` deferred while
+    ///         another position's loss on the token could not be measured. Callable by anyone.
+    function claimKeeperShare(address account, address quoteToken, address keeper) external;
 
     /// @notice Settle funding up to latest index for a given account on a market.
     function settleFunding(bytes32 marketId, address account) external;

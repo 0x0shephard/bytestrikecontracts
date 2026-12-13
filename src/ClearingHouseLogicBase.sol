@@ -51,6 +51,7 @@ abstract contract ClearingHouseLogicBase {
     mapping(address => mapping(address => uint256)) internal _deferredKeeperTotal; // slot 26
     mapping(address => mapping(bytes32 => uint256)) internal liquidationPenaltyOwedUnits; // slot 27
     mapping(bytes32 => uint256) internal fundingSurplusCarryX18; // slot 28
+    mapping(address => mapping(address => address[])) internal _deferredKeepers; // slot 29
 
     uint256 internal constant BPS_DENOMINATOR = 10_000;
     /// @dev Mirrors ClearingHouse.DEFAULT_LIQUIDATION_PRICE_BAND_BPS and MIN_LIQUIDATION_BAND_BPS.
@@ -241,7 +242,9 @@ abstract contract ClearingHouseLogicBase {
     ///      index-weighted funding seconds the vAMM would have accrued by now
     ///      (IVAMM.currentLiveIndexSeconds).
     ///      A vAMM without the accumulator (not upgraded yet) adds nothing (_liveIndexSeconds).
+    ///      While the rate is 0 the index stands (ClearingHouseFunding._accrueHoldingFee), unread.
     function _holdingFeeIndex(bytes32 marketId, address vamm) internal view returns (uint256) {
+        if (holdingFees[marketId].rateBpsPerYear == 0) return holdingFees[marketId].cumulativeX18;
         (bool ok, uint256 live) = _liveIndexSeconds(vamm, true);
         uint256 at = holdingFeeIndexSecondsAt[marketId];
         return _holdingFeeGrowth(holdingFees[marketId], ok ? live : at, at);
@@ -286,7 +289,15 @@ abstract contract ClearingHouseLogicBase {
         view
         returns (uint256)
     {
-        uint256 gross = _holdingFeeGross(position, oracle, feeIndex);
+        return _netOfFeeCredit(position, _holdingFeeGross(position, oracle, feeIndex));
+    }
+
+    /// @dev `gross` less the position's holding fee rounding credit, floored at zero.
+    function _netOfFeeCredit(IClearingHouse.PositionView storage position, uint256 gross)
+        internal
+        view
+        returns (uint256)
+    {
         if (gross == 0) return 0;
         uint256 credit = position.holdingFeeRoundCreditX18;
         return gross > credit ? gross - credit : 0;
@@ -309,6 +320,16 @@ abstract contract ClearingHouseLogicBase {
             _probeGas(g);
             return 0;
         }
+        return _holdingFeeAccrued(position, feeIndex);
+    }
+
+    /// @dev _holdingFeeGross for a position whose index price is known to be readable.
+    function _holdingFeeAccrued(IClearingHouse.PositionView storage position, uint256 feeIndex)
+        internal
+        view
+        returns (uint256)
+    {
+        if (feeIndex == position.lastHoldingFeeIndexX18 || position.size == 0) return 0;
         return Calculations.mulDivRoundingUp(
             uint256(position.size > 0 ? position.size : -position.size), feeIndex - position.lastHoldingFeeIndexX18, 1e18
         );
@@ -319,9 +340,23 @@ abstract contract ClearingHouseLogicBase {
     function _pendingFunding(address account, bytes32 marketId) internal view returns (int256) {
         IClearingHouse.PositionView storage position = positions[account][marketId];
         if (position.size == 0 || _settledNow(account, marketId)) return 0;
-        IMarketRegistry.Market memory m = IMarketRegistry(marketRegistry).getMarket(marketId);
-        return _pendingFundingRaw(position, m.vamm)
-            - int256(_holdingFeeDue(position, m.oracle, _holdingFeeIndex(marketId, m.vamm)));
+        return _pendingFundingOf(position, marketId, IMarketRegistry(marketRegistry).getMarket(marketId), false);
+    }
+
+    /// @dev _pendingFunding of an open position not settled at this timestamp, for market `m` as the
+    ///      caller has read it. With `indexLive` (the caller has just read a non-zero index price) the
+    ///      holding fee does not probe the index again.
+    function _pendingFundingOf(
+        IClearingHouse.PositionView storage position,
+        bytes32 marketId,
+        IMarketRegistry.Market memory m,
+        bool indexLive
+    ) internal view returns (int256) {
+        uint256 feeIndex = _holdingFeeIndex(marketId, m.vamm);
+        uint256 fee = indexLive
+            ? _netOfFeeCredit(position, _holdingFeeAccrued(position, feeIndex))
+            : _holdingFeeDue(position, m.oracle, feeIndex);
+        return _pendingFundingRaw(position, m.vamm) - int256(fee);
     }
 
     /// @dev Funding not yet settled for an open position on `vamm`, from its current (accrued)
@@ -488,7 +523,7 @@ abstract contract ClearingHouseLogicBase {
     /// @dev Penalty shares the account still owes on `quoteToken`: the protocol shares its positions
     ///      owe (PositionView.liquidationPenaltyOwed, collected when their liquidation episode ends)
     ///      and the keeper shares deferred while a sibling's loss could not be measured
-    ///      (deferredKeeperShares, paid by ClearingHouseLiquidation.claimKeeperShare). Both stay in
+    ///      (deferredKeeperShares, paid by ClearingHouseLiquidation._settleKeeperShare). Both stay in
     ///      free collateral until collected. `marketId`'s share is counted even when the position has
     ///      just left the active markets.
     function _owedPenaltyShares(address account, address quoteToken, bytes32 marketId)
@@ -879,20 +914,53 @@ abstract contract ClearingHouseLogicBase {
     }
 
     /// @dev The pending trade-fee and penalty ledgers of `feeRouter` in `token`, cut to the router's
-    ///      live vault balance when a socialized shortfall (CollateralVault.socializeLoss) has cut it
-    ///      below their sum: both are scaled by live / (tradeFees + liqPenalties), so the cut falls on
-    ///      each ledger pro rata and the router's different splits move no value between the
-    ///      insurance fund and the treasury. The two results sum to the live balance.
-    function _livePending(address feeRouter, address token, uint256 tradeFees, uint256 liqPenalties)
+    ///      live vault balance less `excluded` (units just credited to it and not booked yet) when a
+    ///      socialized shortfall (CollateralVault.socializeLoss) has cut that balance below their sum:
+    ///      both are scaled by live / (tradeFees + liqPenalties), so the cut falls on each ledger pro
+    ///      rata and the two results sum to the live balance. `cut` is true when they were scaled.
+    ///      The router's vault balance holds exactly its two ledgers, and between two bookings only a
+    ///      cut moves it, in proportion. Every booking brings the ledgers up to date first
+    ///      (_bookPending), so a cut is charged only to the ledgers present when it happened, never to
+    ///      a fee booked after it, and the router's different splits move no value between the
+    ///      insurance fund and the treasury.
+    function _livePending(address feeRouter, address token, uint256 excluded)
         internal
         view
-        returns (uint256, uint256)
+        returns (uint256 tradeFees, uint256 liqPenalties, bool cut)
     {
+        tradeFees = pendingTradeFees[feeRouter][token];
+        liqPenalties = pendingLiqPenalties[feeRouter][token];
         uint256 total = tradeFees + liqPenalties;
+        if (total == 0) return (0, 0, false);
         uint256 live = ICollateralVault(vault).balanceOf(feeRouter, token);
-        if (total <= live) return (tradeFees, liqPenalties);
+        live = live > excluded ? live - excluded : 0;
+        if (total <= live) return (tradeFees, liqPenalties, false);
         tradeFees = Calculations.mulDiv(tradeFees, live, total);
-        return (tradeFees, live - tradeFees);
+        return (tradeFees, live - tradeFees, true);
+    }
+
+    /// @dev _livePending, writing the scaled ledgers back.
+    function _syncPending(address feeRouter, address token, uint256 excluded) internal {
+        (uint256 tradeFees, uint256 liqPenalties, bool cut) = _livePending(feeRouter, token, excluded);
+        if (cut) {
+            pendingTradeFees[feeRouter][token] = tradeFees;
+            pendingLiqPenalties[feeRouter][token] = liqPenalties;
+        }
+    }
+
+    /// @dev Books `amount` units, already credited to `feeRouter`'s vault balance, on its penalty
+    ///      (`isLiquidationPenalty`) or trade-fee ledger. When the other ledger holds anything, both
+    ///      are first scaled to the balance as it was before the credit (_syncPending), so a cut made
+    ///      since the last booking stays with the ledgers it cut. With the other ledger empty this is
+    ///      not needed: a single ledger is always swept or rerouted at the whole live balance.
+    function _bookPending(address feeRouter, address token, uint256 amount, bool isLiquidationPenalty) internal {
+        if (amount == 0) return;
+        mapping(address => mapping(address => uint256)) storage ledger =
+            isLiquidationPenalty ? pendingLiqPenalties : pendingTradeFees;
+        mapping(address => mapping(address => uint256)) storage other =
+            isLiquidationPenalty ? pendingTradeFees : pendingLiqPenalties;
+        if (other[feeRouter][token] != 0) _syncPending(feeRouter, token, amount);
+        ledger[feeRouter][token] += amount;
     }
 
     /// @dev Free quote value above the reserved margin, less the protocol penalty shares still owed

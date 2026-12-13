@@ -63,7 +63,7 @@ contract Round32Finding8DustLedgerTest is Test {
         vault.deposit(address(token), 10_000, alice);
     }
 
-    /// @dev The calls of ClearingHouseLiquidation.sweepFees, trade ledger first, then penalty ledger.
+    /// @dev The calls of ClearingHouseFunding.sweepFees, trade ledger first, then penalty ledger.
     function sweep(uint256 tradeLedger, uint256 penaltyLedger) external {
         if (tradeLedger > 0) {
             (uint256 received,) = vault.withdrawWithin(address(router), address(token), tradeLedger, address(router));

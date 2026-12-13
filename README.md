@@ -521,13 +521,17 @@ Flow:
    later. A same-quote position whose index cannot be read counts as needing the whole balance,
    since its loss cannot be measured:
      - the keeper's share is deferred, not paid: it is booked for that keeper
-       (`deferredKeeperShares(account, quoteToken, keeper)`, its value and its units), kept out of
-       free collateral like an owed protocol share, and paid when the keeper calls
-       `claimKeeperShare(account, quoteToken)` once every loss on the token can be measured, capped
-       as above (at most its booked units; what the cap drops is forgiven). Only the keeper can
-       claim it, so the account cannot pick a moment when its losses leave little room. Keepers
-       keep an incentive to liquidate during the outage, and a bankrupt sibling's loss still comes
-       first;
+       (`deferredKeeperShares(account, quoteToken, keeper)`: its value, its units and when it was
+       last added to) and kept out of free collateral like an owed protocol share. Once every loss
+       on the token can be measured it is paid to the keeper, capped as above (at most its booked
+       units), by the account's next settlement on the token (a trade, a margin top-up or a
+       withdrawal of the token) or by `claimKeeperShare(account, quoteToken, keeper)`, which anyone
+       may call (the payout always goes to the keeper). What the cap leaves unpaid stays deferred,
+       so whoever triggers the payment cannot make the keeper lose it by picking a moment when the
+       losses leave little room. `DEFERRED_KEEPER_SHARE_EXPIRY` (7 days) after it was last added
+       to, whatever is still unpaid is released to the account (`KeeperShareReleased`), so a share
+       nobody claims never keeps the account's collateral reserved. Keepers keep an incentive to
+       liquidate during the outage, and a bankrupt sibling's loss still comes first;
      - an open position keeps its owed protocol share until an episode end that can read every
        index;
      - a position that closes (a voluntary full close, or a liquidation's own close) moves its owed
@@ -854,10 +858,12 @@ non-privileged seed wallets (`SEED_LONG_PK`, `SEED_SHORT_PK`) from the environme
   bear the shortfall pro rata (and a cut can make positions close to maintenance liquidatable), and a depositor that withdraws before a
   loss is recognized keeps full value (first mover). Run liquidation keepers and the mark-restoring
   arbitrage promptly; the per-token withdrawal pause (`CollateralVault.setPause`) is the emergency
-  tool. Fees parked on a router's vault balance are cut like any balance; `sweepFees` pays what
-  is left, scaling the pending trade-fee and penalty ledgers alike by the live balance over their
-  sum (as `reroutePendingFees` does), so the cut moves no value between the insurance fund and the
-  treasury.
+  tool. Fees parked on a router's vault balance are cut like any balance, and each cut falls only
+  on the pending trade-fee and penalty ledgers present when it happened, pro rata: every booking
+  first scales both ledgers to the router's balance as it was before the new amount, and
+  `sweepFees` and `reroutePendingFees` scale them to the live balance once more. So a fee booked
+  after a cut is never charged part of it, and the router's different splits move no value
+  between the insurance fund and the treasury.
 - **Funding keeper per account.** Receivers are paid from the pot only after payers are settled.
   Besides the market keeper (`settleFunding(marketId, address(0))`), settle every account with an
   open position (`settleFunding(marketId, account)`) at the same cadence, payers first, and

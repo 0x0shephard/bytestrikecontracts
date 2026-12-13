@@ -13,16 +13,21 @@ import {ClearingHouseLogicBase} from "./ClearingHouseLogicBase.sol";
 
 interface IClearingHouseSelfCalls {
     function endPenaltyEpisode(address account, bytes32 marketId, uint256 kind) external;
+    function settleKeeperShares(address account, address quoteToken) external;
 }
 
 /// @notice Funding settlement of ClearingHouse (per market and per account), the holding fee rate
 ///         setter, the funding surplus sweep and the rarely used admin setters (risk parameters, OI
-///         caps, liquidation price band, pending fee reroute), moved out of ClearingHouse,
+///         caps, liquidation price band, pending fee reroute) and the fee pushes and sweeps
+///         (pushFee, sweepFees), moved out of ClearingHouse, ClearingHouseLiquidation,
 ///         ClearingHouseLogic and ClearingHouseViews for contract size.
 /// @dev Deployed on its own and passed to ClearingHouse's constructor; reached only by delegatecall from ClearingHouse
 ///      and ClearingHouseLiquidation, i.e. always in ClearingHouse's storage context. Storage layout
 ///      comes from ClearingHouseLogicBase (script/check-storage-layout.sh).
 contract ClearingHouseFunding is ClearingHouseLogicBase {
+    /// @dev Same signature as ClearingHouse.FeesSwept.
+    event FeesSwept(address indexed feeRouter, address indexed token, uint256 tradeFees, uint256 liqPenalties);
+
     /// @dev Highest holding fee rate: 100% of notional per year.
     uint256 private constant MAX_HOLDING_FEE_BPS_PER_YEAR = 10_000;
 
@@ -46,7 +51,17 @@ contract ClearingHouseFunding is ClearingHouseLogicBase {
     function setHoldingFeeRate(bytes32 marketId, uint256 rateBpsPerYear) external {
         if (rateBpsPerYear > MAX_HOLDING_FEE_BPS_PER_YEAR) revert InvalidHoldingFeeRate();
         _settleFundingInternal(marketId, address(0));
-        holdingFees[marketId].rateBpsPerYear = rateBpsPerYear;
+        IClearingHouse.HoldingFee storage h = holdingFees[marketId];
+        // A market without a rate does not move its holding fee clock (_accrueHoldingFee): it is
+        // brought to the vAMM's clock (just poked by the settlement) before a rate applies, so the
+        // new rate is never charged for the time the market had none.
+        if (h.rateBpsPerYear == 0) {
+            IMarketRegistry.Market memory m = IMarketRegistry(marketRegistry).getMarket(marketId);
+            (bool ok, uint256 live) = _liveIndexSeconds(m.vamm, false);
+            if (ok && live > holdingFeeIndexSecondsAt[marketId]) holdingFeeIndexSecondsAt[marketId] = live;
+            h.updatedAt = block.timestamp;
+        }
+        h.rateBpsPerYear = rateBpsPerYear;
         emit HoldingFeeRateSet(marketId, rateBpsPerYear);
     }
 
@@ -102,9 +117,20 @@ contract ClearingHouseFunding is ClearingHouseLogicBase {
     ///      forgiving a share then frees nothing a debt could use, and no margin is drawn. Otherwise
     ///      the share waits for the account's next action. One settlement is final: a second one in
     ///      the same block changes nothing.
+    ///      Mode 4 (withdraw) is mode 0 with the withdrawn token passed in `marketId`. In modes 0 (with
+    ///      a market), 1 and 4 the keeper shares deferred on the quote token (`marketId`'s, or the
+    ///      withdrawn token) are then paid, or released once expired (ClearingHouse.settleKeeperShares),
+    ///      before any episode ends, so a share is settled at the account's next action on the token
+    ///      and never needs its keeper to claim it.
     function settleAccountFunding(address account, bytes32 marketId, uint256 mode) external {
         address quote;
-        if (mode != 0) quote = _quoteOfCaching(marketId);
+        if (mode == 4) {
+            quote = address(uint160(uint256(marketId)));
+            marketId = bytes32(0);
+            mode = 0;
+        } else if (mode != 0 || marketId != bytes32(0)) {
+            quote = _quoteOfCaching(marketId);
+        }
         bytes32[] memory markets = _userActiveMarkets[account];
         uint256 n = markets.length;
         bool[] memory settled = new bool[](n);
@@ -117,6 +143,11 @@ contract ClearingHouseFunding is ClearingHouseLogicBase {
         }
         if (marketId != bytes32(0) && !_isMarketActive[account][marketId]) {
             _settleFundingInternal(marketId, account);
+        }
+        // Not in a public settlement (mode 2), which the health views replay, nor in a liquidation's
+        // (mode 3).
+        if (mode < 2 && quote != address(0) && _deferredKeeperTotal[account][quote] != 0) {
+            IClearingHouseSelfCalls(address(this)).settleKeeperShares(account, quote);
         }
         bool debt;
         // Round 0 and each round that ends an owed share can change state (at most n + 1 rounds);
@@ -170,8 +201,12 @@ contract ClearingHouseFunding is ClearingHouseLogicBase {
     ///      A vAMM that does not implement liveIndexSeconds yet (not upgraded) grows the index by
     ///      nothing and leaves the clock where it is, so funding and trading go on, and the fee
     ///      accrues from the clock's value once the vAMM is upgraded (_liveIndexSeconds).
+    ///      While the rate is 0 the index cannot grow, and nothing is read or written (the clock is
+    ///      brought forward when a rate is set, setHoldingFeeRate), which keeps a settlement on a market
+    ///      without a holding fee from paying for the clock.
     function _accrueHoldingFee(bytes32 marketId, address vamm) internal returns (uint256) {
         IClearingHouse.HoldingFee storage h = holdingFees[marketId];
+        if (h.rateBpsPerYear == 0) return h.cumulativeX18;
         (bool ok, uint256 live) = _liveIndexSeconds(vamm, false);
         uint256 at = holdingFeeIndexSecondsAt[marketId];
         if (ok && live > at) {
@@ -215,7 +250,7 @@ contract ClearingHouseFunding is ClearingHouseLogicBase {
             fundingSurplus[marketId] += units;
         } else {
             ICollateralVault(vault).settlePnL(m.feeRouter, m.quoteToken, int256(units));
-            pendingTradeFees[m.feeRouter][m.quoteToken] += units;
+            _bookPending(m.feeRouter, m.quoteToken, units, false);
         }
     }
 
@@ -471,17 +506,73 @@ contract ClearingHouseFunding is ClearingHouseLogicBase {
             toRouter == fromRouter || !ok || ret.length < 32 || abi.decode(ret, (address)) != address(this)
                 || IFeeRouter(toRouter).quoteToken() != token
         ) revert InvalidFeeRoute();
-        uint256 tradeFees = pendingTradeFees[fromRouter][token];
-        uint256 liqPenalties = pendingLiqPenalties[fromRouter][token];
-        if (tradeFees + liqPenalties == 0) revert AmountZero();
+        // A socialized shortfall may have cut the router's balance below what is booked: only what is
+        // left moves, shared by the two ledgers pro rata (each booking already charged earlier cuts
+        // to the ledgers present then), and the rest of the booking is dropped.
+        if (pendingTradeFees[fromRouter][token] + pendingLiqPenalties[fromRouter][token] == 0) revert AmountZero();
+        (uint256 tradeFees, uint256 liqPenalties,) = _livePending(fromRouter, token, 0);
         delete pendingTradeFees[fromRouter][token];
         delete pendingLiqPenalties[fromRouter][token];
-        // A socialized shortfall may have cut the router's balance below what is booked: only what is
-        // left moves, shared by the two ledgers pro rata, and the rest of the booking is dropped.
-        (tradeFees, liqPenalties) = _livePending(fromRouter, token, tradeFees, liqPenalties);
+        // The new router's own ledgers take the cuts made to them so far before the moved amounts
+        // join them.
+        _syncPending(toRouter, token, 0);
         pendingTradeFees[toRouter][token] += tradeFees;
         pendingLiqPenalties[toRouter][token] += liqPenalties;
         if (tradeFees + liqPenalties != 0) ICollateralVault(vault).seize(fromRouter, toRouter, token, tradeFees + liqPenalties);
         emit IClearingHouse.PendingFeesRerouted(fromRouter, toRouter, token, tradeFees, liqPenalties);
+    }
+
+    // =========================================================================
+    // Fee pushes (moved from ClearingHouseLiquidation for size)
+    // =========================================================================
+
+    /// @notice Pushes trade fees and liquidation penalty shares that stayed booked in the vault to
+    ///         their fee router, which splits them.
+    /// @dev Delegatecall target of ClearingHouse.sweepFees (which holds the reentrancy guard). Callable by anyone: the amounts can only go to the router. Reverts, keeping them booked,
+    ///      while the push still fails (e.g. withdrawals of the token paused). A socialized cut of the
+    ///      router's vault balance is shared pro rata by the ledgers it cut (_livePending, _bookPending). With a quote token
+    ///      that takes a surcharge from the sender, the part of the booked amount the surcharge did
+    ///      not leave room to send stays booked (_sendFee); the event carries what left the vault
+    ///      balance.
+    function sweepFees(address feeRouter, address token) external {
+        (uint256 tradeFees, uint256 liqPenalties,) = _livePending(feeRouter, token, 0);
+        delete pendingTradeFees[feeRouter][token];
+        delete pendingLiqPenalties[feeRouter][token];
+        if (tradeFees > 0) tradeFees = _sendFee(feeRouter, token, tradeFees, false);
+        if (liqPenalties > 0) liqPenalties = _sendFee(feeRouter, token, liqPenalties, true);
+        emit FeesSwept(feeRouter, token, tradeFees, liqPenalties);
+    }
+
+    /// @notice Withdraws a fee booked on a fee router's vault balance to the router and runs its split.
+    /// @dev Delegatecall target of ClearingHouse.pushFee (self-call only, checked there), so a failing
+    ///      withdrawal or split reverts both and the fee stays booked.
+    function pushFee(address feeRouter, address token, uint256 amount, bool isLiquidationPenalty) external {
+        _sendFee(feeRouter, token, amount, isLiquidationPenalty);
+    }
+
+    /// @dev Withdraws `amount` booked on the router's vault balance within that amount: with a quote
+    ///      token that takes a surcharge from the sender, less is sent so that the vault's whole debit
+    ///      fits (CollateralVault.withdrawWithin). What was not debited stays on the router's vault
+    ///      balance and is booked as pending, so pending fees always have their balance behind them.
+    ///      The amount is first capped at the router's live vault balance: a socialized liquidation
+    ///      shortfall cuts that balance pro rata like any other (CollateralVault.socializeLoss), and
+    ///      the part of the booked fees it took is dropped instead of making the push revert.
+    ///      A receipt of zero skips the router hook. Returns the amount debited.
+    function _sendFee(address feeRouter, address token, uint256 amount, bool isLiquidationPenalty)
+        internal
+        returns (uint256 debited)
+    {
+        uint256 live = ICollateralVault(vault).balanceOf(feeRouter, token);
+        if (amount > live) amount = live;
+        if (amount == 0) return 0;
+        uint256 received;
+        (received, debited) = ICollateralVault(vault).withdrawWithin(feeRouter, token, amount, feeRouter);
+        if (debited < amount) _bookPending(feeRouter, token, amount - debited, isLiquidationPenalty);
+        // A ledger the token delivers to the router as nothing (dust under a fee taken from the
+        // recipient) has nothing to split: the hook is skipped, so it cannot revert the push or the
+        // sweep of the router's other ledger.
+        if (received == 0) return debited;
+        if (isLiquidationPenalty) IFeeRouter(feeRouter).onLiquidationPenalty(received);
+        else IFeeRouter(feeRouter).onTradeFee(received);
     }
 }

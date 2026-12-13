@@ -126,7 +126,8 @@ contract ClearingHouse is Initializable, Ownable2StepUpgradeable, UUPSUpgradeabl
 
     /// @notice Keeper shares of an account's liquidations on a quote token deferred while a sibling
     ///         position's loss could not be measured (IClearingHouse.KeeperShare), per keeper.
-    ///         Claimed with claimKeeperShare.
+    ///         Paid by the account's next settlement on the token or claimKeeperShare, or released at
+    ///         DEFERRED_KEEPER_SHARE_EXPIRY.
     mapping(address account => mapping(address quoteToken => mapping(address keeper => KeeperShare))) public
         deferredKeeperShares; // slot 25
     /// @dev Sum of deferredKeeperShares' values per account and quote token, kept out of free
@@ -138,7 +139,14 @@ contract ClearingHouse is Initializable, Ownable2StepUpgradeable, UUPSUpgradeabl
     /// @dev Fraction of a token unit of each market's funding surplus share paid but not yet booked to
     ///      fundingSurplus (it is booked in whole units); held in the pot until it adds up to a unit.
     mapping(bytes32 marketId => uint256 valueX18) internal fundingSurplusCarryX18; // slot 28
+    /// @dev Keepers holding a deferred share (deferredKeeperShares) of each account on each quote
+    ///      token, so the account's settlements can pay them.
+    mapping(address account => mapping(address quoteToken => address[] keepers)) internal _deferredKeepers; // slot 29
 
+    /// @notice Time after a keeper share was last deferred (KeeperShare.deferredAt) after which what is
+    ///         left of it unpaid is released to the account, so an unclaimable share cannot keep the
+    ///         account's collateral reserved forever. Mirrored in ClearingHouseLiquidation.
+    uint256 public constant DEFERRED_KEEPER_SHARE_EXPIRY = 7 days;
     /// @notice Band used when a market has none set: 5%.
     uint256 public constant DEFAULT_LIQUIDATION_PRICE_BAND_BPS = 500;
     /// @notice Narrowest liquidation price band a market may have, and so the smallest allowed gap
@@ -156,11 +164,11 @@ contract ClearingHouse is Initializable, Ownable2StepUpgradeable, UUPSUpgradeabl
 
     /// @notice Address of ClearingHouseLogic — called via delegatecall for heavy functions.
     address private immutable _logic;
-    /// @notice ClearingHouseFunding (constructor argument): funding settlement and the rarely used
-    ///         admin setters, by delegatecall.
+    /// @notice ClearingHouseFunding (constructor argument): funding settlement, the fee pushes and
+    ///         sweeps and the rarely used admin setters, by delegatecall.
     address private immutable _funding;
     /// @notice ClearingHouseLiquidation, deployed by the constructor: liquidation, the penalty episode
-    ///         end and fee pushes, by delegatecall.
+    ///         end and deferred keeper shares, by delegatecall.
     address private immutable _liquidation;
 
     // Custom errors
@@ -353,8 +361,9 @@ contract ClearingHouse is Initializable, Ownable2StepUpgradeable, UUPSUpgradeabl
     function withdraw(address token, uint256 amount) external override nonReentrant {
         if (!(amount > 0)) revert AmountZero();
 
-        // Settle funding for all active markets to ensure margin values are current
-        _settleAccountFunding(msg.sender, bytes32(0), 0);
+        // Settle funding for all active markets to ensure margin values are current, and pay the
+        // keeper shares deferred on `token` that can be paid now (mode 4 carries the token).
+        _settleAccountFunding(msg.sender, bytes32(uint256(uint160(token))), 4);
 
         if (
             _reservedMarginForToken(msg.sender, token) > 0
@@ -800,8 +809,8 @@ contract ClearingHouse is Initializable, Ownable2StepUpgradeable, UUPSUpgradeabl
     ///      positions on the token still need (ClearingHouseLiquidation._lossRoom): the insurance fund
     ///      never pays a penalty, so a bankrupt account's liquidation pays the keeper and the protocol
     ///      nothing. While another position's loss on the token cannot be measured (its index is
-    ///      down), the keeper's share is deferred, not paid, and the keeper claims it with
-    ///      claimKeeperShare once every loss can be measured. `insurancePayout` in
+    ///      down), the keeper's share is deferred, not paid, and paid to the keeper once every loss
+    ///      can be measured (claimKeeperShare). `insurancePayout` in
     ///      LiquidationExecuted is what the waterfall drew from the fund in this call.
     ///      Runs in ClearingHouseLiquidation.liquidate.
     /// @param account The address of the user whose position is being liquidated.
@@ -952,7 +961,8 @@ contract ClearingHouse is Initializable, Ownable2StepUpgradeable, UUPSUpgradeabl
     /// @dev Forwards to ClearingHouseFunding.settleAccountFunding via delegatecall.
     ///      Settles the account's active markets (only those sharing marketId's quote token when `mode`
     ///      is not 0) and marketId itself (when non-zero), ends penalty episodes as `mode` says, and
-    ///      retries markets left in funding debt.
+    ///      retries markets left in funding debt. Mode 4 (withdraw) is mode 0 with the token in
+    ///      `marketId`; modes 0, 1 and 4 also settle the deferred keeper shares on the quote token.
     function _settleAccountFunding(address account, bytes32 marketId, uint256 mode) internal {
         _delegateTo(
             _funding, abi.encodeWithSignature("settleAccountFunding(address,bytes32,uint256)", account, marketId, mode)
@@ -1084,18 +1094,28 @@ contract ClearingHouse is Initializable, Ownable2StepUpgradeable, UUPSUpgradeabl
     ///      that takes a surcharge from the sender, the part of the booked amount the surcharge did
     ///      not leave room to send stays booked (_sendFee); the event carries what left the vault
     ///      balance.
-    ///      Runs in ClearingHouseLiquidation.sweepFees.
+    ///      Runs in ClearingHouseFunding.sweepFees.
     function sweepFees(address, address) external nonReentrant {
+        _delegateTo(_funding, msg.data);
+    }
+
+    /// @notice Pays `keeper` its share of `account`'s liquidations on `quoteToken` that was deferred
+    ///         because another position's loss on the token could not be measured.
+    /// @dev Callable by anyone; the payout always goes to the keeper. The account's own settlements
+    ///      (trades, margin changes, withdrawals) pay it as well. Reverts (LossNotMeasurable) while a
+    ///      position's loss on the token still cannot be measured, unless the share has expired
+    ///      (DEFERRED_KEEPER_SHARE_EXPIRY), when it is released to the account. The payment is capped
+    ///      as an undeferred share: at the balance above what the account's open positions on the
+    ///      token need; what the cap leaves stays deferred until paid or released.
+    ///      Runs in ClearingHouseLiquidation.claimKeeperShare.
+    function claimKeeperShare(address, address, address) external nonReentrant {
         _delegateTo(_liquidation, msg.data);
     }
 
-    /// @notice Pays the caller its keeper shares of `account`'s liquidations on `quoteToken` that were
-    ///         deferred because another position's loss on the token could not be measured.
-    /// @dev Only the keeper that liquidated can claim. Reverts (LossNotMeasurable) while a position's
-    ///      loss on the token still cannot be measured. The share is capped as an undeferred one: at
-    ///      the balance above what the account's open positions on the token need; what the cap drops
-    ///      is forgiven. Runs in ClearingHouseLiquidation.claimKeeperShare.
-    function claimKeeperShare(address, address) external nonReentrant {
+    /// @dev Self-call only (ClearingHouseFunding.settleAccountFunding): pays or releases the account's
+    ///      deferred keeper shares on a quote token. Runs in ClearingHouseLiquidation.settleKeeperShares.
+    function settleKeeperShares(address, address) external {
+        if (msg.sender != address(this)) revert NotSelf();
         _delegateTo(_liquidation, msg.data);
     }
 
@@ -1109,10 +1129,10 @@ contract ClearingHouse is Initializable, Ownable2StepUpgradeable, UUPSUpgradeabl
 
     /// @notice Withdraws a fee booked on a fee router's vault balance to the router and runs its split.
     /// @dev Self-call only, so a failing withdrawal or split reverts both and the fee stays booked.
-    ///      Runs in ClearingHouseLiquidation.pushFee.
+    ///      Runs in ClearingHouseFunding.pushFee.
     function pushFee(address, address, uint256, bool) external {
         if (msg.sender != address(this)) revert NotSelf();
-        _delegateTo(_liquidation, msg.data);
+        _delegateTo(_funding, msg.data);
     }
 
 }

@@ -645,7 +645,7 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
                     "pushFee(address,address,uint256,bool)", m.feeRouter, m.quoteToken, feeInQuoteDecimals, false
                 )
             );
-            if (!pushed) pendingTradeFees[m.feeRouter][m.quoteToken] += feeInQuoteDecimals;
+            if (!pushed) _bookPending(m.feeRouter, m.quoteToken, feeInQuoteDecimals, false);
             return;
         }
 
@@ -658,7 +658,7 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
         (bool ok,) = address(this).call(
             abi.encodeWithSignature("pushFee(address,address,uint256,bool)", m.feeRouter, m.quoteToken, seized, false)
         );
-        if (!ok) pendingTradeFees[m.feeRouter][m.quoteToken] += seized;
+        if (!ok) _bookPending(m.feeRouter, m.quoteToken, seized, false);
     }
 
     /// @dev Requires quote collateral value >= reserved margin + amount. With amount 0 it still

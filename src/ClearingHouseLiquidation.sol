@@ -6,12 +6,11 @@ import {ICollateralVault} from "./Interfaces/ICollateralVault.sol";
 import {IMarketRegistry} from "./Interfaces/IMarketRegistry.sol";
 import {IVAMM} from "./Interfaces/IVAMM.sol";
 import {IOracle} from "./Interfaces/IOracle.sol";
-import {IFeeRouter} from "./Interfaces/IFeeRouter.sol";
 import {Calculations} from "./Libraries/Calculations.sol";
 import {ClearingHouseLogicBase} from "./ClearingHouseLogicBase.sol";
 
-/// @notice Liquidation of ClearingHouse positions (liquidate, the penalty episode end and the fee
-///         pushes it shares with trades), moved out of ClearingHouse, ClearingHouseLogic and
+/// @notice Liquidation of ClearingHouse positions (liquidate, the penalty episode end and the
+///         deferred keeper shares), moved out of ClearingHouse, ClearingHouseLogic and
 ///         ClearingHouseViews for contract size.
 /// @dev Deployed by ClearingHouse's constructor and reached only by delegatecall from ClearingHouse,
 ///      i.e. always in ClearingHouse's storage context; ClearingHouse checks the access modifiers and
@@ -21,6 +20,8 @@ import {ClearingHouseLogicBase} from "./ClearingHouseLogicBase.sol";
 contract ClearingHouseLiquidation is ClearingHouseLogicBase {
     /// @dev Mirrors ClearingHouse.LIQUIDATION_REACTION_WINDOW.
     uint256 private constant LIQUIDATION_REACTION_WINDOW = 30 minutes;
+    /// @dev Mirrors ClearingHouse.DEFERRED_KEEPER_SHARE_EXPIRY.
+    uint256 private constant DEFERRED_KEEPER_SHARE_EXPIRY = 7 days;
 
     /// @dev ClearingHouseLogic (trade; its fallback reaches ClearingHouseViews).
     address private immutable _logic;
@@ -36,9 +37,6 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
     error MustLiquidateMore();
     error NotLiquidatable();
     error RemainingBelowMinLiquidateFull();
-
-    /// @dev Same signature as ClearingHouse.FeesSwept.
-    event FeesSwept(address indexed feeRouter, address indexed token, uint256 tradeFees, uint256 liqPenalties);
 
     constructor(address logic, address funding) {
         _logic = logic;
@@ -160,10 +158,11 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
         LossRoom memory room = _lossRoom(account, m.quoteToken);
         if (room.need == type(uint256).max) {
             // A sibling's loss cannot be measured (its index is down): the keeper's share is deferred
-            // instead of paid, and kept in free collateral like an owed protocol share until the
-            // keeper claims it once every loss on the token can be measured (claimKeeperShare), when
-            // it is capped as above. The keeper keeps its incentive to liquidate during the outage,
-            // and a bankrupt sibling's loss still comes first.
+            // instead of paid, and kept in free collateral like an owed protocol share until it is
+            // paid to the keeper once every loss on the token can be measured (by the account's next
+            // settlement on the token or claimKeeperShare, capped as above) or released at its
+            // expiry (_settleKeeperShare). The keeper keeps its incentive to liquidate during the
+            // outage, and a bankrupt sibling's loss still comes first.
             _deferKeeperShare(account, m.quoteToken, liqIncentiveInQuote);
         } else if (liqIncentiveInQuote != 0) {
             _collectQuote(
@@ -597,45 +596,110 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
         if (bookedUnits != 0) liquidationPenaltyOwedUnits[account][marketId] = 0;
     }
 
-    /// @notice Pays the caller the keeper shares of `account`'s liquidations on `quoteToken` that were
-    ///         deferred because a sibling's loss could not be measured (_deferKeeperShare).
+    /// @notice Pays `keeper` its share of `account`'s liquidations on `quoteToken` that was deferred
+    ///         because a sibling's loss could not be measured (_deferKeeperShare).
     /// @dev Delegatecall target of ClearingHouse.claimKeeperShare (which holds the reentrancy guard).
-    ///      Only the keeper can claim, so the account cannot pick a moment when its open losses leave
-    ///      little room. Reverts (LossNotMeasurable) while a position's loss on the token still cannot
-    ///      be measured. The share is collected as a protocol share at an episode end: the fewest
-    ///      units its booked value is worth now, at most the units it was booked from, capped at the
-    ///      balance above the open losses at their fill bound, their funding debt and their pending
-    ///      funding debits (_lossRoom), from free collateral first, then surplus margin. What the cap
-    ///      or the collection drops is forgiven.
-    function claimKeeperShare(address account, address quoteToken) external {
-        IClearingHouse.KeeperShare memory share = deferredKeeperShares[account][quoteToken][msg.sender];
-        if (share.valueX18 == 0) revert AmountZero();
+    ///      Callable by anyone, the payout always goes to the keeper (_settleKeeperShare). Reverts
+    ///      (LossNotMeasurable) while a position's loss on the token still cannot be measured and the
+    ///      share has not expired.
+    function claimKeeperShare(address account, address quoteToken, address keeper) external {
+        if (deferredKeeperShares[account][quoteToken][keeper].valueX18 == 0) revert AmountZero();
+        if (!_settleKeeperShare(account, quoteToken, keeper, _lossRoom(account, quoteToken))) {
+            revert LossNotMeasurable();
+        }
+    }
+
+    /// @notice Pays, or releases once expired, every keeper share of `account` deferred on `quoteToken`.
+    /// @dev Delegatecall target of ClearingHouse.settleKeeperShares (self-call only, checked there), run
+    ///      by the account's settlements (ClearingHouseFunding.settleAccountFunding). The open losses
+    ///      are read once: paying a share lowers the balance, not what the losses need.
+    function settleKeeperShares(address account, address quoteToken) external {
+        address[] storage keepers = _deferredKeepers[account][quoteToken];
+        uint256 n = keepers.length;
+        if (n == 0) return;
         LossRoom memory room = _lossRoom(account, quoteToken);
-        if (room.need == type(uint256).max) revert LossNotMeasurable();
-        delete deferredKeeperShares[account][quoteToken][msg.sender];
-        _deferredKeeperTotal[account][quoteToken] -= share.valueX18;
-        uint256 units = _unitsWorth(quoteToken, share.valueX18);
-        if (units > share.units) units = share.units;
-        (uint256 paid,) = _collectQuote(
-            account,
-            msg.sender,
-            quoteToken,
-            _capToRoom(account, quoteToken, room.need, units),
-            _owedPenaltyShares(account, quoteToken, bytes32(0))
-        );
-        emit IClearingHouse.KeeperShareClaimed(account, quoteToken, msg.sender, paid);
+        // From the end, as a settled keeper is removed by moving the last one into its place.
+        for (uint256 i = n; i > 0; i--) {
+            _settleKeeperShare(account, quoteToken, keepers[i - 1], room);
+        }
+    }
+
+    /// @dev Settles `keeper`'s deferred share of `account` on `quoteToken`, given the open losses
+    ///      (`room`, _lossRoom). False, changing nothing, while a loss cannot be measured and the share
+    ///      has not expired. Otherwise the share is paid as a protocol share at an episode end: the
+    ///      fewest units its booked value is worth now, at most the units it was booked from, capped
+    ///      at the balance above the open losses at their fill bound, their funding debt and their
+    ///      pending funding debits (_capToRoom), from free collateral first (net of the other owed
+    ///      shares), then surplus margin. What the cap or the collection leaves unpaid stays deferred,
+    ///      at its remaining units and value, so whoever triggers the payment (anyone may) cannot make
+    ///      the keeper lose it by picking a moment when the losses leave little room. An expired share
+    ///      (DEFERRED_KEEPER_SHARE_EXPIRY after it was last added to) is paid what the room allows if
+    ///      the losses can be measured, and the rest is released to the account (KeeperShareReleased),
+    ///      so the reservation never outlives the keeper's interest in claiming it.
+    function _settleKeeperShare(address account, address quoteToken, address keeper, LossRoom memory room)
+        internal
+        returns (bool)
+    {
+        IClearingHouse.KeeperShare storage share = deferredKeeperShares[account][quoteToken][keeper];
+        uint256 value = share.valueX18;
+        if (value == 0) return true;
+        bool expired = block.timestamp >= uint256(share.deferredAt) + DEFERRED_KEEPER_SHARE_EXPIRY;
+        if (room.need == type(uint256).max && !expired) return false;
+        // The share no longer keeps itself out of the collateral it is paid from.
+        _deferredKeeperTotal[account][quoteToken] -= value;
+        uint256 units;
+        uint256 paid;
+        if (room.need != type(uint256).max) {
+            units = _unitsWorth(quoteToken, value);
+            if (units > share.units) units = share.units;
+            (paid,) = _collectQuote(
+                account,
+                keeper,
+                quoteToken,
+                _capToRoom(account, quoteToken, room.need, units),
+                _owedPenaltyShares(account, quoteToken, bytes32(0))
+            );
+            if (paid != 0) emit IClearingHouse.KeeperShareClaimed(account, quoteToken, keeper, paid);
+        }
+        if (paid < units && !expired) {
+            // The rest stays deferred: its value in proportion to the units left (rounded up).
+            uint256 rest = value - Calculations.mulDiv(value, paid, units);
+            share.valueX18 = uint128(rest);
+            share.units = uint128(units - paid);
+            _deferredKeeperTotal[account][quoteToken] += rest;
+            return true;
+        }
+        if (paid < units || room.need == type(uint256).max) {
+            emit IClearingHouse.KeeperShareReleased(
+                account, quoteToken, keeper, units == 0 ? value : value - Calculations.mulDiv(value, paid, units)
+            );
+        }
+        delete deferredKeeperShares[account][quoteToken][keeper];
+        address[] storage keepers = _deferredKeepers[account][quoteToken];
+        uint256 last = keepers.length - 1;
+        for (uint256 i = 0; i < last; i++) {
+            if (keepers[i] == keeper) {
+                keepers[i] = keepers[last];
+                break;
+            }
+        }
+        keepers.pop();
+        return true;
     }
 
     /// @dev Books `units` of a keeper's share for the liquidating keeper (msg.sender) instead of paying
     ///      it, at the value the balance checks give those units (_quoteValueX18), so every check that
-    ///      keeps owed shares out of free collateral (_owedPenaltyShares) reserves it until claimed.
+    ///      keeps owed shares out of free collateral (_owedPenaltyShares) reserves it until it is paid
+    ///      or released (_settleKeeperShare). Adding to a share restarts its expiry.
     function _deferKeeperShare(address account, address quoteToken, uint256 units) internal {
         if (units == 0) return;
         uint256 valueX18 = _quoteValueX18(quoteToken, units);
         if (valueX18 == 0) return;
         IClearingHouse.KeeperShare storage share = deferredKeeperShares[account][quoteToken][msg.sender];
+        if (share.valueX18 == 0) _deferredKeepers[account][quoteToken].push(msg.sender);
         share.valueX18 += uint128(valueX18);
         share.units += uint128(units);
+        share.deferredAt = uint64(block.timestamp);
         _deferredKeeperTotal[account][quoteToken] += valueX18;
         emit IClearingHouse.KeeperShareDeferred(account, quoteToken, msg.sender, valueX18, units);
     }
@@ -663,8 +727,9 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
     ///      the shortfall waterfall would otherwise make good.
     ///      A position whose index cannot be read (no oracle, a revert or a zero price) has a loss
     ///      that cannot be measured: `need` is type(uint256).max and `unmeasured` names its market.
-    ///      Each sibling's market, index and risk parameters are read once here; a liquidation reads
-    ///      this once and uses it for both the keeper's and the protocol's share.
+    ///      Each position's market and index are read once here (its pending funding and holding fee
+    ///      reuse them); a liquidation reads this once and uses it for both the keeper's and the
+    ///      protocol's share.
     function _lossRoom(address account, address quoteToken) internal view returns (LossRoom memory r) {
         r.known = true;
         bytes32[] memory markets = _userActiveMarkets[account];
@@ -675,11 +740,11 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
             IClearingHouse.PositionView storage p = positions[account][id];
             lossX18 += p.fundingDebt;
             if (p.size == 0) continue;
-            address indexOracle = IMarketRegistry(marketRegistry).getMarket(id).oracle;
+            IMarketRegistry.Market memory mk = IMarketRegistry(marketRegistry).getMarket(id);
             uint256 px;
-            if (indexOracle != address(0)) {
+            if (mk.oracle != address(0)) {
                 uint256 g = gasleft();
-                try IOracle(indexOracle).getPrice() returns (uint256 price) {
+                try IOracle(mk.oracle).getPrice() returns (uint256 price) {
                     px = price;
                 } catch {
                     _probeGas(g);
@@ -690,8 +755,10 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
                 r.unmeasured = id;
                 return r;
             }
-            {
-                int256 pending = _pendingFunding(account, id);
+            // A position settled at this timestamp in this transaction (as every sibling is by a
+            // liquidation's own settlement) has nothing pending.
+            if (!_settledNow(account, id)) {
+                int256 pending = _pendingFundingOf(p, id, mk, true);
                 if (pending < 0) lossX18 += uint256(-pending);
             }
             IClearingHouse.MarketRiskParams storage rp = marketRiskParams[id];
@@ -789,62 +856,7 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
             (bool ok,) = address(this).call(
                 abi.encodeWithSignature("pushFee(address,address,uint256,bool)", m.feeRouter, m.quoteToken, seized, true)
             );
-            if (!ok) pendingLiqPenalties[m.feeRouter][m.quoteToken] += seized;
+            if (!ok) _bookPending(m.feeRouter, m.quoteToken, seized, true);
         }
-    }
-
-    /// @notice Pushes trade fees and liquidation penalty shares that stayed booked in the vault to
-    ///         their fee router, which splits them.
-    /// @dev Delegatecall target of ClearingHouse.sweepFees (which holds the reentrancy guard). Callable by anyone: the amounts can only go to the router. Reverts, keeping them booked,
-    ///      while the push still fails (e.g. withdrawals of the token paused). A socialized cut of the
-    ///      router's vault balance is shared by both ledgers pro rata (_livePending). With a quote token
-    ///      that takes a surcharge from the sender, the part of the booked amount the surcharge did
-    ///      not leave room to send stays booked (_sendFee); the event carries what left the vault
-    ///      balance.
-    function sweepFees(address feeRouter, address token) external {
-        uint256 tradeFees = pendingTradeFees[feeRouter][token];
-        uint256 liqPenalties = pendingLiqPenalties[feeRouter][token];
-        delete pendingTradeFees[feeRouter][token];
-        delete pendingLiqPenalties[feeRouter][token];
-        (tradeFees, liqPenalties) = _livePending(feeRouter, token, tradeFees, liqPenalties);
-        if (tradeFees > 0) tradeFees = _sendFee(feeRouter, token, tradeFees, false);
-        if (liqPenalties > 0) liqPenalties = _sendFee(feeRouter, token, liqPenalties, true);
-        emit FeesSwept(feeRouter, token, tradeFees, liqPenalties);
-    }
-
-    /// @notice Withdraws a fee booked on a fee router's vault balance to the router and runs its split.
-    /// @dev Delegatecall target of ClearingHouse.pushFee (self-call only, checked there), so a failing
-    ///      withdrawal or split reverts both and the fee stays booked.
-    function pushFee(address feeRouter, address token, uint256 amount, bool isLiquidationPenalty) external {
-        _sendFee(feeRouter, token, amount, isLiquidationPenalty);
-    }
-
-    /// @dev Withdraws `amount` booked on the router's vault balance within that amount: with a quote
-    ///      token that takes a surcharge from the sender, less is sent so that the vault's whole debit
-    ///      fits (CollateralVault.withdrawWithin). What was not debited stays on the router's vault
-    ///      balance and is booked as pending, so pending fees always have their balance behind them.
-    ///      The amount is first capped at the router's live vault balance: a socialized liquidation
-    ///      shortfall cuts that balance pro rata like any other (CollateralVault.socializeLoss), and
-    ///      the part of the booked fees it took is dropped instead of making the push revert.
-    ///      A receipt of zero skips the router hook. Returns the amount debited.
-    function _sendFee(address feeRouter, address token, uint256 amount, bool isLiquidationPenalty)
-        internal
-        returns (uint256 debited)
-    {
-        uint256 live = ICollateralVault(vault).balanceOf(feeRouter, token);
-        if (amount > live) amount = live;
-        if (amount == 0) return 0;
-        uint256 received;
-        (received, debited) = ICollateralVault(vault).withdrawWithin(feeRouter, token, amount, feeRouter);
-        if (debited < amount) {
-            if (isLiquidationPenalty) pendingLiqPenalties[feeRouter][token] += amount - debited;
-            else pendingTradeFees[feeRouter][token] += amount - debited;
-        }
-        // A ledger the token delivers to the router as nothing (dust under a fee taken from the
-        // recipient) has nothing to split: the hook is skipped, so it cannot revert the push or the
-        // sweep of the router's other ledger.
-        if (received == 0) return debited;
-        if (isLiquidationPenalty) IFeeRouter(feeRouter).onLiquidationPenalty(received);
-        else IFeeRouter(feeRouter).onTradeFee(received);
     }
 }
