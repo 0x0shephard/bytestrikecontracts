@@ -886,6 +886,10 @@ non-privileged seed wallets (`SEED_LONG_PK`, `SEED_SHORT_PK`) from the environme
   multisig holds the authority, and the verifier fails on any grantee left. A ClearingHouse proxy
   upgraded in place only lists liquidators whitelisted after the upgrade: remove earlier ones by
   address before the cutover.
+  Between the cutover and the acceptance the retiring key still owns every router, fund and oracle,
+  so the acceptance sets every router's `treasuryAdmin` back to `TREASURY_MULTISIG`, repeats the
+  liquidator, payout, allowlist and role sweeps, revokes the publisher roster again on every CuOracle
+  and requires `ORACLE_PUBLISHER` to be its only publisher; the verifier checks all of these.
   None of these scripts has a fallback address: `CLEARING_HOUSE`, `MARKET_REGISTRY`,
   `COLLATERAL_VAULT`, `FEE_ROUTER`, `INSURANCE_FUND`, `CU_ORACLE` (zero when no market reads a
   CuOracle), `COLLATERAL_ORACLE` and, for the acceptance and verification, `OLD_ADMIN` must be set.

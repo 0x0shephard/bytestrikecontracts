@@ -2,6 +2,7 @@
 pragma solidity 0.8.28;
 
 import {Script} from "forge-std/Script.sol";
+import {console} from "forge-std/console.sol";
 import {IMarketRegistry} from "../src/Interfaces/IMarketRegistry.sol";
 
 interface ICutoverRegistryList {
@@ -50,6 +51,17 @@ interface ICutoverLiquidators {
     function setWhitelistedLiquidator(address liquidator, bool allowed) external;
     function allowlistManager() external view returns (address);
     function setAllowlistManager(address manager) external;
+}
+
+interface ICutoverRouterTreasury {
+    function treasuryAdmin() external view returns (address);
+    function setTreasuryAdmin(address treasuryAdmin) external;
+}
+
+interface ICutoverPublishers {
+    function allowedRoles(address account) external view returns (bool);
+    function revokeRole(address account) external;
+    function publisherCount() external view returns (uint256);
 }
 
 interface ICutoverRoles {
@@ -442,6 +454,42 @@ abstract contract CutoverBase is Script {
     function _requireVammBindings(address vamm, address registry, address clearingHouse) internal view {
         require(ICutoverVammBindings(vamm).registry() == registry, "vAMM registry is not MARKET_REGISTRY");
         require(ICutoverVammBindings(vamm).clearinghouse() == clearingHouse, "vAMM clearinghouse is not CLEARING_HOUSE");
+    }
+
+    /// @dev Every router sends its treasury share to `treasury`
+    function _requireRouterTreasuries(Targets memory t, address treasury) internal view {
+        for (uint256 i = 0; i < t.routers.length; i++) {
+            require(
+                ICutoverRouterTreasury(t.routers[i]).treasuryAdmin() == treasury, "FeeRouter treasuryAdmin != TREASURY_MULTISIG"
+            );
+        }
+    }
+
+    /// @dev Revokes every retiring publisher still authorized on `cuOracle`
+    function _revokePublishers(address cuOracle, address keep, address[] memory retiring) internal {
+        ICutoverPublishers o = ICutoverPublishers(cuOracle);
+        for (uint256 i = 0; i < retiring.length; i++) {
+            address r = retiring[i];
+            if (r != address(0) && r != keep && o.allowedRoles(r)) o.revokeRole(r);
+        }
+    }
+
+    /// @dev `publisher` is authorized on `cuOracle`, no retiring publisher is, and, on a CuOracle that
+    ///      counts its publishers, `publisher` is the only one (which also catches a key missing from
+    ///      the roster)
+    function _requirePublishers(address cuOracle, address publisher, address[] memory retiring) internal view {
+        ICutoverPublishers o = ICutoverPublishers(cuOracle);
+        require(o.allowedRoles(publisher), "CuOracle: new publisher not authorized");
+        for (uint256 i = 0; i < retiring.length; i++) {
+            address r = retiring[i];
+            if (r == address(0) || r == publisher) continue;
+            require(!o.allowedRoles(r), "CuOracle: retired publisher still authorized");
+        }
+        try o.publisherCount() returns (uint256 count) {
+            require(count == 1, "CuOracle: unexpected extra publisher");
+        } catch {
+            console.log("NOTE: this CuOracle does not count publishers; the roster must be complete.");
+        }
     }
 
     function _roleMemberCount(ICutoverRoles ac, bytes32 role) private view returns (uint256) {

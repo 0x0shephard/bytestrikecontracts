@@ -51,10 +51,12 @@ interface IVerifyClearingHouse is IVerifyOwnable {
 ///      market's vAMM, fee router and insurance fund are owned by MAIN_ADMIN_MULTISIG, every CuOracle,
 ///      the owned contract behind every index oracle and the collateral Oracle by ORACLE_ADMIN_MULTISIG,
 ///      and that MAIN_ADMIN_MULTISIG (not OLD_ADMIN) holds the MarketRegistry and CollateralVault admin
-///      roles. Also requires PAUSE_GUARDIAN_MULTISIG and NEW_LIQUIDATOR, and asserts that nobody else holds
-///      a registry/vault role, only the ClearingHouse may request payouts from each insurance fund,
-///      NEW_LIQUIDATOR is the only whitelisted liquidator, the allowlist manager is ALLOWLIST_MANAGER
-///      (default zero) and every vAMM names this registry and ClearingHouse.
+///      roles. Also requires PAUSE_GUARDIAN_MULTISIG, NEW_LIQUIDATOR, TREASURY_MULTISIG and (when a
+///      market reads a CuOracle) ORACLE_PUBLISHER, and asserts that nobody else holds a registry/vault
+///      role, every fee router's treasuryAdmin is TREASURY_MULTISIG, only the ClearingHouse may request
+///      payouts from each insurance fund, NEW_LIQUIDATOR is the only whitelisted liquidator,
+///      ORACLE_PUBLISHER is every CuOracle's only publisher, the allowlist manager is ALLOWLIST_MANAGER (default zero) and every
+///      vAMM names this registry and ClearingHouse.
 contract VerifyProtocolKeyState is CutoverBase {
     function run() external view {
         // OLD_ADMIN has no default: it must name the key actually being retired
@@ -92,19 +94,23 @@ contract VerifyProtocolKeyState is CutoverBase {
         _requireRoles(c.registry, c.vault, c.oldAdmin, c.mainAdmin);
         _requireNoForeignGrants(c, t);
         address[] memory retiring = retiringPublishers(c);
+        if (t.cuOracles.length != 0) _requireNonZero(c.oraclePublisher, "ORACLE_PUBLISHER");
         for (uint256 i = 0; i < t.cuOracles.length; i++) {
             _requirePublishersRetired(t.cuOracles[i], c.oraclePublisher, c.oldAdmin, retiring);
         }
         console.log("Cutover end state verified.");
     }
 
-    /// @dev Nothing the retiring key could have granted to another address remains: every registry/vault
-    ///      role has exactly its multisig as holder, only the ClearingHouse may request payouts from each
-    ///      insurance fund, NEW_LIQUIDATOR is the only whitelisted liquidator, the allowlist manager is
-    ///      ALLOWLIST_MANAGER, and every vAMM names this registry and ClearingHouse.
+    /// @dev Nothing the retiring key could have granted or redirected remains: every registry/vault
+    ///      role has exactly its multisig as holder, every router pays its treasury share to
+    ///      TREASURY_MULTISIG, only the ClearingHouse may request payouts from each insurance fund,
+    ///      NEW_LIQUIDATOR is the only whitelisted liquidator,
+    ///      the allowlist manager is ALLOWLIST_MANAGER, and every vAMM names this registry and ClearingHouse.
     function _requireNoForeignGrants(Config memory c, Targets memory t) internal view {
         _requireNonZero(c.newLiquidator, "NEW_LIQUIDATOR");
         _requireNonZero(c.pauseGuardian, "PAUSE_GUARDIAN_MULTISIG");
+        _requireNonZero(c.treasury, "TREASURY_MULTISIG");
+        _requireRouterTreasuries(t, c.treasury);
         for (uint256 i = 0; i < t.funds.length; i++) _requireFundGrantees(t.funds[i], c.clearingHouse);
         for (uint256 i = 0; i < t.vamms.length; i++) _requireVammBindings(t.vamms[i], c.registry, c.clearingHouse);
         _requireClearingHouseGrants(c.clearingHouse, c.newLiquidator, c.allowlistManager);

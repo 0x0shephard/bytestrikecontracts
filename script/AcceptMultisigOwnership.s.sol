@@ -33,6 +33,11 @@ interface IAcceptVaultRoles is IAcceptAccessControl {
     function VAULT_ADMIN_ROLE() external view returns (bytes32);
 }
 
+interface IAcceptRouter {
+    function treasuryAdmin() external view returns (address);
+    function setTreasuryAdmin(address treasuryAdmin) external;
+}
+
 interface IAcceptClearingHouse {
     function allowlistManager() external view returns (address);
     function setAllowlistManager(address manager) external;
@@ -64,13 +69,15 @@ interface IAcceptClearingHouse {
 /// - ORACLE_ADMIN_MULTISIG defaults to MAIN_ADMIN_MULTISIG
 /// - ACCEPT_MAIN (default true): accept ClearingHouse, every fee router, insurance fund and vAMM and the
 ///   registry/vault default admin as MAIN_ADMIN_MULTISIG, revoke OLD_ADMIN's registry/vault roles, then
-///   revoke what OLD_ADMIN granted to other addresses: payout authorizations on every insurance fund
-///   (the ClearingHouse keeps its own), whitelisted liquidators other than NEW_LIQUIDATOR, an allowlist
-///   manager other than ALLOWLIST_MANAGER and registry/vault role holders other than the multisigs, and
-///   revert if any remain. Needs NEW_LIQUIDATOR and PAUSE_GUARDIAN_MULTISIG (RISK_PARAM_MULTISIG
-///   defaults to MAIN_ADMIN_MULTISIG).
+///   undo whatever OLD_ADMIN could still change between the cutover and now: every router's
+///   treasuryAdmin is set back to TREASURY_MULTISIG, and what it granted to other addresses is revoked:
+///   payout authorizations on every insurance fund (the ClearingHouse keeps its own), whitelisted
+///   liquidators other than NEW_LIQUIDATOR, an allowlist manager other than ALLOWLIST_MANAGER and
+///   registry/vault role holders other than the multisigs; the run reverts if any remain. Needs TREASURY_MULTISIG,
+///   NEW_LIQUIDATOR and PAUSE_GUARDIAN_MULTISIG (RISK_PARAM_MULTISIG defaults to MAIN_ADMIN_MULTISIG).
 /// - ACCEPT_ORACLES (default true): accept every CuOracle and index oracle and the collateral Oracle as
-///   ORACLE_ADMIN_MULTISIG
+///   ORACLE_ADMIN_MULTISIG; on every CuOracle, revoke the retiring publisher roster again (the old key
+///   could grant publishers until now) and require ORACLE_PUBLISHER to be the only publisher
 ///   When the two multisigs differ, run once per signer with the other flag set to false.
 ///
 /// Every accepted contract is checked to be owned by its expected owner before the run ends.
@@ -99,7 +106,16 @@ contract AcceptMultisigOwnership is CutoverBase {
 
         if (c.acceptMain) {
             _acceptIfPending(c.clearingHouse, c.mainAdmin, "ClearingHouse");
-            for (uint256 i = 0; i < t.routers.length; i++) _acceptIfPending(t.routers[i], c.mainAdmin, "FeeRouter");
+            _requireNonZero(c.treasury, "TREASURY_MULTISIG");
+            for (uint256 i = 0; i < t.routers.length; i++) {
+                _acceptIfPending(t.routers[i], c.mainAdmin, "FeeRouter");
+                // The old key owned the router until now and could have moved its treasury share
+                if (IAcceptRouter(t.routers[i]).treasuryAdmin() != c.treasury) {
+                    IAcceptRouter(t.routers[i]).setTreasuryAdmin(c.treasury);
+                    console.log("FeeRouter treasuryAdmin reset:", t.routers[i]);
+                }
+            }
+            _requireRouterTreasuries(t, c.treasury);
             for (uint256 i = 0; i < t.funds.length; i++) _acceptIfPending(t.funds[i], c.mainAdmin, "InsuranceFund");
             for (uint256 i = 0; i < t.vamms.length; i++) _acceptIfPending(t.vamms[i], c.mainAdmin, "vAMM");
             _acceptDefaultAdmin(c.registry, c.mainAdmin, "MarketRegistry");
@@ -108,7 +124,14 @@ contract AcceptMultisigOwnership is CutoverBase {
             _revokeForeignGrants(c, t);
         }
         if (c.acceptOracles) {
-            for (uint256 i = 0; i < t.cuOracles.length; i++) _acceptIfPending(t.cuOracles[i], c.oracleAdmin, "CuOracle");
+            if (t.cuOracles.length != 0) _requireNonZero(c.oraclePublisher, "ORACLE_PUBLISHER");
+            address[] memory retiring = retiringPublishers(c);
+            for (uint256 i = 0; i < t.cuOracles.length; i++) {
+                _acceptIfPending(t.cuOracles[i], c.oracleAdmin, "CuOracle");
+                // The old key owned the oracle until now and could have granted publishers
+                _revokePublishers(t.cuOracles[i], c.oraclePublisher, retiring);
+                _requirePublishers(t.cuOracles[i], c.oraclePublisher, retiring);
+            }
             for (uint256 i = 0; i < t.oracles.length; i++) _acceptIfPending(t.oracles[i], c.oracleAdmin, "Index oracle");
             _acceptIfPending(c.collateralOracle, c.oracleAdmin, "Collateral Oracle");
         }
