@@ -23,10 +23,12 @@ contract AuditFixesPart2DepositMarginTest is BaseTest {
 
     function _setUsdc(bool depositPaused, uint256 cap) internal {
         ICollateralVault.CollateralConfig memory cfg = vault.getConfig(address(usdc));
-        cfg.depositPaused = depositPaused;
         cfg.cap = cap;
-        vm.prank(admin);
+        vm.startPrank(admin);
         vault.setCollateralParams(address(usdc), cfg);
+        // setCollateralParams keeps a registered token's pause flags; only setPause changes them
+        vault.setPause(address(usdc), depositPaused, cfg.withdrawPaused);
+        vm.stopPrank();
     }
 
     function test_Finding24_TopUpWhileDepositsPaused() public {

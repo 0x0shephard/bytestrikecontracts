@@ -129,8 +129,8 @@ struct CollateralConfig {
     uint256 cap;             // Max total deposits (credited liability, totalBalances; tokens sent outside deposit do not count)
     uint256 accountCap;      // Max per-account deposits
     bool enabled;
-    bool depositPaused;
-    bool withdrawPaused;
+    bool depositPaused;      // Only setPause changes it on a registered token
+    bool withdrawPaused;     // Only setPause changes it on a registered token
     string oracleSymbol;     // For price lookup
 }
 ```

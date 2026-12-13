@@ -143,55 +143,64 @@ contract CollateralVault is ICollateralVault, IBudgetedSender, AccessControlDefa
     }
 
     /// @notice Register a new collateral token with full params.
-    /// @dev If the token already exists, config is updated but not re-added to array.
+    /// @dev If the token already exists, config is updated but not re-added to array, and its stored
+    /// pause flags are kept (see _storeConfig).
     /// baseUnit must be 10**decimals of the token and cannot change once the token is registered.
     /// Be mindful that changing oracleSymbol affects valuation.
     function registerCollateral(CollateralConfig calldata cfg) external onlyAllowed override {
         require(cfg.token != address(0), "CV: token=0");
-        _validateConfig(cfg);
-
-        // Only add to array if this is a new token (prevents duplicates)
-        if (collateralConfigs[cfg.token].token == address(0)) {
-            registeredTokens.push(cfg.token);
-        }
-
-        collateralConfigs[cfg.token] = cfg;
+        CollateralConfig memory stored = _storeConfig(cfg);
         emit CollateralRegistered(
             cfg.token,
-            cfg.baseUnit,
-            cfg.haircutBps,
-            cfg.liqIncentiveBps,
-            cfg.cap,
-            cfg.accountCap,
-            cfg.enabled,
-            cfg.depositPaused,
-            cfg.withdrawPaused,
-            cfg.oracleSymbol
+            stored.baseUnit,
+            stored.haircutBps,
+            stored.liqIncentiveBps,
+            stored.cap,
+            stored.accountCap,
+            stored.enabled,
+            stored.depositPaused,
+            stored.withdrawPaused,
+            stored.oracleSymbol
         );
     }
 
     /// @notice Update an existing token's configuration.
+    /// @dev The stored pause flags of a registered token are kept (see _storeConfig).
     /// @param token Collateral token address to update.
     /// @param cfg New configuration values.
     function setCollateralParams(address token, CollateralConfig calldata cfg) external onlyAllowed override {
         require(cfg.token == token, "CV: token mismatch");
-        _validateConfig(cfg);
-        if (collateralConfigs[token].token == address(0)) {
-            registeredTokens.push(token);
-        }
-        collateralConfigs[token] = cfg;
+        CollateralConfig memory stored = _storeConfig(cfg);
         emit CollateralParamsUpdated(
             token,
-            cfg.baseUnit,
-            cfg.haircutBps,
-            cfg.liqIncentiveBps,
-            cfg.cap,
-            cfg.accountCap,
-            cfg.enabled,
-            cfg.depositPaused,
-            cfg.withdrawPaused,
-            cfg.oracleSymbol
+            stored.baseUnit,
+            stored.haircutBps,
+            stored.liqIncentiveBps,
+            stored.cap,
+            stored.accountCap,
+            stored.enabled,
+            stored.depositPaused,
+            stored.withdrawPaused,
+            stored.oracleSymbol
         );
+    }
+
+    /// @dev Validates and stores `cfg`. A token registered for the first time is added to
+    ///      registeredTokens and takes the supplied pause flags. An already registered token keeps
+    ///      its stored depositPaused and withdrawPaused: only setPause changes them (and a wipe-out
+    ///      sets depositPaused), so a parameter update composed before an emergency pause cannot
+    ///      lift it. Returns the config as stored.
+    function _storeConfig(CollateralConfig calldata cfg) internal returns (CollateralConfig memory stored) {
+        _validateConfig(cfg);
+        stored = cfg;
+        CollateralConfig storage slot = collateralConfigs[cfg.token];
+        if (slot.token == address(0)) {
+            registeredTokens.push(cfg.token);
+        } else {
+            stored.depositPaused = slot.depositPaused;
+            stored.withdrawPaused = slot.withdrawPaused;
+        }
+        collateralConfigs[cfg.token] = stored;
     }
 
     /// @notice Update per-token deposit/withdraw pause flags.

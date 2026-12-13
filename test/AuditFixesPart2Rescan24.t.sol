@@ -28,9 +28,11 @@ contract AuditFixesPart2Rescan24Test is BaseTest {
         ICollateralVault.CollateralConfig memory cfg = vault.getConfig(address(usdc));
         cfg.accountCap = vault.balanceOf(alice, address(usdc));
         cfg.cap = usdc.balanceOf(address(vault));
-        cfg.depositPaused = true;
-        vm.prank(admin);
+        vm.startPrank(admin);
         vault.setCollateralParams(address(usdc), cfg);
+        // only setPause changes a registered token's pause flags
+        vault.setPause(address(usdc), true, cfg.withdrawPaused);
+        vm.stopPrank();
     }
 
     function test_RaisedMarkDoesNotEnlargeTheTopUp() public {

@@ -61,6 +61,11 @@ contract EnableUSDCCollateral is Script {
         });
 
         vault.registerCollateral(config);
+        // registerCollateral keeps the pause flags of an already registered token: only setPause
+        // changes them, so this script never lifts an emergency pause.
+        if (vault.isDepositPaused(MOCK_USDC) || vault.isWithdrawPaused(MOCK_USDC)) {
+            console.log("  NOTE: the token stays paused; lift a pause only with vault.setPause");
+        }
 
         console.log("SUCCESS: USDC enabled as collateral!");
 
