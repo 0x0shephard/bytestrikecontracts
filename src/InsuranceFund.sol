@@ -5,7 +5,7 @@ import {IInsuranceFund} from "./Interfaces/IInsuranceFund.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
 import {Ownable2Step, Ownable} from "@openzeppelin/contracts/access/Ownable2Step.sol";
-import {BudgetedTransfer} from "./Libraries/BudgetedTransfer.sol";
+import {BudgetedTransfer, IBudgetedSender} from "./Libraries/BudgetedTransfer.sol";
 
 /// @dev MarketRegistry dependency records the fund reads before revoking a permission.
 interface IFundDependencies {
@@ -29,7 +29,7 @@ interface IFundRouterSplits {
 /// @title InsuranceFund
 /// @notice Minimal ERC20-based fund that holds quote reserves, receives fee share, and pays out bad debt.
 /// @dev Caller auth is intentionally simple: owner sets router and authorized modules (e.g., Clearinghouse).
-contract InsuranceFund is IInsuranceFund, Ownable2Step {
+contract InsuranceFund is IInsuranceFund, IBudgetedSender, Ownable2Step {
     using SafeERC20 for IERC20;
 
     // ========= Roles / Wiring =========
@@ -76,8 +76,8 @@ contract InsuranceFund is IInsuranceFund, Ownable2Step {
     /// @dev Books what the fund actually lost. A quote token that takes a surcharge from the sender
     ///      costs the fund more than it pays out, so the payout is sized for the payout and its
     ///      surcharge together to fit the tracked balance and the tokens held
-    ///      (BudgetedTransfer.sendWithin): the fund then pays what it can instead of reverting, and
-    ///      the tracked balance never exceeds the tokens behind it.
+    ///      (BudgetedTransfer.sendWithin): the fund then pays what it can, possibly nothing, instead of
+    ///      reverting, and the tracked balance never exceeds the tokens behind it.
     function payout(address to, uint256 amount) external override returns (uint256 paid) {
         require(_authorized[msg.sender], "IF: not authorized");
         require(to != address(0), "IF: to=0");
@@ -91,6 +91,17 @@ contract InsuranceFund is IInsuranceFund, Ownable2Step {
         (paid, loss) = BudgetedTransfer.sendWithin(IERC20(_quoteToken), to, amount, budget);
         _totalPaid += loss;
         emit Payout(to, paid);
+    }
+
+    /// @inheritdoc IBudgetedSender
+    /// @dev Self-call of payout (BudgetedTransfer.sendWithin): transfers `amount` and reverts,
+    ///      undoing the transfer, when the fund's balance fell by more than `maxLoss`.
+    function budgetedSend(address token, address to, uint256 amount, uint256 maxLoss)
+        external
+        override
+        returns (uint256 loss)
+    {
+        return BudgetedTransfer.sendCapped(token, to, amount, maxLoss);
     }
 
     /// @inheritdoc IInsuranceFund

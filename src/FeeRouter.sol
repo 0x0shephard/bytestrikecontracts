@@ -72,9 +72,10 @@ contract FeeRouter is IFeeRouter, Ownable2Step {
 
 	/// @inheritdoc IFeeRouter
 	/// @dev Uses balance delta to support fee-on-transfer tokens. The actual received
-	/// amount may be less than `amount` parameter due to transfer fees.
+	/// amount may be less than `amount` parameter due to transfer fees. A zero amount (a push whose
+	/// sender surcharge left no room to send anything, the fee staying booked in the ClearingHouse)
+	/// routes nothing instead of reverting, so it cannot block the push of another ledger.
 	function onTradeFee(uint256 amount) external override onlyCH {
-		require(amount > 0, "FR: amount=0");
 
 		// Use actual balance for fee-on-transfer support
 		uint256 actualBalance = IERC20(quoteToken).balanceOf(address(this));
@@ -93,9 +94,9 @@ contract FeeRouter is IFeeRouter, Ownable2Step {
 
 	/// @inheritdoc IFeeRouter
 	/// @dev Uses balance delta to support fee-on-transfer tokens. The actual received
-	/// amount may be less than `amount` parameter due to transfer fees.
+	/// amount may be less than `amount` parameter due to transfer fees. A zero amount routes nothing
+	/// (see onTradeFee).
 	function onLiquidationPenalty(uint256 amount) external override onlyCH {
-		require(amount > 0, "FR: amount=0");
 
 		// Use actual balance for fee-on-transfer support
 		uint256 actualBalance = IERC20(quoteToken).balanceOf(address(this));
@@ -116,30 +117,37 @@ contract FeeRouter is IFeeRouter, Ownable2Step {
 	///      A quote token that takes a surcharge from the sender on top of the amount costs the router
 	///      more than the fund pulls. The treasury's share normally absorbs it; when the fund's share
 	///      leaves too little for that (a split close to 100%), the pull of the whole share fails. It
-	///      is then pulled half first, which shows the surcharge, and then what still fits, so the fee
-	///      is routed instead of staying booked in the ClearingHouse. Any other failure of the fund
-	///      repeats on the first half and reverts as before.
+	///      is then pulled half first (rounded down: with a surcharge no larger than the part, the part
+	///      and its surcharge never exceed the share the router holds), which shows the surcharge, and
+	///      then what still fits, so the fee is routed instead of staying booked in the ClearingHouse.
+	///      A share of one unit has no smaller part: when its whole pull fails it stays with the
+	///      treasury. Any other failure of the fund repeats on the first half and reverts as before;
+	///      a second part that does not fit is left with the treasury.
 	function _payFund(uint256 share) internal returns (uint256 pulled) {
 		if (share == 0) return 0;
 		IERC20 token = IERC20(quoteToken);
-		token.forceApprove(insuranceFund, share);
-		try IInsuranceFund(insuranceFund).onFeeReceived(share) {
+		IInsuranceFund fund = IInsuranceFund(insuranceFund);
+		token.forceApprove(address(fund), share);
+		try fund.onFeeReceived(share) {
 			return share;
 		} catch {}
-		uint256 budget = token.balanceOf(address(this));
-		pulled = share - share / 2;
-		IInsuranceFund(insuranceFund).onFeeReceived(pulled);
-		uint256 loss = budget - token.balanceOf(address(this));
-		uint256 room = budget - loss;
-		uint256 surcharge = loss > pulled ? loss - pulled : 0;
-		room = room > surcharge ? room - surcharge : 0;
-		uint256 second = share - pulled;
-		if (second > room) second = room;
-		if (second > 0) {
-			IInsuranceFund(insuranceFund).onFeeReceived(second);
-			pulled += second;
+		pulled = share / 2;
+		if (pulled != 0) {
+			uint256 budget = token.balanceOf(address(this));
+			fund.onFeeReceived(pulled);
+			uint256 loss = budget - token.balanceOf(address(this));
+			uint256 room = budget - loss;
+			uint256 surcharge = loss > pulled ? loss - pulled : 0;
+			room = room > surcharge ? room - surcharge : 0;
+			uint256 second = share - pulled;
+			if (second > room) second = room;
+			if (second > 0) {
+				try fund.onFeeReceived(second) {
+					pulled += second;
+				} catch {}
+			}
 		}
-		token.forceApprove(insuranceFund, 0);
+		token.forceApprove(address(fund), 0);
 	}
 
 	// ===== Admin =====

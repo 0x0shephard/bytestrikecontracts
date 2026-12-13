@@ -117,7 +117,9 @@ interface ICollateralVault {
     ///         balance is debited at most `budget`, a sender-side surcharge of the token included
     ///         (CH only). Used for the protocol's own withdrawals, which hold exactly what they send.
     ///         With `user` 0 it sends tokens the vault holds for no account (a market's funding
-    ///         surplus, booked by the clearing house) and debits no balance.
+    ///         surplus, booked by the clearing house) and debits no balance. A surcharge never makes
+    ///         it revert: it sends less, or nothing (received and debited 0), and the caller keeps
+    ///         the rest of `budget` booked.
     /// @return received Actual amount received by destination.
     /// @return debited What the user's balance was debited: the amount sent plus any surcharge.
     function withdrawWithin(address user, address token, uint256 budget, address to)

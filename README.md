@@ -816,6 +816,11 @@ non-privileged seed wallets (`SEED_LONG_PK`, `SEED_SHORT_PK`) from the environme
   booked amount (what was not debited stays booked and backed, and goes out with a later sweep);
   `InsuranceFund.payout` books what the fund actually lost and pays what fits its balance; and the
   fee router pulls the fund's share in two parts when the treasury's share cannot absorb the surcharge.
+  These budgeted transfers (`BudgetedTransfer.sendWithin`) never revert because of a surcharge: the
+  whole amount is tried first, then half of it (rounded down) followed by what still fits, and when
+  not even the first half fits nothing is sent and the amount stays booked. A zero push to the fee
+  router routes nothing, so a dust ledger cannot block the sweep of the other. A failure of the token
+  unrelated to the budget (for example a refused recipient) still reverts.
 - **Versions that go together.** The ClearingHouse calls `CollateralVault.withdrawWithin`,
   `InsuranceFund.onSurplusReceived` (the funding surplus is paid from the vault straight into the
   fund) and reads the amount `InsuranceFund.payout` returns. Run a ClearingHouse implementation of

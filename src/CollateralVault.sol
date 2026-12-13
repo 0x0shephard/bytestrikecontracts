@@ -9,7 +9,7 @@ import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {IERC20Metadata} from "@openzeppelin/contracts/token/ERC20/extensions/IERC20Metadata.sol";
 import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
 import {Calculations} from "./Libraries/Calculations.sol";
-import {BudgetedTransfer} from "./Libraries/BudgetedTransfer.sol";
+import {BudgetedTransfer, IBudgetedSender} from "./Libraries/BudgetedTransfer.sol";
 
 
 /// @title CollateralVault
@@ -19,7 +19,7 @@ import {BudgetedTransfer} from "./Libraries/BudgetedTransfer.sol";
 /// - Admins configure per-token risk params, caps, and per-token pause flags.
 /// - Only Clearinghouse can move funds out (withdrawFor / seize / sweepFees).
 /// - Valuation helpers call an external Oracle by symbol and apply haircuts.
-contract CollateralVault is ICollateralVault, AccessControlDefaultAdminRules {
+contract CollateralVault is ICollateralVault, IBudgetedSender, AccessControlDefaultAdminRules {
 
     using SafeERC20 for IERC20;
 
@@ -292,8 +292,9 @@ contract CollateralVault is ICollateralVault, AccessControlDefaultAdminRules {
     /// @dev withdrawFor sends `amount` and charges a sender-side surcharge to the rest of the user's
     ///      balance, which suits a trader. The protocol's own withdrawals (a fee router's booked fees,
     ///      a market's funding surplus) hold exactly the amount they send, so here the surcharge comes
-    ///      out of `budget` itself: less is sent (BudgetedTransfer.sendWithin) and the caller keeps
-    ///      what was not debited booked.
+    ///      out of `budget` itself: less is sent (BudgetedTransfer.sendWithin), nothing when not even
+    ///      half the budget fits with its surcharge, and the caller keeps what was not debited booked.
+    ///      A surcharge never makes it revert.
     function withdrawWithin(address user, address token, uint256 budget, address to)
         external
         onlyClearingHouse
@@ -308,14 +309,10 @@ contract CollateralVault is ICollateralVault, AccessControlDefaultAdminRules {
         if (user != address(0)) require(_balanceOf(user, token) >= budget, "CV: insufficient balance");
 
         uint256 balanceBefore = IERC20(token).balanceOf(to);
-        // A token without a surcharge goes out whole in one transfer. sendWhole reverts when the
-        // vault would lose more than `budget`; the amount is then sent in two parts, sized to fit.
-        uint256 sent = budget;
-        try this.sendWhole(token, to, budget) returns (uint256 loss) {
-            debited = loss;
-        } catch {
-            (sent, debited) = BudgetedTransfer.sendWithin(IERC20(token), to, budget, budget);
-        }
+        // A token without a surcharge goes out whole in one transfer; with one, less is sent so the
+        // vault's loss fits `budget`, possibly nothing when not even half of it fits.
+        uint256 sent;
+        (sent, debited) = BudgetedTransfer.sendWithin(IERC20(token), to, budget, budget);
         received = IERC20(token).balanceOf(to) - balanceBefore;
         // The ledger never keeps more than the vault kept.
         if (debited < sent) debited = sent;
@@ -325,12 +322,15 @@ contract CollateralVault is ICollateralVault, AccessControlDefaultAdminRules {
         emit Withdraw(msg.sender, user, token, sent, to, received);
     }
 
-    /// @dev Self-call of withdrawWithin: transfers `amount` and reverts, undoing the transfer, when
-    ///      the vault's balance fell by more than `amount`. Returns by how much it fell.
-    function sendWhole(address token, address to, uint256 amount) external returns (uint256 loss) {
-        require(msg.sender == address(this), "CV: self only");
-        loss = BudgetedTransfer.send(IERC20(token), to, amount);
-        require(loss <= amount, "BT: over budget");
+    /// @inheritdoc IBudgetedSender
+    /// @dev Self-call of withdrawWithin (BudgetedTransfer.sendWithin): transfers `amount` and reverts,
+    ///      undoing the transfer, when the vault's balance fell by more than `maxLoss`.
+    function budgetedSend(address token, address to, uint256 amount, uint256 maxLoss)
+        external
+        override
+        returns (uint256 loss)
+    {
+        return BudgetedTransfer.sendCapped(token, to, amount, maxLoss);
     }
 
     /// @notice Move collateral internally between users (e.g., liquidation). CH only.

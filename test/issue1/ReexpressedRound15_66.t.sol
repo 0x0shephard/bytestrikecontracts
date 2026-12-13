@@ -456,10 +456,12 @@ contract ReexpressedAuditFixesPart2Round15_66VaultTest is Test {
         assertEq(vault.balanceOf(other, address(token)), 900 * UNIT, "another account paid the surcharge");
         assertEq(token.balanceOf(address(vault)), _claims(token), "claims underbacked");
 
-        // a budget the surcharge alone exceeds cannot be withdrawn
+        // a budget the surcharge alone exceeds sends nothing and stays booked
         vault.seize(other, router, address(token), 5);
-        vm.expectRevert(bytes("BT: over budget"));
-        vault.withdrawWithin(router, address(token), 5, router);
+        (received, debited) = vault.withdrawWithin(router, address(token), 5, router);
+        assertEq(received, 0);
+        assertEq(debited, 0);
+        assertEq(vault.balanceOf(router, address(token)), 5);
     }
 
     function test_ChecksOfAWithdrawal() public {
