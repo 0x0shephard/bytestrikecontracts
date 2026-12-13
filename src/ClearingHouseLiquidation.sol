@@ -367,7 +367,7 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
                     );
                 }
                 uint256 freeValue = _unowedFreeValue(account, quoteToken, marketId);
-                if (penalty > freeValue) _reduceMargin(account, position, penalty - freeValue);
+                if (penalty > freeValue) _reduceMargin(account, marketId, position, penalty - freeValue);
             }
         }
         // The protocol's share stays owed until the episode ends (_endPenaltyEpisode), so

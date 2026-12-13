@@ -394,7 +394,10 @@ clearingHouse.depositMargin(marketId, tokenAmount)
 // The amount is locked in the position (marginLocks): removeMargin does not count it towards
 // the initial margin it must leave, so it is released only as the position is reduced or closed.
 // Each reduction scales the lock down with the size that stays open (growing back does not raise
-// it again), and a close or a flip ends it.
+// it again), and a close or a flip ends it. Margin the position loses without a size change
+// (funding, holding fees, funding debt, a liquidation penalty, a surplus draw for a sibling, a
+// realized loss beyond the closed slice's margin) spends the locked top-up first, so the lock
+// never holds back margin added later.
 
 // Remove margin from position to collateral
 clearingHouse.removeMargin(marketId, amount)

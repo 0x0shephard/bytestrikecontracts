@@ -290,7 +290,8 @@ contract ClearingHouse is Initializable, Ownable2StepUpgradeable, UUPSUpgradeabl
     ///      enlarge it. Profit does not count, so a position in profit but carrying funding debt it
     ///      cannot pay can still be cured. The amount stays locked in the position (marginLocks):
     ///      removeMargin does not count it towards the initial margin it must leave, so it is released
-    ///      only as the position is reduced or closed.
+    ///      only as the position is reduced or closed, or spent as the position's margin falls
+    ///      without a size change (funding, fees, a penalty or a surplus draw spend it first).
     /// @param marketId The market of the position.
     /// @param amount The amount of the market's quote token to deposit, in token units.
     function depositMargin(bytes32 marketId, uint256 amount) external override nonReentrant {

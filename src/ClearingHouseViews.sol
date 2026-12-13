@@ -582,7 +582,8 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
     ///      pushed up for one block by a second account, which would enlarge the shortfall of every
     ///      holder and let them deposit past the vault's pause and caps. The amount is then added to
     ///      the position's MarginLock, which every later reduction of the position scales down with
-    ///      its size (ClearingHouseLogic._applyTrade).
+    ///      its size (ClearingHouseLogic._applyTrade), and which any margin the position loses without
+    ///      a size change spends first (ClearingHouseLogicBase._spendMarginLock).
     function lockMarginTopUp(address account, bytes32 marketId, uint256 balanceBefore)
         external
         returns (uint256 valueX18)

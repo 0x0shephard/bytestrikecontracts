@@ -271,6 +271,7 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
             // The closed slice's own margin absorbs its loss; only the excess is charged to the
             // margin of the size that stays open.
             uint256 loss = lossMargin > sliceMargin ? lossMargin - sliceMargin : 0;
+            _spendMarginLock(account, marketId, loss);
             if (loss >= position.margin) {
                 _totalReservedMargin[account] = _totalReservedMargin[account] > position.margin
                     ? _totalReservedMargin[account] - position.margin
@@ -326,7 +327,7 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
                     _settleFundingDebt(account, marketId, position, m.quoteToken, absBaseDelta >= absS0, isLiquidation);
                 // A flip pays the whole debt (a voluntary trade reverts otherwise) from the balance
                 // backing the kept margin, so the margin drops by the nominal margin the tokens paid used.
-                if (flip) _reduceMargin(account, position, used);
+                if (flip) _reduceMargin(account, marketId, position, used);
             }
 
             if (flip) {

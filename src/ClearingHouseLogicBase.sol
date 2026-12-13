@@ -336,11 +336,31 @@ abstract contract ClearingHouseLogicBase {
         reserved = _reservedMarginForToken(account, quoteToken);
     }
 
-    /// @dev Lowers a position's margin and the account's reserved margin by `amount`, floored at zero.
-    function _reduceMargin(address account, IClearingHouse.PositionView storage position, uint256 amount) internal {
+    /// @dev Lowers a position's margin and the account's reserved margin by `amount`, floored at zero,
+    ///      and spends its depositMargin lock by the margin removed (_spendMarginLock).
+    function _reduceMargin(
+        address account,
+        bytes32 marketId,
+        IClearingHouse.PositionView storage position,
+        uint256 amount
+    ) internal {
         uint256 cut = amount < position.margin ? amount : position.margin;
         position.margin -= cut;
         _totalReservedMargin[account] = _totalReservedMargin[account] > cut ? _totalReservedMargin[account] - cut : 0;
+        _spendMarginLock(account, marketId, cut);
+    }
+
+    /// @dev Lowers the position's depositMargin lock (marginLocks) by `spent`, floored at zero, where
+    ///      the position's margin fell by `spent` without its size changing: a funding, holding-fee or
+    ///      funding-debt debit, a liquidation penalty cut, a surplus draw for a sibling, or a realized
+    ///      loss beyond the closed slice's margin. The top-up is treated as spent first, so the lock
+    ///      never keeps margin that later added collateral replaced (removeMargin subtracts it whole).
+    ///      Size reductions scale the lock instead (ClearingHouseLogic._applyTrade).
+    function _spendMarginLock(address account, bytes32 marketId, uint256 spent) internal {
+        if (spent == 0) return;
+        IClearingHouse.MarginLock storage lock = marginLocks[account][marketId];
+        uint256 locked = lock.amount;
+        if (locked != 0) lock.amount = locked > spent ? locked - spent : 0;
     }
 
     /// @dev Calculations.fitDebit on the account's shares in `token`: the largest debit of at most
@@ -468,6 +488,7 @@ abstract contract ClearingHouseLogicBase {
             uint256 take = Calculations.mulDivRoundingUp(x, reserved, backedX18);
             p.margin -= take;
             _totalReservedMargin[account] = _totalReservedMargin[account] >= take ? _totalReservedMargin[account] - take : 0;
+            _spendMarginLock(account, markets[i], take);
             drawn += units;
         }
     }
@@ -537,6 +558,7 @@ abstract contract ClearingHouseLogicBase {
             ICollateralVault(vault).settlePnL(account, quoteToken, -int256(p));
             _reduceMargin(
                 account,
+                marketId,
                 position,
                 capped ? position.margin : _marginUsed(balanceValue, _balanceValue(account, quoteToken), reserved)
             );
