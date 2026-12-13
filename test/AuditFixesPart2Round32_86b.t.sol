@@ -37,8 +37,17 @@ contract AuditFixesPart2Round32_86bTest is CutoverFixture {
 
     /// @dev mainMs plays the retiring key after a first cutover, the script signer the new multisig
     function _rehandToSigner() internal returns (CutoverBase.Config memory c) {
+        return _rehandToSigner(address(0));
+    }
+
+    /// @dev As above; `grantFirst` is granted publisher on the second CuOracle before the handover
+    function _rehandToSigner(address grantFirst) internal returns (CutoverBase.Config memory c) {
         cutover.execute(_config());
         _multisigsAcceptByHand();
+        if (grantFirst != address(0)) {
+            vm.prank(oracleMs);
+            cuOracle2.grantRole(grantFirst);
+        }
         address[] memory main = _mainOwnables();
         address[] memory oracles = _oracleOwnables();
         vm.startPrank(mainMs);
@@ -60,13 +69,17 @@ contract AuditFixesPart2Round32_86bTest is CutoverFixture {
         c.oldOraclePublisher = oracleMs;
     }
 
-    /// @notice The old key repoints a router's treasury share after the cutover: the verifier refuses
-    ///         it, and the acceptance sets it back.
+    /// @notice The old key can no longer repoint a router's treasury share after the cutover (the
+    ///         router's owner levers freeze while its transfer is pending), and the verifier still
+    ///         refuses a treasury moved by anyone else.
     function test_Finding30_routerTreasuryMovedInTheWindow() public {
         cutover.execute(_config());
         vm.prank(deployer); // still the router's owner until the multisig accepts
+        vm.expectRevert(abi.encodeWithSignature("OwnershipHandoverPending()"));
         feeRouter2.setTreasuryAdmin(attacker);
         _multisigsAcceptByHand();
+        vm.prank(mainMs);
+        feeRouter2.setTreasuryAdmin(attacker);
         vm.expectRevert(bytes("FeeRouter treasuryAdmin != TREASURY_MULTISIG"));
         verifier.execute(_config());
         vm.prank(mainMs);
@@ -77,29 +90,30 @@ contract AuditFixesPart2Round32_86bTest is CutoverFixture {
     function test_Finding30_acceptanceResetsRouterTreasury() public {
         CutoverBase.Config memory c = _rehandToSigner();
         vm.prank(mainMs);
+        vm.expectRevert(abi.encodeWithSignature("OwnershipHandoverPending()"));
         feeRouter2.setTreasuryAdmin(attacker);
-        vm.prank(mainMs);
-        feeRouter.setTreasuryAdmin(attacker);
         new AcceptMultisigOwnership().execute(c);
         assertEq(feeRouter.treasuryAdmin(), treasuryMs);
         assertEq(feeRouter2.treasuryAdmin(), treasuryMs);
     }
 
-    /// @notice A publisher the old key grants in the window is caught by the verifier and, when on the
-    ///         roster, revoked by the acceptance; one off the roster stops the acceptance.
+    /// @notice The old key cannot grant a publisher in the window; a publisher granted before the
+    ///         handover is caught by the verifier and, when on the roster, revoked by the acceptance,
+    ///         while one off the roster stops the acceptance.
     function test_Finding30_publisherGrantedInTheWindow() public {
         cutover.execute(_config());
         vm.prank(deployer);
+        vm.expectRevert(abi.encodeWithSignature("OwnershipHandoverPending()"));
         cuOracle2.grantRole(attacker);
         _multisigsAcceptByHand();
+        vm.prank(oracleMs);
+        cuOracle2.grantRole(attacker);
         vm.expectRevert(bytes("CuOracle: unexpected extra publisher"));
         verifier.execute(_config());
     }
 
     function test_Finding30_acceptanceRevokesWindowPublishers() public {
-        CutoverBase.Config memory c = _rehandToSigner();
-        vm.prank(oracleMs);
-        cuOracle2.grantRole(attacker);
+        CutoverBase.Config memory c = _rehandToSigner(attacker);
 
         c.acceptMain = false;
         uint256 snap = vm.snapshotState();

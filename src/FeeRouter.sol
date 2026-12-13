@@ -6,7 +6,8 @@ import {IFeeRouter} from "./Interfaces/IFeeRouter.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
 import {BudgetedTransfer} from "./Libraries/BudgetedTransfer.sol";
-import {Ownable2Step, Ownable} from "@openzeppelin/contracts/access/Ownable2Step.sol";
+import {Ownable} from "@openzeppelin/contracts/access/Ownable2Step.sol";
+import {HandoverOwnable} from "./Libraries/HandoverOwnable.sol";
 
 /// @dev The ClearingHouse's registry getter.
 interface IRouterClearingHouse {
@@ -21,7 +22,10 @@ interface IRouterDependencies {
 /// @title FeeRouter
 /// @notice Token-specific router that receives fees and routes to InsuranceFund.
 /// @dev Deploy one instance per quote token. Clearinghouse should transfer tokens here first, then call hooks.
-contract FeeRouter is IFeeRouter, Ownable2Step {
+///      The owner's levers (splits, fund, treasury admin, treasury withdrawals) freeze while an
+///      ownership transfer is pending (HandoverOwnable), so the outgoing key cannot change what the
+///      new owner accepts.
+contract FeeRouter is IFeeRouter, HandoverOwnable {
 	/// @dev Result of probeZeroTransfer, carried by its revert.
 	error ZeroTransferProbe(bool ok);
 
@@ -225,7 +229,7 @@ contract FeeRouter is IFeeRouter, Ownable2Step {
 	///      registry of this router's ClearingHouse): retargeting would send the market's fees to a
 	///      fund other than the one its losses are drawn from. To rotate a live destination, deploy a
 	///      new router for the new fund and switch the market's pair with MarketRegistry.setMarketParams.
-	function setInsuranceFund(address fund) external override onlyOwner {
+	function setInsuranceFund(address fund) external override onlyActiveOwner {
 		require(fund != address(0), "FR: fund=0");
 		require(liveMarketCount() == 0, "FR: router in use");
 		_requireFundAcceptsRouter(fund, tradeToFundBps, liqToFundBps);
@@ -234,7 +238,7 @@ contract FeeRouter is IFeeRouter, Ownable2Step {
 	}
 
 	/// @inheritdoc IFeeRouter
-	function setTreasuryAdmin(address _treasuryAdmin) external override onlyOwner {
+	function setTreasuryAdmin(address _treasuryAdmin) external override onlyActiveOwner {
 		require(_treasuryAdmin != address(0), "FR: treasury admin=0");
 		treasuryAdmin = _treasuryAdmin;
 		emit TreasuryAdminSet(_treasuryAdmin);
@@ -242,7 +246,7 @@ contract FeeRouter is IFeeRouter, Ownable2Step {
 
 	/// @inheritdoc IFeeRouter
 	function withdrawTreasury(address to, uint256 amount) external override {
-		require(msg.sender == treasuryAdmin || msg.sender == owner(), "FR: not treasury admin");
+		require(msg.sender == treasuryAdmin || msg.sender == _activeOwner(), "FR: not treasury admin");
 		require(to != address(0), "FR: to=0");
 		require(amount > 0, "FR: amount=0");
 		IERC20(quoteToken).safeTransfer(to, amount);
@@ -251,7 +255,7 @@ contract FeeRouter is IFeeRouter, Ownable2Step {
 
 	/// @inheritdoc IFeeRouter
 	/// @dev A positive fund share needs the fund to accept this router first (InsuranceFund.setFeeRouter).
-	function setSplits(uint16 _tradeToFundBps, uint16 _liqToFundBps) external override onlyOwner {
+	function setSplits(uint16 _tradeToFundBps, uint16 _liqToFundBps) external override onlyActiveOwner {
 		require(_tradeToFundBps <= BPS_DENOMINATOR && _liqToFundBps <= BPS_DENOMINATOR, "FR: bps>1e4");
 		_requireFundAcceptsRouter(insuranceFund, _tradeToFundBps, _liqToFundBps);
 		tradeToFundBps = _tradeToFundBps;

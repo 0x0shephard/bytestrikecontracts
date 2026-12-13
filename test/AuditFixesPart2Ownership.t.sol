@@ -65,6 +65,8 @@ contract AuditFixesPart2OwnershipTest is BaseTest {
         eth.transferOwnership(newOwner);
         assertEq(mao.owner(), admin);
         assertEq(eth.owner(), admin);
+        // the outgoing owner's levers freeze while the transfer is pending (finding 30)
+        vm.expectRevert(abi.encodeWithSignature("OwnershipHandoverPending()"));
         eth.updatePrice(2100e18);
         vm.stopPrank();
 

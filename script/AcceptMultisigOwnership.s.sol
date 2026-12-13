@@ -66,6 +66,13 @@ interface IAcceptClearingHouse {
 /// Optional env:
 /// - MARKET_IDS: if set, must name exactly the registry's markets
 /// - OWNERLESS_ORACLES: as in MultisigKeyCutover
+/// - EXPECT_PARAMS (default false): when true, every router's splits must equal EXPECT_TRADE_TO_FUND_BPS /
+///   EXPECT_LIQ_TO_FUND_BPS and every CuOracle's parameters EXPECT_CU_MAX_PRICE_MOVE_BPS,
+///   EXPECT_CU_MIN_TIME_INTERVAL, EXPECT_CU_MIN_COMMIT_REVEAL_DELAY and EXPECT_CU_MAX_COMMIT_AGE; either way
+///   they are printed before anything is accepted. Every router, CuOracle and index oracle pending to a
+///   multisig must freeze its owner levers during the handover (HandoverOwnable): the retiring key can
+///   then neither change its splits, parameters, publishers or prices nor cancel the transfer for a week,
+///   so the values printed are the values accepted. A contract without that freeze stops the run.
 /// - ORACLE_ADMIN_MULTISIG defaults to MAIN_ADMIN_MULTISIG
 /// - ACCEPT_MAIN (default true): accept ClearingHouse, every fee router, insurance fund and vAMM and the
 ///   registry/vault default admin as MAIN_ADMIN_MULTISIG, revoke OLD_ADMIN's registry/vault roles, then
@@ -102,6 +109,20 @@ contract AcceptMultisigOwnership is CutoverBase {
         _requireNonZero(c.oldAdmin, "OLD_ADMIN");
         Targets memory t = cutoverTargets(c);
         requireConsistent(c, t);
+
+        // The retiring key cannot have changed a router or an oracle since the cutover started their
+        // transfers (their owner levers freeze while a transfer is pending, and the transfer cannot be
+        // cancelled for a week): require that freeze, and the settings the signers expect
+        if (c.acceptMain) {
+            for (uint256 i = 0; i < t.routers.length; i++) _requireFrozenHandover(t.routers[i], c.mainAdmin, "FeeRouter");
+        }
+        if (c.acceptOracles) {
+            for (uint256 i = 0; i < t.cuOracles.length; i++) {
+                _requireFrozenHandover(t.cuOracles[i], c.oracleAdmin, "CuOracle");
+            }
+            for (uint256 i = 0; i < t.oracles.length; i++) _requireFrozenHandover(t.oracles[i], c.oracleAdmin, "Index oracle");
+        }
+        _checkParams(c, t);
 
         vm.startBroadcast();
 

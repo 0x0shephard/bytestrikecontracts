@@ -2,7 +2,8 @@
 pragma solidity 0.8.28;
 
 import {IOracle, IOracleHistory, IIndexSource, IIndexPublishListener} from "../Interfaces/IOracle.sol";
-import {Ownable, Ownable2Step} from "@openzeppelin/contracts/access/Ownable2Step.sol";
+import {Ownable} from "@openzeppelin/contracts/access/Ownable2Step.sol";
+import {HandoverOwnable} from "../Libraries/HandoverOwnable.sol";
 
 /// @dev The registry's view of whether one of its markets reads this oracle.
 interface IMarketRegistryIndexUse {
@@ -15,9 +16,10 @@ interface IMarketRegistryIndexUse {
  * @dev Ownership moves in two steps (Ownable2Step) and cannot be renounced: the owner is the only
  *      price writer. It publishes its own price (IIndexSource, asset bytes32(0)) and notifies its
  *      market registry before every update, so the markets reading it accrue funding at the price
- *      being replaced.
+ *      being replaced. While a transfer is pending the outgoing owner can neither publish nor change
+ *      anything (HandoverOwnable).
  */
-contract UpdatableETHOracle is IOracle, IOracleHistory, IIndexSource, Ownable2Step {
+contract UpdatableETHOracle is IOracle, IOracleHistory, IIndexSource, HandoverOwnable {
     error InvalidPrice();
     error InvalidAddress();
     error MarketRegistryInUse();
@@ -59,7 +61,7 @@ contract UpdatableETHOracle is IOracle, IOracleHistory, IIndexSource, Ownable2St
 
     /// @notice Names the MarketRegistry whose markets read this oracle. It cannot be replaced while one
     ///         of the current registry's markets reads it: that market would stop being notified.
-    function setMarketRegistry(address _marketRegistry) external onlyOwner {
+    function setMarketRegistry(address _marketRegistry) external onlyActiveOwner {
         if (_marketRegistry == address(0)) revert InvalidAddress();
         address current = marketRegistry;
         if (
@@ -72,7 +74,7 @@ contract UpdatableETHOracle is IOracle, IOracleHistory, IIndexSource, Ownable2St
 
     /// @notice Update the ETH price (owner only)
     /// @param _newPrice New price in 1e18 format (e.g., 3.79e18 for $3.79)
-    function updatePrice(uint256 _newPrice) external onlyOwner {
+    function updatePrice(uint256 _newPrice) external onlyActiveOwner {
         if (_newPrice == 0) revert InvalidPrice();
         // The markets reading this oracle accrue funding up to now at the price being replaced
         address registry = marketRegistry;

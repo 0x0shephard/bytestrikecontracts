@@ -90,6 +90,25 @@ interface ICutoverFundBindings {
     function clearinghouse() external view returns (address);
 }
 
+/// @dev HandoverOwnable (FeeRouter, CuOracle, MultiAssetOracle, UpdatableETHOracle): the owner's levers
+///      freeze while a transfer is pending, and the transfer cannot be cancelled for a week
+interface ICutoverHandover {
+    function handoverStartedAt() external view returns (uint256);
+}
+
+/// @dev The settings the retiring key could otherwise have moved during the window
+interface ICutoverRouterSplits {
+    function tradeToFundBps() external view returns (uint16);
+    function liqToFundBps() external view returns (uint16);
+}
+
+interface ICutoverCuOracleParams {
+    function maxPriceMoveBps() external view returns (uint256);
+    function minTimeInterval() external view returns (uint256);
+    function minCommitRevealDelay() external view returns (uint256);
+    function maxCommitAge() external view returns (uint256);
+}
+
 interface ICutoverOracleRegistry {
     function marketRegistry() external view returns (address);
 }
@@ -146,6 +165,21 @@ abstract contract CutoverBase is Script {
         bool acceptOracles;
         bytes32[] listedMarketIds;
         address[] ownerlessOracles;
+        /// @dev The router and CuOracle settings the multisigs expect to accept (EXPECT_PARAMS)
+        ExpectedParams expected;
+    }
+
+    /// @notice Router splits and CuOracle parameters to require on acceptance and verification. With
+    ///         EXPECT_PARAMS=true every value is read from the environment and required on every router
+    ///         and CuOracle; otherwise they are only printed for the signers to compare.
+    struct ExpectedParams {
+        bool set;
+        uint256 tradeToFundBps;
+        uint256 liqToFundBps;
+        uint256 maxPriceMoveBps;
+        uint256 minTimeInterval;
+        uint256 minCommitRevealDelay;
+        uint256 maxCommitAge;
     }
 
     /// @notice Every contract the cutover hands over, besides the registry, the vault, the
@@ -198,6 +232,15 @@ abstract contract CutoverBase is Script {
         c.acceptOracles = vm.envOr("ACCEPT_ORACLES", true);
         c.listedMarketIds = vm.envOr("MARKET_IDS", ",", new bytes32[](0));
         c.ownerlessOracles = vm.envOr("OWNERLESS_ORACLES", ",", new address[](0));
+        c.expected.set = vm.envOr("EXPECT_PARAMS", false);
+        if (c.expected.set) {
+            c.expected.tradeToFundBps = vm.envUint("EXPECT_TRADE_TO_FUND_BPS");
+            c.expected.liqToFundBps = vm.envUint("EXPECT_LIQ_TO_FUND_BPS");
+            c.expected.maxPriceMoveBps = vm.envUint("EXPECT_CU_MAX_PRICE_MOVE_BPS");
+            c.expected.minTimeInterval = vm.envUint("EXPECT_CU_MIN_TIME_INTERVAL");
+            c.expected.minCommitRevealDelay = vm.envUint("EXPECT_CU_MIN_COMMIT_REVEAL_DELAY");
+            c.expected.maxCommitAge = vm.envUint("EXPECT_CU_MAX_COMMIT_AGE");
+        }
     }
 
     /// @notice Every registered market id, read from the registry. When MARKET_IDS is set it must
@@ -542,6 +585,47 @@ abstract contract CutoverBase is Script {
             return count;
         } catch {
             revert("InsuranceFund payout grantees are not enumerable: redeploy the fund");
+        }
+    }
+
+    /// @dev While `target` is pending to `newOwner`, the retiring key can neither change it nor cancel
+    ///      the transfer (HandoverOwnable), so what `newOwner` accepts is what the cutover handed over.
+    ///      Refuses a contract without that freeze: the retiring key could change it during the window.
+    function _requireFrozenHandover(address target, address newOwner, string memory label) internal view {
+        if (ICutoverOwnable(target).owner() == newOwner) return;
+        try ICutoverHandover(target).handoverStartedAt() returns (uint256 startedAt) {
+            require(startedAt != 0, string.concat(label, ": no handover pending"));
+        } catch {
+            revert(string.concat(label, ": owner levers do not freeze during the handover; redeploy it"));
+        }
+    }
+
+    /// @dev Prints every router's splits and every CuOracle's parameters, and with EXPECT_PARAMS requires
+    ///      them to equal the expected values
+    function _checkParams(Config memory c, Targets memory t) internal view {
+        ExpectedParams memory e = c.expected;
+        for (uint256 i = 0; i < t.routers.length; i++) {
+            ICutoverRouterSplits r = ICutoverRouterSplits(t.routers[i]);
+            console.log("FeeRouter", t.routers[i]);
+            console.log("  tradeToFundBps / liqToFundBps:", r.tradeToFundBps(), r.liqToFundBps());
+            if (e.set) {
+                require(
+                    r.tradeToFundBps() == e.tradeToFundBps && r.liqToFundBps() == e.liqToFundBps,
+                    "FeeRouter splits differ from EXPECT_*_TO_FUND_BPS"
+                );
+            }
+        }
+        for (uint256 i = 0; i < t.cuOracles.length; i++) {
+            ICutoverCuOracleParams o = ICutoverCuOracleParams(t.cuOracles[i]);
+            console.log("CuOracle", t.cuOracles[i]);
+            console.log("  maxPriceMoveBps / minTimeInterval:", o.maxPriceMoveBps(), o.minTimeInterval());
+            console.log("  minCommitRevealDelay / maxCommitAge:", o.minCommitRevealDelay(), o.maxCommitAge());
+            if (e.set) {
+                require(o.maxPriceMoveBps() == e.maxPriceMoveBps, "CuOracle maxPriceMoveBps differs");
+                require(o.minTimeInterval() == e.minTimeInterval, "CuOracle minTimeInterval differs");
+                require(o.minCommitRevealDelay() == e.minCommitRevealDelay, "CuOracle minCommitRevealDelay differs");
+                require(o.maxCommitAge() == e.maxCommitAge, "CuOracle maxCommitAge differs");
+            }
         }
     }
 

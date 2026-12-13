@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.28;
 
-import {Ownable, Ownable2Step} from "@openzeppelin/contracts/access/Ownable2Step.sol";
+import {Ownable} from "@openzeppelin/contracts/access/Ownable2Step.sol";
+import {HandoverOwnable} from "../Libraries/HandoverOwnable.sol";
 import {IIndexPublishListener} from "../Interfaces/IOracle.sol";
 
 /// @dev MarketRegistry's freshness limit for a CuOracle: the smallest positive maxAge among the
@@ -22,8 +23,11 @@ interface ICuOracleFreshness {
  * Publishers cannot set an asset's first price. Only the owner can reveal outside those bounds, which also
  * re-centres the anchor. A commitment can only be revealed by its maker or the owner, so a publisher cannot
  * consume the owner's commitment and leave the anchor behind.
+ * While an ownership transfer is pending the outgoing owner has none of these rights (HandoverOwnable):
+ * it cannot commit, reveal, change a parameter, grant or revoke publishers, or register or remove an
+ * asset, so the new owner accepts the oracle as it was handed over.
  */
-contract CuOracle is Ownable2Step {
+contract CuOracle is HandoverOwnable {
     // --- Custom Errors ---
     error OnlyAllowedRole();
     error InvalidAddress();
@@ -120,7 +124,7 @@ contract CuOracle is Ownable2Step {
 
     // --- Modifiers ---
     modifier onlyAllowedRole() {
-        if (msg.sender != owner() && !allowedRoles[msg.sender]) revert OnlyAllowedRole();
+        if (msg.sender != _activeOwner() && !allowedRoles[msg.sender]) revert OnlyAllowedRole();
         _;
     }
 
@@ -159,15 +163,15 @@ contract CuOracle is Ownable2Step {
         // longer authorized, can be replaced by anyone.
         address maker = commitOwners[_assetId];
         bool live = priceCommits[_assetId] != 0 && block.timestamp <= slotTimestamps[_assetId] + maxCommitAge
-            && (maker == owner() || allowedRoles[maker]);
-        if (live && msg.sender != maker && msg.sender != owner()) {
+            && (maker == _activeOwner() || allowedRoles[maker]);
+        if (live && msg.sender != maker && msg.sender != _activeOwner()) {
             revert CommitPendingFromAnotherPublisher();
         }
 
         // A publisher renewing its own live commit keeps the slot's original start, so the slot still
         // expires maxCommitAge after the first commit however often it renews; the owner's renewals
         // restart it as before.
-        if (!(live && msg.sender == maker && maker != owner())) {
+        if (!(live && msg.sender == maker && maker != _activeOwner())) {
             slotTimestamps[_assetId] = block.timestamp;
         }
 
@@ -196,7 +200,7 @@ contract CuOracle is Ownable2Step {
         // Only the commitment's maker or the owner can reveal it, so a publisher that learns another
         // party's nonce (for example the owner's, from a pending multisig proposal) cannot consume it
         address maker = commitOwners[_assetId];
-        if (msg.sender != maker && msg.sender != owner()) revert NotCommitOwner();
+        if (msg.sender != maker && msg.sender != _activeOwner()) revert NotCommitOwner();
 
         uint256 commitTime = commitTimestamps[_assetId];
 
@@ -217,7 +221,7 @@ contract CuOracle is Ownable2Step {
 
         // A publisher can only reach this point with its own commitment, so the anchor moves only on a
         // price the owner itself chose to publish (its own commitment, or a publisher's it reveals)
-        if (msg.sender != owner()) {
+        if (msg.sender != _activeOwner()) {
             _checkPriceMove(latestPrices[_assetId].price, _price);
             _checkPriceMove(ownerAnchorPrices[_assetId], _price);
         } else {
@@ -248,7 +252,7 @@ contract CuOracle is Ownable2Step {
      * @dev Allows owner to grant addresses permission to commit and reveal prices.
      * @param _role The address to be granted publisher permissions.
      */
-    function grantRole(address _role) external onlyOwner {
+    function grantRole(address _role) external onlyActiveOwner {
         if (_role == address(0)) revert InvalidAddress();
         if (allowedRoles[_role]) revert RoleAlreadyGranted();
 
@@ -261,7 +265,7 @@ contract CuOracle is Ownable2Step {
      * @dev Allows owner to revoke publisher permissions from an address.
      * @param _role The address to have permissions revoked.
      */
-    function revokeRole(address _role) external onlyOwner {
+    function revokeRole(address _role) external onlyActiveOwner {
         if (!allowedRoles[_role]) revert RoleNotGranted();
 
         allowedRoles[_role] = false;
@@ -273,7 +277,7 @@ contract CuOracle is Ownable2Step {
      * @dev Allows owner to update the minimum time interval between commits.
      * @param _newMinTimeInterval The new minimum time interval in seconds.
      */
-    function updateMinTimeInterval(uint256 _newMinTimeInterval) external onlyOwner {
+    function updateMinTimeInterval(uint256 _newMinTimeInterval) external onlyActiveOwner {
         if (_newMinTimeInterval == 0) revert InvalidInterval();
         if (_newMinTimeInterval == minTimeInterval) revert InvalidInterval();
         _checkCadence(_newMinTimeInterval, minCommitRevealDelay);
@@ -286,7 +290,7 @@ contract CuOracle is Ownable2Step {
      * @dev Allows owner to update the minimum delay between commit and reveal.
      * @param _newDelay The new minimum delay in seconds.
      */
-    function updateCommitRevealDelay(uint256 _newDelay) external onlyOwner {
+    function updateCommitRevealDelay(uint256 _newDelay) external onlyActiveOwner {
         // The delay must stay below the maximum commit age, or no commit could ever be revealed
         if (_newDelay >= maxCommitAge) revert InvalidInterval();
         _checkCadence(minTimeInterval, _newDelay);
@@ -304,7 +308,7 @@ contract CuOracle is Ownable2Step {
      * removeAsset refuses an asset one of its markets reads.
      * @param _marketRegistry The registry; its current freshness limit must already hold.
      */
-    function setMarketRegistry(address _marketRegistry) external onlyOwner {
+    function setMarketRegistry(address _marketRegistry) external onlyActiveOwner {
         if (_marketRegistry == address(0)) revert InvalidAddress();
         address current = marketRegistry;
         if (
@@ -320,7 +324,7 @@ contract CuOracle is Ownable2Step {
      * @dev Allows owner to update the maximum age of commits before expiration.
      * @param _newMaxAge The new maximum age in seconds.
      */
-    function updateMaxCommitAge(uint256 _newMaxAge) external onlyOwner {
+    function updateMaxCommitAge(uint256 _newMaxAge) external onlyActiveOwner {
         if (_newMaxAge == 0) revert InvalidInterval();
         if (_newMaxAge <= minCommitRevealDelay) revert InvalidInterval();
         if (_newMaxAge > MAX_COMMIT_AGE) revert InvalidInterval();
@@ -332,7 +336,7 @@ contract CuOracle is Ownable2Step {
      * @dev Allows owner to update the largest price move a publisher can make.
      * @param _newMaxPriceMoveBps The new limit in basis points of the last price and of the owner's anchor.
      */
-    function updateMaxPriceMoveBps(uint256 _newMaxPriceMoveBps) external onlyOwner {
+    function updateMaxPriceMoveBps(uint256 _newMaxPriceMoveBps) external onlyActiveOwner {
         if (_newMaxPriceMoveBps == 0 || _newMaxPriceMoveBps > BPS_DENOMINATOR) revert InvalidPriceMoveLimit();
 
         maxPriceMoveBps = _newMaxPriceMoveBps;
@@ -360,7 +364,7 @@ contract CuOracle is Ownable2Step {
      * @dev Registers a new asset id so that prices can be committed and updated.
      * @param _assetId The identifier used to represent the asset (e.g., keccak256 hash of a symbol).
      */
-    function registerAsset(bytes32 _assetId) external onlyOwner {
+    function registerAsset(bytes32 _assetId) external onlyActiveOwner {
         if (_assetId == 0) revert InvalidAssetId();
         if (supportedAssets[_assetId]) revert AssetAlreadyRegistered();
 
@@ -374,7 +378,7 @@ contract CuOracle is Ownable2Step {
      * liquidations would revert until the asset was restored.
      * @param _assetId The identifier of the asset to remove.
      */
-    function removeAsset(bytes32 _assetId) external onlyOwner {
+    function removeAsset(bytes32 _assetId) external onlyActiveOwner {
         if (!supportedAssets[_assetId]) revert AssetNotRegistered();
         address registry = marketRegistry;
         if (registry == address(0)) revert MarketRegistryNotSet();

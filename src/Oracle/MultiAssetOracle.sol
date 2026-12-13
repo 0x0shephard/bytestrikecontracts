@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.28;
 
-import {Ownable, Ownable2Step} from "@openzeppelin/contracts/access/Ownable2Step.sol";
+import {Ownable} from "@openzeppelin/contracts/access/Ownable2Step.sol";
+import {HandoverOwnable} from "../Libraries/HandoverOwnable.sol";
 import {IIndexPublishListener} from "../Interfaces/IOracle.sol";
 
 /// @dev MarketRegistry's view of which oracle assets its markets read.
@@ -14,9 +15,10 @@ interface IMarketRegistryAssetUse {
  * @notice Simple oracle that stores index prices for multiple assets with owner update capability
  * @dev Each asset is identified by a bytes32 assetId. Prices are stored in 1e18 format.
  *      Ownership moves in two steps (Ownable2Step) and cannot be renounced: the owner is the only
- *      price writer.
+ *      price writer. While a transfer is pending the outgoing owner can neither publish nor change
+ *      anything (HandoverOwnable), so the new owner accepts the prices as they were handed over.
  */
-contract MultiAssetOracle is Ownable2Step {
+contract MultiAssetOracle is HandoverOwnable {
     // --- Errors ---
     error InvalidPrice();
     error InvalidAssetId();
@@ -72,7 +74,7 @@ contract MultiAssetOracle is Ownable2Step {
     /// @notice Register a new asset with an initial price
     /// @param assetId The unique identifier for the asset (e.g., keccak256("H100_HOURLY"))
     /// @param initialPrice The initial price in 1e18 format
-    function registerAsset(bytes32 assetId, uint256 initialPrice) external onlyOwner {
+    function registerAsset(bytes32 assetId, uint256 initialPrice) external onlyActiveOwner {
         if (assetId == bytes32(0)) revert InvalidAssetId();
         if (registeredAssets[assetId]) revert AssetAlreadyRegistered();
         if (initialPrice == 0) revert InvalidPrice();
@@ -90,7 +92,7 @@ contract MultiAssetOracle is Ownable2Step {
     ///         one of its markets still reads this oracle through an adapter, so a swap cannot hide a
     ///         read from removeAsset.
     /// @param _marketRegistry The registry
-    function setMarketRegistry(address _marketRegistry) external onlyOwner {
+    function setMarketRegistry(address _marketRegistry) external onlyActiveOwner {
         if (_marketRegistry == address(0)) revert InvalidAddress();
         address current = marketRegistry;
         if (
@@ -105,7 +107,7 @@ contract MultiAssetOracle is Ownable2Step {
     ///         one of its markets' adapters reads the asset: its closes and liquidations would revert
     ///         until the asset was restored.
     /// @param assetId The asset identifier to remove
-    function removeAsset(bytes32 assetId) external onlyOwner assetExists(assetId) {
+    function removeAsset(bytes32 assetId) external onlyActiveOwner assetExists(assetId) {
         address registry = marketRegistry;
         if (registry == address(0)) revert MarketRegistryNotSet();
         if (IMarketRegistryAssetUse(registry).isOracleAssetRead(address(this), assetId)) revert AssetInUse();
@@ -122,7 +124,7 @@ contract MultiAssetOracle is Ownable2Step {
     /// @notice Update the price for a registered asset (owner only)
     /// @param assetId The asset identifier
     /// @param newPrice New price in 1e18 format (e.g., 3.79e18 for $3.79)
-    function updatePrice(bytes32 assetId, uint256 newPrice) external onlyOwner assetExists(assetId) {
+    function updatePrice(bytes32 assetId, uint256 newPrice) external onlyActiveOwner assetExists(assetId) {
         if (newPrice == 0) revert InvalidPrice();
 
         _notifyPublish(assetId);
@@ -136,7 +138,7 @@ contract MultiAssetOracle is Ownable2Step {
     /// @notice Batch update prices for multiple assets
     /// @param assetIds Array of asset identifiers
     /// @param newPrices Array of new prices in 1e18 format
-    function batchUpdatePrices(bytes32[] calldata assetIds, uint256[] calldata newPrices) external onlyOwner {
+    function batchUpdatePrices(bytes32[] calldata assetIds, uint256[] calldata newPrices) external onlyActiveOwner {
         require(assetIds.length == newPrices.length, "Length mismatch");
 
         for (uint256 i = 0; i < assetIds.length; i++) {

@@ -916,6 +916,19 @@ non-privileged seed wallets (`SEED_LONG_PK`, `SEED_SHORT_PK`) from the environme
   (`MultiAssetOracle`, `UpdatableETHOracle`), or the `CuOracle` / `MultiAssetOracle` an adapter
   reads. Every CuOracle found gets the publisher handover above. An index oracle with neither an
   owner nor a known underlying oracle stops the run unless it is listed in `OWNERLESS_ORACLES`.
+  `FeeRouter`, `CuOracle`, `MultiAssetOracle` and `UpdatableETHOracle` freeze their owner levers
+  while an ownership transfer is pending (`HandoverOwnable`): the outgoing owner can no longer set
+  splits, the fund or the treasury admin, withdraw treasury fees, change a CuOracle parameter, grant
+  or revoke publishers, commit or reveal as owner, publish a `MultiAssetOracle` / `UpdatableETHOracle`
+  price, or register or remove an asset, and it cannot cancel or redirect the transfer until
+  `HANDOVER_CANCEL_DELAY` (7 days) after it started. Granted publishers keep publishing; a
+  `MultiAssetOracle` or `UpdatableETHOracle` index is not updated until its new owner accepts, so
+  accept promptly. `MultisigKeyCutover` makes every change before it starts the transfers, and it and
+  `AcceptMultisigOwnership` refuse a router or oracle without the freeze. Both acceptance and
+  `VerifyProtocolKeyState` print every router's splits and every CuOracle's parameters, and with
+  `EXPECT_PARAMS=true` require `EXPECT_TRADE_TO_FUND_BPS`, `EXPECT_LIQ_TO_FUND_BPS`,
+  `EXPECT_CU_MAX_PRICE_MOVE_BPS`, `EXPECT_CU_MIN_TIME_INTERVAL`, `EXPECT_CU_MIN_COMMIT_REVEAL_DELAY`
+  and `EXPECT_CU_MAX_COMMIT_AGE`.
   The scripts also revoke what the retiring key granted to other addresses, read from each
   contract's own enumeration: payout authorizations on every insurance fund
   (`InsuranceFund.authorizedCount` / `authorizedAt`; the ClearingHouse keeps its own), whitelisted

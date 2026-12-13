@@ -183,6 +183,7 @@ contract MultisigKeyCutover is CutoverBase {
         _requireHandedOff(c.clearingHouse, c.mainAdmin, "ClearingHouse not handed off");
         for (uint256 i = 0; i < t.routers.length; i++) {
             _requireHandedOff(t.routers[i], c.mainAdmin, "FeeRouter not handed off");
+            _requireFrozenHandover(t.routers[i], c.mainAdmin, "FeeRouter");
             require(IFeeRouterAdmin(t.routers[i]).treasuryAdmin() == c.treasury, "FeeRouter treasuryAdmin not handed off");
         }
         for (uint256 i = 0; i < t.funds.length; i++) {
@@ -195,16 +196,21 @@ contract MultisigKeyCutover is CutoverBase {
         _requireNoForeignGrants(c, t);
         for (uint256 i = 0; i < t.cuOracles.length; i++) {
             _requireHandedOff(t.cuOracles[i], c.oracleAdmin, "CuOracle not handed off");
+            _requireFrozenHandover(t.cuOracles[i], c.oracleAdmin, "CuOracle");
             _requirePublishersRetired(t.cuOracles[i], c.oraclePublisher, retiring);
         }
         for (uint256 i = 0; i < t.oracles.length; i++) {
             _requireHandedOff(t.oracles[i], c.oracleAdmin, "Index oracle not handed off");
+            _requireFrozenHandover(t.oracles[i], c.oracleAdmin, "Index oracle");
         }
         if (c.transferCollateralOracle) {
             _requireHandedOff(c.collateralOracle, c.oracleAdmin, "Collateral Oracle not handed off");
         }
 
+        _checkParams(c, t);
+
         console.log("Cutover submission complete. The old admin keeps its registry/vault roles for now.");
+        console.log("Routers and oracles are frozen until accepted; their transfers cannot be cancelled for 7 days.");
         console.log("Next: main multisig runs AcceptMultisigOwnership (OLD_ADMIN set) to accept ClearingHouse,");
         console.log("vAMMs, fee routers, insurance funds and the registry/vault default admin, then revoke the old admin.");
         console.log("CuOracles, index oracles and the Collateral Oracle must be accepted by the oracle admin multisig.");

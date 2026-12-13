@@ -58,7 +58,8 @@ interface IVerifyClearingHouse is IVerifyOwnable {
 ///      and OLD_ADMIN, OLD_LIQUIDATOR and every OLD_LIQUIDATORS address are not whitelisted by mapping
 ///      (the roster of a proxy upgraded in place misses earlier liquidators), ORACLE_PUBLISHER is every
 ///      CuOracle's only publisher, the allowlist manager is ALLOWLIST_MANAGER (default zero) and every
-///      vAMM names this registry and ClearingHouse.
+///      vAMM names this registry and ClearingHouse. Prints every router's splits and every CuOracle's
+///      parameters, and with EXPECT_PARAMS=true requires the EXPECT_* values (see AcceptMultisigOwnership).
 contract VerifyProtocolKeyState is CutoverBase {
     function run() external view {
         // OLD_ADMIN has no default: it must name the key actually being retired
@@ -100,6 +101,7 @@ contract VerifyProtocolKeyState is CutoverBase {
         for (uint256 i = 0; i < t.cuOracles.length; i++) {
             _requirePublishersRetired(t.cuOracles[i], c.oraclePublisher, c.oldAdmin, retiring);
         }
+        _checkParams(c, t);
         console.log("Cutover end state verified.");
     }
 

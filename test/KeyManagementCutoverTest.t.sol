@@ -273,9 +273,14 @@ contract KeyManagementCutoverTest is Test {
         assertEq(cuOracle.owner(), owner);
     }
 
+    /// @dev A started transfer stays fixed for HANDOVER_CANCEL_DELAY, so the outgoing owner cannot
+    ///      reopen its frozen levers by redirecting it; a mistaken one is corrected after the delay
     function testCuOracleMistakenTransferCanBeCorrected() external {
         vm.startPrank(owner);
         cuOracle.transferOwnership(stranger);
+        vm.expectRevert(abi.encodeWithSignature("HandoverNotCancellable()"));
+        cuOracle.transferOwnership(multisig);
+        vm.warp(block.timestamp + cuOracle.HANDOVER_CANCEL_DELAY());
         cuOracle.transferOwnership(multisig);
         vm.stopPrank();
 
