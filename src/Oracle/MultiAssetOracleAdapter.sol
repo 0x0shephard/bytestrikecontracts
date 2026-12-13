@@ -71,6 +71,10 @@ contract MultiAssetOracleAdapter is IOracle, IndexHistoryAdapter {
         return maxAge;
     }
 
+    function _totalsSource() internal view override returns (address, bytes32) {
+        return (address(oracle), assetId);
+    }
+
     function _historyCount() internal view override returns (uint256) {
         return oracle.priceUpdateCount(assetId);
     }

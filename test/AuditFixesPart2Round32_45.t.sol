@@ -7,9 +7,10 @@ import {CuOracleAdapter} from "../src/Oracle/CuOracleAdapter.sol";
 import {MultiAssetOracle} from "../src/Oracle/MultiAssetOracle.sol";
 import {MultiAssetOracleAdapter} from "../src/Oracle/MultiAssetOracleAdapter.sol";
 
-/// @notice Finding 45, round 32: index outages are read from the oracles' update lists, so later
-///         updates never erase one, a price stale on arrival never counts as readable, and every
-///         outage since the last settlement is left out of funding and the holding fee.
+/// @notice Finding 45, round 32: index outages are read from the oracles' update lists (reporting)
+///         and running totals (funding), so later updates never erase one, a price stale on arrival
+///         never counts as readable, and every outage since the last settlement is left out of
+///         funding and the holding fee.
 contract AuditFixesPart2Round32_45MultiTest is Round15FundingClockBase {
     bytes32 internal constant ASSET = keccak256("GPU_HOURLY");
     uint256 internal constant MAX_AGE = 1 days;
@@ -23,6 +24,7 @@ contract AuditFixesPart2Round32_45MultiTest is Round15FundingClockBase {
         underlying = new MultiAssetOracle();
         underlying.setMarketRegistry(address(marketRegistry));
         underlying.registerAsset(ASSET, INDEX);
+        underlying.trackStaleBound(ASSET, MAX_AGE);
         adapter = new MultiAssetOracleAdapter(address(underlying), ASSET, MAX_AGE);
         u0 = underlying.lastUpdated(ASSET);
         _openPositions();
@@ -59,6 +61,7 @@ contract AuditFixesPart2Round32_45MultiTest is Round15FundingClockBase {
     /// @dev Two outages in one interval, each followed by more updates, are both left out
     function test_TwoOutagesInOneIntervalAreBothSkipped() public {
         MultiAssetOracleAdapter tight = new MultiAssetOracleAdapter(address(underlying), ASSET, 10 minutes);
+        underlying.trackStaleBound(ASSET, 10 minutes);
         uint256 t = u0 + 1 hours;
         _updateAt(t);
         vm.prank(admin);
@@ -111,6 +114,7 @@ contract AuditFixesPart2Round32_45CuTest is Round15FundingClockBase {
         vm.startPrank(admin);
         cuOracle = new CuOracle(admin, 1);
         cuOracle.registerAsset(ASSET);
+        cuOracle.trackStaleBound(ASSET, MAX_AGE);
         cuOracle.setMarketRegistry(address(marketRegistry));
         vm.stopPrank();
         adapter = new CuOracleAdapter(address(cuOracle), ASSET, MAX_AGE);

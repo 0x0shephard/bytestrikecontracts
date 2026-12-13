@@ -2,6 +2,7 @@
 pragma solidity 0.8.28;
 
 import {IOracle} from "../../src/Interfaces/IOracle.sol";
+import {IndexCumulative} from "../../src/Libraries/IndexCumulative.sol";
 
 /// @notice Simple mock oracle that returns a configurable price.
 /// @dev Returns prices in 1e18 format for testing purposes
@@ -13,10 +14,12 @@ contract MockOracle is IOracle {
 
     event PriceUpdated(uint256 oldPrice, uint256 newPrice);
 
-    /// @dev Opt-in update list (IOracleHistory), for tests that move the index between settlements
+    using IndexCumulative for IndexCumulative.Accumulator;
+
+    /// @dev Opt-in running totals (IOracleIndexCumulative, no staleness bound), for tests that move the
+    ///      index between settlements
     bool public historyEnabled;
-    uint256[] private _historyAt;
-    uint256[] private _historyPrice;
+    IndexCumulative.Accumulator private _totals;
 
     constructor(uint256 initialPrice, uint8 decimals_) {
         _price = initialPrice;
@@ -30,29 +33,23 @@ contract MockOracle is IOracle {
         emit PriceUpdated(oldPrice, newPrice);
     }
 
-    /// @notice Starts listing updates (IOracleHistory) from the current price on.
+    /// @notice Starts keeping running totals (IOracleIndexCumulative) from the current price on.
     function enableHistory() external {
         historyEnabled = true;
-        _record(_price);
+        _totals.restart(1, block.timestamp, _price, type(uint64).max);
     }
 
     function _record(uint256 price) internal {
-        uint256 n = _historyAt.length;
-        if (n > 0 && _historyAt[n - 1] == block.timestamp) {
-            _historyPrice[n - 1] = price;
-        } else {
-            _historyAt.push(block.timestamp);
-            _historyPrice.push(price);
-        }
+        _totals.publish(price, type(uint64).max);
     }
 
-    function priceUpdateCount() external view returns (uint256) {
-        require(historyEnabled, "no history");
-        return _historyAt.length;
-    }
-
-    function priceUpdateAt(uint256 i) external view returns (uint256, uint256, uint256) {
-        return (_historyAt[i], _historyPrice[i], type(uint256).max);
+    function indexCumulative(uint256 t)
+        external
+        view
+        returns (uint256, uint256, uint256, uint256, uint256, uint256)
+    {
+        require(historyEnabled, "no totals");
+        return _totals.read(t);
     }
 
     function setSymbolPrice(string memory sym, uint256 price) external {

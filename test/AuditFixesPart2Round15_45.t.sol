@@ -661,6 +661,7 @@ contract AuditFixesPart2Round15_45IndexTest is Round15FundingClockBase {
         vm.startPrank(admin);
         cuOracle = new CuOracle(admin, 1);
         cuOracle.registerAsset(ASSET);
+        cuOracle.trackStaleBound(ASSET, MAX_AGE);
         cuOracle.setMarketRegistry(address(marketRegistry));
         vm.stopPrank();
         adapter = new CuOracleAdapter(address(cuOracle), ASSET, MAX_AGE);
@@ -793,6 +794,7 @@ contract AuditFixesPart2Round15_45IndexTest is Round15FundingClockBase {
         MultiAssetOracle underlying = new MultiAssetOracle();
         underlying.setMarketRegistry(address(marketRegistry));
         underlying.registerAsset(ASSET, INDEX);
+        underlying.trackStaleBound(ASSET, MAX_AGE);
         MultiAssetOracleAdapter multi = new MultiAssetOracleAdapter(address(underlying), ASSET, MAX_AGE);
         vm.prank(admin);
         marketRegistry.setOracle(ETH_PERP, address(multi));

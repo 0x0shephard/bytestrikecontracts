@@ -2,6 +2,7 @@
 pragma solidity 0.8.28;
 
 import {Ownable, Ownable2Step} from "@openzeppelin/contracts/access/Ownable2Step.sol";
+import {IndexTotals} from "./IndexTotals.sol";
 
 /// @dev MarketRegistry's freshness limit for a CuOracle: the smallest positive maxAge among the
 ///      registered markets' adapters that read it (0 when there is none).
@@ -22,7 +23,7 @@ interface ICuOracleFreshness {
  * re-centres the anchor. A commitment can only be revealed by its maker or the owner, so a publisher cannot
  * consume the owner's commitment and leave the anchor behind.
  */
-contract CuOracle is Ownable2Step {
+contract CuOracle is Ownable2Step, IndexTotals {
     // --- Custom Errors ---
     error OnlyAllowedRole();
     error InvalidAddress();
@@ -229,6 +230,7 @@ contract CuOracle is Ownable2Step {
         delete slotTimestamps[_assetId];
 
         _recordPriceUpdate(_assetId, _price, commitTime);
+        _publishTotals(_assetId, _price, commitTime);
 
         // Update the price using commit time (when price was observed, not reveal time)
         latestPrices[_assetId] = PriceData({
@@ -384,6 +386,7 @@ contract CuOracle is Ownable2Step {
         delete latestPrices[_assetId];
         delete ownerAnchorPrices[_assetId];
         _priceUpdatesFrom[_assetId] = _priceUpdates[_assetId].length;
+        _restartTotals(_assetId);
 
         emit AssetRemoved(_assetId);
     }
@@ -411,6 +414,27 @@ contract CuOracle is Ownable2Step {
     }
 
     // --- Internal Functions ---
+
+    /// @dev IndexTotals: the asset's latest reveal (reaches readers at its reveal, stamped with its commit time).
+    function _latestPrice(bytes32 _assetId)
+        internal
+        view
+        override
+        returns (bool registered, uint256 at, uint256 price, uint256 stampedAt)
+    {
+        registered = supportedAssets[_assetId];
+        PriceUpdate[] storage list = _priceUpdates[_assetId];
+        uint256 n = list.length;
+        if (registered && n > _priceUpdatesFrom[_assetId]) {
+            PriceUpdate storage u = list[n - 1];
+            return (true, u.revealedAt, u.price, u.stampedAt);
+        }
+    }
+
+    /// @dev IndexTotals: only the owner names the staleness bounds to keep totals for.
+    function _authorizeTotals() internal view override {
+        _checkOwner();
+    }
 
     /**
      * @dev Lists a reveal. A second reveal in the same second replaces the first, which no reader

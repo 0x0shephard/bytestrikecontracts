@@ -2,6 +2,7 @@
 pragma solidity 0.8.28;
 
 import {Ownable, Ownable2Step} from "@openzeppelin/contracts/access/Ownable2Step.sol";
+import {IndexTotals} from "./IndexTotals.sol";
 
 /// @dev MarketRegistry's view of which oracle assets its markets read.
 interface IMarketRegistryAssetUse {
@@ -15,7 +16,7 @@ interface IMarketRegistryAssetUse {
  *      Ownership moves in two steps (Ownable2Step) and cannot be renounced: the owner is the only
  *      price writer.
  */
-contract MultiAssetOracle is Ownable2Step {
+contract MultiAssetOracle is Ownable2Step, IndexTotals {
     // --- Errors ---
     error InvalidPrice();
     error InvalidAssetId();
@@ -79,6 +80,7 @@ contract MultiAssetOracle is Ownable2Step {
         prices[assetId] = initialPrice;
         lastUpdated[assetId] = block.timestamp;
         _recordPriceUpdate(assetId, initialPrice);
+        _publishTotals(assetId, initialPrice, block.timestamp);
 
         emit AssetRegistered(assetId, initialPrice);
         emit PriceUpdated(assetId, initialPrice, block.timestamp);
@@ -111,6 +113,7 @@ contract MultiAssetOracle is Ownable2Step {
         delete prices[assetId];
         delete lastUpdated[assetId];
         _priceUpdatesFrom[assetId] = _priceUpdates[assetId].length;
+        _restartTotals(assetId);
 
         emit AssetRemoved(assetId);
     }
@@ -126,6 +129,7 @@ contract MultiAssetOracle is Ownable2Step {
         prices[assetId] = newPrice;
         lastUpdated[assetId] = block.timestamp;
         _recordPriceUpdate(assetId, newPrice);
+        _publishTotals(assetId, newPrice, block.timestamp);
 
         emit PriceUpdated(assetId, newPrice, block.timestamp);
     }
@@ -146,6 +150,7 @@ contract MultiAssetOracle is Ownable2Step {
             prices[assetId] = newPrice;
             lastUpdated[assetId] = block.timestamp;
             _recordPriceUpdate(assetId, newPrice);
+            _publishTotals(assetId, newPrice, block.timestamp);
 
             emit PriceUpdated(assetId, newPrice, block.timestamp);
         }
@@ -161,6 +166,27 @@ contract MultiAssetOracle is Ownable2Step {
         } else {
             list.push(PriceUpdate(price, uint64(block.timestamp)));
         }
+    }
+
+    /// @dev IndexTotals: the asset's latest price (reaches readers and is stamped when it is set).
+    function _latestPrice(bytes32 assetId)
+        internal
+        view
+        override
+        returns (bool registered, uint256 at, uint256 price, uint256 stampedAt)
+    {
+        registered = registeredAssets[assetId];
+        PriceUpdate[] storage list = _priceUpdates[assetId];
+        uint256 n = list.length;
+        if (registered && n > _priceUpdatesFrom[assetId]) {
+            PriceUpdate storage u = list[n - 1];
+            return (true, u.at, u.price, u.at);
+        }
+    }
+
+    /// @dev IndexTotals: only the owner names the staleness bounds to keep totals for.
+    function _authorizeTotals() internal view override {
+        _checkOwner();
     }
 
     // --- View Functions ---

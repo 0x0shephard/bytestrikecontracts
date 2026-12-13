@@ -82,9 +82,13 @@ contract AuditFixesPart2Round32_26Test is BaseTest {
     function test_FeeFollowsIndexHistory() public {
         oracle.enableHistory();
         uint256 p0 = oracle.getPrice();
+        address keeper = makeAddr("keeper");
+        // An accrual after the oracle starts its running totals stores the first reading (a market
+        // gets it when its oracle is set)
+        vm.warp(vm.getBlockTimestamp() + 1);
+        clearingHouse.settleFunding(ETH_PERP, keeper);
         vm.prank(admin);
         clearingHouse.setHoldingFeeRate(ETH_PERP, RATE_BPS);
-        address keeper = makeAddr("keeper");
         uint256 t = vm.getBlockTimestamp();
         // Half an hour at p0, then half an hour at 3 * p0, settled once at the end of the hour.
         vm.warp(t + 30 minutes);

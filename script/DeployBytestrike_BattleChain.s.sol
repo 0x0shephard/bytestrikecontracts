@@ -134,6 +134,8 @@ contract DeployBytestrike_BattleChain is BCScript {
         // ===== 4. CuOracleAdapter (IOracle wrapper for vAMM) =====
         // maxAge = 0 disables staleness check on testnet.
         CuOracleAdapter cuAdapter = new CuOracleAdapter(address(cuOracle), CU_ASSET_ID, 0);
+        // Running totals under the adapter's bound (none), which funding settlement reads
+        cuOracle.trackStaleBound(CU_ASSET_ID, 0);
         console.log("CuOracleAdapter deployed at:", address(cuAdapter));
 
         // ===== 5. MarketRegistry =====

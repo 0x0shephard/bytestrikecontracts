@@ -1,7 +1,15 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.28;
 
-import {IOracleAvailability, IOracleOutage, IOracleHistory} from "../Interfaces/IOracle.sol";
+import {IOracleAvailability, IOracleOutage, IOracleHistory, IOracleIndexCumulative} from "../Interfaces/IOracle.sol";
+
+/// @dev The running totals a CuOracle or MultiAssetOracle keeps per asset and staleness bound (IndexTotals).
+interface IIndexTotals {
+    function indexCumulative(bytes32 assetId, uint256 bound, uint256 t)
+        external
+        view
+        returns (uint256, uint256, uint256, uint256, uint256, uint256);
+}
 
 /// @title IndexHistoryAdapter
 /// @notice Shared outage and history reporting of the index adapters (CuOracleAdapter,
@@ -10,9 +18,10 @@ import {IOracleAvailability, IOracleOutage, IOracleHistory} from "../Interfaces/
 ///         turns each into the span in which getPrice() returned it.
 /// @dev Outages are read from that list, not from the last two price stamps, so later updates never
 ///      erase an outage and a price that was already stale when it arrived never counts as readable.
-abstract contract IndexHistoryAdapter is IOracleAvailability, IOracleOutage, IOracleHistory {
-    /// @notice Most updates lastPriceOutage walks back through. Funding settlement reads the update
-    ///         list itself (IOracleHistory) back to its last settlement, so it does not depend on it.
+abstract contract IndexHistoryAdapter is IOracleAvailability, IOracleOutage, IOracleHistory, IOracleIndexCumulative {
+    /// @notice Most updates lastPriceOutage walks back through. Funding settlement does not read the
+    ///         list: it reads the running totals the oracle keeps for this adapter's bound
+    ///         (IOracleIndexCumulative), so it does not depend on it.
     uint256 public constant OUTAGE_LOOKBACK = 32;
 
     /// @dev The adapter's staleness bound (0: none).
@@ -23,6 +32,22 @@ abstract contract IndexHistoryAdapter is IOracleAvailability, IOracleOutage, IOr
 
     /// @dev Update `i` of the adapter's asset: when it reached readers, its price and its stamp.
     function _historyAt(uint256 i) internal view virtual returns (uint256 at, uint256 price, uint256 stampedAt);
+
+    /// @dev The underlying oracle and the adapter's asset, whose totals indexCumulative reads.
+    function _totalsSource() internal view virtual returns (address source, bytes32 asset);
+
+    /// @inheritdoc IOracleIndexCumulative
+    /// @dev The underlying oracle's totals for this adapter's asset under its maxAge. gen is 0 until the
+    ///      oracle's owner tracks that bound (IndexTotals.trackStaleBound).
+    function indexCumulative(uint256 t)
+        external
+        view
+        override
+        returns (uint256, uint256, uint256, uint256, uint256, uint256)
+    {
+        (address source, bytes32 asset) = _totalsSource();
+        return IIndexTotals(source).indexCumulative(asset, _staleAfter(), t);
+    }
 
     /// @inheritdoc IOracleHistory
     function priceUpdateCount() external view override returns (uint256) {

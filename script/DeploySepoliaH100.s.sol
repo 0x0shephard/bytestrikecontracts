@@ -179,6 +179,8 @@ contract DeploySepoliaH100 is Script {
         // Adapter implements IOracle for vAMM consumption. L-01 fix: maxAge is
         // measured against commit time, not reveal time.
         d.h100Adapter = new CuOracleAdapter(address(d.cuOracle), H100_ASSET_ID, CU_ORACLE_MAX_AGE);
+        // Running totals under the adapter's bound, which funding settlement reads
+        d.cuOracle.trackStaleBound(H100_ASSET_ID, CU_ORACLE_MAX_AGE);
 
         console.log("Phase 2 - oracles deployed");
         console.log("  Oracle (Chainlink):  ", address(d.oracle));

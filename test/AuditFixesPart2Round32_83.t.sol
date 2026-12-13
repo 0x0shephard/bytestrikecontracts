@@ -35,6 +35,7 @@ contract AuditFixesPart2Round32_83Test is BaseTest {
     /// @dev Inverted first PoC: the window containing an index update accrues from the update on
     function test_OrdinaryIndexUpdateTakesEffectWhenPublished() public {
         oracle.enableHistory();
+        vm.warp(vm.getBlockTimestamp() + 1); // the next accrual stores the first totals reading
         _balanced();
         uint256 mark = getMarkPrice();
         setOraclePrice(mark);
@@ -50,7 +51,10 @@ contract AuditFixesPart2Round32_83Test is BaseTest {
         uint256 pending = vamm.currentCumulativeShortPayPerUnitX18();
         _poke();
         uint256 shortPay1 = vamm.cumulativeShortPayPerUnitX18();
-        assertEq(shortPay1 - shortPay0, _shortsPay(mark, newIndex, 20 minutes), "20 minutes at the new index");
+        // 5 minutes at the mark (no premium) and 20 at the new index, through their time-weighted average
+        uint256 average = (mark * 5 minutes + newIndex * 20 minutes) / 25 minutes;
+        assertEq(shortPay1 - shortPay0, _shortsPay(mark, average, 25 minutes), "20 minutes at the new index");
+        assertApproxEqAbs(shortPay1 - shortPay0, _shortsPay(mark, newIndex, 20 minutes), 1e3, "same as 20 minutes");
         assertEq(pending, shortPay1, "views match the poke");
 
         // the next equal window charges the full 25 minutes at the same index
@@ -62,6 +66,7 @@ contract AuditFixesPart2Round32_83Test is BaseTest {
     /// @dev Several updates in one interval are each priced over their own stretch
     function test_EachUpdateIsPricedOverItsOwnStretch() public {
         oracle.enableHistory();
+        vm.warp(vm.getBlockTimestamp() + 1); // the next accrual stores the first totals reading
         _balanced();
         uint256 mark = getMarkPrice();
         setOraclePrice(mark);
@@ -75,8 +80,10 @@ contract AuditFixesPart2Round32_83Test is BaseTest {
         setOraclePrice(mark * 105 / 100);
         vm.warp(t0 + 30 minutes);
         _poke();
-        uint256 expected = _shortsPay(mark, mark * 105 / 100, 10 minutes) + _shortsPay(mark, mark * 102 / 100, 10 minutes);
-        assertEq(vamm.cumulativeShortPayPerUnitX18() - shortPay0, expected);
+        uint256 average = (mark * 10 minutes + (mark * 102 / 100) * 10 minutes + (mark * 105 / 100) * 10 minutes) / 30 minutes;
+        assertEq(vamm.cumulativeShortPayPerUnitX18() - shortPay0, _shortsPay(mark, average, 30 minutes));
+        uint256 perStretch = _shortsPay(mark, mark * 105 / 100, 10 minutes) + _shortsPay(mark, mark * 102 / 100, 10 minutes);
+        assertApproxEqAbs(vamm.cumulativeShortPayPerUnitX18() - shortPay0, perStretch, 1e3);
     }
 
     /// @dev Inverted second PoC: for an oracle without a list, the seconds after an outage its latest
