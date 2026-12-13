@@ -853,6 +853,14 @@ non-privileged seed wallets (`SEED_LONG_PK`, `SEED_SHORT_PK`) from the environme
   multisig holds the authority, and the verifier fails on any grantee left. A ClearingHouse proxy
   upgraded in place only lists liquidators whitelisted after the upgrade: remove earlier ones by
   address before the cutover.
+  None of these scripts has a fallback address: `CLEARING_HOUSE`, `MARKET_REGISTRY`,
+  `COLLATERAL_VAULT`, `FEE_ROUTER`, `INSURANCE_FUND`, `CU_ORACLE` (zero when no market reads a
+  CuOracle), `COLLATERAL_ORACLE` and, for the acceptance and verification, `OLD_ADMIN` must be set.
+  Before acting, each script requires every address to hold code and the set to agree with itself
+  (`CutoverBase.requireConsistent`): the registry, ClearingHouse and vault name each other, the vault
+  prices through `COLLATERAL_ORACLE`, every market's router, fund and vAMM belong together and to this
+  ClearingHouse, and the env router, fund and CuOracle are ones the markets use. The ClearingHouse
+  upgrade scripts likewise require `CLEARING_HOUSE_PROXY`.
 - **Sender-surcharge collateral.** For a collateral token that takes an extra amount from the sender
   on transfer, a withdrawal also debits that surcharge from the withdrawing account's vault balance,
   and reverts when the remaining balance cannot cover it. The protocol's own transfers of such a

@@ -23,8 +23,8 @@ contract AuditFixesPart2Round32_30Test is CutoverFixture {
 
     function test_Finding30_targetsCoverEveryMarketDependency() public view {
         CutoverBase.Targets memory t = cutover.cutoverTargets(_config());
-        assertEq(t.marketIds.length, 4, "every registered market");
-        assertEq(t.vamms.length, 4);
+        assertEq(t.marketIds.length, 5, "every registered market");
+        assertEq(t.vamms.length, 5);
         assertEq(t.routers.length, 2, "env router plus the market's own router");
         assertEq(t.routers[1], address(feeRouter2));
         assertEq(t.funds.length, 2, "env fund plus the market's own fund");

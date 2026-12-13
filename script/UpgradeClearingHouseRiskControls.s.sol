@@ -20,14 +20,13 @@ import {UUPSUpgradeable} from "@openzeppelin/contracts/proxy/utils/UUPSUpgradeab
  *      upgrade calldata for the multisig to execute.
  *
  *      Sign with --account <keystore-name> --sender <address> (or --ledger).
- *      Env: CLEARING_HOUSE_PROXY (defaults to Sepolia).
+ *      Env: CLEARING_HOUSE_PROXY (required; there is no default address).
  */
 contract UpgradeClearingHouseRiskControls is Script {
-    address constant SEPOLIA_PROXY = 0xDf4DDD4019097B335dD507f916984A1A53E40a0d;
-
     function run() external {
         address broadcaster = msg.sender;
-        address proxyAddr = vm.envOr("CLEARING_HOUSE_PROXY", SEPOLIA_PROXY);
+        address proxyAddr = vm.envAddress("CLEARING_HOUSE_PROXY");
+        require(proxyAddr.code.length != 0, "CLEARING_HOUSE_PROXY has no code");
 
         ClearingHouse proxy = ClearingHouse(proxyAddr);
         address owner = proxy.owner();

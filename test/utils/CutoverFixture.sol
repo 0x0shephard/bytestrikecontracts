@@ -18,7 +18,8 @@ import {CutoverBase} from "../../script/CutoverBase.sol";
 /// @notice A local deployment with every kind of market the key cutover has to find: the base
 ///         ETH-PERP market (an ownerless mock index), a market with its own fee router and insurance
 ///         fund whose index is a MultiAssetOracleAdapter, a market indexed by an UpdatableETHOracle,
-///         and a market whose index is a CuOracleAdapter over a second CuOracle (not CU_ORACLE).
+///         a market whose index is a CuOracleAdapter over a second CuOracle (not CU_ORACLE), and a
+///         market read through a CuOracleAdapter over CU_ORACLE.
 /// @dev The scripts broadcast from DEFAULT_SENDER in tests, so it plays the retiring deployer key.
 abstract contract CutoverFixture is BaseTest {
     bytes32 internal constant H100_PERP = keccak256("H100-PERP");
@@ -26,6 +27,8 @@ abstract contract CutoverFixture is BaseTest {
     bytes32 internal constant A100_PERP = keccak256("A100-PERP");
     bytes32 internal constant H100_ASSET = keccak256("H100");
     bytes32 internal constant A100_ASSET = keccak256("A100");
+    bytes32 internal constant B200_PERP = keccak256("B200-PERP");
+    bytes32 internal constant B200_ASSET = keccak256("B200");
 
     CuOracle internal cuOracle;
     CuOracle internal cuOracle2;
@@ -37,6 +40,7 @@ abstract contract CutoverFixture is BaseTest {
     vAMM internal vamm2;
     vAMM internal vamm3;
     vAMM internal vamm4;
+    vAMM internal vamm5;
 
     address internal deployer;
     address internal mainMs;
@@ -61,6 +65,8 @@ abstract contract CutoverFixture is BaseTest {
         vm.startPrank(admin);
         cuOracle = new CuOracle(admin, 1);
         collateralOracle = new Oracle();
+        // The vault prices collateral through the Oracle the cutover hands over
+        vault.setOracle(address(collateralOracle));
 
         // Market 2: own router and fund, index read through a MultiAssetOracleAdapter
         multiOracle = new MultiAssetOracle();
@@ -80,6 +86,11 @@ abstract contract CutoverFixture is BaseTest {
         cuOracle2.registerAsset(A100_ASSET);
         cuOracle2.setMarketRegistry(address(marketRegistry));
         vamm4 = _addMarket(A100_PERP, address(new CuOracleAdapter(address(cuOracle2), A100_ASSET, 0)), 3e18, address(feeRouter), address(insuranceFund));
+
+        // Market 5: CuOracleAdapter over CU_ORACLE
+        cuOracle.registerAsset(B200_ASSET);
+        cuOracle.setMarketRegistry(address(marketRegistry));
+        vamm5 = _addMarket(B200_PERP, address(new CuOracleAdapter(address(cuOracle), B200_ASSET, 0)), 5e18, address(feeRouter), address(insuranceFund));
         vm.stopPrank();
     }
 
@@ -132,6 +143,7 @@ abstract contract CutoverFixture is BaseTest {
         list[6] = address(feeRouter2);
         list[7] = address(insuranceFund);
         list = _append(list, address(insuranceFund2));
+        list = _append(list, address(vamm5));
     }
 
     function _oracleOwnables() internal view returns (address[] memory list) {

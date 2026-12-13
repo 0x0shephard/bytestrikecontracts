@@ -16,19 +16,12 @@ import {ERC1967Proxy} from "@openzeppelin/contracts/proxy/ERC1967/ERC1967Proxy.s
  *  2. Upgrades the existing proxy to point to new implementation
  */
 contract UpgradeClearingHouse is Script {
-    // Default ClearingHouse proxy on Sepolia (can be overridden via env)
-    address constant DEFAULT_CLEARING_HOUSE_PROXY = 0x0BE85ed0948779a01efFB6b017ae87A4E9EB7FD6;
-
     function run() external {
         address deployer = msg.sender;
 
-        address proxyAddress = DEFAULT_CLEARING_HOUSE_PROXY;
-        // Allow overriding the proxy via environment variable for other deployments
-        try vm.envAddress("CLEARING_HOUSE_PROXY") returns (address envProxy) {
-            if (envProxy != address(0)) {
-                proxyAddress = envProxy;
-            }
-        } catch {}
+        // Required: no default proxy, so an upgrade never targets another chain's address
+        address proxyAddress = vm.envAddress("CLEARING_HOUSE_PROXY");
+        require(proxyAddress.code.length != 0, "CLEARING_HOUSE_PROXY has no code");
 
         console.log("=========================================");
         console.log("  CLEARINGHOUSE UPGRADE");

@@ -48,6 +48,11 @@ interface IAcceptClearingHouse {
 ///
 /// Required env:
 /// - MAIN_ADMIN_MULTISIG
+/// - OLD_ADMIN: the admin MultisigKeyCutover handed over from; its registry/vault roles are revoked
+/// - CLEARING_HOUSE, MARKET_REGISTRY, COLLATERAL_VAULT, FEE_ROUTER, INSURANCE_FUND, CU_ORACLE (zero when
+///   no market reads a CuOracle), COLLATERAL_ORACLE: no address has a default, so a value left out stops
+///   the run instead of falling back to another chain's address, and the set must agree with itself and
+///   with the registry's markets (CutoverBase.requireConsistent)
 ///
 /// Markets are read from MarketRegistry.marketIds and resolved exactly as MultisigKeyCutover does
 /// (CutoverBase.cutoverTargets): every market's vAMM, fee router and insurance fund, and the owned
@@ -57,10 +62,6 @@ interface IAcceptClearingHouse {
 /// - MARKET_IDS: if set, must name exactly the registry's markets
 /// - OWNERLESS_ORACLES: as in MultisigKeyCutover
 /// - ORACLE_ADMIN_MULTISIG defaults to MAIN_ADMIN_MULTISIG
-/// - OLD_ADMIN: the admin MultisigKeyCutover handed over from; its registry/vault roles are revoked
-///   (required with ACCEPT_MAIN unless it equals MAIN_ADMIN_MULTISIG)
-/// - CLEARING_HOUSE, MARKET_REGISTRY, COLLATERAL_VAULT, FEE_ROUTER, INSURANCE_FUND, CU_ORACLE,
-///   COLLATERAL_ORACLE (default to Sepolia)
 /// - ACCEPT_MAIN (default true): accept ClearingHouse, every fee router, insurance fund and vAMM and the
 ///   registry/vault default admin as MAIN_ADMIN_MULTISIG, revoke OLD_ADMIN's registry/vault roles, then
 ///   revoke what OLD_ADMIN granted to other addresses: payout authorizations on every insurance fund
@@ -90,7 +91,9 @@ contract AcceptMultisigOwnership is CutoverBase {
         console.log("main admin:", c.mainAdmin);
         console.log("oracle admin:", c.oracleAdmin);
 
+        _requireNonZero(c.oldAdmin, "OLD_ADMIN");
         Targets memory t = cutoverTargets(c);
+        requireConsistent(c, t);
 
         vm.startBroadcast();
 
@@ -101,7 +104,6 @@ contract AcceptMultisigOwnership is CutoverBase {
             for (uint256 i = 0; i < t.vamms.length; i++) _acceptIfPending(t.vamms[i], c.mainAdmin, "vAMM");
             _acceptDefaultAdmin(c.registry, c.mainAdmin, "MarketRegistry");
             _acceptDefaultAdmin(c.vault, c.mainAdmin, "CollateralVault");
-            require(c.oldAdmin != address(0), "OLD_ADMIN not set");
             if (c.oldAdmin != c.mainAdmin) _revokeOldAdmin(c.registry, c.vault, c.oldAdmin);
             _revokeForeignGrants(c, t);
         }

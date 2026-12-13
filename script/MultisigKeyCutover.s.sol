@@ -78,6 +78,10 @@ interface IClearingHouseAdmin is IOwnableDirect {
 /// - TREASURY_MULTISIG
 /// - PAUSE_GUARDIAN_MULTISIG
 /// - NEW_LIQUIDATOR: the only liquidator left whitelisted
+/// - CLEARING_HOUSE, MARKET_REGISTRY, COLLATERAL_VAULT, FEE_ROUTER, INSURANCE_FUND, CU_ORACLE (zero when no
+///   market reads a CuOracle), COLLATERAL_ORACLE: no address has a default, so a value left out stops the
+///   run instead of falling back to another chain's address. The set must agree with itself and with the
+///   registry's markets (CutoverBase.requireConsistent) before anything is sent.
 ///
 /// Every market is read from MarketRegistry.marketIds, and for each market the run hands over its vAMM,
 /// its fee router and its insurance fund (to MAIN_ADMIN_MULTISIG; every router's treasuryAdmin is set to
@@ -144,6 +148,7 @@ contract MultisigKeyCutover is CutoverBase {
         console.log("treasury multisig:", c.treasury);
 
         Targets memory t = cutoverTargets(c);
+        requireConsistent(c, t);
         address[] memory retiring = retiringPublishers(c);
 
         vm.startBroadcast();

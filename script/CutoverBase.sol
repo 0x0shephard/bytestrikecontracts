@@ -59,6 +59,29 @@ interface ICutoverRoles {
     function getRoleMember(bytes32 role, uint256 index) external view returns (address);
 }
 
+interface ICutoverClearingHouseBindings {
+    function vault() external view returns (address);
+    function marketRegistry() external view returns (address);
+}
+
+interface ICutoverVaultBindings {
+    function clearinghouse() external view returns (address);
+    function oracle() external view returns (address);
+}
+
+interface ICutoverRouterBindings {
+    function insuranceFund() external view returns (address);
+    function clearinghouse() external view returns (address);
+}
+
+interface ICutoverFundBindings {
+    function clearinghouse() external view returns (address);
+}
+
+interface ICutoverOracleRegistry {
+    function marketRegistry() external view returns (address);
+}
+
 interface ICutoverVammBindings {
     function registry() external view returns (address);
     function clearinghouse() external view returns (address);
@@ -76,14 +99,6 @@ interface ICutoverVammBindings {
 ///      Each script reads the environment once into a Config (loadConfig) and runs from it
 ///      (execute), so tests can run the scripts' whole logic from an explicit Config.
 abstract contract CutoverBase is Script {
-    address internal constant DEFAULT_CLEARING_HOUSE = 0xDf4DDD4019097B335dD507f916984A1A53E40a0d;
-    address internal constant DEFAULT_VAULT = 0x44345dFCD97973329A88aaE8c1432ea90525Ed13;
-    address internal constant DEFAULT_REGISTRY = 0x236b75D39203506ee3180Ef2E1c7460a188C43c6;
-    address internal constant DEFAULT_FEE_ROUTER = 0xBCEA366b30eb1dcAC6968AECcc215E8797553a5e;
-    address internal constant DEFAULT_INSURANCE_FUND = 0x132Ba3d3073FDa7440fb0594210C47eC19087eaD;
-    address internal constant DEFAULT_CU_ORACLE = 0x97f557594bA32e51c0eA215B1886111F24E957af;
-    address internal constant DEFAULT_COLLATERAL_ORACLE = 0x27F4970bd037c09440823755657c5fcF107532ae;
-
     /// @notice Everything the three scripts read from the environment.
     struct Config {
         // Keys
@@ -134,7 +149,8 @@ abstract contract CutoverBase is Script {
     uint256 internal constant MAX_ORACLE_DEPTH = 4;
 
     /// @notice Reads every variable the scripts use. Each script then checks the ones it requires.
-    /// @param broadcaster Default for OLD_ADMIN
+    /// @param broadcaster Default for OLD_ADMIN (MultisigKeyCutover: the key running it). The acceptance
+    ///        and verification scripts pass zero, so OLD_ADMIN must be named for them.
     function loadConfig(address broadcaster) public view returns (Config memory c) {
         c.oldAdmin = vm.envOr("OLD_ADMIN", broadcaster);
         c.mainAdmin = vm.envOr("MAIN_ADMIN_MULTISIG", address(0));
@@ -149,13 +165,16 @@ abstract contract CutoverBase is Script {
         c.newLiquidator = vm.envOr("NEW_LIQUIDATOR", address(0));
         c.allowlistManager = vm.envOr("ALLOWLIST_MANAGER", address(0));
 
-        c.clearingHouse = vm.envOr("CLEARING_HOUSE", DEFAULT_CLEARING_HOUSE);
-        c.vault = vm.envOr("COLLATERAL_VAULT", DEFAULT_VAULT);
-        c.registry = vm.envOr("MARKET_REGISTRY", DEFAULT_REGISTRY);
-        c.feeRouter = vm.envOr("FEE_ROUTER", DEFAULT_FEE_ROUTER);
-        c.insuranceFund = vm.envOr("INSURANCE_FUND", DEFAULT_INSURANCE_FUND);
-        c.cuOracle = vm.envOr("CU_ORACLE", DEFAULT_CU_ORACLE);
-        c.collateralOracle = vm.envOr("COLLATERAL_ORACLE", DEFAULT_COLLATERAL_ORACLE);
+        // No contract address has a default: a value left out of the environment stops the run instead
+        // of falling back to an address on another chain. CU_ORACLE may be set to the zero address
+        // when no market reads a CuOracle.
+        c.clearingHouse = vm.envAddress("CLEARING_HOUSE");
+        c.vault = vm.envAddress("COLLATERAL_VAULT");
+        c.registry = vm.envAddress("MARKET_REGISTRY");
+        c.feeRouter = vm.envAddress("FEE_ROUTER");
+        c.insuranceFund = vm.envAddress("INSURANCE_FUND");
+        c.cuOracle = vm.envAddress("CU_ORACLE");
+        c.collateralOracle = vm.envAddress("COLLATERAL_ORACLE");
 
         c.transferCollateralOracle = vm.envOr("TRANSFER_COLLATERAL_ORACLE", true);
         c.acceptMain = vm.envOr("ACCEPT_MAIN", true);
@@ -272,6 +291,77 @@ abstract contract CutoverBase is Script {
             roster[i] = c.oldOraclePublishers[i];
         }
         roster[c.oldOraclePublishers.length] = c.oldOraclePublisher;
+    }
+
+    /// @notice Refuses a contract set that does not agree with itself, before any script acts on it.
+    /// @dev Every address must hold code; the registry, ClearingHouse and vault must name each other;
+    ///      the vault must price through COLLATERAL_ORACLE; every market's router and fund must belong
+    ///      together and to this ClearingHouse, and its vAMM to this registry and ClearingHouse; every
+    ///      CuOracle or MultiAssetOracle found behind an index must name this registry; and FEE_ROUTER,
+    ///      INSURANCE_FUND and CU_ORACLE (unless zero) must be a router, a fund and a CuOracle of those
+    ///      markets. An address set that a decoy deployed at a stale default could satisfy would have
+    ///      to fake all of these links, and an address left out of the environment never gets here.
+    function requireConsistent(Config memory c, Targets memory t) public view {
+        _requireCode(c.clearingHouse, "CLEARING_HOUSE");
+        _requireCode(c.vault, "COLLATERAL_VAULT");
+        _requireCode(c.registry, "MARKET_REGISTRY");
+        _requireCode(c.feeRouter, "FEE_ROUTER");
+        _requireCode(c.insuranceFund, "INSURANCE_FUND");
+        _requireCode(c.collateralOracle, "COLLATERAL_ORACLE");
+        if (c.cuOracle != address(0)) _requireCode(c.cuOracle, "CU_ORACLE");
+
+        require(IMarketRegistry(c.registry).clearingHouse() == c.clearingHouse, "registry.clearingHouse != CLEARING_HOUSE");
+        ICutoverClearingHouseBindings ch = ICutoverClearingHouseBindings(c.clearingHouse);
+        require(ch.marketRegistry() == c.registry, "clearingHouse.marketRegistry != MARKET_REGISTRY");
+        require(ch.vault() == c.vault, "clearingHouse.vault != COLLATERAL_VAULT");
+        require(ICutoverVaultBindings(c.vault).clearinghouse() == c.clearingHouse, "vault.clearinghouse != CLEARING_HOUSE");
+        require(ICutoverVaultBindings(c.vault).oracle() == c.collateralOracle, "vault.oracle != COLLATERAL_ORACLE");
+
+        bool routerFound;
+        bool fundFound;
+        for (uint256 i = 0; i < t.marketIds.length; i++) {
+            IMarketRegistry.Market memory m = IMarketRegistry(c.registry).getMarket(t.marketIds[i]);
+            require(ICutoverRouterBindings(m.feeRouter).insuranceFund() == m.insuranceFund, "market router/fund mismatch");
+            require(ICutoverRouterBindings(m.feeRouter).clearinghouse() == c.clearingHouse, "market router clearinghouse mismatch");
+            require(ICutoverFundBindings(m.insuranceFund).clearinghouse() == c.clearingHouse, "market fund clearinghouse mismatch");
+            _requireVammBindings(m.vamm, c.registry, c.clearingHouse);
+            if (m.feeRouter == c.feeRouter) routerFound = true;
+            if (m.insuranceFund == c.insuranceFund) fundFound = true;
+        }
+        require(routerFound, "FEE_ROUTER is not a market router");
+        require(fundFound, "INSURANCE_FUND is not a market fund");
+
+        bool cuFound = c.cuOracle == address(0);
+        for (uint256 i = 0; i < t.cuOracles.length; i++) {
+            _requireOracleNamesRegistry(t.cuOracles[i], c.registry);
+            if (t.cuOracles[i] == c.cuOracle && _readByAMarket(c, t, c.cuOracle)) cuFound = true;
+        }
+        require(cuFound, "CU_ORACLE is not read by any market");
+        for (uint256 i = 0; i < t.oracles.length; i++) _requireOracleNamesRegistry(t.oracles[i], c.registry);
+    }
+
+    /// @dev Whether some market's index resolves to `owned`
+    function _readByAMarket(Config memory c, Targets memory t, address owned) private view returns (bool) {
+        for (uint256 i = 0; i < t.marketIds.length; i++) {
+            IMarketRegistry.Market memory m = IMarketRegistry(c.registry).getMarket(t.marketIds[i]);
+            (address a,) = resolveOwnedOracle(m.oracle, c.ownerlessOracles);
+            (address b,) = resolveOwnedOracle(ICutoverVammOracle(m.vamm).oracle(), c.ownerlessOracles);
+            if (a == owned || b == owned) return true;
+        }
+        return false;
+    }
+
+    /// @dev A CuOracle / MultiAssetOracle that names a registry must name this one (an oracle that does
+    ///      not expose marketRegistry() is not checked)
+    function _requireOracleNamesRegistry(address oracle, address registry) private view {
+        try ICutoverOracleRegistry(oracle).marketRegistry() returns (address named) {
+            require(named == address(0) || named == registry, "index oracle names another registry");
+        } catch {}
+    }
+
+    function _requireCode(address target, string memory name) private view {
+        require(target != address(0), string.concat(name, " not set"));
+        require(target.code.length != 0, string.concat(name, " has no code"));
     }
 
     // ------------------------------------------------------------------------------------------

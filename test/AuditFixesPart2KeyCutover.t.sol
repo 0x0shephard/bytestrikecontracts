@@ -4,6 +4,7 @@ pragma solidity 0.8.28;
 import {BaseTest} from "./BaseTest.sol";
 import {CuOracle} from "../src/Oracle/CuOracle.sol";
 import {Oracle} from "../src/Oracle/Oracle.sol";
+import {CuOracleAdapter} from "../src/Oracle/CuOracleAdapter.sol";
 import {MultisigKeyCutover} from "../script/MultisigKeyCutover.s.sol";
 import {AcceptMultisigOwnership} from "../script/AcceptMultisigOwnership.s.sol";
 import {VerifyProtocolKeyState} from "../script/VerifyProtocolKeyState.s.sol";
@@ -25,6 +26,16 @@ contract AuditFixesPart2KeyCutoverTest is BaseTest {
         vm.startPrank(admin);
         cuOracle = new CuOracle(admin, 1);
         collateralOracle = new Oracle();
+        // The vault must price through the collateral Oracle the scripts are given
+        vault.setOracle(address(collateralOracle));
+        // The market's index is read from CU_ORACLE, so the CuOracle handed over is one a market depends on
+        bytes32 asset = keccak256("ETH");
+        cuOracle.registerAsset(asset);
+        cuOracle.setMarketRegistry(address(marketRegistry));
+        cuOracle.commitPrice(asset, keccak256(abi.encodePacked(INITIAL_ETH_PRICE, bytes32(uint256(1)))));
+        vm.warp(block.timestamp + 10);
+        cuOracle.updatePrices(asset, INITIAL_ETH_PRICE, bytes32(uint256(1)));
+        marketRegistry.setOracle(ETH_PERP, address(new CuOracleAdapter(address(cuOracle), asset, 0)));
         vm.stopPrank();
     }
 
@@ -94,8 +105,6 @@ contract AuditFixesPart2KeyCutoverTest is BaseTest {
         vm.setEnv("CU_ORACLE", vm.toString(address(cuOracle)));
         vm.setEnv("COLLATERAL_ORACLE", vm.toString(address(collateralOracle)));
         vm.setEnv("MARKET_IDS", vm.toString(ETH_PERP));
-        // The base market's index is a mock without an owner: the operator lists it as ownerless
-        vm.setEnv("OWNERLESS_ORACLES", vm.toString(address(oracle)));
         // The keeper that stays whitelisted; every other liquidator is removed
         vm.setEnv("NEW_LIQUIDATOR", vm.toString(liquidator));
     }
@@ -178,6 +187,16 @@ contract AuditFixesPart2KeyCutoverTest is BaseTest {
         _warpPastAdminDelay();
 
         new AcceptMultisigOwnership().run();
+
+        // Finding 87: a contract address left out of the environment stops the scripts, with no
+        // fallback address on another chain, and so does a missing OLD_ADMIN for the verifier
+        vm.setEnv("CLEARING_HOUSE", "");
+        vm.expectRevert();
+        verifier.run();
+        vm.setEnv("CLEARING_HOUSE", vm.toString(address(clearingHouse)));
+        vm.setEnv("OLD_ADMIN", "");
+        vm.expectRevert();
+        verifier.run();
         assertEq(clearingHouse.owner(), deployer, "ClearingHouse not accepted");
         assertEq(vamm.owner(), deployer, "vAMM not accepted");
         assertEq(feeRouter.owner(), deployer, "FeeRouter not accepted");

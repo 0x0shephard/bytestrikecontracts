@@ -42,7 +42,10 @@ interface IVerifyClearingHouse is IVerifyOwnable {
 }
 
 /// @notice Prints the post-cutover key/role state for evidence and reverts unless the cutover is complete.
-/// @dev Required env: MAIN_ADMIN_MULTISIG, ORACLE_ADMIN_MULTISIG. Markets are read from
+/// @dev Required env: OLD_ADMIN, MAIN_ADMIN_MULTISIG, ORACLE_ADMIN_MULTISIG, CLEARING_HOUSE, MARKET_REGISTRY,
+///      COLLATERAL_VAULT, FEE_ROUTER, INSURANCE_FUND, CU_ORACLE (zero when no market reads a CuOracle),
+///      COLLATERAL_ORACLE. No address has a default, and the set must agree with itself and with the
+///      registry's markets (CutoverBase.requireConsistent). Markets are read from
 ///      MarketRegistry.marketIds and resolved as in MultisigKeyCutover (CutoverBase.cutoverTargets;
 ///      MARKET_IDS and OWNERLESS_ORACLES are optional as there). Asserts ClearingHouse and every
 ///      market's vAMM, fee router and insurance fund are owned by MAIN_ADMIN_MULTISIG, every CuOracle,
@@ -54,7 +57,8 @@ interface IVerifyClearingHouse is IVerifyOwnable {
 ///      (default zero) and every vAMM names this registry and ClearingHouse.
 contract VerifyProtocolKeyState is CutoverBase {
     function run() external view {
-        Config memory c = loadConfig(address(0xCc624fFA5df1F3F4b30aa8abd30186a86254F406));
+        // OLD_ADMIN has no default: it must name the key actually being retired
+        Config memory c = loadConfig(address(0));
         execute(c);
     }
 
@@ -62,8 +66,10 @@ contract VerifyProtocolKeyState is CutoverBase {
     function execute(Config memory c) public view {
         _requireNonZero(c.mainAdmin, "MAIN_ADMIN_MULTISIG");
         _requireNonZero(c.oracleAdmin, "ORACLE_ADMIN_MULTISIG");
+        _requireNonZero(c.oldAdmin, "OLD_ADMIN");
 
         Targets memory t = cutoverTargets(c);
+        requireConsistent(c, t);
 
         console.log("Protocol key state evidence");
         console.log("old admin:", c.oldAdmin);
