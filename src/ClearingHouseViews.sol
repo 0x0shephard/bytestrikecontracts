@@ -580,7 +580,8 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
     ///      (margin as funding settlement leaves it, plus min(unrealized PnL at the index, 0)) may not
     ///      exceed its initial margin at the index. The index is used alone: the vAMM mark can be
     ///      pushed up for one block by a second account, which would enlarge the shortfall of every
-    ///      holder and let them deposit past the vault's pause and caps. The amount is then added to
+    ///      holder and let them deposit past the vault's pause and caps. While the index cannot be
+    ///      read, the vAMM's cached index at a 100% rate bounds it instead. The amount is then added to
     ///      the position's MarginLock, which every later reduction of the position scales down with
     ///      its size (ClearingHouseLogic._applyTrade), and which any margin the position loses without
     ///      a size change spends first (ClearingHouseLogicBase._spendMarginLock).
@@ -593,14 +594,32 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
         valueX18 = _quoteValueX18(m.quoteToken, ICollateralVault(vault).balanceOf(account, m.quoteToken) - balanceBefore);
         position.margin += valueX18;
         _totalReservedMargin[account] += valueX18;
-        uint256 riskPrice = _getRiskPrice(m);
+        // While the position's own index cannot be read (no oracle, a revert or a zero price) the
+        // top-up stays open, as addMargin does: the position cannot be liquidated until the index is
+        // back, and the trader must be able to defend it before then. The bound then uses the last
+        // index the vAMM cached (not the mark, which a second account can push) at a 100% rate, so
+        // the position can be fully collateralized against a move of unknown size, and no further.
+        uint256 riskPrice;
+        uint256 rateBps = marketRiskParams[marketId].imrBps;
+        if (m.oracle != address(0)) {
+            uint256 g = gasleft();
+            try IOracle(m.oracle).getPrice() returns (uint256 p) {
+                riskPrice = p;
+            } catch {
+                _probeGas(g);
+            }
+        }
+        if (riskPrice == 0) {
+            riskPrice = IVAMM(m.vamm).cachedIndexPrice();
+            if (riskPrice == 0) revert OraclePriceZero();
+            rateBps = BPS_DENOMINATOR;
+        }
         (, int256 equityAfter) = settledMargin(account, marketId);
         int256 unrealizedPnL = _computeUnrealizedPnL(position, riskPrice);
         if (unrealizedPnL < 0) equityAfter += unrealizedPnL;
         uint256 absSize = uint256(position.size > 0 ? position.size : -position.size);
-        uint256 imrMargin = Calculations.mulDiv(
-            Calculations.mulDiv(absSize, riskPrice, 1e18), marketRiskParams[marketId].imrBps, BPS_DENOMINATOR
-        );
+        uint256 imrMargin =
+            Calculations.mulDiv(Calculations.mulDiv(absSize, riskPrice, 1e18), rateBps, BPS_DENOMINATOR);
         if (equityAfter > int256(imrMargin)) revert ExceedsMarginTopUp();
         IClearingHouse.MarginLock storage lock = marginLocks[account][marketId];
         lock.amount += valueX18;

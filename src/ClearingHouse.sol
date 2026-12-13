@@ -287,7 +287,8 @@ contract ClearingHouse is Initializable, Ownable2StepUpgradeable, UUPSUpgradeabl
     ///      valued at the backing collateral, plus min(unrealized PnL at the index, 0), minus funding
     ///      debt, as removeMargin measures it) may not exceed its initial margin at the index, so a
     ///      top-up only restores what the position needs and a mark pushed up for one block cannot
-    ///      enlarge it. Profit does not count, so a position in profit but carrying funding debt it
+    ///      enlarge it. While the position's own index cannot be read the top-up stays open, bounded by
+    ///      the full notional at the vAMM's last cached index instead. Profit does not count, so a position in profit but carrying funding debt it
     ///      cannot pay can still be cured. The amount stays locked in the position (marginLocks):
     ///      removeMargin does not count it towards the initial margin it must leave, so it is released
     ///      only as the position is reduced or closed, or spent as the position's margin falls

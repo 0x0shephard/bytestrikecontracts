@@ -391,6 +391,9 @@ clearingHouse.depositMargin(marketId, tokenAmount)
 // (being retired); reverts if the position's equity after it
 // (margin + min(unrealizedPnL at the index, 0) - funding debt) exceeds IMR * size * index.
 // The index alone bounds it: a mark pushed up for one block cannot enlarge the top-up.
+// While the position's own index cannot be read the top-up stays open (the position cannot be
+// liquidated until the index is back): the bound is then the full notional (100% rate) at the
+// last index the vAMM cached, so the position can be fully collateralized before the index returns.
 // The amount is locked in the position (marginLocks): removeMargin does not count it towards
 // the initial margin it must leave, so it is released only as the position is reduced or closed.
 // Each reduction scales the lock down with the size that stays open (growing back does not raise
