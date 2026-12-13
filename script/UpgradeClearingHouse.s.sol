@@ -9,6 +9,7 @@ import {ClearingHouseLogic} from "../src/ClearingHouseLogic.sol";
 import {vAMM} from "../src/vAMM.sol";
 import {IMarketRegistry} from "../src/Interfaces/IMarketRegistry.sol";
 import {UUPSUpgradeable} from "@openzeppelin/contracts/proxy/utils/UUPSUpgradeable.sol";
+import {IndexWiring} from "./IndexWiring.sol";
 
 interface IMarketCount {
     function marketCount() external view returns (uint256);
@@ -26,14 +27,21 @@ interface IMarketCount {
  *     index integrated over live seconds). A position's stored snapshot in the old units would be
  *     charged against the new index, so an implementation that ever accrued a fee needs a migration
  *     this script does not do. With every market at zero the snapshots are zero in both units.
- *  2. Upgrades every market's vAMM (MARKET_IDS, checked against MarketRegistry.marketCount) to a
+ *  2. Refuses the upgrade unless every market reads an index the current vAMM can price: one that
+ *     lists its price history, whose publisher names the registry, and a registry that pokes the
+ *     market's vAMM on every publish (IndexWiring.requireWired). A market listed before index
+ *     histories existed (a getPrice-only index, a registry without onIndexPublish) would accrue no
+ *     funding and no holding fee after the upgrade; move it to a listable index through a current
+ *     registry first. Each vAMM upgrade also calls vAMM.requireIndexHistory, so the upgrade
+ *     transaction itself, including the calldata printed for a multisig, reverts on such a market.
+ *  3. Upgrades every market's vAMM (MARKET_IDS, checked against MarketRegistry.marketCount) to a
  *     new vAMM implementation, so vAMM.liveIndexSeconds, which the ClearingHouse's holding fee reads,
  *     exists before the ClearingHouse reads it. (The ClearingHouse also tolerates a vAMM without it:
  *     it then accrues no holding fee for that market, see ClearingHouseFunding._accrueHoldingFee.)
- *  3. Deploys fresh ClearingHouseLogic and ClearingHouseFunding modules with the implementation (an
+ *  4. Deploys fresh ClearingHouseLogic and ClearingHouseFunding modules with the implementation (an
  *     implementation only works with modules built from the same source; ClearingHouse deploys
  *     ClearingHouseLiquidation itself) and upgrades the proxy.
- *  4. Checkpoints every market's holding fee clock (settleFunding(marketId, address(0)), which
+ *  5. Checkpoints every market's holding fee clock (settleFunding(marketId, address(0)), which
  *     settles no account), so the new index starts from the vAMM's clock at the upgrade.
  *  If the broadcaster does not own a proxy, nothing is upgraded past that point: the script prints
  *  the calldata for the owner multisig to execute in the same order (vAMMs, then the ClearingHouse,
@@ -69,27 +77,30 @@ contract UpgradeClearingHouse is Script {
             );
             vamms[i] = IMarketRegistry(registry).getMarket(marketIds[i]).vamm;
             require(vamms[i] != address(0), "MARKET_IDS lists an unknown market");
+            // 2. Every market reads an index the new vAMM can price, through a registry that pokes it.
+            IndexWiring.requireWired(vamms[i], registry);
         }
 
         vm.startBroadcast();
 
-        // 2. The vAMMs first.
+        // 3. The vAMMs first, each upgrade reverting unless its index lists its history.
         vAMM vammImpl = new vAMM();
+        bytes memory checkIndex = abi.encodeCall(vAMM.requireIndexHistory, ());
         console.log("New vAMM implementation:", address(vammImpl));
         bool vammsDone = true;
         for (uint256 i = 0; i < vamms.length; i++) {
             if (vAMM(vamms[i]).owner() == broadcaster) {
-                vAMM(vamms[i]).upgradeToAndCall(address(vammImpl), "");
+                vAMM(vamms[i]).upgradeToAndCall(address(vammImpl), checkIndex);
                 vAMM(vamms[i]).liveIndexSeconds();
                 console.log("vAMM upgraded:", vamms[i]);
             } else {
                 vammsDone = false;
                 console.log("Owner must upgrade vAMM:", vamms[i]);
-                console.logBytes(abi.encodeCall(UUPSUpgradeable.upgradeToAndCall, (address(vammImpl), "")));
+                console.logBytes(abi.encodeCall(UUPSUpgradeable.upgradeToAndCall, (address(vammImpl), checkIndex)));
             }
         }
 
-        // 3. Then the ClearingHouse.
+        // 4. Then the ClearingHouse.
         ClearingHouseLogic logic = new ClearingHouseLogic();
         ClearingHouseFunding funding = new ClearingHouseFunding();
         ClearingHouse newImpl = new ClearingHouse(address(logic), address(funding));
@@ -100,7 +111,7 @@ contract UpgradeClearingHouse is Script {
         if (chDone) {
             proxy.upgradeToAndCall(address(newImpl), "");
             console.log("ClearingHouse upgraded.");
-            // 4. Checkpoint each market's holding fee clock.
+            // 5. Checkpoint each market's holding fee clock.
             for (uint256 i = 0; i < marketIds.length; i++) {
                 proxy.settleFunding(marketIds[i], address(0));
             }

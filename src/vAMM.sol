@@ -132,6 +132,10 @@ contract vAMM is Initializable, UUPSUpgradeable, Ownable2StepUpgradeable, IVAMM 
 	event MinReservesSet(uint256 minBase, uint256 minQuote);
 	event ReservesReset(uint256 newPrice, uint256 newBaseReserve, uint256 newQuoteReserve);
 	event FundingSkipped(uint64 timestamp);
+	/// @notice The index oracle answers getPrice() but lists no price history (IOracleHistory), so the
+	///         accrual found no stretch to price: no funding and no holding fee seconds were booked. A
+	///         market in this state must be moved to an index MarketRegistry accepts (setOracle).
+	event IndexHistoryMissing(address indexed oracle, uint64 timestamp);
 
 	// ========= Constructor =========
 	constructor() {
@@ -718,12 +722,26 @@ contract vAMM is Initializable, UUPSUpgradeable, Ownable2StepUpgradeable, IVAMM 
 
 	/// @dev How many updates the index oracle lists (IOracleHistory), 0 if it lists none.
 	function _indexUpdateCount() internal view returns (uint256 count) {
+		(count,) = _indexHistory();
+	}
+
+	/// @dev The index oracle's update count, and whether it answers priceUpdateCount at all.
+	function _indexHistory() internal view returns (uint256 count, bool listed) {
 		uint256 g = gasleft();
 		try IOracleHistory(oracle).priceUpdateCount() returns (uint256 c) {
-			count = c;
+			(count, listed) = (c, true);
 		} catch {
 			_probeGas(g);
 		}
+	}
+
+	/// @notice Reverts unless the index oracle lists its price history (IOracleHistory), without which
+	///         funding and the holding fee accrue nothing (IndexHistoryMissing). Upgrade scripts pass
+	///         it as upgradeToAndCall data, so an in-place upgrade of a vAMM still reading an index
+	///         without a price list (one listed before the history existed) reverts.
+	function requireIndexHistory() external view {
+		(, bool listed) = _indexHistory();
+		require(listed, "Index lists no history");
 	}
 
 	/// @dev Update `i` of the index oracle's history; all zero (no seconds) if it cannot be read.
@@ -907,6 +925,13 @@ contract vAMM is Initializable, UUPSUpgradeable, Ownable2StepUpgradeable, IVAMM 
 			uint256 found;
 			for (uint256 i = 0; i < segs.length; i++) found += segs[i].liveSeconds;
 			if (found < MAX_FUNDING_ELAPSED && found < to - last) emit FundingSkipped(nowTs);
+			// A live index without a price list is a wiring fault, not an outage: say so on-chain.
+			// Nothing is charged (charging the whole interval at the price read now is what the
+			// history exists to avoid) and settlement goes on, so trading and liquidation never block.
+			if (found == 0 && price != 0) {
+				(, bool listed) = _indexHistory();
+				if (!listed) emit IndexHistoryMissing(oracle, nowTs);
+			}
 			liveFundingSeconds += live;
 			if (d.indexSeconds != 0) liveIndexSeconds += d.indexSeconds;
 			_cumulativeLongPayPerUnitX18 += d.longPay;

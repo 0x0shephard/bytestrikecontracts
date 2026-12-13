@@ -7,6 +7,7 @@ import {vAMM} from "../src/vAMM.sol";
 import {IOracle} from "../src/Interfaces/IOracle.sol";
 import {ERC1967Proxy} from "@openzeppelin/contracts/proxy/ERC1967/ERC1967Proxy.sol";
 import {ChainGuard} from "./ChainGuard.sol";
+import {IndexWiring} from "./IndexWiring.sol";
 
 /// @title Upgrade vAMM with Reserve Protection
 /// @notice Upgrades the vAMM implementation to add minimum reserve protection
@@ -33,6 +34,9 @@ contract UpgradeVAMMWithReserveProtection is Script {
         console.log("");
 
         ChainGuard.requireChain(ChainGuard.SEPOLIA);
+        // The upgraded vAMM prices funding from its index's price history and a registry that pokes it
+        // on every publish; a market still on a getPrice-only index would accrue nothing.
+        IndexWiring.requireWired(VAMM_PROXY, vAMM(VAMM_PROXY).registry());
         vm.startBroadcast();
 
         // Deploy new implementation
@@ -44,7 +48,7 @@ contract UpgradeVAMMWithReserveProtection is Script {
         console.log("");
         console.log("Upgrading proxy to new implementation...");
         vAMM proxy = vAMM(VAMM_PROXY);
-        proxy.upgradeToAndCall(address(newImpl), "");
+        proxy.upgradeToAndCall(address(newImpl), abi.encodeCall(vAMM.requireIndexHistory, ()));
         console.log("Proxy upgraded successfully!");
 
         // Reset reserves to rescue from depleted state

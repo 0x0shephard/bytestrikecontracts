@@ -896,6 +896,18 @@ non-privileged seed wallets (`SEED_LONG_PK`, `SEED_SHORT_PK`) from the environme
   (`deployments/sepolia.json`, `deployments/battlechain-testnet-deployment.json`, last changed in
   `3b778a5`) predate the holding fee (`7593572`, which descends from `3b778a5`), so no recorded
   ClearingHouse holds holding fee state and the refusal does not trigger on them.
+- **Legacy index markets (issue 45).** A market listed before index price histories existed reads a
+  `getPrice`-only index through a registry without `onIndexPublish`. An in-place upgraded vAMM finds
+  no stretch to price there and would book no funding and no holding fee. The upgrade scripts
+  (`UpgradeClearingHouse` and the scripts running its procedure, `UpgradeVAMMWithReserveProtection`)
+  therefore refuse such a market before broadcasting (`IndexWiring.requireWired`: the index lists
+  its history, its publisher names the registry, and the registry pokes this vAMM on publish), and
+  every vAMM upgrade calls `vAMM.requireIndexHistory` as its `upgradeToAndCall` data, so the upgrade
+  transaction itself (also the calldata printed for a multisig) reverts. Move such a market to a
+  listable index through a current registry first. If a vAMM nevertheless reads an index without a
+  price list, each accrual that finds nothing emits `IndexHistoryMissing(oracle, timestamp)`; it
+  charges nothing rather than pricing the whole interval at the index read at settlement, and
+  settlements, trades and liquidations go on.
 - **CuOracle cadence.** Before a `CuOracleAdapter` with a non-zero `maxAge` is listed (`addMarket` or
   `setOracle`), the oracle owner calls `CuOracle.setMarketRegistry(registry)`.
   `max(minTimeInterval, minCommitRevealDelay) + minCommitRevealDelay` must stay at or below the
