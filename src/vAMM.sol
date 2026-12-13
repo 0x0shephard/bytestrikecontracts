@@ -1087,20 +1087,18 @@ contract vAMM is Initializable, UUPSUpgradeable, Ownable2StepUpgradeable, IVAMM 
 				: currentPrice - maxAllowedChange;
 		}
 
-		// Calculate new quote reserve: Y = X * Price, rounded toward the current mark so the rounding
-		// cannot carry the new mark past the target
-		uint256 newQuoteReserve = newPriceX18 < currentPrice
-			? Calculations.mulDivRoundingUp(newBaseReserve, newPriceX18, 1e18)
-			: Calculations.mulDiv(newBaseReserve, newPriceX18, 1e18);
-		require(newQuoteReserve > 0, "quote=0");
-		// The mark the stored reserves give, not only the requested price, must be within the step
+		// New quote reserve Y for the price. The mark the stored reserves give, floor(Y * 1e18 / X), must
+		// lie between the current mark and the target (so between the mark and the live index, and
+		// within the step), not only the requested price. floor(X * P / 1e18) gives a mark at most P
+		// and one more wei of Y a mark at least P; take the first that lands in range, else revert (only
+		// a depth below one base unit can leave no quote reserve whose mark is in range).
+		uint256 newQuoteReserve = Calculations.mulDiv(newBaseReserve, newPriceX18, 1e18);
 		{
+			uint256 lo = newPriceX18 < currentPrice ? newPriceX18 : currentPrice;
+			uint256 hi = newPriceX18 > currentPrice ? newPriceX18 : currentPrice;
 			uint256 newMark = Calculations.mulDiv(newQuoteReserve, 1e18, newBaseReserve);
-			require(newMark > 0, "mark price=0");
-			require(
-				(newMark > currentPrice ? newMark - currentPrice : currentPrice - newMark) <= maxAllowedChange,
-				"mark step too large"
-			);
+			if (newMark < lo) newMark = Calculations.mulDiv(++newQuoteReserve, 1e18, newBaseReserve);
+			require(newMark >= lo && newMark <= hi && newMark > 0, "depth cannot hold the price");
 		}
 		// Deep enough for every open short to buy back (OI is balanced here, so for every long too)
 		require(newBaseReserve > totalShortOI, "depth below OI");
