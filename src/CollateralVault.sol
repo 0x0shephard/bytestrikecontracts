@@ -374,9 +374,10 @@ contract CollateralVault is ICollateralVault, IBudgetedSender, AdminHandoverRule
     /// @dev withdrawFor sends `amount` and charges a sender-side surcharge to the rest of the user's
     ///      balance, which suits a trader. The protocol's own withdrawals (a fee router's booked fees,
     ///      a market's funding surplus) hold exactly the amount they send, so here the surcharge comes
-    ///      out of `budget` itself: less is sent (BudgetedTransfer.sendWithin), nothing when not even
-    ///      half the budget fits with its surcharge, and the caller keeps what was not debited booked.
-    ///      A surcharge never makes it revert.
+    ///      out of `budget` itself: less is sent (BudgetedTransfer.sendWithin), possibly nothing, and
+    ///      the caller keeps what was not debited booked. A failure is read as "less fits" only when the
+    ///      vault is shown to lack the tokens; a pause, a deny list, a per-transfer limit or any other
+    ///      failure reverts (see BudgetedTransfer for the shortages no probe can show).
     function withdrawWithin(address user, address token, uint256 budget, address to)
         external
         onlyClearingHouse
@@ -392,7 +393,7 @@ contract CollateralVault is ICollateralVault, IBudgetedSender, AdminHandoverRule
 
         uint256 balanceBefore = IERC20(token).balanceOf(to);
         // A token without a surcharge goes out whole in one transfer; with one, less is sent so the
-        // vault's loss fits `budget`, possibly nothing when not even half of it fits.
+        // vault's loss fits `budget`, possibly nothing.
         uint256 sent;
         (sent, debited) = BudgetedTransfer.sendWithin(IERC20(token), to, budget, budget);
         received = IERC20(token).balanceOf(to) - balanceBefore;

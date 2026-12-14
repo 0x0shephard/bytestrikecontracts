@@ -87,7 +87,9 @@ contract InsuranceFund is IInsuranceFund, IBudgetedSender, HandoverOwnable {
     ///      costs the fund more than it pays out, so the payout is sized for the payout and its
     ///      surcharge together to fit the tracked balance and the tokens held
     ///      (BudgetedTransfer.sendWithin): the fund then pays what it can, possibly nothing, instead of
-    ///      reverting, and the tracked balance never exceeds the tokens behind it.
+    ///      reverting, and the tracked balance never exceeds the tokens behind it. Paying less is
+    ///      reserved for a fund shown to lack the tokens; a pause, a deny list, a per-transfer limit or
+    ///      any other failure reverts (see BudgetedTransfer for the shortages no probe can show).
     function payout(address to, uint256 amount) external override returns (uint256 paid) {
         require(_authorized.contains(msg.sender), "IF: not authorized");
         require(to != address(0), "IF: to=0");

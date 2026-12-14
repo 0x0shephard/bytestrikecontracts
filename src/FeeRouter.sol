@@ -5,7 +5,7 @@ import {IInsuranceFund} from "./Interfaces/IInsuranceFund.sol";
 import {IFeeRouter} from "./Interfaces/IFeeRouter.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
-import {BudgetedTransfer} from "./Libraries/BudgetedTransfer.sol";
+import {BudgetedTransfer, IBudgetedSender} from "./Libraries/BudgetedTransfer.sol";
 import {Ownable} from "@openzeppelin/contracts/access/Ownable2Step.sol";
 import {HandoverOwnable} from "./Libraries/HandoverOwnable.sol";
 
@@ -25,10 +25,7 @@ interface IRouterDependencies {
 ///      The owner's levers (splits, fund, treasury admin, treasury withdrawals) freeze while an
 ///      ownership transfer is pending (HandoverOwnable), so the outgoing key cannot change what the
 ///      new owner accepts.
-contract FeeRouter is IFeeRouter, HandoverOwnable {
-	/// @dev Result of probeShortage, carried by its revert.
-	error ShortageProbe(bool shortage);
-
+contract FeeRouter is IFeeRouter, IBudgetedSender, HandoverOwnable {
 	using SafeERC20 for IERC20;
 
 	uint256 public constant BPS_DENOMINATOR = 10_000;
@@ -124,81 +121,53 @@ contract FeeRouter is IFeeRouter, HandoverOwnable {
 	/// @dev Lets the insurance fund pull its share of a fee (pull pattern) and returns what it pulled.
 	///      A quote token that takes a surcharge from the sender on top of the amount costs the router
 	///      more than the fund pulls. The treasury's share normally absorbs it; when the fund's share
-	///      leaves too little for that (a split close to 100%), the pull of the whole share fails for
-	///      want of tokens. It is then pulled half first (rounded down: with a surcharge no larger than
-	///      the part, the part and its surcharge never exceed the share the router holds), which shows
-	///      the surcharge, and then what still fits, so the fee is routed instead of staying booked in
-	///      the ClearingHouse.
-	///      Every failed pull of the whole share or of its first half is classified the way budgeted
-	///      transfers classify theirs (BudgetedTransfer.isShortage, run in the probeShortage self-call,
-	///      whatever the ratio of the router's balance to the part): when it failed for want of tokens
-	///      the part stays with the treasury (a share of one unit has no smaller part), and any other
-	///      failure (a paused or blocked token, a refusing fund) reverts. A second part that does not
-	///      fit is left with the treasury.
-	///      A share (or its first half) that the token delivers to the fund as nothing, e.g. dust
-	///      under a fee taken from the recipient, is refused by the fund ("IF: no tokens received");
-	///      that pull is undone and the share stays with the treasury instead of reverting the fee's
-	///      routing, so a dust fee cannot block the sweep of the router's other ledger.
+	///      leaves too little for that (a split close to 100%), the pull of the whole share fails or
+	///      costs more than the router holds. The share is then sent as a budgeted transfer
+	///      (BudgetedTransfer.sendWithin, budget: the router's balance) whose every move, probes
+	///      included, is the fund's real pull (budgetedSend), so the fund's own checks run each time.
+	///      What does not fit stays with the treasury only when the router is shown to lack the tokens
+	///      (see BudgetedTransfer); any other failure (a paused or blocked token, a per-transfer limit,
+	///      a fund refusing this router) reverts.
+	///      A share (or part) that the token delivers to the fund as nothing, e.g. dust under a fee
+	///      taken from the recipient, is refused by the fund ("IF: no tokens received"); that pull is
+	///      undone and the part stays with the treasury instead of reverting the fee's routing, so a
+	///      dust fee cannot block the sweep of the router's other ledger.
 	function _payFund(uint256 share) internal returns (uint256 pulled) {
 		if (share == 0) return 0;
 		IERC20 token = IERC20(quoteToken);
-		IInsuranceFund fund = IInsuranceFund(insuranceFund);
-		token.forceApprove(address(fund), share);
-		try fund.onFeeReceived(share) {
+		address fund = insuranceFund;
+		// The whole share first, directly: a pull that goes through cannot cost more than the router
+		// holds, the budget below. Any failure is handed, undone, to the budgeted transfer, which
+		// tries the whole again and classifies the failure.
+		token.forceApprove(fund, share);
+		try IInsuranceFund(fund).onFeeReceived(share) {
 			return share;
-		} catch (bytes memory err) {
-			if (_nothingReceived(err)) {
-				token.forceApprove(address(fund), 0);
-				return 0;
-			}
-			if (!_isShortage(share, err)) _bubble(err);
+		} catch {
+			token.forceApprove(fund, 0);
 		}
-		pulled = share / 2;
-		if (pulled != 0) {
-			uint256 budget = token.balanceOf(address(this));
-			try fund.onFeeReceived(pulled) {}
-			catch (bytes memory err) {
-				if (!_nothingReceived(err) && !_isShortage(pulled, err)) _bubble(err);
-				token.forceApprove(address(fund), 0);
-				return 0;
-			}
-			uint256 loss = budget - token.balanceOf(address(this));
-			uint256 room = budget - loss;
-			uint256 surcharge = loss > pulled ? loss - pulled : 0;
-			room = room > surcharge ? room - surcharge : 0;
-			uint256 second = share - pulled;
-			if (second > room) second = room;
-			if (second > 0) {
-				try fund.onFeeReceived(second) {
-					pulled += second;
-				} catch {}
-			}
-		}
-		token.forceApprove(address(fund), 0);
+		(pulled,) = BudgetedTransfer.sendWithin(token, fund, share, token.balanceOf(address(this)));
 	}
 
-	/// @dev Self-call of _isShortage: classifies a failed pull of `amount` by the fund with
-	///      BudgetedTransfer.isShortage (whose probes transfer from the router to the fund) and always
-	///      reverts with the result, so the probes leave nothing behind.
-	function probeShortage(uint256 amount, bytes calldata reason) external {
-		require(msg.sender == address(this), "FR: self only");
-		address token = quoteToken;
-		bool shortage = BudgetedTransfer.isShortage(
-			token, insuranceFund, amount, IERC20(token).balanceOf(address(this)), reason
-		);
-		revert ShortageProbe(shortage);
-	}
-
-	/// @dev Whether a failed pull of `amount` by the fund failed for want of tokens (see probeShortage).
-	function _isShortage(uint256 amount, bytes memory reason) internal returns (bool shortage) {
-		try this.probeShortage(amount, reason) {}
-		catch (bytes memory r) {
-			if (r.length == 36 && bytes4(r) == ShortageProbe.selector) {
-				assembly ("memory-safe") {
-					shortage := mload(add(r, 36))
-				}
-			}
+	/// @inheritdoc IBudgetedSender
+	/// @dev Self-call of _payFund (BudgetedTransfer.sendWithin): approves the fund for `amount`, lets it
+	///      pull (InsuranceFund.onFeeReceived) and settles the router's loss, reverting (undoing the
+	///      pull) over `maxLoss` or for a probe. The fund's refusal of a pull that delivered nothing is
+	///      reported as BudgetedTransfer.NothingDelivered; any other failure is bubbled.
+	function budgetedSend(address token, address to, uint256 amount, uint256 maxLoss)
+		external
+		override
+		returns (uint256 loss)
+	{
+		if (msg.sender != address(this)) revert BudgetedTransfer.NotSelf();
+		uint256 balanceBefore = IERC20(token).balanceOf(address(this));
+		IERC20(token).forceApprove(to, amount);
+		try IInsuranceFund(to).onFeeReceived(amount) {}
+		catch (bytes memory err) {
+			if (_nothingReceived(err)) revert BudgetedTransfer.NothingDelivered();
+			_bubble(err);
 		}
+		IERC20(token).forceApprove(to, 0);
+		return BudgetedTransfer.settle(token, balanceBefore, maxLoss);
 	}
 
 	function _bubble(bytes memory err) internal pure {

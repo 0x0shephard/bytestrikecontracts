@@ -220,7 +220,7 @@ contract AuditFixesPart2Round33_66Test is Test {
     }
 
     /// @dev A pause or a deny-listed recipient still reverts every budgeted transfer, whatever the
-    ///      shape, the balance and the amount (with the token's error, or "BT: transfer failed" for a
+    ///      shape, the balance and the amount (with the token's error, or TransferReturnedFalse for a
     ///      token that reports the failure by returning false).
     function testFuzz_UnrelatedFailuresStillRevert(
         uint256 flat,
@@ -231,6 +231,8 @@ contract AuditFixesPart2Round33_66Test is Test {
         bool pause
     ) public {
         Round33ShapeToken.Shape memory s = _shape(flat, pctBps, flags);
+        s.opaque = (flags & 4) != 0;
+        s.returnFalse = (flags & 8) != 0;
         s.refuseZero = (flags & 128) != 0; // any token may refuse zero transfers here
         balance = bound(balance, 1, 400);
         amount = bound(amount, 1, balance);
@@ -269,19 +271,17 @@ contract AuditFixesPart2Round33_66Test is Test {
 
     // ------------------------------------------------------------------------------------------
 
-    /// @dev Shapes in which a shortage is recognizable (BudgetedTransfer.isShortage): a token reporting
-    ///      it with its own message or by returning false lets zero transfers through at no cost
+    /// @dev Shapes whose shortage the token reports with OpenZeppelin's error. A token reporting it with
+    ///      its own message or by returning false is covered by AuditFixesPart2Round33_66b, which
+    ///      asserts exactly which of its shortages can be shown.
     function _shape(uint256 flat, uint256 pctBps, uint8 flags) internal pure returns (Round33ShapeToken.Shape memory s) {
         s.flat = bound(flat, 0, 300);
         s.pctBps = bound(pctBps, 0, 30_000);
         s.onZero = (flags & 1) != 0;
         s.recipientPays = (flags & 2) != 0;
-        s.opaque = (flags & 4) != 0;
-        s.returnFalse = (flags & 8) != 0;
-        // what no probe can show: a token reporting its shortage with its own message or by returning
-        // false when not even a zero transfer fits (refused, or surcharged beyond the balance)
-        s.refuseZero = (flags & 16) != 0 && !s.opaque && !s.returnFalse;
-        if (s.opaque || s.returnFalse) s.onZero = false;
+        s.opaque = false;
+        s.returnFalse = false;
+        s.refuseZero = (flags & 16) != 0;
     }
 
     function _flat(uint256 flat) internal pure returns (Round33ShapeToken.Shape memory s) {

@@ -451,7 +451,8 @@ contract ReexpressedAuditFixesPart2Round15_66VaultTest is Test {
         ReexpressedRound15FlatSurchargeToken token = new ReexpressedRound15FlatSurchargeToken();
         _register(token, "FLT");
         (uint256 received, uint256 debited) = vault.withdrawWithin(router, address(token), 100 * UNIT, router);
-        assertEq(received, 100 * UNIT - 14);
+        // the whole costs 7 more than the budget, so one part of the budget less 7 goes out
+        assertEq(received, 100 * UNIT - 7);
         assertEq(debited, 100 * UNIT);
         assertEq(vault.balanceOf(other, address(token)), 900 * UNIT, "another account paid the surcharge");
         assertEq(token.balanceOf(address(vault)), _claims(token), "claims underbacked");
