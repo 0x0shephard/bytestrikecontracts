@@ -146,10 +146,12 @@ contract ReexpressedAuditFixesPart2Round15_66FeesTest is ReexpressedRound15Surch
             "claims not backed by the vault's tokens"
         );
 
-        // sweeping sends the rest
+        // sweeping sends the rest, if the push left any
         uint256 routerTokens = usdc.balanceOf(router);
-        clearingHouse.sweepFees(router, address(usdc));
-        assertGt(usdc.balanceOf(router), routerTokens, "sweep sent nothing");
+        if (_pending(router) != 0) {
+            clearingHouse.sweepFees(router, address(usdc));
+            assertGt(usdc.balanceOf(router), routerTokens, "sweep sent nothing");
+        }
         assertEq(vault.balanceOf(router, address(usdc)), _pending(router), "booked fee not backed after the sweep");
         while (_pending(router) != 0) clearingHouse.sweepFees(router, address(usdc));
         assertEq(vault.balanceOf(router, address(usdc)), 0, "router balance left");
@@ -438,9 +440,10 @@ contract ReexpressedAuditFixesPart2Round15_66VaultTest is Test {
         ReexpressedRound15SurchargeToken token = new ReexpressedRound15SurchargeToken();
         _register(token, "USDC");
         (uint256 received, uint256 debited) = vault.withdrawWithin(router, address(token), 100 * UNIT, router);
-        // 50 goes first and costs 51; the other 49 left is cut by the 1 its own surcharge may take
-        assertEq(received, 98 * UNIT);
-        assertEq(debited, 99_960_000);
+        // the largest amount whose 2% (rounded down) surcharge fits the budget goes out in one part:
+        // 98,039,216 costs 98,039,216 + 1,960,784 = 100,000,000
+        assertEq(received, 98_039_216);
+        assertEq(debited, 100 * UNIT);
         assertEq(token.balanceOf(router), received);
         assertEq(vault.balanceOf(router, address(token)), 100 * UNIT - debited);
         assertEq(vault.balanceOf(other, address(token)), 900 * UNIT, "another account paid the surcharge");

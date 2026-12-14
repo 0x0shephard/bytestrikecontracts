@@ -226,30 +226,26 @@ contract AuditFixesPart2Round33_66bTest is Test {
 
     // ----------------------------------------------------------------- what cannot be shown
 
-    /// @dev A token that reports its shortage only by returning false, with a surcharge that grows with
-    ///      the amount, can fail for want of tokens in a way no probe shows: the fund holding 150 under
-    ///      a 100% surcharge cannot afford a payout of 100 (200), while the half (50, costing 100) does
-    ///      not show it. The payout reverts, and pays nothing, rather than reading an unproven failure
-    ///      as a shortage. Under OpenZeppelin's error the same shortage is shown, and the half that the
-    ///      probe measured goes out (50 at a cost of 100); the rest stays tracked.
-    function test_UnprovableShortageReverts() public {
+    /// @dev A token that reports its shortage only by returning false, under a 100% surcharge: a fund
+    ///      holding 150 cannot afford a payout of 100 (200). Measuring only half the amount (50,
+    ///      costing 100) did not show it; the search up to the balance does (75 goes through costing
+    ///      150, so the whole costs at least 175 > 150), and the payout pays the 75 that fit, as under
+    ///      OpenZeppelin's error.
+    function test_ShortageBeyondTheHalfProbeIsShown() public {
         Round33bShapeToken.Shape memory s;
         s.pctBps = 10_000;
         s.returnFalse = true;
-        (Round33bShapeToken token, InsuranceFund fund) = _fundHolding(_unset(), 150);
-        _sync(fund, token, 150);
-        token.setShape(s);
-        vm.prank(ch);
-        vm.expectRevert(BudgetedTransfer.TransferReturnedFalse.selector);
-        fund.payout(to, 100);
-
-        s.returnFalse = false;
-        token.setShape(s);
-        vm.prank(ch);
-        uint256 paid = fund.payout(to, 100);
-        assertEq(paid, 50, "50 at a cost of 100");
-        assertEq(fund.totalPaid(), 100);
-        assertEq(token.balanceOf(address(fund)), 50);
+        for (uint256 i = 0; i < 2; i++) {
+            (Round33bShapeToken token, InsuranceFund fund) = _fundHolding(_unset(), 150);
+            _sync(fund, token, 150);
+            token.setShape(s);
+            vm.prank(ch);
+            uint256 paid = fund.payout(to, 100);
+            assertEq(paid, 75, "75 at a cost of 150");
+            assertEq(fund.totalPaid(), 150);
+            assertEq(token.balanceOf(address(fund)), 0);
+            s.returnFalse = false;
+        }
     }
 
     // ----------------------------------------------------------------- fuzz

@@ -1,0 +1,549 @@
+// SPDX-License-Identifier: MIT
+pragma solidity 0.8.28;
+
+import {Test, console} from "forge-std/Test.sol";
+import {IERC20Errors} from "@openzeppelin/contracts/interfaces/draft-IERC6093.sol";
+import {MockERC20} from "../script/MockERC20.sol";
+import {InsuranceFund} from "../src/InsuranceFund.sol";
+import {FeeRouter} from "../src/FeeRouter.sol";
+import {CollateralVault} from "../src/CollateralVault.sol";
+import {ReexpressedRound15SurchargeBase} from "./issue1/ReexpressedRound15_66.t.sol";
+
+/// @dev OpenZeppelin 4.x style burn-on-transfer: the amount moves, then a 1% (rounded up) burn is
+///      taken from the sender with OpenZeppelin 4.x's _burn message.
+contract Round33cBurnToken is MockERC20 {
+    constructor() MockERC20("Burn", "BRN", 6) {}
+
+    function _update(address from, address to, uint256 value) internal override {
+        super._update(from, to, value);
+        if (from != address(0) && to != address(0)) {
+            uint256 fee = (value * 100 + 9_999) / 10_000;
+            require(balanceOf(from) >= fee, "ERC20: burn amount exceeds balance");
+            super._update(from, address(0), fee);
+        }
+    }
+}
+
+/// @dev A 2% (rounded down) sender surcharge that reports a shortage only with its own message. No
+///      storage of its own, so its code can replace a MockERC20's in place.
+contract Round33cOwnMessageToken is MockERC20 {
+    constructor() MockERC20("Own", "OWN", 6) {}
+
+    function _update(address from, address to, uint256 value) internal override {
+        if (from != address(0) && to != address(0)) {
+            require(balanceOf(from) >= value + value * 2 / 100, "OWN: low balance");
+        }
+        super._update(from, to, value);
+        if (from != address(0) && to != address(0)) super._update(from, address(0), value * 2 / 100);
+    }
+}
+
+/// @dev A token of configurable shape: a flat, a percentage (rounded up or down) and a step
+///      surcharge, optionally capped, charged to the sender on top of the amount or deducted from
+///      what the recipient gets; optionally charged on zero transfers or refusing them; a minimum
+///      transfer; one outgoing transfer per sender per block; and a shortage reported with
+///      OpenZeppelin 5's error, OpenZeppelin 4's transfer or burn message, its own message or by
+///      returning false. Failures unrelated to the balance: a per-transfer limit, a pause and a
+///      deny-listed recipient.
+contract Round33cShapeToken is MockERC20 {
+    struct Shape {
+        uint256 flat;
+        uint256 pctBps;
+        bool roundDown;
+        uint256 feeCap; // 0: none
+        uint256 stepAbove; // 0: none; amounts above it pay stepFee more
+        uint256 stepFee;
+        bool recipientPays;
+        bool onZero;
+        bool refuseZero;
+        uint256 minTransfer;
+        bool cooldown;
+        uint8 report; // 0 OZ5 error, 1 OZ4 transfer message, 2 OZ4 burn message, 3 own message, 4 false
+    }
+
+    Shape internal shape;
+    bool public paused;
+    address public blocked;
+    uint256 public maxTx = type(uint256).max;
+    mapping(address => uint256) public lastOut;
+
+    constructor() MockERC20("Shape", "SHP", 6) {}
+
+    function setShape(Shape memory s) public {
+        shape = s;
+    }
+
+    function setPaused(bool p) external {
+        paused = p;
+    }
+
+    function setBlocked(address who) external {
+        blocked = who;
+    }
+
+    function setMaxTx(uint256 m) external {
+        maxTx = m;
+    }
+
+    function getShape() external view returns (Shape memory) {
+        return shape;
+    }
+
+    function feeOf(uint256 value) public view returns (uint256 fee) {
+        if (value == 0 && !shape.onZero) return 0;
+        uint256 p = value * shape.pctBps;
+        fee = shape.flat + (shape.roundDown ? p / 10_000 : (p + 9_999) / 10_000);
+        if (shape.stepAbove != 0 && value > shape.stepAbove) fee += shape.stepFee;
+        if (shape.feeCap != 0 && fee > shape.feeCap) fee = shape.feeCap;
+        if (shape.recipientPays && fee > value) fee = value;
+    }
+
+    /// @notice What a transfer of `value` costs its sender.
+    function costOf(uint256 value) public view returns (uint256) {
+        return shape.recipientPays ? value : value + feeOf(value);
+    }
+
+    /// @notice Whether the token takes `value` at all, whatever the balance.
+    function accepts(uint256 value) public view returns (bool) {
+        return value <= maxTx && value >= shape.minTransfer && (value != 0 || !shape.refuseZero);
+    }
+
+    function transfer(address to, uint256 value) public override returns (bool) {
+        if (shape.report == 4 && balanceOf(msg.sender) < costOf(value)) return false;
+        return super.transfer(to, value);
+    }
+
+    function transferFrom(address from, address to, uint256 value) public override returns (bool) {
+        if (shape.report == 4 && balanceOf(from) < costOf(value)) return false;
+        return super.transferFrom(from, to, value);
+    }
+
+    function _update(address from, address to, uint256 value) internal override {
+        bool moving = from != address(0) && to != address(0);
+        if (moving) {
+            require(!paused, "paused");
+            require(to != blocked, "blocked");
+            require(value <= maxTx, "max tx");
+            require(!shape.refuseZero || value > 0, "zero transfer");
+            require(value >= shape.minTransfer, "below minimum");
+            if (shape.cooldown) {
+                require(lastOut[from] != block.number, "cooldown");
+                lastOut[from] = block.number;
+            }
+            uint256 held = balanceOf(from);
+            uint256 cost = costOf(value);
+            if (held < cost) {
+                if (shape.report == 0) revert IERC20Errors.ERC20InsufficientBalance(from, held, cost);
+                if (shape.report == 1 || (shape.report == 2 && held < value)) {
+                    revert("ERC20: transfer amount exceeds balance");
+                }
+                if (shape.report == 2) revert("ERC20: burn amount exceeds balance");
+                revert("cannot send");
+            }
+        }
+        super._update(from, to, value);
+        if (moving) {
+            uint256 fee = feeOf(value);
+            if (fee != 0) super._update(shape.recipientPays ? to : from, address(0), fee);
+        }
+    }
+}
+
+/// @notice Finding 66, round 33 (third pass): a budgeted transfer searches for the largest amount the
+///         holder's balance covers, so a shortage of any surcharge that does not shrink with the amount
+///         is shown wherever a move can show it, whatever was sent to the holder directly; once a part
+///         is sent, a later part's failure keeps it instead of reverting; the probes do not depend on
+///         one unit moving; and the extra gas of a draining payout under a surcharge stays bounded.
+contract AuditFixesPart2Round33_66cTest is Test {
+    address internal ch = makeAddr("ch");
+    address internal to = makeAddr("to");
+    address internal griefer = makeAddr("griefer");
+    address internal treasury = makeAddr("treasury");
+
+    // ----------------------------------------------------------------- the two breaks, inverted
+
+    /// @dev A fund tracking 1,000 holds 1,007 after a direct transfer of 7. The draining payout of
+    ///      1,000 costs 1,010 under a 1% (rounded up) burn and fails with OpenZeppelin 4's burn
+    ///      message. It now pays 990 at a cost of 1,000, as without the donation.
+    function test_DonationIntoTheBandPaysWhatFits() public {
+        Round33cBurnToken token = new Round33cBurnToken();
+        InsuranceFund fund = new InsuranceFund(address(token), ch);
+        token.mint(address(this), 2_000);
+        token.approve(address(fund), type(uint256).max);
+        fund.donate(1_000);
+        assertEq(token.balanceOf(address(fund)), 1_000);
+
+        uint256 snap = vm.snapshotState();
+        vm.prank(ch);
+        assertEq(fund.payout(to, 1_000), 990, "baseline");
+        vm.revertToState(snap);
+
+        token.mint(griefer, 100);
+        vm.prank(griefer);
+        token.transfer(address(fund), 7);
+        assertEq(token.balanceOf(address(fund)), 1_007);
+
+        vm.prank(ch);
+        uint256 paid = fund.payout(to, 1_000);
+        assertEq(paid, 990, "990 + 10 fits");
+        assertEq(fund.totalPaid(), 1_000);
+        assertEq(token.balanceOf(to), 990);
+        assertEq(token.balanceOf(address(fund)), 7, "only the donation is left");
+    }
+
+    /// @dev The same band with a message the library does not know: the probes show the shortage (a
+    ///      move of 997 goes through costing 1,007, so the whole costs at least 1,010 > 1,007) and the
+    ///      payout pays 990, for every donation up to the whole's cost less one.
+    function test_DonationIntoTheBandPaysWhatFitsWithAnUnknownMessage() public {
+        for (uint256 donation = 0; donation < 10; donation++) {
+            (Round33cShapeToken token, InsuranceFund fund) = _fund(_pct(100, false, 3), 1_000, donation);
+            vm.prank(ch);
+            assertEq(fund.payout(to, 1_000), 990);
+            assertEq(fund.totalPaid(), 1_000);
+            assertEq(token.balanceOf(address(fund)), donation);
+        }
+    }
+
+    /// @dev 1% (rounded up) surcharge under OpenZeppelin 5's error and one outgoing transfer per sender
+    ///      per block: the draining payout of 899 pays 890 at a cost of 899 in one transfer, in the same
+    ///      block as an earlier payout of the fund's.
+    function test_PerBlockLimitDoesNotRevertTheDrainingPayout() public {
+        Round33cShapeToken.Shape memory s = _pct(100, false, 0);
+        s.cooldown = true;
+        (Round33cShapeToken token, InsuranceFund fund) = _fund(s, 1_000, 0);
+        vm.roll(10);
+        vm.prank(ch);
+        assertEq(fund.payout(to, 100), 100);
+        vm.roll(11);
+        uint256 tracked = fund.totalReceived() - fund.totalPaid();
+        assertEq(tracked, 899);
+        vm.prank(ch);
+        assertEq(fund.payout(to, tracked), 890);
+        assertEq(fund.totalPaid(), 101 + 899);
+        assertEq(token.balanceOf(address(fund)), 0);
+    }
+
+    /// @dev A surcharge that steps up by 90 above 100: of a payout of 150 the first part is at most 100
+    ///      (101 would cost 191), and a second part fits what is left. Under the per-block limit the
+    ///      second part fails: the first part is kept and the payout returns it instead of reverting.
+    function test_SecondPartFailureKeepsTheFirstPart() public {
+        Round33cShapeToken.Shape memory s;
+        s.stepAbove = 100;
+        s.stepFee = 90;
+        (Round33cShapeToken token, InsuranceFund fund) = _fund(s, 150, 0);
+        uint256 snap = vm.snapshotState();
+        vm.prank(ch);
+        assertEq(fund.payout(to, 150), 150, "two parts without the limit");
+        assertEq(token.balanceOf(address(fund)), 0);
+        vm.revertToState(snap);
+
+        s.cooldown = true;
+        token.setShape(s);
+        vm.prank(ch);
+        uint256 paid = fund.payout(to, 150);
+        assertLe(paid, 100, "only the first part");
+        assertGe(paid, 90, "the first part is kept");
+        assertEq(fund.totalPaid(), paid);
+        assertEq(token.balanceOf(address(fund)), 150 - paid);
+        assertEq(token.balanceOf(to), paid);
+    }
+
+    // ----------------------------------------------------------------- the observations
+
+    /// @dev A token refusing transfers below 10: the one-unit probe fails, the search goes on, and a
+    ///      reported shortage still pays what fits (990 of 1,000 at a 1% surcharge, rounded up),
+    ///      under OpenZeppelin's error and under a message the library does not know.
+    function test_MinimumTransferTokenStillPaysWhatFits() public {
+        for (uint8 report = 0; report <= 3; report += 3) {
+            Round33cShapeToken.Shape memory s = _pct(100, false, report);
+            s.minTransfer = 10;
+            (, InsuranceFund fund) = _fund(s, 1_000, 0);
+            vm.prank(ch);
+            assertEq(fund.payout(to, 1_000), 990);
+        }
+    }
+
+    /// @dev Under a per-transfer limit the probes never show a shortage the holder does not have:
+    ///      a fund holding 1,000 plus a donation of 20 under a 1% surcharge reverts a payout of 1,000
+    ///      (costing 1,010) that the limit of 999 refuses, with the token's own message.
+    function test_PerTransferLimitStillRevertsWithAnUnknownMessage() public {
+        (Round33cShapeToken token, InsuranceFund fund) = _fund(_pct(100, false, 3), 1_000, 20);
+        token.setMaxTx(999);
+        vm.prank(ch);
+        vm.expectRevert(bytes("max tx"));
+        fund.payout(to, 1_000);
+    }
+
+    // ----------------------------------------------------------------- fuzz
+
+    struct Case {
+        Round33cShapeToken.Shape s;
+        uint8 mode; // 0 none, 1 per-transfer limit, 2 pause, 3 deny-listed recipient, 4 fund refusing router
+        uint256 maxTx;
+        uint256 balance;
+        uint256 donation;
+        uint256 amount;
+        uint16 splitBps;
+    }
+
+    /// @dev Every surcharge shape (flat, percentage rounded up or down, step, capped, recipient-side,
+    ///      charged or refused zero transfers, a minimum transfer, a per-block limit) x every way to
+    ///      report a shortage (OpenZeppelin 5, OpenZeppelin 4 transfer or burn message, own message,
+    ///      return false) x every failure unrelated to the balance x tokens sent directly to the holder
+    ///      x balance x amount x split, through InsuranceFund.payout, CollateralVault.withdrawWithin and
+    ///      FeeRouter.onTradeFee:
+    ///      - nothing exceeds its budget, the fund books what it lost and the vault debits its loss;
+    ///      - a pause, a deny-listed recipient and a fund refusing the router always revert, and a
+    ///        per-transfer limit below an amount the holder can afford reverts;
+    ///      - a shortage the token reports never reverts, and one a move can show (the shortage cases
+    ///        (a) and (b) of the library notes aside) never reverts.
+    function testFuzz_ShortagesNeverRevertWhereShown(
+        uint256[6] memory raw,
+        uint16 flags,
+        uint8 report,
+        uint8 mode,
+        uint256 donation,
+        uint16 splitBps
+    ) public {
+        Case memory c;
+        c.s.flat = (flags & 1) != 0 ? bound(raw[0], 0, 300) : 0;
+        c.s.pctBps = (flags & 2) != 0 ? bound(raw[1], 0, 30_000) : 0;
+        c.s.roundDown = (flags & 4) != 0;
+        c.s.feeCap = (flags & 8) != 0 ? bound(raw[2], 1, 300) : 0;
+        if ((flags & 16) != 0) {
+            c.s.stepAbove = bound(raw[2] >> 16, 1, 400);
+            c.s.stepFee = bound(raw[2] >> 32, 1, 300);
+        }
+        c.s.recipientPays = (flags & 32) != 0;
+        c.s.onZero = (flags & 64) != 0;
+        c.s.refuseZero = (flags & 128) != 0;
+        c.s.minTransfer = (flags & 256) != 0 ? bound(raw[3], 1, 100) : 0;
+        c.s.cooldown = (flags & 512) != 0;
+        c.s.report = uint8(bound(report, 0, 4));
+        c.mode = uint8(bound(mode, 0, 4));
+        c.balance = bound(raw[4], 1, 400);
+        c.donation = (flags & 1024) != 0 ? bound(donation, 1, 400) : 0;
+        c.amount = bound(raw[5], 1, 2 * c.balance);
+        c.maxTx = bound(raw[3] >> 8, 0, c.amount);
+        c.splitBps = uint16(bound(splitBps, 1, 10_000));
+
+        _checkPayout(c);
+        _checkVault(c);
+        _checkRouter(c);
+    }
+
+    function _checkPayout(Case memory c) internal {
+        if (c.mode == 4) return;
+        (Round33cShapeToken token, InsuranceFund fund) = _fund(c.s, c.balance, c.donation);
+        _arm(token, c, to);
+        uint256 draw = c.amount > c.balance ? c.balance : c.amount;
+        uint256 held = c.balance + c.donation;
+        vm.prank(ch);
+        try fund.payout(to, draw) returns (uint256 paid) {
+            assertLe(paid, draw);
+            assertLe(fund.totalPaid(), c.balance, "within the tracked balance");
+            assertEq(held - token.balanceOf(address(fund)), fund.totalPaid(), "booked what it lost");
+            _assertNoUnrelatedFailure(token, c, held, draw);
+        } catch {
+            _assertRevertAllowed(token, c, held, draw, false);
+        }
+    }
+
+    function _checkVault(Case memory c) internal {
+        if (c.mode == 4) return;
+        Round33cShapeToken token = new Round33cShapeToken();
+        CollateralVault vault = new CollateralVault();
+        vault.setClearinghouse(address(this));
+        uint256 held = c.balance + c.donation;
+        token.mint(address(vault), held);
+        token.setShape(c.s);
+        _arm(token, c, to);
+        try vault.withdrawWithin(address(0), address(token), c.amount, to) returns (uint256 received, uint256 debited) {
+            assertLe(debited, c.amount, "within the budget");
+            assertLe(received, debited);
+            assertEq(held - token.balanceOf(address(vault)), debited, "debit is the vault's loss");
+            _assertNoUnrelatedFailure(token, c, held, c.amount);
+        } catch {
+            _assertRevertAllowed(token, c, held, c.amount, false);
+        }
+    }
+
+    function _checkRouter(Case memory c) internal {
+        Round33cShapeToken token = new Round33cShapeToken();
+        InsuranceFund fund = new InsuranceFund(address(token), ch);
+        FeeRouter router = new FeeRouter(address(token), address(fund), treasury, ch, c.splitBps, c.splitBps);
+        if (c.mode != 4) fund.setFeeRouter(address(router), true);
+        uint256 held = c.balance + c.donation;
+        token.mint(address(router), held);
+        token.setShape(c.s);
+        _arm(token, c, address(fund));
+        uint256 fee = c.amount > c.balance ? c.balance : c.amount;
+        uint256 share = fee * c.splitBps / 10_000;
+        vm.prank(ch);
+        try router.onTradeFee(fee) {
+            assertGe(token.balanceOf(address(fund)), fund.totalReceived(), "fund backed");
+            assertGe(held - token.balanceOf(address(router)), fund.totalReceived(), "router lost what the fund got");
+            if (share != 0) _assertNoUnrelatedFailure(token, c, held, share);
+            if (share != 0 && c.mode == 4) fail("a refusing fund must revert");
+        } catch {
+            if (c.mode == 4) return;
+            _assertRevertAllowed(token, c, held, share, true);
+        }
+    }
+
+    function _arm(Round33cShapeToken token, Case memory c, address recipient) internal {
+        if (c.mode == 1) token.setMaxTx(c.maxTx);
+        else if (c.mode == 2) token.setPaused(true);
+        else if (c.mode == 3) token.setBlocked(recipient);
+    }
+
+    /// @dev The call went through: no failure unrelated to the balance may have been hidden.
+    function _assertNoUnrelatedFailure(Round33cShapeToken token, Case memory c, uint256 held, uint256 amount)
+        internal
+        view
+    {
+        if (c.mode == 2 || c.mode == 3) revert("a pause or deny list must revert");
+        if (c.mode == 1 && amount > c.maxTx && held >= token.costOf(amount)) {
+            revert("a per-transfer limit on an affordable amount must revert");
+        }
+    }
+
+    /// @dev The call reverted: allowed for a failure unrelated to the balance; for a shortage only when
+    ///      the token does not report it and no move could show it: no amount below the whole that the
+    ///      token takes fits the balance with a surcharge putting the whole above it (case b), and no
+    ///      zero move shows it either (case a; with a minimum transfer the search may also miss a
+    ///      narrow range of amounts that move, also case a).
+    function _assertRevertAllowed(
+        Round33cShapeToken token,
+        Case memory c,
+        uint256 held,
+        uint256 amount,
+        bool fundPulls // the fund refuses a pull of zero ("IF: amount=0"), so no zero move exists
+    ) internal
+        view
+    {
+        if (c.mode == 2 || c.mode == 3) return;
+        // the token refuses the whole for its limit: a per-transfer limit reverts, shortage or not
+        if (c.mode == 1 && amount > c.maxTx) return;
+        if (!token.accepts(amount) && held >= token.costOf(amount)) return;
+        // below the token's minimum (or a refused zero): the token refuses the whole, whatever the
+        // balance, and no smaller move goes through
+        if (amount < token.getShape().minTransfer) return;
+        assertLt(held, token.costOf(amount), "reverted although the whole was affordable");
+        Round33cShapeToken.Shape memory s = token.getShape();
+        // a token taking the whole fails it for the shortage, which it may report
+        if (token.accepts(amount)) assertGe(s.report, 3, "a shortage the token reports must not revert");
+        // the largest amount below the whole that the token takes and the balance covers
+        for (uint256 y = amount - 1; y > 0; y--) {
+            if (!token.accepts(y) || token.costOf(y) > held) continue;
+            if (held < amount + token.feeOf(y)) {
+                if (s.minTransfer == 0) revert("a move shows the shortage");
+            }
+            break;
+        }
+        if (!fundPulls && token.accepts(0) && token.costOf(0) <= held && held < amount + token.feeOf(0)) {
+            bool anyMoves;
+            for (uint256 y = amount - 1; y > 0; y--) {
+                if (token.accepts(y) && token.costOf(y) <= held) anyMoves = true;
+            }
+            if (!anyMoves) revert("a zero move shows the shortage");
+        }
+    }
+
+    // ----------------------------------------------------------------- helpers
+
+    function _pct(uint256 bps, bool roundDown, uint8 report) internal pure returns (Round33cShapeToken.Shape memory s) {
+        s.pctBps = bps;
+        s.roundDown = roundDown;
+        s.report = report;
+    }
+
+    /// @dev A fund that tracks `tracked`, plus `donation` sent to it directly (untracked).
+    function _fund(Round33cShapeToken.Shape memory s, uint256 tracked, uint256 donation)
+        internal
+        returns (Round33cShapeToken token, InsuranceFund fund)
+    {
+        token = new Round33cShapeToken();
+        fund = new InsuranceFund(address(token), ch);
+        token.mint(address(fund), tracked);
+        fund.sync();
+        token.mint(address(fund), donation);
+        token.setShape(s);
+        assertEq(fund.totalReceived(), tracked);
+        assertEq(token.balanceOf(address(fund)), tracked + donation);
+    }
+}
+
+/// @notice Gas of a liquidation whose insurance draw drains a fund under a sender-surcharge quote
+///         token (the payout does not go through whole, so it is sized by probes).
+contract AuditFixesPart2Round33_66cGasTest is ReexpressedRound15SurchargeBase {
+    uint128 internal constant ALICE_SIZE = 30e18;
+
+    function _marketFeeBps() internal pure override returns (uint16) {
+        return 0;
+    }
+
+    function _donate(uint256 amount) internal {
+        usdc.mint(admin, amount * 102 / 100 + 1);
+        vm.startPrank(admin);
+        usdc.approve(address(insuranceFund), type(uint256).max);
+        insuranceFund.donate(amount);
+        vm.stopPrank();
+    }
+
+    function _setUpUnderwaterLong() internal {
+        vm.warp(vm.getBlockTimestamp() + 1 days);
+        vm.prank(admin);
+        vamm.resetReserves(INITIAL_ETH_PRICE, 10 * INITIAL_BASE_RESERVE);
+        _deposit(alice, 4_300 * U);
+        vm.startPrank(alice);
+        clearingHouse.openPosition(ETH_PERP, true, ALICE_SIZE, 0, block.timestamp);
+        clearingHouse.addMargin(ETH_PERP, 1_000e18);
+        vm.stopPrank();
+        setOraclePrice(1_800e18);
+        _deposit(bob, 100_000 * U);
+        (uint256 x, uint256 y) = getReserves();
+        uint128 bobSize = uint128(_sqrtBase((x * y / 1_800e18) * 1e18) - x);
+        vm.prank(bob);
+        clearingHouse.openPosition(ETH_PERP, false, bobSize, 0, block.timestamp);
+        assertTrue(isLiquidatable(alice));
+    }
+
+    /// @dev The fund holds 100 USDC, less than the loss: the draw drains it. Measured for the 2%
+    ///      surcharge under OpenZeppelin 5's error (sized by probes) and, with the same balances, for
+    ///      a token reporting its shortage only with its own message (shown by probes, then sized),
+    ///      plus 7 units sent to the fund directly.
+    function test_DrainingLiquidationGasWithASurchargeToken() public {
+        _setUpUnderwaterLong();
+        uint256 snap = vm.snapshotState();
+        // baseline: a fund holding more than the draw and its surcharge pays it whole, without probes
+        _donate(1_000_000 * U);
+        uint256 gasWhole = _liquidateGas();
+        vm.revertToState(snap);
+
+        _donate(100 * U);
+        snap = vm.snapshotState();
+
+        uint256 gasReported = _liquidateGas();
+        assertLt(_tracked(), 3 * U, "the fund was drained");
+        vm.revertToState(snap);
+
+        vm.etch(address(usdc), address(new Round33cOwnMessageToken()).code);
+        usdc.mint(address(insuranceFund), 7);
+        uint256 gasShown = _liquidateGas();
+        assertLt(_tracked(), 3 * U, "the fund was drained");
+
+        console.log("liquidation whose draw goes through whole:", gasWhole);
+        console.log("draining liquidation, surcharge reported by OZ5 error:", gasReported);
+        console.log("draining liquidation, surcharge shown by probes:", gasShown);
+        assertLt(gasReported, gasWhole + 200_000, "probes bounded");
+        assertLt(gasShown, gasWhole + 200_000, "probes bounded");
+    }
+
+    function _liquidateGas() internal returns (uint256 used) {
+        uint256 g = gasleft();
+        vm.prank(liquidator);
+        clearingHouse.liquidate(alice, ETH_PERP, ALICE_SIZE, 0);
+        used = g - gasleft();
+    }
+}

@@ -308,7 +308,7 @@ function authorizedAt(uint256 index) external view returns (address);
 - Cover liquidation shortfalls: when a liquidation realizes a loss (or settles funding debt) beyond the account's whole vault balance in the quote token, ClearingHouse pays the uncovered part from the market's fund into the CollateralVault (only what the vault receives counts). It is the only payout the fund makes for losses: there are no funding advances, no liquidation debt and the fund never pays a liquidator
 - Track `totalReceived` / `totalPaid`; payouts are limited to the tracked balance `totalReceived - totalPaid`. `totalPaid` counts what the fund lost (a payout plus any surcharge the token takes from the sender), and `payout` returns the amount it sent, which is less than asked when the surcharge has to fit the balance too
 
-**Graceful Degradation**: ClearingHouse sizes every payout by the fund's tracked balance, so an underfunded fund pays what it can rather than reverting. What it cannot pay goes down the shortfall waterfall (see "Liquidation shortfalls"): the unswept funding surplus of the quote token's markets, then a pro-rata cut of every vault balance in the token, then its funding pots once every balance is gone, and only what exceeds all of them is recorded as uncovered. A payout pays less (possibly nothing) only when the fund is shown to lack the tokens for the payout and its surcharge (see "Sender-surcharge collateral"); a payout whose token transfer fails for any other reason (the quote token paused, the fund's or the vault's address blocked, a per-transfer limit) reverts the liquidation rather than socializing what the fund holds. Two shortages cannot be shown and also revert (the `BudgetedTransfer` NatSpec names them): those of a quote token which reports a shortage only with its own message or by returning false, when not even one unit fits and a zero transfer costs nothing, is refused or does not fit either, or when its surcharge grows with the amount and the fund's balance lies between the payout plus the surcharge measured on half of it and the payout plus its own surcharge. `totalBadDebt` is a statistic of socialized plus uncovered amounts. A voluntary trade whose realized loss exceeds the trader's vault balance reverts instead of creating a shortfall.
+**Graceful Degradation**: ClearingHouse sizes every payout by the fund's tracked balance, so an underfunded fund pays what it can rather than reverting. What it cannot pay goes down the shortfall waterfall (see "Liquidation shortfalls"): the unswept funding surplus of the quote token's markets, then a pro-rata cut of every vault balance in the token, then its funding pots once every balance is gone, and only what exceeds all of them is recorded as uncovered. A payout pays less (possibly nothing) only when the fund is shown to lack the tokens for the payout and its surcharge (see "Sender-surcharge collateral"), whatever was sent to the fund directly; a payout whose token transfer fails for any other reason (the quote token paused, the fund's or the vault's address blocked, a per-transfer limit) before any part of it is sent reverts the liquidation rather than socializing what the fund holds. Once a first part is sent, a second part that fails for any reason (a per-block transfer limit, say) is dropped and the payout returns what was sent. Two shortages cannot be shown and also revert (the `BudgetedTransfer` NatSpec names them), both of a quote token which reports a shortage only with its own message or by returning false: (a) no smaller transfer goes through within the probes (not even one unit, or only a range of amounts above a minimum the token enforces that the probes miss) and a zero transfer costs nothing, is refused or does not fit either; or (b) the surcharge jumps, right above the largest amount the fund's balance covers, by more than the gap between that amount and the payout, and the fund's balance lies below the payout plus its own surcharge but not below the payout plus the surcharge of that largest amount. No transfer can tell (b) from a per-transfer limit at that largest amount, which must revert. `totalBadDebt` is a statistic of socialized plus uncovered amounts. A voluntary trade whose realized loss exceeds the trader's vault balance reverts instead of creating a shortfall.
 
 ---
 
@@ -1092,25 +1092,45 @@ non-privileged seed wallets (`SEED_LONG_PK`, `SEED_SHORT_PK`) from the environme
   more than the budget, a smaller part is sent instead; when it fails outright, it sends less
   (possibly nothing, the rest staying booked) only when the holder is shown to lack the tokens for
   the amount and its surcharge, and bubbles every other failure. It is shown when the token reports
-  it (OpenZeppelin's `ERC20InsufficientBalance` naming the holder, or the 4.x / USDC message "ERC20:
-  transfer amount exceeds balance"), or when a smaller transfer to the same recipient (one unit; half
-  the amount; the amount that would fit at the one-unit surcharge; or nothing when not even one unit
-  fits) goes through and the holder's balance is below the amount plus the surcharge that transfer
-  cost. This assumes a surcharge that does not shrink as the amount grows (flat, proportional, or
-  both). A balance below the amount is not a shortage on its own, so a pause, a deny list, a
-  per-transfer limit, a fund refusing the router or any other failure unrelated to the balance
-  reverts, whatever the balance and the amount. The part sent instead of the whole is sized so that
-  it fits: the budget less the whole's surcharge when the whole went through over budget, or the
-  largest probe that went through cut by its surcharge; a second part no larger than the first is cut
-  by the first part's surcharge. The fee router sends the fund's share the same way, and every move,
-  probes included, is the fund's real pull (`InsuranceFund.onFeeReceived`), so the fund's own checks
-  run each time; a part the fund refuses because it delivered nothing (dust under a recipient-side
-  fee) stays with the treasury, and a zero push routes nothing, so a dust ledger cannot block the
-  sweep of the other. Two shortages cannot be shown and revert instead (the NatSpec of
-  `BudgetedTransfer` says so): a token that reports its shortage only with its own message or by
-  returning false when (a) not even one unit fits and a zero transfer costs nothing, is refused, or
-  does not fit either, or (b) its surcharge grows with the amount and the balance lies between the
-  amount plus the surcharge measured on half of it and the amount plus its own surcharge.
+  it (OpenZeppelin's `ERC20InsufficientBalance` naming the holder, or the 4.x messages "ERC20:
+  transfer amount exceeds balance", also USDC's, and "ERC20: burn amount exceeds balance"), or when a
+  smaller transfer to the same recipient goes through and the holder's balance is below the amount
+  plus the surcharge that transfer cost. Every probe is undone. They search for the largest amount
+  below the whole whose cost the holder's balance covers, which carries the largest surcharge any
+  transfer that fits can show: first the whole less one unit (or the balance, if smaller), then half
+  of what failed, then amounts interpolated between the costs measured (bisecting once two probes
+  fail), at most 10 probes, stopping once one shows the shortage. A one-unit probe that fails (a token's minimum transfer) does not stop the search;
+  when no smaller transfer goes through, a zero transfer that does shows a balance below the amount
+  plus what it cost. Tokens sent to the holder directly only raise the balance searched up to. This
+  assumes a surcharge that does not shrink as the amount grows (flat, proportional, both, rounded
+  either way, stepped or capped). A balance below the amount is not a shortage on its own, so a
+  pause, a deny list, a per-transfer limit, a fund refusing the router or any other failure unrelated
+  to the balance reverts, whatever the balance and the amount: every probe either fails or costs no
+  more than the whole would at its surcharge, which the balance covers. The part sent instead of the
+  whole is the largest amount any transfer measured to fit the budget and the balance (searched the
+  same way up to the smaller of the two): a transfer of an amount that went through at a given
+  surcharge shows every amount up to it, and up to the budget less that surcharge, to fit. A second
+  part, no larger than the first and cut by the first part's surcharge, sends what is left; once the
+  first part is sent nothing reverts the transfer, and a second part that fails for any reason (a
+  per-block transfer limit, say) is dropped, the first being kept. The fee router sends the fund's
+  share the same way, and every move, probes included, is the fund's real pull
+  (`InsuranceFund.onFeeReceived`), so the fund's own checks run each time; a part the fund refuses
+  because it delivered nothing (dust under a recipient-side fee) stays with the treasury, and a zero
+  push routes nothing, so a dust ledger cannot block the sweep of the other. Two shortages cannot be
+  shown and revert instead (the NatSpec of `BudgetedTransfer` says so), both of a token that reports
+  its shortage only with its own message or by returning false: (a) no smaller transfer goes through
+  within the probes (not even one unit, or only a range of amounts above a minimum the token enforces
+  that the probes miss) and a zero transfer costs nothing, is refused, or does not fit either; or (b)
+  the surcharge jumps, right above the largest amount the balance covers, by more than the gap between
+  that amount and the whole, and the balance lies below the whole plus its own surcharge but not below
+  the whole plus the surcharge of that largest amount. No transfer can tell (b) from a per-transfer
+  limit at that largest amount, which must revert; for a flat or a proportional surcharge of at most
+  100% it needs the whole to be that largest amount plus one. A budgeted transfer of a token without a
+  surcharge goes through whole and runs no probe, so `test_LiquidationGas` is unchanged; one sized by
+  probes costs roughly 5,000 to 35,000 gas more per probe, depending on the token. A liquidation whose
+  insurance draw drains the fund under a 2% surcharge measured about 411,000 gas whether the token
+  reports the shortage or the probes show it, against about 276,000 for the same liquidation whose
+  draw goes through whole (which also skips socializing what the fund cannot cover).
 - **Versions that go together.** The ClearingHouse calls `CollateralVault.withdrawWithin`,
   `InsuranceFund.onSurplusReceived` (the funding surplus is paid from the vault straight into the
   fund) and reads the amount `InsuranceFund.payout` returns. Run a ClearingHouse implementation of
