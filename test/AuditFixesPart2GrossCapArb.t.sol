@@ -30,7 +30,7 @@ contract AuditFixesPart2GrossCapArbTest is BaseTest {
 
     function _open(address trader, bool isLong, uint128 size) internal {
         vm.prank(trader);
-        clearingHouse.openPosition(ETH_PERP, isLong, size, 0);
+        clearingHouse.openPosition(ETH_PERP, isLong, size, 0, block.timestamp);
     }
 
     function _gross() internal view returns (uint256) {
@@ -46,18 +46,18 @@ contract AuditFixesPart2GrossCapArbTest is BaseTest {
     function test_Finding50_AboveCapTradeMayNotCrossTheIndex() public {
         vm.prank(frank);
         vm.expectRevert(ClearingHouse.ExceedsMaxGrossOI.selector);
-        clearingHouse.openPosition(ETH_PERP, false, 3 ether, 0);
+        clearingHouse.openPosition(ETH_PERP, false, 3 ether, 0, block.timestamp);
     }
 
     function test_Finding50_AboveCapTradeMayNotMoveAwayFromIndex() public {
         vm.prank(frank);
         vm.expectRevert(ClearingHouse.ExceedsMaxGrossOI.selector);
-        clearingHouse.openPosition(ETH_PERP, true, 1 ether, 0);
+        clearingHouse.openPosition(ETH_PERP, true, 1 ether, 0, block.timestamp);
 
         // Above the cap even a flip that keeps gross unchanged must move the mark toward the index.
         _open(frank, false, 1 ether);
         vm.prank(carol);
         vm.expectRevert(ClearingHouse.ExceedsMaxGrossOI.selector);
-        clearingHouse.openPosition(ETH_PERP, true, 4 ether, 0);
+        clearingHouse.openPosition(ETH_PERP, true, 4 ether, 0, block.timestamp);
     }
 }

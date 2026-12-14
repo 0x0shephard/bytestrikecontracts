@@ -41,7 +41,7 @@ contract LiquidatableViewNotStableAcrossSettlementTest is RegressionBase {
         uint256 size;
         for (size = 140e18; size > 0; size -= 2e18) {
             vm.prank(a);
-            try sys.ch.openPosition(sys.ids[0], true, uint128(size), 0) {
+            try sys.ch.openPosition(sys.ids[0], true, uint128(size), 0, block.timestamp) {
                 break;
             } catch {}
         }

@@ -81,7 +81,7 @@ contract ProtocolPenaltyRespectsOpenLossesTest is BaseTest {
         uint256 xTarget = _sqrtBase((x * y / target) * 1e18);
         if (xTarget == x) return;
         vm.prank(bob);
-        clearingHouse.openPosition(marketId, xTarget < x, uint128(xTarget < x ? x - xTarget : xTarget - x), 0);
+        clearingHouse.openPosition(marketId, xTarget < x, uint128(xTarget < x ? x - xTarget : xTarget - x), 0, block.timestamp);
     }
 
     function _preparePositions() internal {
@@ -91,8 +91,8 @@ contract ProtocolPenaltyRespectsOpenLossesTest is BaseTest {
         fundAndDeposit(alice, ALICE_DEPOSIT);
 
         vm.startPrank(alice);
-        clearingHouse.openPosition(ETH_PERP, true, SIZE_A, 0);
-        clearingHouse.openPosition(MARKET_B, true, SIZE_B, 0);
+        clearingHouse.openPosition(ETH_PERP, true, SIZE_A, 0, block.timestamp);
+        clearingHouse.openPosition(MARKET_B, true, SIZE_B, 0, block.timestamp);
         vm.stopPrank();
 
         // Market A drops 3% (liquidatable, non-bankrupt); market B gaps 40% (deeply bankrupt)
@@ -241,7 +241,7 @@ contract ProtocolPenaltyRespectsOpenLossesTest is BaseTest {
         fundAndDeposit(bob, 100_000e18);
         fundAndDeposit(alice, ALICE_DEPOSIT);
         vm.prank(alice);
-        clearingHouse.openPosition(ETH_PERP, true, SIZE_A, 0);
+        clearingHouse.openPosition(ETH_PERP, true, SIZE_A, 0, block.timestamp);
         setOraclePrice(DROP_A);
         _moveMark(ETH_PERP, vamm, DROP_A);
         assertTrue(clearingHouse.isLiquidatable(alice, ETH_PERP), "A not liquidatable");

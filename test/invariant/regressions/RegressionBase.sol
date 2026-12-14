@@ -41,7 +41,7 @@ abstract contract RegressionBase is Issue1Deploy {
         uint256 diff = xT > x ? xT - x : x - xT;
         if (diff == 0) return;
         vm.prank(sys.arb);
-        sys.ch.openPosition(sys.ids[m], xT < x, uint128(diff), 0);
+        sys.ch.openPosition(sys.ids[m], xT < x, uint128(diff), 0, block.timestamp);
         // keeps its position margined at 25% of notional, so an index gap does not make it liquidatable
         IClearingHouse.PositionView memory p = sys.ch.getPosition(sys.arb, sys.ids[m]);
         uint256 notional = _size(sys.arb, m) * index / 4e18;

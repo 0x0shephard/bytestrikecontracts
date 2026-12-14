@@ -19,16 +19,16 @@ contract AuditFixesPart2FeeRoutingTest is BaseTest {
         fundAndDeposit(alice, 10_000e18);
         fundAndDeposit(bob, 100_000e18);
         vm.prank(alice);
-        clearingHouse.openPosition(ETH_PERP, true, 10e18, 0);
+        clearingHouse.openPosition(ETH_PERP, true, 10e18, 0, block.timestamp);
         vm.prank(bob);
-        clearingHouse.openPosition(ETH_PERP, true, 1e18, 0);
+        clearingHouse.openPosition(ETH_PERP, true, 1e18, 0, block.timestamp);
 
         _pauseWithdrawals(true);
 
         // A fee-paying close goes through; the fee stays booked to the router in the vault.
         uint256 routerTokensBefore = usdc.balanceOf(address(feeRouter));
         vm.prank(bob);
-        clearingHouse.closePosition(ETH_PERP, 1e18, 0);
+        clearingHouse.closePosition(ETH_PERP, 1e18, 0, block.timestamp);
         uint256 bookedFee = clearingHouse.pendingTradeFees(address(feeRouter), address(usdc));
         assertGt(bookedFee, 0, "fee not booked");
         assertEq(vault.balanceOf(address(feeRouter), address(usdc)), bookedFee, "fee not on router's vault balance");
@@ -63,7 +63,7 @@ contract AuditFixesPart2FeeRoutingTest is BaseTest {
         fundAndDeposit(bob, 100_000e18);
         uint256 trackedBefore = _trackedInsurance();
         vm.prank(bob);
-        clearingHouse.openPosition(ETH_PERP, true, 1e18, 0);
+        clearingHouse.openPosition(ETH_PERP, true, 1e18, 0, block.timestamp);
         assertEq(clearingHouse.pendingTradeFees(address(feeRouter), address(usdc)), 0, "fee booked");
         assertEq(vault.balanceOf(address(feeRouter), address(usdc)), 0, "fee left in the vault");
         assertGt(_trackedInsurance(), trackedBefore, "fund share not routed inline");

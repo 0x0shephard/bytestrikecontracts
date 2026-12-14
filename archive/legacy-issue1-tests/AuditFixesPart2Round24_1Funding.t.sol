@@ -36,9 +36,9 @@ contract AuditFixesPart2Round24_1FundingTest is BaseTest {
         fundAndDeposit(carol, 10_000e18);
         fundAndDeposit(restorer, 200_000e18);
         vm.prank(alice);
-        clearingHouse.openPosition(ETH_PERP, true, 10e18, 0);
+        clearingHouse.openPosition(ETH_PERP, true, 10e18, 0, block.timestamp);
         vm.prank(bob);
-        clearingHouse.openPosition(ETH_PERP, false, 10e18, 0);
+        clearingHouse.openPosition(ETH_PERP, false, 10e18, 0, block.timestamp);
     }
 
     // ------------------------------------------------------------------ helpers
@@ -101,7 +101,7 @@ contract AuditFixesPart2Round24_1FundingTest is BaseTest {
         int256 s = getPosition(who).size;
         if (s == 0) return;
         vm.prank(who);
-        clearingHouse.closePosition(ETH_PERP, uint128(uint256(s > 0 ? s : -s)), 0);
+        clearingHouse.closePosition(ETH_PERP, uint128(uint256(s > 0 ? s : -s)), 0, block.timestamp);
     }
 
     function _insuranceDebt(address who) internal view returns (uint256 insurance) {
@@ -256,7 +256,7 @@ contract AuditFixesPart2Round24_1FundingTest is BaseTest {
         (uint256 x, uint256 y) = vamm.getReserves();
         uint256 xTarget = _sqrtBase((x * y / 2_300e18) * 1e18);
         vm.prank(restorer);
-        clearingHouse.openPosition(ETH_PERP, true, uint128(x - xTarget), 0);
+        clearingHouse.openPosition(ETH_PERP, true, uint128(x - xTarget), 0, block.timestamp);
         assertTrue(isLiquidatable(alice), "payer with funding debt not liquidatable");
         vm.recordLogs();
         liquidateFully(alice, ETH_PERP, restorer);
@@ -492,12 +492,12 @@ contract AuditFixesPart2Round24_1FundingSixDecimalTest is Round19DebtSettlementB
         address pam = makeAddr("pam");
         _fundAndDeposit(pam, 250e6);
         vm.prank(pam);
-        clearingHouse.openPosition(MARKET_A, true, SIZE_A, 0);
+        clearingHouse.openPosition(MARKET_A, true, SIZE_A, 0, block.timestamp);
         // the receiving side: a well-funded short of the same size
         address carl = makeAddr("carl");
         _fundAndDeposit(carl, 50_000e6);
         vm.prank(carl);
-        clearingHouse.openPosition(MARKET_A, false, 2 * SIZE_A, 0);
+        clearingHouse.openPosition(MARKET_A, false, 2 * SIZE_A, 0, block.timestamp);
         // A's index is revealed 2% under the mark: longs pay the funding clamp every hour
         uint256 low = PRICE_A * 98 / 100;
         vm.startPrank(admin);
@@ -549,10 +549,10 @@ contract AuditFixesPart2Round24_1FundingSixDecimalTest is Round19DebtSettlementB
     // a second account trades one base against alice's side for one block and closes it again
     function _nudgeAndWait() internal {
         vm.prank(dave);
-        clearingHouse.openPosition(MARKET_B, _aliceLong(), 1e18, 0);
+        clearingHouse.openPosition(MARKET_B, _aliceLong(), 1e18, 0, block.timestamp);
         vm.warp(vm.getBlockTimestamp() + 12);
         vm.prank(dave);
-        clearingHouse.closePosition(MARKET_B, 1e18, 0);
+        clearingHouse.closePosition(MARKET_B, 1e18, 0, block.timestamp);
     }
 
     /// A debtor's funding debt inside its grace amount does not make its position liquidatable; it

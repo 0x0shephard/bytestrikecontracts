@@ -89,8 +89,8 @@ contract AuditFixesPart2Review26cTest is BaseTest {
         // alice opens a 10 ETH long and a 1 unit long on Z (Z has no short side, so it accrues no funding)
         fundAndDeposit(alice, 20_000e18);
         vm.startPrank(alice);
-        clearingHouse.openPosition(ETH_PERP, true, ALICE_SIZE, 0);
-        clearingHouse.openPosition(MARKET_Z, true, ALICE_Z_SIZE, 0);
+        clearingHouse.openPosition(ETH_PERP, true, ALICE_SIZE, 0, block.timestamp);
+        clearingHouse.openPosition(MARKET_Z, true, ALICE_Z_SIZE, 0, block.timestamp);
         vm.stopPrank();
 
         // she withdraws her free collateral: the balance left is worth her reserved margin
@@ -103,9 +103,9 @@ contract AuditFixesPart2Review26cTest is BaseTest {
         // bob buys ETH and carol sells a little: the index rises above alice's entry and the mark stays
         // above the index, so longs pay funding
         vm.prank(bob);
-        clearingHouse.openPosition(ETH_PERP, true, 100e18, 0);
+        clearingHouse.openPosition(ETH_PERP, true, 100e18, 0, block.timestamp);
         vm.prank(carol);
-        clearingHouse.openPosition(ETH_PERP, false, 1e18, 0);
+        clearingHouse.openPosition(ETH_PERP, false, 1e18, 0, block.timestamp);
         setOraclePrice(INDEX);
         clearingHouse.settleFunding(ETH_PERP, keeper);
         assertGt(vamm.getMarkPrice(), INDEX, "longs do not pay funding");

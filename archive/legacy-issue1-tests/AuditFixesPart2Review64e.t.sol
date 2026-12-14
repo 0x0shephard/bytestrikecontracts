@@ -51,9 +51,9 @@ contract AuditFixesPart2Review64eTest is BaseTest {
         // alice holds a 1 ETH long on B, a 0.1 ETH long on C and a 30 ETH long on ETH_PERP
         fundAndDeposit(alice, 5_610e18);
         vm.startPrank(alice);
-        clearingHouse.openPosition(MARKET_B, true, SIZE_B, 0);
-        clearingHouse.openPosition(MARKET_C, true, SIZE_C, 0);
-        clearingHouse.openPosition(ETH_PERP, true, ALICE_SIZE, 0);
+        clearingHouse.openPosition(MARKET_B, true, SIZE_B, 0, block.timestamp);
+        clearingHouse.openPosition(MARKET_C, true, SIZE_C, 0, block.timestamp);
+        clearingHouse.openPosition(ETH_PERP, true, ALICE_SIZE, 0, block.timestamp);
         vm.stopPrank();
 
         fundAndDeposit(bob, 100_000e18);
@@ -99,7 +99,7 @@ contract AuditFixesPart2Review64eTest is BaseTest {
         // the ETH index gaps down to 1,800 and bob opens an 84 ETH short that brings the mark to it
         setOraclePrice(GAP_INDEX);
         vm.prank(bob);
-        clearingHouse.openPosition(ETH_PERP, false, BOB_SIZE, 0);
+        clearingHouse.openPosition(ETH_PERP, false, BOB_SIZE, 0, block.timestamp);
 
         // the ETH long's loss exceeds alice's whole balance, so its liquidation leaves her balance at 0
         liquidateFully(alice, ETH_PERP, restorer);
@@ -128,7 +128,7 @@ contract AuditFixesPart2Review64eTest is BaseTest {
         (uint256 x, uint256 y) = vammB.getReserves();
         uint256 xTarget = _sqrtBase((x * y / B_DROP_INDEX) * 1e18);
         vm.prank(bob);
-        clearingHouse.openPosition(MARKET_B, false, uint128(xTarget - x), 0);
+        clearingHouse.openPosition(MARKET_B, false, uint128(xTarget - x), 0, block.timestamp);
         assertTrue(clearingHouse.isLiquidatable(alice, MARKET_B), "B long not liquidatable");
         vm.prank(liquidator);
         clearingHouse.liquidate(alice, MARKET_B, SIZE_B / 2, 0);

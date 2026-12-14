@@ -336,7 +336,7 @@ contract InvariantHandler is Test {
         if (size == 0) size = abs;
         _pre();
         vm.prank(a);
-        try ch.closePosition(ids[m], uint128(size), 0) {
+        try ch.closePosition(ids[m], uint128(size), 0, block.timestamp) {
             _ok(3);
         } catch (bytes memory err) {
             _rev(3, err);
@@ -584,7 +584,7 @@ contract InvariantHandler is Test {
             if (abs != 0) {
                 _pre();
                 vm.prank(traders[4]);
-                try ch.closePosition(ids[m], uint128(abs), 0) {} catch (bytes memory err) {
+                try ch.closePosition(ids[m], uint128(abs), 0, block.timestamp) {} catch (bytes memory err) {
                     _rev(20, err);
                 }
                 _post(K_TRADE, traders[4], address(0));
@@ -922,7 +922,7 @@ contract InvariantHandler is Test {
         uint256 snap = vm.snapshotState();
         uint256 full = _absSize(a, m);
         vm.prank(a);
-        try ch.closePosition(ids[m], uint128(full), 0) {
+        try ch.closePosition(ids[m], uint128(full), 0, block.timestamp) {
             info = string.concat(info, " | fullClose ok");
         } catch (bytes memory err) {
             info = string.concat(info, " | fullClose err ", _hex(err));
@@ -985,7 +985,7 @@ contract InvariantHandler is Test {
         if (size == 0 || size > type(uint128).max) return false;
         _pre();
         vm.prank(a);
-        try ch.openPosition(ids[m], isLong, uint128(size), 0) {
+        try ch.openPosition(ids[m], isLong, uint128(size), 0, block.timestamp) {
             ok = true;
         } catch (bytes memory err) {
             _rev(a == arb ? 22 : 2, err);
@@ -1122,7 +1122,7 @@ contract InvariantHandler is Test {
             if (chunk == 0) chunk = abs;
             _pre();
             vm.prank(a);
-            try ch.closePosition(ids[m], uint128(chunk), 0) {} catch (bytes memory err) {
+            try ch.closePosition(ids[m], uint128(chunk), 0, block.timestamp) {} catch (bytes memory err) {
                 _dropLogs();
                 failures_++;
                 lastCloseErr = err;

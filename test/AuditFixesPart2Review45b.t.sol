@@ -30,9 +30,9 @@ contract AuditFixesPart2Review45bTest is BaseTest {
         fundAndDeposit(alice, 100_000 * USDC_UNIT);
         fundAndDeposit(carol, 100_000 * USDC_UNIT);
         vm.prank(alice);
-        clearingHouse.openPosition(ETH_PERP, true, LONG_SIZE, 0);
+        clearingHouse.openPosition(ETH_PERP, true, LONG_SIZE, 0, block.timestamp);
         vm.prank(carol);
-        clearingHouse.openPosition(ETH_PERP, false, SHORT_SIZE, 0);
+        clearingHouse.openPosition(ETH_PERP, false, SHORT_SIZE, 0, block.timestamp);
 
         // The index sits below the mark, so longs pay shorts
         setOraclePrice(INDEX_PRICE);
@@ -221,9 +221,9 @@ contract AuditFixesPart2Review45bBoundsTest is BaseTest {
         fundAndDeposit(alice, 100_000e18);
         fundAndDeposit(carol, 100_000e18);
         vm.prank(alice);
-        clearingHouse.openPosition(ETH_PERP, true, 10e18, 0);
+        clearingHouse.openPosition(ETH_PERP, true, 10e18, 0, block.timestamp);
         vm.prank(carol);
-        clearingHouse.openPosition(ETH_PERP, false, 1e18, 0);
+        clearingHouse.openPosition(ETH_PERP, false, 1e18, 0, block.timestamp);
         setOraclePrice(1960e18);
 
         // Two hours of keeper settlements

@@ -59,7 +59,7 @@ contract AuditFixesPart2Review59Test is BaseTest {
         // alice holds a single 10 ETH long and free collateral to defend it
         fundAndDeposit(alice, 10_000 * USDC_UNIT);
         vm.prank(alice);
-        clearingHouse.openPosition(ETH_PERP, true, 10 ether, 0);
+        clearingHouse.openPosition(ETH_PERP, true, 10 ether, 0, block.timestamp);
         assertEq(clearingHouse._totalReservedMargin(alice), getMargin(alice));
 
         // the market's index feed goes stale; the quote-token price stays readable
@@ -80,8 +80,8 @@ contract AuditFixesPart2Review59Test is BaseTest {
     function test_LiquidatablePositionCuredWhileOtherIndexDown() public {
         fundAndDeposit(alice, 10_000 * USDC_UNIT);
         vm.startPrank(alice);
-        clearingHouse.openPosition(ETH_PERP, true, 10 ether, 0);
-        clearingHouse.openPosition(MARKET_B, true, 10 ether, 0);
+        clearingHouse.openPosition(ETH_PERP, true, 10 ether, 0, block.timestamp);
+        clearingHouse.openPosition(MARKET_B, true, 10 ether, 0, block.timestamp);
         vm.stopPrank();
 
         // ETH's index falls 5% and B's index feed goes stale
@@ -99,8 +99,8 @@ contract AuditFixesPart2Review59Test is BaseTest {
     function test_OwnIndexDownStillBlockedByLiquidatableSibling() public {
         fundAndDeposit(alice, 10_000 * USDC_UNIT);
         vm.startPrank(alice);
-        clearingHouse.openPosition(ETH_PERP, true, 10 ether, 0);
-        clearingHouse.openPosition(MARKET_B, true, 10 ether, 0);
+        clearingHouse.openPosition(ETH_PERP, true, 10 ether, 0, block.timestamp);
+        clearingHouse.openPosition(MARKET_B, true, 10 ether, 0, block.timestamp);
         vm.stopPrank();
 
         // B's index falls 5% (B liquidatable) and ETH's index feed goes stale

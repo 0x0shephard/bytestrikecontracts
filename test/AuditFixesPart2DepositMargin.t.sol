@@ -13,7 +13,7 @@ contract AuditFixesPart2DepositMarginTest is BaseTest {
         // Alice's whole balance backs a 10 ETH long; the index then falls 4%, below maintenance.
         fundAndDeposit(alice, 1_300e18);
         vm.prank(alice);
-        clearingHouse.openPosition(ETH_PERP, true, 10e18, 0);
+        clearingHouse.openPosition(ETH_PERP, true, 10e18, 0, block.timestamp);
         oracle.setPrice(INITIAL_ETH_PRICE * 96 / 100);
         assertTrue(clearingHouse.isLiquidatable(alice, ETH_PERP));
         fundUser(alice, 10_000e18);

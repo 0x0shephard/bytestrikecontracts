@@ -74,7 +74,7 @@ contract Round32Finding1Base is BaseTest {
         uint256 xTarget = _sqrtBase((x * y / target) * 1e18);
         if (xTarget == x) return;
         vm.prank(arb);
-        clearingHouse.openPosition(marketId, xTarget < x, uint128(xTarget < x ? x - xTarget : xTarget - x), 0);
+        clearingHouse.openPosition(marketId, xTarget < x, uint128(xTarget < x ? x - xTarget : xTarget - x), 0, block.timestamp);
     }
 
     function _shortfallTotal() internal view returns (uint256) {
@@ -105,8 +105,8 @@ contract Round32Finding1SiblingOutageTest is Round32Finding1Base {
     function _setup(bool siblingDown) internal {
         fundAndDeposit(alice, 10_000e18);
         vm.startPrank(alice);
-        clearingHouse.openPosition(ETH_PERP, true, 10e18, 0);
-        clearingHouse.openPosition(MARKET_B, true, 20e18, 0);
+        clearingHouse.openPosition(ETH_PERP, true, 10e18, 0, block.timestamp);
+        clearingHouse.openPosition(MARKET_B, true, 20e18, 0, block.timestamp);
         vm.stopPrank();
         _moveMarkTo(vamm, ETH_PERP, INITIAL_ETH_PRICE);
         _moveMarkTo(vammB, MARKET_B, INITIAL_ETH_PRICE);
@@ -239,7 +239,7 @@ contract Round32Finding1SiblingOutageTest is Round32Finding1Base {
         uint128 size = uint128(uint256(clearingHouse.getPosition(alice, ETH_PERP).size));
         vm.prank(alice);
         vm.expectRevert();
-        clearingHouse.closePosition(ETH_PERP, size, 0);
+        clearingHouse.closePosition(ETH_PERP, size, 0, block.timestamp);
     }
 }
 
@@ -249,7 +249,7 @@ contract Round32Finding1CappedSplitTest is Round32Finding1Base {
     function _open() internal returns (uint256 p) {
         fundAndDeposit(alice, 3_000e18);
         vm.prank(alice);
-        clearingHouse.openPosition(ETH_PERP, true, SIZE, 0);
+        clearingHouse.openPosition(ETH_PERP, true, SIZE, 0, block.timestamp);
         _moveMarkTo(vamm, ETH_PERP, INITIAL_ETH_PRICE);
         p = INITIAL_ETH_PRICE;
         while (!clearingHouse.isLiquidatable(alice, ETH_PERP)) {
@@ -336,12 +336,12 @@ contract Round32Finding1FeeSweepTest is BaseTest {
         fundAndDeposit(alice, 10_000e18);
         fundAndDeposit(bob, 100_000e18);
         vm.prank(alice);
-        clearingHouse.openPosition(ETH_PERP, true, 10e18, 0);
+        clearingHouse.openPosition(ETH_PERP, true, 10e18, 0, block.timestamp);
         vm.prank(bob);
-        clearingHouse.openPosition(ETH_PERP, true, 1e18, 0);
+        clearingHouse.openPosition(ETH_PERP, true, 1e18, 0, block.timestamp);
         _pauseWithdrawals(true);
         vm.prank(bob);
-        clearingHouse.closePosition(ETH_PERP, 1e18, 0);
+        clearingHouse.closePosition(ETH_PERP, 1e18, 0, block.timestamp);
         setOraclePrice(1_900e18);
         vm.prank(liquidator);
         clearingHouse.liquidate(alice, ETH_PERP, 10e18, 0);
@@ -489,9 +489,9 @@ contract Round32Finding1SiblingGasTest is Round32Finding1Base {
     function _liquidateWithSiblings() internal returns (uint256 gasUsed) {
         fundAndDeposit(alice, 100_000e18);
         vm.startPrank(alice);
-        clearingHouse.openPosition(ETH_PERP, true, 10e18, 0);
+        clearingHouse.openPosition(ETH_PERP, true, 10e18, 0, block.timestamp);
         for (uint256 i; i < SIBLINGS; i++) {
-            clearingHouse.openPosition(sibId[i], true, 10e18, 0);
+            clearingHouse.openPosition(sibId[i], true, 10e18, 0, block.timestamp);
         }
         vm.stopPrank();
 
@@ -534,7 +534,7 @@ contract Round32Finding1SweepOrderingTest is BaseTest {
         fundAndDeposit(alice, 10_000e18);
         fundAndDeposit(bob, 1_000_000e18);
         vm.prank(alice);
-        clearingHouse.openPosition(ETH_PERP, true, 10e18, 0);
+        clearingHouse.openPosition(ETH_PERP, true, 10e18, 0, block.timestamp);
 
         _pauseWithdrawals(true);
         setOraclePrice(1_900e18);
@@ -558,7 +558,7 @@ contract Round32Finding1SweepOrderingTest is BaseTest {
         uint256 tBefore = clearingHouse.pendingTradeFees(address(feeRouter), address(usdc));
         uint256 liveBefore = vault.balanceOf(address(feeRouter), address(usdc));
         vm.prank(bob);
-        clearingHouse.openPosition(ETH_PERP, true, 100e18, 0);
+        clearingHouse.openPosition(ETH_PERP, true, 100e18, 0, block.timestamp);
         uint256 live = vault.balanceOf(address(feeRouter), address(usdc));
         t1 = live - liveBefore;
         assertGt(t1, clearingHouse.pendingLiqPenalties(address(feeRouter), address(usdc)), "late trade fee too small");
@@ -604,7 +604,7 @@ contract Round32Finding1SweepOrderingTest is BaseTest {
         clearingHouse.setHoldingFeeRate(ETH_PERP, 10_000);
         fundAndDeposit(carolAddr(), 100_000e18);
         vm.prank(carolAddr());
-        clearingHouse.openPosition(ETH_PERP, true, 20e18, 0);
+        clearingHouse.openPosition(ETH_PERP, true, 20e18, 0, block.timestamp);
         (uint256 pTrue, uint256 t0True) = _parkPenaltyAndCut();
 
         uint256 liveBefore = vault.balanceOf(address(feeRouter), address(usdc));
@@ -700,9 +700,9 @@ contract Round32Finding1ColdGasTest is Round32Finding1Base {
     function _run(bool cold, uint256 nSib, bool fundingTime) internal returns (uint256 used) {
         fundAndDeposit(alice, 100_000e18);
         vm.startPrank(alice);
-        clearingHouse.openPosition(ETH_PERP, true, 10e18, 0);
+        clearingHouse.openPosition(ETH_PERP, true, 10e18, 0, block.timestamp);
         for (uint256 i; i < nSib; i++) {
-            clearingHouse.openPosition(sibId[i], true, 10e18, 0);
+            clearingHouse.openPosition(sibId[i], true, 10e18, 0, block.timestamp);
         }
         vm.stopPrank();
         uint256 p = INITIAL_ETH_PRICE;

@@ -74,8 +74,8 @@ contract Issue1ReplayMultiMarketTest is Issue1LedgerBase {
         fundAndDeposit(restorer, 200_000e18);
         fundAndDeposit(dave, 2_600e18);
         vm.startPrank(dave);
-        clearingHouse.openPosition(ETH_PERP, true, SIZE, 0);
-        clearingHouse.openPosition(MARKET_C, true, SIZE, 0);
+        clearingHouse.openPosition(ETH_PERP, true, SIZE, 0, block.timestamp);
+        clearingHouse.openPosition(MARKET_C, true, SIZE, 0, block.timestamp);
         vm.stopPrank();
         lastE = _E();
         _ledger("two-fund setup");
@@ -138,7 +138,7 @@ contract Issue1ReplayMultiMarketTest is Issue1LedgerBase {
         _ledger("C settled");
         fundAndDeposit(dave, 5_000e18);
         vm.prank(dave);
-        clearingHouse.openPosition(ETH_PERP, true, 1e18, 0);
+        clearingHouse.openPosition(ETH_PERP, true, 1e18, 0, block.timestamp);
         _closeAll(dave, ETH_PERP);
         uint256 bal = getCollateralBalance(dave);
         vm.prank(dave);
@@ -196,18 +196,18 @@ contract Issue1ReplayMultiMarketTest is Issue1LedgerBase {
         // dust round trips while erin holds the mark
         fundAndDeposit(erin, 50_000e18);
         vm.prank(erin);
-        clearingHouse.openPosition(MARKET_C, false, 3e18, 0);
+        clearingHouse.openPosition(MARKET_C, false, 3e18, 0, block.timestamp);
         _ledger("held mark");
         for (uint256 i; i < 3; i++) {
             vm.startPrank(erin);
-            clearingHouse.openPosition(MARKET_C, true, 1e15, 0);
-            clearingHouse.closePosition(MARKET_C, 1e15, 0);
+            clearingHouse.openPosition(MARKET_C, true, 1e15, 0, block.timestamp);
+            clearingHouse.closePosition(MARKET_C, 1e15, 0, block.timestamp);
             vm.stopPrank();
             _ledger("dust round trip");
         }
         // sandwich: erin shorts more before the close and buys back after it
         vm.prank(erin);
-        clearingHouse.openPosition(MARKET_C, false, 2e18, 0);
+        clearingHouse.openPosition(MARKET_C, false, 2e18, 0, block.timestamp);
         _closeAll(dave, MARKET_C);
         _ledger("sandwiched close");
         _closeAll(erin, MARKET_C);
@@ -232,8 +232,8 @@ contract Issue1ReplayMultiMarketTest is Issue1LedgerBase {
         fundAndDeposit(restorer, 200_000e18);
         fundAndDeposit(alice, 1_800e18);
         vm.startPrank(alice);
-        clearingHouse.openPosition(ETH_PERP, true, SIZE, 0);
-        clearingHouse.openPosition(B, true, 800e18, 0);
+        clearingHouse.openPosition(ETH_PERP, true, SIZE, 0, block.timestamp);
+        clearingHouse.openPosition(B, true, 800e18, 0, block.timestamp);
         vm.stopPrank();
         lastE = _E();
         _ledger("setup");
@@ -248,7 +248,7 @@ contract Issue1ReplayMultiMarketTest is Issue1LedgerBase {
         // no debt state: alice tops up the margin her bankrupt A took and closes B in one call
         fundAndDeposit(alice, 1_000e18);
         vm.prank(alice);
-        clearingHouse.closePosition(B, 800e18, 0);
+        clearingHouse.closePosition(B, 800e18, 0, block.timestamp);
         _ledger("B closed");
         assertEq(_absSize(alice, B), 0, "800-base B not closed in one call");
     }
@@ -265,7 +265,7 @@ contract Issue1ReplayMultiMarketTest is Issue1LedgerBase {
         fundAndDeposit(carol, 10_000e18);
         fundAndDeposit(alice, 2_600e18);
         vm.prank(alice);
-        clearingHouse.openPosition(MARKET_C, true, SIZE, 0);
+        clearingHouse.openPosition(MARKET_C, true, SIZE, 0, block.timestamp);
         _ledger("alice opens");
         _gapBoth();
         _drainInsuranceTo(0);
@@ -304,9 +304,9 @@ contract Issue1ReplayMultiMarketTest is Issue1LedgerBase {
         fundAndDeposit(bob, 500_000e18);
         fundAndDeposit(restorer, 200_000e18);
         vm.prank(alice);
-        clearingHouse.openPosition(ETH_PERP, false, SIZE, 0);
+        clearingHouse.openPosition(ETH_PERP, false, SIZE, 0, block.timestamp);
         vm.prank(erin);
-        clearingHouse.openPosition(ETH_PERP, true, SIZE, 0);
+        clearingHouse.openPosition(ETH_PERP, true, SIZE, 0, block.timestamp);
         vm.startPrank(alice);
         uint256 free = getCollateralBalance(alice) - clearingHouse._totalReservedMargin(alice);
         if (free > 0) clearingHouse.withdraw(address(usdc), free);
@@ -352,9 +352,9 @@ contract Issue1ReplayMultiMarketTest is Issue1LedgerBase {
         fundAndDeposit(erin, 20_000e18);
         openWithMargin(alice, ETH_PERP, true, SIZE, 0, 10_000e18);
         vm.prank(carol);
-        clearingHouse.openPosition(ETH_PERP, false, 5e18, 0);
+        clearingHouse.openPosition(ETH_PERP, false, 5e18, 0, block.timestamp);
         vm.prank(erin);
-        clearingHouse.openPosition(ETH_PERP, false, 5e18, 0);
+        clearingHouse.openPosition(ETH_PERP, false, 5e18, 0, block.timestamp);
         lastE = _E();
         _ledger("open");
         _accrueHours(10, 1_900e18); // longs pay
@@ -412,9 +412,9 @@ contract Issue1ReplayMultiMarketTest is Issue1LedgerBase {
         fundAndDeposit(bob, 100_000e18);
         fundAndDeposit(restorer, 500_000e18);
         vm.prank(bob);
-        clearingHouse.openPosition(ETH_PERP, true, 30e18, 0);
+        clearingHouse.openPosition(ETH_PERP, true, 30e18, 0, block.timestamp);
         vm.prank(alice);
-        clearingHouse.openPosition(ETH_PERP, false, SIZE, 0);
+        clearingHouse.openPosition(ETH_PERP, false, SIZE, 0, block.timestamp);
         lastE = _E();
         _ledger("open");
         _accrueHours(30, INITIAL_ETH_PRICE); // mark above index: longs pay, the short receives

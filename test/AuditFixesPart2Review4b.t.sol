@@ -32,12 +32,12 @@ contract AuditFixesPart2Review4bTest is BaseTest {
     function _openAndGap(uint256 deposit, uint256 index) internal {
         fundAndDeposit(alice, deposit);
         vm.prank(alice);
-        clearingHouse.openPosition(ETH_PERP, true, ALICE_SIZE, 0);
+        clearingHouse.openPosition(ETH_PERP, true, ALICE_SIZE, 0, block.timestamp);
         setOraclePrice(index);
         (uint256 x, uint256 y) = getReserves();
         uint256 xTarget = _sqrtBase((x * y / index) * 1e18);
         vm.prank(bob);
-        clearingHouse.openPosition(ETH_PERP, false, uint128(xTarget - x), 0);
+        clearingHouse.openPosition(ETH_PERP, false, uint128(xTarget - x), 0, block.timestamp);
         assertTrue(isLiquidatable(alice), "not liquidatable");
     }
 
@@ -61,7 +61,7 @@ contract AuditFixesPart2Review4bTest is BaseTest {
         IMarketRegistry.Market memory m = marketRegistry.getMarket(ETH_PERP);
         _setMarketFee(ETH_PERP, m, 0);
         vm.prank(restorer);
-        clearingHouse.openPosition(ETH_PERP, xTarget < x, uint128(xTarget < x ? x - xTarget : xTarget - x), 0);
+        clearingHouse.openPosition(ETH_PERP, xTarget < x, uint128(xTarget < x ? x - xTarget : xTarget - x), 0, block.timestamp);
         _setMarketFee(ETH_PERP, m, m.feeBps);
     }
 

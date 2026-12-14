@@ -251,7 +251,7 @@ abstract contract Issue1PlannedBase is Test {
         uint256 margin
     ) public {
         vm.prank(user);
-        try clearingHouse.openPosition(marketId, isLong, size, amountLimit) {
+        try clearingHouse.openPosition(marketId, isLong, size, amountLimit, block.timestamp) {
             _topUpMargin(user, marketId, margin);
         } catch (bytes memory err) {
             if (margin == 0 || bytes4(err) != ClearingHouse.ImmediatelyLiquidatable.selector) {
@@ -260,10 +260,10 @@ abstract contract Issue1PlannedBase is Test {
             uint128 seed = size / 1000;
             if (seed == 0) seed = 1;
             vm.prank(user);
-            clearingHouse.openPosition(marketId, isLong, seed, 0);
+            clearingHouse.openPosition(marketId, isLong, seed, 0, block.timestamp);
             _topUpMargin(user, marketId, margin);
             vm.prank(user);
-            clearingHouse.openPosition(marketId, isLong, size - seed, amountLimit);
+            clearingHouse.openPosition(marketId, isLong, size - seed, amountLimit, block.timestamp);
         }
     }
 
@@ -317,7 +317,7 @@ abstract contract Issue1PlannedBase is Test {
             if (xTarget == x) continue;
             _setMarketFee(marketId, m, 0);
             vm.prank(restorer);
-            clearingHouse.openPosition(marketId, xTarget < x, uint128(xTarget < x ? x - xTarget : xTarget - x), 0);
+            clearingHouse.openPosition(marketId, xTarget < x, uint128(xTarget < x ? x - xTarget : xTarget - x), 0, block.timestamp);
             _setMarketFee(marketId, m, m.feeBps);
         }
         revert("liquidateFully: not closed");
@@ -348,7 +348,7 @@ abstract contract Issue1PlannedBase is Test {
         uint256 amountLimit
     ) public {
         vm.prank(user);
-        clearingHouse.closePosition(ETH_PERP, size, amountLimit);
+        clearingHouse.closePosition(ETH_PERP, size, amountLimit, block.timestamp);
     }
 
     /// @notice Update oracle price
@@ -563,10 +563,10 @@ contract Issue1PlannedCrossMarginTest is Issue1PlannedBase {
         charlie = makeAddr("charlie");
         fundAndDeposit(charlie, 200_000e6);
         vm.prank(charlie);
-        clearingHouse.openPosition(MARKET_B, false, SIZE_C, 0);
+        clearingHouse.openPosition(MARKET_B, false, SIZE_C, 0, block.timestamp);
         vm.startPrank(alice);
-        clearingHouse.openPosition(ETH_PERP, true, SIZE_A, 0);
-        clearingHouse.openPosition(MARKET_B, true, SIZE_B, 0);
+        clearingHouse.openPosition(ETH_PERP, true, SIZE_A, 0, block.timestamp);
+        clearingHouse.openPosition(MARKET_B, true, SIZE_B, 0, block.timestamp);
         vm.stopPrank();
 
         bytes32 publisherNonce = bytes32(uint256(2));
@@ -587,7 +587,7 @@ contract Issue1PlannedCrossMarginTest is Issue1PlannedBase {
         uint256 xTarget = _sqrtBase((x * y / target) * 1e18);
         if (xTarget == x) return;
         vm.prank(bob);
-        clearingHouse.openPosition(marketId, xTarget < x, uint128(xTarget < x ? x - xTarget : xTarget - x), 0);
+        clearingHouse.openPosition(marketId, xTarget < x, uint128(xTarget < x ? x - xTarget : xTarget - x), 0, block.timestamp);
     }
 
     function _liquidateNoAdmin() internal returns (uint256 calls) {
@@ -623,7 +623,7 @@ contract Issue1PlannedCrossMarginTest is Issue1PlannedBase {
 
     function _settleCharlie() internal {
         vm.prank(charlie);
-        clearingHouse.closePosition(MARKET_B, SIZE_C, 0);
+        clearingHouse.closePosition(MARKET_B, SIZE_C, 0, block.timestamp);
     }
 
     function _finish(bool profitFirst) internal returns (Result memory r) {
@@ -633,7 +633,7 @@ contract Issue1PlannedCrossMarginTest is Issue1PlannedBase {
             // Feasible baseline: close B before A's independent index falls. The B fill
             // and the later A liquidation are identical to the losing-first branch
             vm.prank(alice);
-            clearingHouse.closePosition(MARKET_B, SIZE_B, 0);
+            clearingHouse.closePosition(MARKET_B, SIZE_B, 0, block.timestamp);
             _logBalances("after early B close");
         }
         // The CuOracle owner is permitted to publish an honestly observed gap in one reveal
@@ -643,7 +643,7 @@ contract Issue1PlannedCrossMarginTest is Issue1PlannedBase {
         if (!profitFirst) {
             vm.prank(alice);
             vm.expectRevert(ClearingHouse.HasLiquidatablePosition.selector);
-            clearingHouse.closePosition(MARKET_B, SIZE_B, 0);
+            clearingHouse.closePosition(MARKET_B, SIZE_B, 0, block.timestamp);
         }
 
         _logBalances("before A liquidation");
@@ -653,7 +653,7 @@ contract Issue1PlannedCrossMarginTest is Issue1PlannedBase {
         if (!profitFirst) {
             assertFalse(clearingHouse.isLiquidatable(alice, MARKET_B), "B became liquidatable");
             vm.prank(alice);
-            clearingHouse.closePosition(MARKET_B, SIZE_B, 0);
+            clearingHouse.closePosition(MARKET_B, SIZE_B, 0, block.timestamp);
             _logBalances("after late B close");
         }
         _settleCharlie();
@@ -746,7 +746,7 @@ contract Issue1PlannedCrossMarginTest is Issue1PlannedBase {
                 }
             } else {
                 vm.prank(alice);
-                clearingHouse.closePosition(MARKET_B, SIZE_B, 0);
+                clearingHouse.closePosition(MARKET_B, SIZE_B, 0, block.timestamp);
             }
             _settleCharlie();
             uint256 vaultBal = usdc.balanceOf(address(vault));

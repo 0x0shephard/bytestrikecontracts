@@ -323,8 +323,7 @@ User calls: clearingHouse.openPosition(marketId, isLong, size, amountLimit, dead
 The trade reverts with DeadlineExpired when it executes after `deadline`: amountLimit bounds the
 fill, but the index the trade's margin and fill loss are measured at is read at execution, so a
 transaction included late (sequencer downtime, the delayed inbox) must not execute against an index
-the trader never saw. The four-argument form without a deadline is kept for existing integrations
-and never expires; frontends and scripts should pass a deadline.
+the trader never saw. There is no form without a deadline: every open and close carries one.
 
 Flow:
 1. Settle any pending funding for user
@@ -353,7 +352,7 @@ Flow:
 #### 2. Closing a Position
 ```
 User calls: clearingHouse.closePosition(marketId, size, amountLimit, deadline)
-(DeadlineExpired after `deadline`; the three-argument form never expires)
+(DeadlineExpired after `deadline`)
 
 Flow:
 1. Settle pending funding
@@ -446,6 +445,8 @@ clearingHouse.removeMargin(marketId, amount)
 ```
 Liquidator calls: clearingHouse.liquidate(user, marketId, size, amountLimit)
 (amountLimit: minimum quote closing a long, maximum quote closing a short; 0 = no limit)
+(No deadline: the keeper pays nothing and takes no position, and whether the position is
+liquidatable, the fill band and the penalty are all measured when the call executes)
 
 Flow:
 1. Settle user's pending funding (updates unrealizedPnL). Liquidation stays closed for 30 minutes
@@ -673,16 +674,17 @@ IERC20(usdc).approve(address(vault), amount);
 // 2. Deposit collateral (goes to vault balance)
 clearingHouse.deposit(usdc, amount);
 
-// 3. Open position (long 10 units, max price $5); IMR is reserved from free collateral
-clearingHouse.openPosition(marketId, true, 10e18, 5e18);
+// 3. Open position (long 10 units, spending at most 50 quote, trade fee included, and only if
+//    executed within 5 minutes); IMR is reserved from free collateral
+clearingHouse.openPosition(marketId, true, 10e18, 50e18, block.timestamp + 5 minutes);
 
 // 4. Optionally add margin to the open position
 clearingHouse.addMargin(marketId, marginAmount);
 
 // ... time passes, funding accrues ...
 
-// 5. Close position (min price $4)
-clearingHouse.closePosition(marketId, 10e18, 4e18);
+// 5. Close position (receiving at least 40 quote, net of the trade fee, within 5 minutes)
+clearingHouse.closePosition(marketId, 10e18, 40e18, block.timestamp + 5 minutes);
 
 // 6. Remove margin back to vault balance
 clearingHouse.removeMargin(marketId, profitAmount);

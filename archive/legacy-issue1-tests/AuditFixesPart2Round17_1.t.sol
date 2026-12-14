@@ -146,10 +146,10 @@ abstract contract Round17DebtorCloseBase is Test {
         _fundAndDeposit(bob, 900_000e6);
         _fundAndDeposit(charlie, 200_000e6);
         vm.prank(charlie);
-        clearingHouse.openPosition(MARKET_B, !_aliceLong(), SIZE_C, 0);
+        clearingHouse.openPosition(MARKET_B, !_aliceLong(), SIZE_C, 0, block.timestamp);
         vm.startPrank(alice);
-        clearingHouse.openPosition(MARKET_A, true, SIZE_A, 0);
-        clearingHouse.openPosition(MARKET_B, _aliceLong(), SIZE_B, 0);
+        clearingHouse.openPosition(MARKET_A, true, SIZE_A, 0, block.timestamp);
+        clearingHouse.openPosition(MARKET_B, _aliceLong(), SIZE_B, 0, block.timestamp);
         vm.stopPrank();
 
         // B's publisher reveals a permitted 3% move in alice's favour and bob trades B's mark to it
@@ -223,7 +223,7 @@ abstract contract Round17DebtorCloseBase is Test {
         uint256 xTarget = _sqrt((x * y / target) * 1e18);
         if (xTarget == x) return;
         vm.prank(trader);
-        clearingHouse.openPosition(marketId, xTarget < x, uint128(xTarget < x ? x - xTarget : xTarget - x), 0);
+        clearingHouse.openPosition(marketId, xTarget < x, uint128(xTarget < x ? x - xTarget : xTarget - x), 0, block.timestamp);
     }
 
     // alice's A long is liquidated after a gap of A's index, leaving her in debt next to her B position
@@ -247,7 +247,7 @@ abstract contract Round17DebtorCloseBase is Test {
 
     function _aliceCloses(uint256 size) internal {
         vm.prank(alice);
-        clearingHouse.closePosition(MARKET_B, uint128(size), 0);
+        clearingHouse.closePosition(MARKET_B, uint128(size), 0, block.timestamp);
     }
 
     // The liquidation took alice's whole balance, so the margin of her B position has nothing behind
@@ -326,7 +326,7 @@ contract AuditFixesPart2Round17_1Test is Round17DebtorCloseBase {
     function test_CloseAfterAMarkMoveInsideTheBandReverts() public {
         uint256 initialDebt = _createDebt();
         vm.prank(dave);
-        clearingHouse.openPosition(MARKET_B, false, DAVE_SIZE, 0);
+        clearingHouse.openPosition(MARKET_B, false, DAVE_SIZE, 0, block.timestamp);
         uint256 mark = vammB.getMarkPrice();
         assertGe(mark, _floor(), "mark outside the band");
         assertLt(mark, _floor() * 1002 / 1000, "mark not at the band's edge");
@@ -336,13 +336,13 @@ contract AuditFixesPart2Round17_1Test is Round17DebtorCloseBase {
         // nor through openPosition
         vm.prank(alice);
         _expectDebtOutstanding();
-        clearingHouse.openPosition(MARKET_B, false, SIZE_B, 0);
+        clearingHouse.openPosition(MARKET_B, false, SIZE_B, 0, block.timestamp);
         assertEq(_debt(), initialDebt, "debt changed");
         assertEq(_sizeB(), SIZE_B, "long changed");
 
         // once the mark is back at the index the same close repays everything
         vm.prank(dave);
-        clearingHouse.closePosition(MARKET_B, DAVE_SIZE, 0);
+        clearingHouse.closePosition(MARKET_B, DAVE_SIZE, 0, block.timestamp);
         _moveMark(MARKET_B, RAISED_B);
         _aliceCloses(SIZE_B);
         assertEq(_debt(), 0, "close at the index left debt");
@@ -356,7 +356,7 @@ contract AuditFixesPart2Round17_1Test is Round17DebtorCloseBase {
         clearingHouse.recoupLiquidationDebt(alice, address(usdc));
         assertEq(_debt(), 0);
         vm.prank(dave);
-        clearingHouse.openPosition(MARKET_B, false, DAVE_SIZE, 0);
+        clearingHouse.openPosition(MARKET_B, false, DAVE_SIZE, 0, block.timestamp);
         _aliceCloses(SIZE_B / 2);
         assertEq(_sizeB(), SIZE_B / 2);
     }

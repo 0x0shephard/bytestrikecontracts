@@ -129,10 +129,10 @@ abstract contract Round15DebtorCloseBase is Test {
         _fundAndDeposit(bob, 900_000e6);
         _fundAndDeposit(charlie, 200_000e6);
         vm.prank(charlie);
-        clearingHouse.openPosition(MARKET_B, false, SIZE_C, 0);
+        clearingHouse.openPosition(MARKET_B, false, SIZE_C, 0, block.timestamp);
         vm.startPrank(alice);
-        clearingHouse.openPosition(MARKET_A, true, SIZE_A, 0);
-        clearingHouse.openPosition(MARKET_B, true, SIZE_B, 0);
+        clearingHouse.openPosition(MARKET_A, true, SIZE_A, 0, block.timestamp);
+        clearingHouse.openPosition(MARKET_B, true, SIZE_B, 0, block.timestamp);
         vm.stopPrank();
 
         // B's publisher reveals a permitted 3% rise and bob trades B's mark to it
@@ -202,7 +202,7 @@ abstract contract Round15DebtorCloseBase is Test {
         uint256 xTarget = _sqrt((x * y / target) * 1e18);
         if (xTarget == x) return;
         vm.prank(bob);
-        clearingHouse.openPosition(marketId, xTarget < x, uint128(xTarget < x ? x - xTarget : xTarget - x), 0);
+        clearingHouse.openPosition(marketId, xTarget < x, uint128(xTarget < x ? x - xTarget : xTarget - x), 0, block.timestamp);
     }
 
     // the keeper liquidates alice's A long, bob trading A's mark back to the index between capped calls
@@ -262,7 +262,7 @@ contract AuditFixesPart2Round15DebtorCloseTest is Round15DebtorCloseBase {
         assertGt(owedInsurance, 0, "no advance owed");
         daveSize = uint128(_saleToBreakEven());
         vm.prank(dave);
-        clearingHouse.openPosition(MARKET_B, false, daveSize, 0);
+        clearingHouse.openPosition(MARKET_B, false, daveSize, 0, block.timestamp);
     }
 
     function test_PlainCloseRepaysTheDebt() public {
@@ -272,7 +272,7 @@ contract AuditFixesPart2Round15DebtorCloseTest is Round15DebtorCloseBase {
         (uint256 owedInsurance, uint256 owedPenalty,) = clearingHouse.liquidationDebts(alice, address(usdc));
         assertGt(owedInsurance + owedPenalty, 0, "nothing owed");
         vm.prank(alice);
-        clearingHouse.closePosition(MARKET_B, SIZE_B, 0);
+        clearingHouse.closePosition(MARKET_B, SIZE_B, 0, block.timestamp);
         (uint256 leftInsurance, uint256 leftPenalty,) = clearingHouse.liquidationDebts(alice, address(usdc));
         assertEq(leftInsurance + leftPenalty, 0, "debt left after a plain close");
     }
@@ -284,20 +284,20 @@ contract AuditFixesPart2Round15DebtorCloseTest is Round15DebtorCloseBase {
         // entry: it is refused, and B's gain cannot be left for dave's buy-back
         vm.prank(alice);
         vm.expectPartialRevert(ClearingHouse.LiquidationDebtOutstanding.selector);
-        clearingHouse.closePosition(MARKET_B, SIZE_B, 0);
+        clearingHouse.closePosition(MARKET_B, SIZE_B, 0, block.timestamp);
         // a partial close is refused as well: at that fill what it realizes does not back the margin
         // of the half that stays open, which is checked before the debt
         vm.prank(alice);
         vm.expectRevert(ClearingHouse.InsufficientQuoteCollateral.selector);
-        clearingHouse.closePosition(MARKET_B, SIZE_B / 2, 0);
+        clearingHouse.closePosition(MARKET_B, SIZE_B / 2, 0, block.timestamp);
 
         // and so is the same reduction made through openPosition
         vm.prank(alice);
         vm.expectPartialRevert(ClearingHouse.LiquidationDebtOutstanding.selector);
-        clearingHouse.openPosition(MARKET_B, false, SIZE_B, 0);
+        clearingHouse.openPosition(MARKET_B, false, SIZE_B, 0, block.timestamp);
         vm.prank(alice);
         vm.expectRevert(ClearingHouse.InsufficientQuoteCollateral.selector);
-        clearingHouse.openPosition(MARKET_B, false, SIZE_B / 2, 0);
+        clearingHouse.openPosition(MARKET_B, false, SIZE_B / 2, 0, block.timestamp);
 
         (uint256 leftInsurance, uint256 leftPenalty,) = clearingHouse.liquidationDebts(alice, address(usdc));
         assertEq(leftInsurance, owedInsurance, "advance changed");
@@ -314,19 +314,19 @@ contract AuditFixesPart2Round15DebtorCloseTest is Round15DebtorCloseBase {
         // profit would never reach the free balance the debt is collected from
         vm.prank(alice);
         vm.expectRevert(ClearingHouse.LiquidationDebtOutstanding.selector);
-        clearingHouse.openPosition(MARKET_B, false, SIZE_B + 1e18, 0);
+        clearingHouse.openPosition(MARKET_B, false, SIZE_B + 1e18, 0, block.timestamp);
         // an increase, and a new position in the market it was liquidated in
         vm.prank(alice);
         vm.expectRevert(ClearingHouse.LiquidationDebtOutstanding.selector);
-        clearingHouse.openPosition(MARKET_B, true, 1e18, 0);
+        clearingHouse.openPosition(MARKET_B, true, 1e18, 0, block.timestamp);
         vm.prank(alice);
         vm.expectRevert(ClearingHouse.LiquidationDebtOutstanding.selector);
-        clearingHouse.openPosition(MARKET_A, true, 1e16, 0);
+        clearingHouse.openPosition(MARKET_A, true, 1e16, 0, block.timestamp);
 
         // a reduction at the market's own price goes through and its profit pays towards the debt
         (uint256 owedInsurance,,) = clearingHouse.liquidationDebts(alice, address(usdc));
         vm.prank(alice);
-        clearingHouse.openPosition(MARKET_B, false, SIZE_B / 2, 0);
+        clearingHouse.openPosition(MARKET_B, false, SIZE_B / 2, 0, block.timestamp);
         (uint256 leftInsurance,,) = clearingHouse.liquidationDebts(alice, address(usdc));
         assertLt(leftInsurance, owedInsurance, "reduction repaid nothing");
     }
@@ -338,7 +338,7 @@ contract AuditFixesPart2Round15DebtorCloseTest is Round15DebtorCloseBase {
         _moveMark(MARKET_A, GAPPED_A);
         _liquidateA();
         vm.prank(alice);
-        clearingHouse.closePosition(MARKET_B, SIZE_B, 0);
+        clearingHouse.closePosition(MARKET_B, SIZE_B, 0, block.timestamp);
         uint256 repayingFinal = _balance(alice);
         vm.revertToState(snap);
 
@@ -347,11 +347,11 @@ contract AuditFixesPart2Round15DebtorCloseTest is Round15DebtorCloseBase {
         (,, uint128 daveSize) = _liquidateAThenPushB();
         vm.prank(alice);
         vm.expectPartialRevert(ClearingHouse.LiquidationDebtOutstanding.selector);
-        clearingHouse.closePosition(MARKET_B, SIZE_B, 0);
+        clearingHouse.closePosition(MARKET_B, SIZE_B, 0, block.timestamp);
         vm.prank(dave);
-        clearingHouse.closePosition(MARKET_B, daveSize, 0);
+        clearingHouse.closePosition(MARKET_B, daveSize, 0, block.timestamp);
         vm.prank(alice);
-        clearingHouse.closePosition(MARKET_B, SIZE_B, 0);
+        clearingHouse.closePosition(MARKET_B, SIZE_B, 0, block.timestamp);
 
         (uint256 leftInsurance, uint256 leftPenalty,) = clearingHouse.liquidationDebts(alice, address(usdc));
         assertEq(leftInsurance + leftPenalty, 0, "debt left");
@@ -371,7 +371,7 @@ contract AuditFixesPart2Round15DebtorCloseTest is Round15DebtorCloseBase {
 
         // with nothing owed her close is her own business again
         vm.prank(alice);
-        clearingHouse.closePosition(MARKET_B, SIZE_B, 0);
+        clearingHouse.closePosition(MARKET_B, SIZE_B, 0, block.timestamp);
         assertEq(clearingHouse.getPosition(alice, MARKET_B).size, 0, "B remains");
     }
 }
@@ -440,8 +440,8 @@ contract AuditFixesPart2Round15DebtPerMarketTest is BaseTest {
         fundAndDeposit(restorer, 200_000e18);
         fundAndDeposit(dave, 2_600e18);
         vm.startPrank(dave);
-        clearingHouse.openPosition(ETH_PERP, true, SIZE, 0);
-        clearingHouse.openPosition(MARKET_C, true, SIZE, 0);
+        clearingHouse.openPosition(ETH_PERP, true, SIZE, 0, block.timestamp);
+        clearingHouse.openPosition(MARKET_C, true, SIZE, 0, block.timestamp);
         vm.stopPrank();
     }
 
@@ -451,7 +451,7 @@ contract AuditFixesPart2Round15DebtPerMarketTest is BaseTest {
         uint256 xTarget = _sqrtBase((x * y / target) * 1e18);
         if (xTarget == x) return;
         vm.prank(bob);
-        clearingHouse.openPosition(marketId, xTarget < x, uint128(xTarget < x ? x - xTarget : xTarget - x), 0);
+        clearingHouse.openPosition(marketId, xTarget < x, uint128(xTarget < x ? x - xTarget : xTarget - x), 0, block.timestamp);
     }
 
     // what dave owes for a market's liquidation: the advance to its fund, the penalty share to its router

@@ -91,7 +91,7 @@ contract AuditFixesPart2Rescan74Test is BaseTest {
         clearingHouse.setWhitelistedLiquidator(liquidator, true);
         fundAndDeposit(alice, 10_000 * U);
         vm.prank(alice);
-        clearingHouse.openPosition(ETH_PERP, true, 10e18, 0);
+        clearingHouse.openPosition(ETH_PERP, true, 10e18, 0, block.timestamp);
         oracle.setPrice(INITIAL_ETH_PRICE * 96 / 100);
         assertTrue(clearingHouse.isLiquidatable(alice, ETH_PERP));
 

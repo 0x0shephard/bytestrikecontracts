@@ -114,9 +114,9 @@ abstract contract Round15FundingClockBase is BaseTest {
         fundAndDeposit(alice, 100_000e18);
         fundAndDeposit(bob, 100_000e18);
         vm.prank(alice);
-        clearingHouse.openPosition(ETH_PERP, true, 10e18, 0);
+        clearingHouse.openPosition(ETH_PERP, true, 10e18, 0, block.timestamp);
         vm.prank(bob);
-        clearingHouse.openPosition(ETH_PERP, false, 1e18, 0);
+        clearingHouse.openPosition(ETH_PERP, false, 1e18, 0, block.timestamp);
     }
 
     function _snap() internal {

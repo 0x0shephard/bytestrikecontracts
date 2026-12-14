@@ -4,6 +4,7 @@ pragma solidity 0.8.28;
 import "forge-std/Script.sol";
 import "../src/ClearingHouse.sol";
 import {ChainGuard} from "./ChainGuard.sol";
+import {SeedLimits} from "./SeedLimits.sol";
 
 contract TestOpenPositionTrace is Script {
     address constant CLEARING_HOUSE = 0x18F863b1b0A3Eca6B2235dc1957291E357f490B0;
@@ -28,7 +29,8 @@ contract TestOpenPositionTrace is Script {
             HYPERSCALERS,
             true,  // isLong
             100000000000000000, // 0.1 GPU-hours
-            0  // no price limit
+            0, // no price limit
+            SeedLimits.deadline()
         ) {
             console.log("SUCCESS! Position opened!");
         } catch Error(string memory reason) {

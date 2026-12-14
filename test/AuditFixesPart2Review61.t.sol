@@ -30,14 +30,14 @@ contract AuditFixesPart2Review61Test is BaseTest {
 
         fundAndDeposit(alice, 20_000e18);
         vm.startPrank(alice);
-        clearingHouse.openPosition(ETH_PERP, true, 100e18, 0);
-        clearingHouse.openPosition(MARKET_B, true, 10e18, 0);
-        clearingHouse.openPosition(MARKET_C, true, 10e18, 0);
+        clearingHouse.openPosition(ETH_PERP, true, 100e18, 0, block.timestamp);
+        clearingHouse.openPosition(MARKET_B, true, 10e18, 0, block.timestamp);
+        clearingHouse.openPosition(MARKET_C, true, 10e18, 0, block.timestamp);
         vm.stopPrank();
 
         fundAndDeposit(bob, 50_000e18);
         vm.prank(bob);
-        clearingHouse.openPosition(ETH_PERP, false, 1e18, 0);
+        clearingHouse.openPosition(ETH_PERP, false, 1e18, 0, block.timestamp);
 
         uint256 free = getCollateralBalance(alice) - clearingHouse._totalReservedMargin(alice);
         vm.prank(alice);
@@ -78,7 +78,7 @@ contract AuditFixesPart2Review61Test is BaseTest {
         // C is liquidated past its margin, leaving the balance below the reserved margin
         oracleC.setPrice(1_800e18);
         vm.prank(bob);
-        clearingHouse.openPosition(MARKET_C, false, 61e18, 0);
+        clearingHouse.openPosition(MARKET_C, false, 61e18, 0, block.timestamp);
         assertTrue(clearingHouse.isLiquidatable(alice, MARKET_C), "C not liquidatable");
         vm.prank(liquidator);
         clearingHouse.liquidate(alice, MARKET_C, 10e18, 0);

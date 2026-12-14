@@ -34,7 +34,7 @@ contract AuditFixesPart2Review4cTest is BaseTest {
         // alice opens a 50 ETH long and keeps SPARE of free collateral next to it
         fundAndDeposit(alice, 16_000e18);
         vm.prank(alice);
-        clearingHouse.openPosition(ETH_PERP, true, ALICE_SIZE, 0);
+        clearingHouse.openPosition(ETH_PERP, true, ALICE_SIZE, 0, block.timestamp);
         uint256 excess = _free() - SPARE;
         vm.prank(alice);
         clearingHouse.withdraw(address(usdc), excess);
@@ -45,7 +45,7 @@ contract AuditFixesPart2Review4cTest is BaseTest {
         (uint256 x, uint256 y) = getReserves();
         uint256 xTarget = _sqrtBase((x * y / INDEX) * 1e18);
         vm.prank(bob);
-        clearingHouse.openPosition(ETH_PERP, false, uint128(xTarget - x), 0);
+        clearingHouse.openPosition(ETH_PERP, false, uint128(xTarget - x), 0, block.timestamp);
         assertTrue(isLiquidatable(alice), "not liquidatable");
 
         // wallet USDC for depositMargin
@@ -74,7 +74,7 @@ contract AuditFixesPart2Review4cTest is BaseTest {
         IMarketRegistry.Market memory m = marketRegistry.getMarket(ETH_PERP);
         _setMarketFee(ETH_PERP, m, 0);
         vm.prank(restorer);
-        clearingHouse.openPosition(ETH_PERP, xTarget < x, uint128(xTarget < x ? x - xTarget : xTarget - x), 0);
+        clearingHouse.openPosition(ETH_PERP, xTarget < x, uint128(xTarget < x ? x - xTarget : xTarget - x), 0, block.timestamp);
         _setMarketFee(ETH_PERP, m, m.feeBps);
     }
 

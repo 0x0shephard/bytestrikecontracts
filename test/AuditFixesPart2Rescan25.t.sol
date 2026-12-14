@@ -66,7 +66,7 @@ abstract contract Rescan25Fixture is BaseTest {
 
         fundAndDeposit(alice, 650e18);
         vm.prank(alice);
-        clearingHouse.openPosition(ETH_PERP, true, 5e18, 0);
+        clearingHouse.openPosition(ETH_PERP, true, 5e18, 0, block.timestamp);
         vm.warp(block.timestamp + 20 minutes);
         usdcFeed.push(1e8);
 
@@ -247,7 +247,7 @@ contract AuditFixesPart2Rescan25UptimeTest is BaseTest {
 
         fundAndDeposit(alice, 650e18);
         vm.prank(alice);
-        clearingHouse.openPosition(ETH_PERP, true, 5e18, 0);
+        clearingHouse.openPosition(ETH_PERP, true, 5e18, 0, block.timestamp);
 
         // both uptime feeds report up here; the replacement's status is two hours old when installed
         oldUptime = new Rescan25Feed();

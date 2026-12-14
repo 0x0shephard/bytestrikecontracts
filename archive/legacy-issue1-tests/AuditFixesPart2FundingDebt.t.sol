@@ -126,7 +126,7 @@ contract AuditFixesPart2FundingDebtTest is BaseTest {
         // A voluntary close is blocked while the debt cannot be paid.
         vm.prank(alice);
         vm.expectRevert(ClearingHouse.PositionLiquidatable.selector);
-        clearingHouse.closePosition(ETH_PERP, LONG_SIZE, 0);
+        clearingHouse.closePosition(ETH_PERP, LONG_SIZE, 0, block.timestamp);
     }
 
     // ---------------------------------------------------------------------

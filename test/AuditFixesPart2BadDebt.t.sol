@@ -58,11 +58,11 @@ contract AuditFixesPart2BadDebtTest is BaseTest {
     function _openPair() internal {
         fundAndDeposit(accountA, 350e18); // initial margin plus the open's own loss at the index
         vm.prank(accountA);
-        clearingHouse.openPosition(ZERO_FEE_PERP, true, 500e18, 0);
+        clearingHouse.openPosition(ZERO_FEE_PERP, true, 500e18, 0, block.timestamp);
 
         fundAndDeposit(accountB, 2_000e18);
         vm.prank(accountB);
-        clearingHouse.openPosition(ZERO_FEE_PERP, false, 1_500e18, 0);
+        clearingHouse.openPosition(ZERO_FEE_PERP, false, 1_500e18, 0, block.timestamp);
 
         assertFalse(clearingHouse.isLiquidatable(accountA, ZERO_FEE_PERP), "A healthy at index");
     }
@@ -78,7 +78,7 @@ contract AuditFixesPart2BadDebtTest is BaseTest {
 
         vm.prank(accountA);
         vm.expectRevert(ClearingHouse.InsufficientQuoteCollateral.selector);
-        clearingHouse.closePosition(ZERO_FEE_PERP, 500e18, 0);
+        clearingHouse.closePosition(ZERO_FEE_PERP, 500e18, 0, block.timestamp);
 
         assertEq(clearingHouse.totalBadDebt(), 0, "no bad debt written off");
     }
@@ -90,14 +90,14 @@ contract AuditFixesPart2BadDebtTest is BaseTest {
     function test_Finding37_zeroFeeTinyOpenCannotActivateStackedMargin() public {
         fundAndDeposit(alice, 1_000e18);
         vm.prank(alice);
-        clearingHouse.openPosition(ZERO_FEE_PERP, true, 100e18, 0); // reserves ~42 of 1,000
+        clearingHouse.openPosition(ZERO_FEE_PERP, true, 100e18, 0, block.timestamp); // reserves ~42 of 1,000
 
         vm.prank(admin);
         oracle.setSymbolPrice("USDC", 0.03e18); // vault value 30 < reserved margin
 
         vm.prank(alice);
         vm.expectRevert(ClearingHouse.InsufficientQuoteCollateral.selector);
-        clearingHouse.openPosition(ZERO_FEE_PERP, true, 2, 0);
+        clearingHouse.openPosition(ZERO_FEE_PERP, true, 2, 0, block.timestamp);
     }
 
     /// @notice Finding 37: pure reductions on a zero-fee market are not blocked by the collateral
@@ -105,14 +105,14 @@ contract AuditFixesPart2BadDebtTest is BaseTest {
     function test_Finding37_zeroFeeReductionAllowedWhenCollateralBelowReserved() public {
         fundAndDeposit(alice, 1_000e18);
         vm.prank(alice);
-        clearingHouse.openPosition(ZERO_FEE_PERP, true, 100e18, 0); // reserves ~42 of 1,000
+        clearingHouse.openPosition(ZERO_FEE_PERP, true, 100e18, 0, block.timestamp); // reserves ~42 of 1,000
 
         // Quote token valuation drops: vault value (1,000 * 0.03 = 30) is below reserved margin.
         vm.prank(admin);
         oracle.setSymbolPrice("USDC", 0.03e18);
 
         vm.prank(alice);
-        clearingHouse.closePosition(ZERO_FEE_PERP, 100e18, 0);
+        clearingHouse.closePosition(ZERO_FEE_PERP, 100e18, 0, block.timestamp);
         assertEq(clearingHouse.getPosition(alice, ZERO_FEE_PERP).size, 0, "closed");
     }
 
@@ -122,8 +122,8 @@ contract AuditFixesPart2BadDebtTest is BaseTest {
     function test_Finding37_zeroFeeCloseCannotSpendOtherPositionsBacking() public {
         fundAndDeposit(alice, 900e18);
         vm.startPrank(alice);
-        clearingHouse.openPosition(ETH_PERP, true, 4e18, 0);
-        clearingHouse.openPosition(ZERO_FEE_PERP, true, 500e18, 0);
+        clearingHouse.openPosition(ETH_PERP, true, 4e18, 0, block.timestamp);
+        clearingHouse.openPosition(ZERO_FEE_PERP, true, 500e18, 0, block.timestamp);
         vm.stopPrank();
 
         uint256 balance = vault.balanceOf(alice, address(usdc));
@@ -132,7 +132,7 @@ contract AuditFixesPart2BadDebtTest is BaseTest {
 
         fundAndDeposit(accountB, 5_000e18);
         vm.prank(accountB);
-        clearingHouse.openPosition(ZERO_FEE_PERP, false, 1_500e18, 0);
+        clearingHouse.openPosition(ZERO_FEE_PERP, false, 1_500e18, 0, block.timestamp);
         assertFalse(clearingHouse.isLiquidatable(alice, ZERO_FEE_PERP), "zero-fee long healthy at index");
 
         // Even at the pre-trade mark the full close loses more than the cap, though less than the balance.
@@ -143,13 +143,13 @@ contract AuditFixesPart2BadDebtTest is BaseTest {
 
         vm.prank(alice);
         vm.expectRevert(ClearingHouse.InsufficientQuoteCollateral.selector);
-        clearingHouse.closePosition(ZERO_FEE_PERP, 500e18, 0);
+        clearingHouse.closePosition(ZERO_FEE_PERP, 500e18, 0, block.timestamp);
 
         // Once the mark is back, the close's loss fits in the position's margin and it goes through.
         vm.prank(accountB);
-        clearingHouse.closePosition(ZERO_FEE_PERP, 1_500e18, 0);
+        clearingHouse.closePosition(ZERO_FEE_PERP, 1_500e18, 0, block.timestamp);
         vm.prank(alice);
-        clearingHouse.closePosition(ZERO_FEE_PERP, 500e18, 0);
+        clearingHouse.closePosition(ZERO_FEE_PERP, 500e18, 0, block.timestamp);
         assertEq(clearingHouse.getPosition(alice, ZERO_FEE_PERP).size, 0);
         assertGe(vault.balanceOf(alice, address(usdc)), clearingHouse._totalReservedMargin(alice), "margins backed");
     }

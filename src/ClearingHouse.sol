@@ -603,8 +603,13 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
     ///         no later than `deadline`.
     /// @dev The index the trade's margin and loss are measured at is read at execution, and a fill
     ///      inside amountLimit says nothing about it: a transaction included late (sequencer downtime,
-    ///      the delayed inbox) would execute against an index the trader never saw. `deadline` bounds
-    ///      when it may execute (DeadlineExpired after it).
+    ///      the delayed inbox) would execute against an index the trader never saw. Every open carries
+    ///      a deadline (DeadlineExpired after it); there is no form without one.
+    /// @param marketId The ID of the perpetual market.
+    /// @param isLong True for a long position, false for a short position.
+    /// @param size The amount of base asset to trade.
+    /// @param amountLimit For longs (buying base): max quote to spend, trade fee included. For shorts
+    ///        (selling base): min quote to receive, net of the trade fee. 0 = no limit.
     /// @param deadline Last timestamp at which the trade may execute.
     function openPosition(bytes32 marketId, bool isLong, uint128 size, uint256 amountLimit, uint256 deadline)
         external
@@ -613,17 +618,6 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
         nonReentrant
     {
         if (block.timestamp > deadline) revert DeadlineExpired();
-        _openPosition(marketId, isLong, size, amountLimit);
-    }
-
-    /// @notice Opens a new position or increases an existing one in a perpetual market, with no
-    ///         deadline (kept for existing integrations; prefer the overload taking a deadline).
-    /// @param marketId The ID of the perpetual market.
-    /// @param isLong True for a long position, false for a short position.
-    /// @param size The amount of base asset to trade.
-    /// @param amountLimit For longs (buying base): max quote to spend, trade fee included. For shorts
-    ///        (selling base): min quote to receive, net of the trade fee. 0 = no limit.
-    function openPosition(bytes32 marketId, bool isLong, uint128 size, uint256 amountLimit) external override onlyAllowedTrader nonReentrant {
         _openPosition(marketId, isLong, size, amountLimit);
     }
 
@@ -730,12 +724,9 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
     /// @param size The amount of base asset to trade for closing the position.
     /// @param amountLimit For closing longs (selling base): min quote to receive, net of the trade fee.
     ///        For closing shorts (buying base): max quote to spend, trade fee included. 0 = no limit.
-    function closePosition(bytes32 marketId, uint128 size, uint256 amountLimit) external override nonReentrant {
-        _closePosition(marketId, size, amountLimit);
-    }
-
-    /// @notice closePosition, if executed no later than `deadline` (DeadlineExpired after it), so a
-    ///         close included late does not fill against a mark and index the trader never saw.
+    /// @param deadline Last timestamp at which the close may execute (DeadlineExpired after it), so a
+    ///        close included late does not fill against a mark and index the trader never saw. Every
+    ///        close carries one; there is no form without it.
     function closePosition(bytes32 marketId, uint128 size, uint256 amountLimit, uint256 deadline)
         external
         override

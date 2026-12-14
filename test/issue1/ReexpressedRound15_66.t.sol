@@ -130,7 +130,7 @@ contract ReexpressedAuditFixesPart2Round15_66FeesTest is ReexpressedRound15Surch
         _deposit(alice, 10_000 * U);
         uint256 aliceBefore = vault.balanceOf(alice, address(usdc));
         vm.prank(alice);
-        clearingHouse.openPosition(ETH_PERP, true, 10e18, 0);
+        clearingHouse.openPosition(ETH_PERP, true, 10e18, 0, block.timestamp);
         uint256 fee = aliceBefore - vault.balanceOf(alice, address(usdc));
         assertGt(fee, 0, "no fee charged");
 
@@ -164,7 +164,7 @@ contract ReexpressedAuditFixesPart2Round15_66FeesTest is ReexpressedRound15Surch
         vm.prank(admin);
         vault.setPause(address(usdc), false, true);
         vm.prank(alice);
-        clearingHouse.openPosition(ETH_PERP, true, 10e18, 0);
+        clearingHouse.openPosition(ETH_PERP, true, 10e18, 0, block.timestamp);
         uint256 booked = clearingHouse.pendingTradeFees(router, address(usdc));
         assertGt(booked, 0, "fee was pushed");
         assertEq(vault.balanceOf(router, address(usdc)), booked);
@@ -174,7 +174,7 @@ contract ReexpressedAuditFixesPart2Round15_66FeesTest is ReexpressedRound15Surch
         // bob's fee is pushed; its surcharge does not come out of the balance behind alice's fee
         _deposit(bob, 10_000 * U);
         vm.prank(bob);
-        clearingHouse.openPosition(ETH_PERP, false, 10e18, 0);
+        clearingHouse.openPosition(ETH_PERP, false, 10e18, 0, block.timestamp);
         assertGe(clearingHouse.pendingTradeFees(router, address(usdc)), booked, "booked fee lost");
         assertEq(vault.balanceOf(router, address(usdc)), _pending(router), "booked fee no longer backed");
 
@@ -193,11 +193,11 @@ contract ReexpressedAuditFixesPart2Round15_66FeesTest is ReexpressedRound15Surch
         vm.prank(admin);
         vault.setPause(address(usdc), false, true);
         vm.prank(alice);
-        clearingHouse.openPosition(ETH_PERP, true, 10e18, 0);
+        clearingHouse.openPosition(ETH_PERP, true, 10e18, 0, block.timestamp);
         vm.prank(admin);
         vault.setPause(address(usdc), false, false);
         vm.prank(bob);
-        clearingHouse.openPosition(ETH_PERP, false, 10e18, 0);
+        clearingHouse.openPosition(ETH_PERP, false, 10e18, 0, block.timestamp);
         uint256 pending = _pending(router);
         assertGt(pending, 0);
 
@@ -226,7 +226,7 @@ contract ReexpressedAuditFixesPart2Round15_66FeesTest is ReexpressedRound15Surch
         _deposit(alice, 10_000 * U);
         uint256 aliceBefore = vault.balanceOf(alice, address(usdc));
         vm.prank(alice);
-        clearingHouse.openPosition(ETH_PERP, true, 10e18, 0);
+        clearingHouse.openPosition(ETH_PERP, true, 10e18, 0, block.timestamp);
         uint256 fee = aliceBefore - vault.balanceOf(alice, address(usdc));
 
         assertLt(_pending(address(feeRouter)), fee / 100, "fee stayed booked");
@@ -243,11 +243,11 @@ contract ReexpressedAuditFixesPart2Round15_66FeesTest is ReexpressedRound15Surch
         _deposit(carol, 1_000 * U);
         _deposit(dave, 1_000 * U);
         vm.prank(alice);
-        clearingHouse.openPosition(ETH_PERP, true, 10e18, 0);
+        clearingHouse.openPosition(ETH_PERP, true, 10e18, 0, block.timestamp);
         vm.prank(carol);
-        clearingHouse.openPosition(ETH_PERP, false, 0.01e18, 0);
+        clearingHouse.openPosition(ETH_PERP, false, 0.01e18, 0, block.timestamp);
         vm.prank(dave);
-        clearingHouse.openPosition(ETH_PERP, true, 0.01e18, 0);
+        clearingHouse.openPosition(ETH_PERP, true, 0.01e18, 0, block.timestamp);
         uint256 t = block.timestamp;
         for (uint256 i; i < 5; i++) {
             t += 1 hours;
@@ -307,7 +307,7 @@ contract ReexpressedAuditFixesPart2Round15_66PayoutTest is ReexpressedRound15Sur
 
         _deposit(alice, 4_300 * U);
         vm.startPrank(alice);
-        clearingHouse.openPosition(ETH_PERP, true, ALICE_SIZE, 0);
+        clearingHouse.openPosition(ETH_PERP, true, ALICE_SIZE, 0, block.timestamp);
         clearingHouse.addMargin(ETH_PERP, 1_000e18);
         vm.stopPrank();
 
@@ -316,7 +316,7 @@ contract ReexpressedAuditFixesPart2Round15_66PayoutTest is ReexpressedRound15Sur
         (uint256 x, uint256 y) = getReserves();
         uint128 bobSize = uint128(_sqrtBase((x * y / 1_800e18) * 1e18) - x);
         vm.prank(bob);
-        clearingHouse.openPosition(ETH_PERP, false, bobSize, 0);
+        clearingHouse.openPosition(ETH_PERP, false, bobSize, 0, block.timestamp);
         assertTrue(isLiquidatable(alice), "alice should be liquidatable");
     }
 

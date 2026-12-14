@@ -114,15 +114,15 @@ contract Round30ValuationFloorKeepsSiblingBackedTest is BaseTest {
         uint256 xTarget = _sqrtBase((x * y / target) * 1e18);
         if (xTarget == x) return;
         vm.prank(bob);
-        clearingHouse.openPosition(marketId, xTarget < x, uint128(xTarget < x ? x - xTarget : xTarget - x), 0);
+        clearingHouse.openPosition(marketId, xTarget < x, uint128(xTarget < x ? x - xTarget : xTarget - x), 0, block.timestamp);
     }
 
     function test_ValuationFloorKeepsHealthySiblingBacked() public {
         // Victim opens a 1 ETH long on Market A and a 1 ETH long on Market B
         _depositH(victim, 5_000e18);
         vm.startPrank(victim);
-        clearingHouse.openPosition(MARKET_A, true, 1e18, 0);
-        clearingHouse.openPosition(MARKET_B, true, 1e18, 0);
+        clearingHouse.openPosition(MARKET_A, true, 1e18, 0, block.timestamp);
+        clearingHouse.openPosition(MARKET_B, true, 1e18, 0, block.timestamp);
         vm.stopPrank();
 
         // Target balance = 2 * x where x = 500e18 + 50:
@@ -183,7 +183,7 @@ contract Round30ValuationFloorKeepsSiblingBackedTest is BaseTest {
         // Bob opens a 1 ETH short on Market A so settling Bob advances Market A funding
         _depositH(bob, 500_000e18);
         vm.prank(bob);
-        clearingHouse.openPosition(MARKET_A, false, 1e18, 0);
+        clearingHouse.openPosition(MARKET_A, false, 1e18, 0, block.timestamp);
 
         // Accrue funding on Market A exceeding targetMargin (~490.05 USD)
         oracleA.setPrice(1_000e18);
@@ -287,8 +287,8 @@ contract Round30SettlementFinalityTest is BaseTest {
         // Victim opens a 10 ETH long on ETH_PERP (Market A) and a 50 ETH long on MARKET_B
         fundAndDeposit(victim, 15_000e18);
         vm.startPrank(victim);
-        clearingHouse.openPosition(ETH_PERP, true, 10e18, 0);
-        clearingHouse.openPosition(MARKET_B, true, 50e18, 0);
+        clearingHouse.openPosition(ETH_PERP, true, 10e18, 0, block.timestamp);
+        clearingHouse.openPosition(MARKET_B, true, 50e18, 0, block.timestamp);
         vm.stopPrank();
 
         // Withdraw all free collateral so victim holds only reserved margin
@@ -300,7 +300,7 @@ contract Round30SettlementFinalityTest is BaseTest {
         // B still liquidatable and creates a nonzero deferred protocol penalty share (liquidationPenaltyOwed)
         oracleB.setPrice(1_850e18);
         vm.prank(bob);
-        clearingHouse.openPosition(MARKET_B, false, 60e18, 0);
+        clearingHouse.openPosition(MARKET_B, false, 60e18, 0, block.timestamp);
         assertTrue(clearingHouse.isLiquidatable(victim, MARKET_B), "B not liquidatable for partial liq");
 
         vm.prank(liquidator);
@@ -315,7 +315,7 @@ contract Round30SettlementFinalityTest is BaseTest {
 
         // Bob takes a small short on ETH_PERP so longs pay large funding on Market A while Market B stays neutral
         vm.prank(bob);
-        clearingHouse.openPosition(ETH_PERP, false, 1e18, 0);
+        clearingHouse.openPosition(ETH_PERP, false, 1e18, 0, block.timestamp);
         uint256 markB = vammB.getMarkPrice();
         oracleB.setPrice(markB);
         clearingHouse.settleFunding(MARKET_B, address(0));

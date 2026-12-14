@@ -42,7 +42,7 @@ contract AuditFixesPart2Round32_4Test is BaseTest {
         _setCap(CAP);
         fundAndDeposit(alice, 2_000e18);
         vm.prank(alice);
-        clearingHouse.openPosition(ETH_PERP, true, SIZE, 0);
+        clearingHouse.openPosition(ETH_PERP, true, SIZE, 0, block.timestamp);
         setOraclePrice(LOW_INDEX);
         assertTrue(isLiquidatable(alice), "long not liquidatable");
         first = _liquidate(alice, SIZE / 2);
@@ -84,7 +84,7 @@ contract AuditFixesPart2Round32_4Test is BaseTest {
         _setCap(CAP);
         fundAndDeposit(alice, 2_000e18);
         vm.prank(alice);
-        clearingHouse.openPosition(ETH_PERP, true, SIZE, 0);
+        clearingHouse.openPosition(ETH_PERP, true, SIZE, 0, block.timestamp);
         setOraclePrice(LOW_INDEX);
         uint256 total;
         for (uint256 i = 0; i < 10; i++) {
@@ -101,7 +101,7 @@ contract AuditFixesPart2Round32_4Test is BaseTest {
         setOraclePrice(INITIAL_ETH_PRICE);
         fundAndDeposit(alice, 2_000e18);
         vm.prank(alice);
-        clearingHouse.openPosition(ETH_PERP, true, 1e18, 0);
+        clearingHouse.openPosition(ETH_PERP, true, 1e18, 0, block.timestamp);
         assertEq(getPosition(alice).liquidationSizeRef, 0, "reference kept");
     }
 
@@ -121,7 +121,7 @@ contract AuditFixesPart2Round32_4Test is BaseTest {
     function test_KeeperDoesNotTakeEarlierOwedShare() public {
         fundAndDeposit(alice, 1_400e18);
         vm.prank(alice);
-        clearingHouse.openPosition(ETH_PERP, true, SIZE, 0);
+        clearingHouse.openPosition(ETH_PERP, true, SIZE, 0, block.timestamp);
         setOraclePrice(1_930e18);
         assertTrue(isLiquidatable(alice));
 
@@ -183,7 +183,7 @@ contract AuditFixesPart2Round32_4Test is BaseTest {
     function test_FallingQuotePriceDoesNotOverCollectOwedShare() public {
         fundAndDeposit(alice, 3_000e18);
         vm.prank(alice);
-        clearingHouse.openPosition(ETH_PERP, true, SIZE, 0);
+        clearingHouse.openPosition(ETH_PERP, true, SIZE, 0, block.timestamp);
         setOraclePrice(1_930e18);
         assertTrue(isLiquidatable(alice));
         uint256 keeperBefore = vault.balanceOf(liquidator, address(usdc));

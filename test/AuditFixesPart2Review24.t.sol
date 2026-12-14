@@ -18,12 +18,12 @@ contract AuditFixesPart2Review24Test is BaseTest {
         // Alice opens a long with her whole deposit
         fundAndDeposit(alice, 1_300e18);
         vm.prank(alice);
-        clearingHouse.openPosition(ETH_PERP, true, ALICE_SIZE, 0);
+        clearingHouse.openPosition(ETH_PERP, true, ALICE_SIZE, 0, block.timestamp);
 
         // A larger long lifts the mark and the index follows it, so alice is well in profit at the index
         fundAndDeposit(bob, 100_000e18);
         vm.prank(bob);
-        clearingHouse.openPosition(ETH_PERP, true, BOB_SIZE, 0);
+        clearingHouse.openPosition(ETH_PERP, true, BOB_SIZE, 0, block.timestamp);
         setOraclePrice(vamm.getMarkPrice());
 
         // A holding fee of 100% a year drains margin and free collateral like a funding debit

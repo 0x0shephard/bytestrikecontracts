@@ -11,7 +11,7 @@ contract AuditFixesPart2FlipMarginTest is BaseTest {
         super.setUp();
         fundAndDeposit(alice, 50_000e18);
         vm.startPrank(alice);
-        clearingHouse.openPosition(ETH_PERP, false, 10e18, 0);
+        clearingHouse.openPosition(ETH_PERP, false, 10e18, 0, block.timestamp);
         clearingHouse.addMargin(ETH_PERP, 2_000e18);
         vm.stopPrank();
     }
@@ -23,7 +23,7 @@ contract AuditFixesPart2FlipMarginTest is BaseTest {
         IClearingHouse.PositionView memory before = getPosition(alice);
 
         vm.prank(alice);
-        clearingHouse.openPosition(ETH_PERP, true, 20e18, 0);
+        clearingHouse.openPosition(ETH_PERP, true, 20e18, 0, block.timestamp);
 
         IClearingHouse.PositionView memory pos = getPosition(alice);
         assertEq(pos.size, 10e18, "not flipped");
@@ -39,7 +39,7 @@ contract AuditFixesPart2FlipMarginTest is BaseTest {
         IClearingHouse.PositionView memory before = getPosition(alice);
 
         vm.prank(alice);
-        clearingHouse.openPosition(ETH_PERP, true, 20e18, 0);
+        clearingHouse.openPosition(ETH_PERP, true, 20e18, 0, block.timestamp);
 
         IClearingHouse.PositionView memory pos = getPosition(alice);
         assertEq(pos.size, 10e18, "not flipped");

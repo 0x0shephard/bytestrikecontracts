@@ -29,7 +29,7 @@ contract SweepSurplusAfterSocializationTest is RegressionBase {
         //    in full with the mark restored: the fund is empty, so the loss is socialized over the vault.
         address loser = sys.traders[0];
         vm.prank(loser);
-        sys.ch.openPosition(sys.ids[1], true, 5e18, 0);
+        sys.ch.openPosition(sys.ids[1], true, 5e18, 0, block.timestamp);
         _restore(1);
         _setIndex(1, 18_000e18);
         _restore(1);
@@ -43,10 +43,10 @@ contract SweepSurplusAfterSocializationTest is RegressionBase {
         // 2. On m0 (ETH, USDC) a long larger than the short side pays funding that no short receives
         //    (the OI excess): that share is booked as the market's funding surplus when the long settles.
         vm.prank(sys.traders[2]);
-        sys.ch.openPosition(sys.ids[0], false, 10e18, 0);
+        sys.ch.openPosition(sys.ids[0], false, 10e18, 0, block.timestamp);
         address payer = sys.traders[1];
         vm.prank(payer);
-        sys.ch.openPosition(sys.ids[0], true, 37e18 + 123_456_789, 0);
+        sys.ch.openPosition(sys.ids[0], true, 37e18 + 123_456_789, 0, block.timestamp);
         vm.warp(vm.getBlockTimestamp() + 13 hours + 17 minutes);
         sys.ch.settleFunding(sys.ids[0], payer);
         uint256 amount = sys.ch.fundingSurplus(sys.ids[0]);

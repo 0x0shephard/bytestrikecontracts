@@ -25,7 +25,7 @@ contract AuditFixesPart2AdminChecksTest is BaseTest {
 
         fundAndDeposit(alice, 1_000 * USDC_UNIT);
         vm.prank(alice);
-        clearingHouse.openPosition(ETH_PERP, true, 5 ether, 0);
+        clearingHouse.openPosition(ETH_PERP, true, 5 ether, 0, block.timestamp);
 
         vm.prank(admin);
         clearingHouse.setAllowedTraders(list, false);
@@ -51,9 +51,9 @@ contract AuditFixesPart2AdminChecksTest is BaseTest {
         fundAndDeposit(alice, 100_000 * USDC_UNIT);
         fundAndDeposit(bob, 100_000 * USDC_UNIT);
         vm.prank(alice);
-        clearingHouse.openPosition(ETH_PERP, true, 10 ether, 0);
+        clearingHouse.openPosition(ETH_PERP, true, 10 ether, 0, block.timestamp);
         vm.prank(bob);
-        clearingHouse.openPosition(ETH_PERP, false, 1 ether, 0);
+        clearingHouse.openPosition(ETH_PERP, false, 1 ether, 0, block.timestamp);
         uint256 t = block.timestamp;
         settleFunding(bob);
         uint64 clock = vamm.lastFundingTimestamp();

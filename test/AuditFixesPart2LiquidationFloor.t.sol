@@ -14,7 +14,7 @@ contract AuditFixesPart2LiquidationFloorTest is BaseTest {
     /// @notice An oversized short parks the quote reserve on its floor; the long is still liquidated.
     function test_Finding43_longLiquidationPassesParkedQuoteFloor() public {
         vm.prank(alice);
-        clearingHouse.openPosition(ETH_PERP, true, 10 ether, 0);
+        clearingHouse.openPosition(ETH_PERP, true, 10 ether, 0, block.timestamp);
         setOraclePrice(1_925 ether);
         assertTrue(isLiquidatable(alice));
 
@@ -22,7 +22,7 @@ contract AuditFixesPart2LiquidationFloorTest is BaseTest {
         (, uint256 y) = getReserves();
         forceMinReserves(0, y - 100 ether);
         vm.prank(bob);
-        clearingHouse.openPosition(ETH_PERP, false, 10 ether, 0);
+        clearingHouse.openPosition(ETH_PERP, false, 10 ether, 0, block.timestamp);
         (, y) = getReserves();
         // The clamped fill takes the largest base amount the curve prices within the capacity (audit
         // finding 75), so the reserve stops less than one base wei's worth (about 2,000 quote wei)
@@ -33,7 +33,7 @@ contract AuditFixesPart2LiquidationFloorTest is BaseTest {
         // Ordinary trades on that side still hit the floor.
         vm.prank(bob);
         vm.expectRevert(bytes("Reserve quote depleted"));
-        clearingHouse.openPosition(ETH_PERP, false, 1 ether, 0);
+        clearingHouse.openPosition(ETH_PERP, false, 1 ether, 0, block.timestamp);
 
         vm.prank(liquidator);
         clearingHouse.liquidate(alice, ETH_PERP, 10 ether, 0);
@@ -43,14 +43,14 @@ contract AuditFixesPart2LiquidationFloorTest is BaseTest {
     /// @notice An oversized long parks the base reserve on its floor; the short is still liquidated.
     function test_Finding43_shortLiquidationPassesParkedBaseFloor() public {
         vm.prank(alice);
-        clearingHouse.openPosition(ETH_PERP, false, 10 ether, 0);
+        clearingHouse.openPosition(ETH_PERP, false, 10 ether, 0, block.timestamp);
         setOraclePrice(2_075 ether);
         assertTrue(isLiquidatable(alice));
 
         (uint256 x,) = getReserves();
         forceMinReserves(x - 0.05 ether, 0);
         vm.prank(bob);
-        clearingHouse.openPosition(ETH_PERP, true, 10 ether, 0);
+        clearingHouse.openPosition(ETH_PERP, true, 10 ether, 0, block.timestamp);
         (x,) = getReserves();
         assertEq(x, vamm.minReserveBase(), "base reserve parked on its floor");
 

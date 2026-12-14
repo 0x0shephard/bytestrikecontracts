@@ -51,7 +51,7 @@ contract AuditFixesPart2Review25cTest is BaseTest {
         // rounds land every 20 minutes while alice opens a 5 ETH long with all but a little of her deposit
         fundAndDeposit(alice, 650e18);
         vm.prank(alice);
-        clearingHouse.openPosition(ETH_PERP, true, 5e18, 0);
+        clearingHouse.openPosition(ETH_PERP, true, 5e18, 0, block.timestamp);
         vm.warp(block.timestamp + 20 minutes);
         usdcFeed.push(1e8);
 

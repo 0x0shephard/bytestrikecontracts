@@ -20,9 +20,9 @@ contract AuditFixesPart2FundingKeeperTest is BaseTest {
         fundAndDeposit(alice, 100_000e18);
         fundAndDeposit(carol, 100_000e18);
         vm.prank(alice);
-        clearingHouse.openPosition(ETH_PERP, true, 10e18, 0);
+        clearingHouse.openPosition(ETH_PERP, true, 10e18, 0, block.timestamp);
         vm.prank(carol);
-        clearingHouse.openPosition(ETH_PERP, false, 1e18, 0);
+        clearingHouse.openPosition(ETH_PERP, false, 1e18, 0, block.timestamp);
         setOraclePrice(1960e18);
         _now = block.timestamp;
         keeper.settleAll(address(clearingHouse), markets); // caches the new index

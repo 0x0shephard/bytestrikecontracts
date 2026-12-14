@@ -335,7 +335,7 @@ contract AuditFixesPart2Round32_66SweepTest is BaseTest {
         vm.prank(admin);
         vault.setPause(address(usdc), false, true);
         vm.prank(alice);
-        clearingHouse.openPosition(ETH_PERP, true, 10e18, 0);
+        clearingHouse.openPosition(ETH_PERP, true, 10e18, 0, block.timestamp);
         vm.prank(admin);
         vault.setPause(address(usdc), false, false);
         uint256 fees = clearingHouse.pendingTradeFees(router, address(usdc));

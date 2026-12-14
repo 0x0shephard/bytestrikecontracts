@@ -78,7 +78,7 @@ contract AuditFixesPart2Rescan60Test is BaseTest {
 
         fundAndDeposit(alice, 10_000 * USDC_UNIT);
         vm.prank(alice);
-        clearingHouse.openPosition(NEW_MARKET, true, 1e18, 0);
+        clearingHouse.openPosition(NEW_MARKET, true, 1e18, 0, block.timestamp);
         assertEq(clearingHouse.getPosition(alice, NEW_MARKET).size, 1e18, "open failed");
     }
 

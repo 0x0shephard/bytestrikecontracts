@@ -37,7 +37,7 @@ contract AuditFixesPart2Review46Test is BaseTest {
             uint256 snap = vm.snapshotState();
 
             vm.prank(alice);
-            clearingHouse.openPosition(ETH_PERP, false, opens[i], 0);
+            clearingHouse.openPosition(ETH_PERP, false, opens[i], 0, block.timestamp);
             assertLt(getMarkPrice(), INDEX);
 
             uint256 free = getCollateralBalance(alice) - clearingHouse._totalReservedMargin(alice);
@@ -45,7 +45,7 @@ contract AuditFixesPart2Review46Test is BaseTest {
 
             // same block, same index, no funding paid: the add goes through without extra margin
             vm.prank(alice);
-            clearingHouse.openPosition(ETH_PERP, false, adds[i], 0);
+            clearingHouse.openPosition(ETH_PERP, false, adds[i], 0, block.timestamp);
             assertEq(getPosition(alice).size, -int256(uint256(opens[i]) + uint256(adds[i])));
 
             vm.revertToState(snap);

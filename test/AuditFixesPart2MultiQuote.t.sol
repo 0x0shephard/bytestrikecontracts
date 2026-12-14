@@ -97,9 +97,9 @@ contract AuditFixesPart2MultiQuoteTest is BaseTest {
         vm.startPrank(alice);
         usdt.approve(address(vault), 10_000e18);
         clearingHouse.deposit(address(usdt), 10_000e18);
-        clearingHouse.openPosition(ETH_PERP, true, ethSize, 0);
-        clearingHouse.openPosition(ETH2_PERP, true, 1e18, 0);
-        clearingHouse.openPosition(USDT_PERP, true, 1e18, 0);
+        clearingHouse.openPosition(ETH_PERP, true, ethSize, 0, block.timestamp);
+        clearingHouse.openPosition(ETH2_PERP, true, 1e18, 0, block.timestamp);
+        clearingHouse.openPosition(USDT_PERP, true, 1e18, 0, block.timestamp);
         vm.stopPrank();
 
         fundAndDeposit(bob, 100_000e18);
@@ -107,8 +107,8 @@ contract AuditFixesPart2MultiQuoteTest is BaseTest {
         vm.startPrank(bob);
         usdt.approve(address(vault), 10_000e18);
         clearingHouse.deposit(address(usdt), 10_000e18);
-        clearingHouse.openPosition(ETH2_PERP, false, 1e18, 0);
-        clearingHouse.openPosition(USDT_PERP, false, 1e18, 0);
+        clearingHouse.openPosition(ETH2_PERP, false, 1e18, 0, block.timestamp);
+        clearingHouse.openPosition(USDT_PERP, false, 1e18, 0, block.timestamp);
         vm.stopPrank();
     }
 
@@ -127,7 +127,7 @@ contract AuditFixesPart2MultiQuoteTest is BaseTest {
         _breakUsdtMarketFunding();
 
         vm.prank(alice);
-        clearingHouse.closePosition(ETH_PERP, 1e18, 0);
+        clearingHouse.closePosition(ETH_PERP, 1e18, 0, block.timestamp);
         assertEq(getPosition(alice).size, 0, "ETH_PERP not closed");
 
         // Same-quote market was settled; other-quote market was not touched.
@@ -167,7 +167,7 @@ contract AuditFixesPart2MultiQuoteTest is BaseTest {
         assertEq(vault.balanceOf(alice, address(usdc)), balBefore - 1_000e18, "USDC not withdrawn");
 
         vm.prank(alice);
-        clearingHouse.openPosition(ETH2_PERP, true, 1e18, 0);
+        clearingHouse.openPosition(ETH2_PERP, true, 1e18, 0, block.timestamp);
         assertEq(clearingHouse.getPosition(alice, ETH2_PERP).size, 2e18, "USDC market not opened");
 
         // The USDT side stays guarded: withdrawing USDT still needs the USDT feed.

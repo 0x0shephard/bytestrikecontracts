@@ -19,14 +19,14 @@ contract LiquidationProtectionTest is BaseTest {
     function _openThinLong() internal {
         fundAndDeposit(alice, VICTIM_DEPOSIT);
         vm.prank(alice);
-        clearingHouse.openPosition(ETH_PERP, true, VICTIM_SIZE, 0);
+        clearingHouse.openPosition(ETH_PERP, true, VICTIM_SIZE, 0, block.timestamp);
     }
 
     /// @dev Thin short mirroring _openThinLong.
     function _openThinShort() internal {
         fundAndDeposit(alice, VICTIM_DEPOSIT);
         vm.prank(alice);
-        clearingHouse.openPosition(ETH_PERP, false, VICTIM_SIZE, 0);
+        clearingHouse.openPosition(ETH_PERP, false, VICTIM_SIZE, 0, block.timestamp);
     }
 
     function _attackerPushes(bool isLong) internal {
@@ -55,7 +55,7 @@ contract LiquidationProtectionTest is BaseTest {
 
         // The attacker is left holding a manipulated position and unwinds at a loss.
         vm.prank(bob);
-        clearingHouse.closePosition(ETH_PERP, PUSH_SIZE, 0);
+        clearingHouse.closePosition(ETH_PERP, PUSH_SIZE, 0, block.timestamp);
         assertLt(getCollateralBalance(bob), ATTACKER_DEPOSIT);
         assertEq(clearingHouse.totalBadDebt(), 0);
 

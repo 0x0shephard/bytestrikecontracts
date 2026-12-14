@@ -50,7 +50,7 @@ contract AuditFixesPart2QuoteValueParTest is BaseTest {
     function test_QuoteTokenAboveParDoesNotBackExtraMargin() public {
         fundAndDeposit(alice, 3_600e18);
         vm.prank(alice);
-        clearingHouse.openPosition(ETH_PERP, true, SIZE, 0);
+        clearingHouse.openPosition(ETH_PERP, true, SIZE, 0, block.timestamp);
         _addAllMargin(alice);
         IClearingHouse.PositionView memory p = getPosition(alice);
 
@@ -66,7 +66,7 @@ contract AuditFixesPart2QuoteValueParTest is BaseTest {
         (uint256 x, uint256 y) = getReserves();
         uint256 xTarget = _sqrtBase((x * y / (index * 9_750 / 10_000)) * 1e18);
         vm.prank(bob);
-        clearingHouse.openPosition(ETH_PERP, false, uint128(xTarget - x), 0);
+        clearingHouse.openPosition(ETH_PERP, false, uint128(xTarget - x), 0, block.timestamp);
 
         uint256 trackedBefore = _trackedInsurance();
         uint256 badDebtBefore = clearingHouse.totalBadDebt();
@@ -88,7 +88,7 @@ contract AuditFixesPart2QuoteValueParTest is BaseTest {
     function test_QuoteValueCappedAtParBeforeHaircut() public {
         fundAndDeposit(alice, 1_000e18);
         vm.prank(alice);
-        clearingHouse.openPosition(ETH_PERP, true, 1e18, 0);
+        clearingHouse.openPosition(ETH_PERP, true, 1e18, 0, block.timestamp);
 
         // above par: each token left after the fee backs at most 0.99 of margin
         uint256 parValue = (getCollateralBalance(alice) * (10_000 - HAIRCUT_BPS)) / 10_000;

@@ -83,10 +83,10 @@ abstract contract Round20SettlementHardening is Round19DebtSettlementBase {
     // mark stands 2 bps on the paying side of the index for 12 seconds
     function _nudgeAndWait() internal {
         vm.prank(dave);
-        clearingHouse.openPosition(MARKET_B, _aliceLong(), NUDGE, 0);
+        clearingHouse.openPosition(MARKET_B, _aliceLong(), NUDGE, 0, block.timestamp);
         vm.warp(vm.getBlockTimestamp() + 12);
         vm.prank(dave);
-        clearingHouse.closePosition(MARKET_B, NUDGE, 0);
+        clearingHouse.closePosition(MARKET_B, NUDGE, 0, block.timestamp);
     }
 
     // another account like alice: an A long and a B position entered better than the index
@@ -95,8 +95,8 @@ abstract contract Round20SettlementHardening is Round19DebtSettlementBase {
         _fundAndDeposit(who, 700e6);
         _moveMark(MARKET_B, _markOff(-1_000));
         vm.startPrank(who);
-        clearingHouse.openPosition(MARKET_A, true, SIZE_A, 0);
-        clearingHouse.openPosition(MARKET_B, _aliceLong(), 300e18, 0);
+        clearingHouse.openPosition(MARKET_A, true, SIZE_A, 0, block.timestamp);
+        clearingHouse.openPosition(MARKET_B, _aliceLong(), 300e18, 0, block.timestamp);
         vm.stopPrank();
         _moveMark(MARKET_B, _indexB());
     }
@@ -138,19 +138,19 @@ abstract contract Round20SettlementHardening is Round19DebtSettlementBase {
         address fred = makeAddr("fred");
         _fundAndDeposit(fred, 10_000e6);
         vm.startPrank(fred);
-        clearingHouse.openPosition(MARKET_C, false, 20e18, 0);
+        clearingHouse.openPosition(MARKET_C, false, 20e18, 0, block.timestamp);
         clearingHouse.addMargin(MARKET_C, 1_000e18);
         vm.stopPrank();
         _fundAndDeposit(alice, deposit);
         vm.prank(alice);
-        clearingHouse.openPosition(MARKET_C, true, size, 0);
+        clearingHouse.openPosition(MARKET_C, true, size, 0, block.timestamp);
         vm.startPrank(admin);
         _commitReveal(cuC, MARKET_C, INDEX_C, bytes32(uint256(2)));
         vm.stopPrank();
         (uint256 x, uint256 y) = vammC.getReserves();
         uint256 xTarget = _sqrt((x * y / (INDEX_C * markBps / 10_000)) * 1e18);
         vm.prank(arb);
-        clearingHouse.openPosition(MARKET_C, xTarget < x, uint128(xTarget < x ? x - xTarget : xTarget - x), 0);
+        clearingHouse.openPosition(MARKET_C, xTarget < x, uint128(xTarget < x ? x - xTarget : xTarget - x), 0, block.timestamp);
     }
 
     function _fundingDebt(bytes32 marketId) internal view returns (uint256) {
@@ -287,7 +287,7 @@ abstract contract Round20SettlementHardening is Round19DebtSettlementBase {
                 assertTrue(clearingHouse.isLiquidatable(alice, MARKET_B), "not liquidatable past the grace");
                 vm.prank(alice);
                 vm.expectRevert(bytes4(keccak256("PositionLiquidatable()")));
-                clearingHouse.closePosition(MARKET_B, SIZE_B, 0);
+                clearingHouse.closePosition(MARKET_B, SIZE_B, 0, block.timestamp);
                 vm.prank(dave);
                 vm.expectRevert(bytes4(keccak256("NoLiquidationDebt()")));
                 clearingHouse.settleDebtFromPosition(MARKET_B);
@@ -411,7 +411,7 @@ abstract contract Round20SettlementHardening is Round19DebtSettlementBase {
         // still averages under the index plus the penalty, the call settles, and the buyer sells
         // back into its own impact
         vm.prank(dave);
-        clearingHouse.openPosition(MARKET_B, _aliceLong(), 200e18, 0);
+        clearingHouse.openPosition(MARKET_B, _aliceLong(), 200e18, 0, block.timestamp);
         assertFalse(_keeperLiquidates(), "second account sent the liquidation to the pool");
         _daveCloses();
         assertLt(_balance(dave), daveBefore, "second account gained by buying ahead");
@@ -736,7 +736,7 @@ abstract contract Round20SettlementHardening is Round19DebtSettlementBase {
         _assertOnlyTheDebtorActs(MARKET_B);
 
         vm.prank(alice);
-        clearingHouse.closePosition(MARKET_C, 60e18, 0);
+        clearingHouse.closePosition(MARKET_C, 60e18, 0, block.timestamp);
         assertEq(_debt(), 0, "close left debt");
         assertEq(_recovered() - recoveredBefore, debt, "debt not recovered in full");
         assertEq(_fundingDebt(MARKET_B), 0, "B's funding debt not paid");
@@ -763,7 +763,7 @@ abstract contract Round20SettlementHardening is Round19DebtSettlementBase {
         assertEq(_fundingDebt(MARKET_C), 0, "C's funding debt not paid");
         assertFalse(clearingHouse.isLiquidatable(alice, MARKET_C), "C liquidatable after the close");
         vm.prank(alice);
-        clearingHouse.closePosition(MARKET_C, 5e18, 0);
+        clearingHouse.closePosition(MARKET_C, 5e18, 0, block.timestamp);
     }
 
     // The state of the review: thirteen hours a quarter over the index leave B a funding debt
@@ -815,7 +815,7 @@ abstract contract Round20SettlementHardening is Round19DebtSettlementBase {
 
         vm.prank(alice);
         vm.expectRevert(bytes4(keccak256("PositionLiquidatable()")));
-        clearingHouse.closePosition(MARKET_B, SIZE_B, 0);
+        clearingHouse.closePosition(MARKET_B, SIZE_B, 0, block.timestamp);
         IClearingHouse.PositionView memory p = clearingHouse.getPosition(alice, MARKET_B);
         uint256 keeperBefore = _keeperHolds();
         if ((int256(price) - int256(p.entryPriceX18)) * p.size > 0) {
@@ -871,13 +871,13 @@ abstract contract Round20SettlementHardening is Round19DebtSettlementBase {
         uint256 debt = _createDebtAt(1_000e18);
         uint256 recoveredBefore = _recovered();
         vm.startPrank(dave);
-        clearingHouse.openPosition(MARKET_B, _aliceLong(), 1e15, 0);
-        clearingHouse.openPosition(MARKET_C, true, 5e13, 0);
+        clearingHouse.openPosition(MARKET_B, _aliceLong(), 1e15, 0, block.timestamp);
+        clearingHouse.openPosition(MARKET_C, true, 5e13, 0, block.timestamp);
         vm.stopPrank();
         vm.warp(vm.getBlockTimestamp() + 12);
         vm.startPrank(dave);
-        clearingHouse.closePosition(MARKET_B, 1e15, 0);
-        clearingHouse.closePosition(MARKET_C, 5e13, 0);
+        clearingHouse.closePosition(MARKET_B, 1e15, 0, block.timestamp);
+        clearingHouse.closePosition(MARKET_C, 5e13, 0, block.timestamp);
         vm.stopPrank();
         clearingHouse.settleFunding(MARKET_B, alice);
         assertGt(_fundingDebt(MARKET_B), 0, "no funding debt on B");
@@ -1002,7 +1002,7 @@ abstract contract Round20SettlementHardening is Round19DebtSettlementBase {
         vm.revertToState(snap);
 
         vm.prank(dave);
-        clearingHouse.openPosition(MARKET_B, _aliceLong(), 400e18, 0);
+        clearingHouse.openPosition(MARKET_B, _aliceLong(), 400e18, 0, block.timestamp);
         _settle();
         assertEq(_debt(), 0, "settlement left debt");
         assertEq(clearingHouse.getPosition(backstop, MARKET_B).margin, margin, "pushed mark changed the reserve");
@@ -1037,7 +1037,7 @@ abstract contract Round20SettlementHardening is Round19DebtSettlementBase {
         _tradeMarkTo(arb, MARKET_B, price * (_aliceLong() ? 1_002 : 998) / 1_000);
         vm.warp(vm.getBlockTimestamp() + 30 minutes);
         vm.prank(dave);
-        clearingHouse.openPosition(MARKET_B, _aliceLong(), 200e18, 0);
+        clearingHouse.openPosition(MARKET_B, _aliceLong(), 200e18, 0, block.timestamp);
         uint256 frankDebt = _debtOf(frank);
         _settleAs(frank);
         assertLt(_debtOf(frank), frankDebt, "third settlement recovered nothing");
@@ -1075,7 +1075,7 @@ abstract contract Round20SettlementHardening is Round19DebtSettlementBase {
     function test_UnreadableIndexOfAnotherMarketDoesNotStopTheSettlement() public {
         _createDebtAt(1_000e18);
         vm.prank(backstop);
-        clearingHouse.openPosition(MARKET_A, true, 1e17, 0);
+        clearingHouse.openPosition(MARKET_A, true, 1e17, 0, block.timestamp);
         _fundAndDeposit(alice, 30e6);
         address oracleA = marketRegistry.getMarket(MARKET_A).oracle;
         vm.mockCallRevert(oracleA, abi.encodeWithSignature("getPrice()"), "down");
@@ -1143,7 +1143,7 @@ abstract contract Round20SettlementHardening is Round19DebtSettlementBase {
 
         // a second account that sells ahead of a liquidation waits for one that does not come
         vm.prank(dave);
-        clearingHouse.openPosition(MARKET_B, !_aliceLong(), 74e18, 0);
+        clearingHouse.openPosition(MARKET_B, !_aliceLong(), 74e18, 0, block.timestamp);
         vm.prank(liquidator);
         vm.expectRevert(NOT_LIQUIDATABLE);
         clearingHouse.liquidate(alice, MARKET_B, SIZE_B, 0);
@@ -1198,7 +1198,7 @@ abstract contract Round20SettlementHardening is Round19DebtSettlementBase {
 
         vm.prank(alice);
         vm.expectRevert(bytes4(keccak256("RemainingBelowMinCloseFull()")));
-        clearingHouse.closePosition(MARKET_B, 1e18, 0);
+        clearingHouse.closePosition(MARKET_B, 1e18, 0, block.timestamp);
         _aliceCloses(_sizeB());
         assertEq(_sizeB(), 0);
     }
@@ -1216,8 +1216,8 @@ abstract contract Round20SettlementHardening is Round19DebtSettlementBase {
         _fundAndDeposit(gina, 366e6);
         _moveMark(MARKET_B, _markOff(-1_000));
         vm.startPrank(gina);
-        clearingHouse.openPosition(MARKET_A, true, SIZE_A, 0);
-        clearingHouse.openPosition(MARKET_B, _aliceLong(), 300e18, 0);
+        clearingHouse.openPosition(MARKET_A, true, SIZE_A, 0, block.timestamp);
+        clearingHouse.openPosition(MARKET_B, _aliceLong(), 300e18, 0, block.timestamp);
         vm.stopPrank();
         _moveMark(MARKET_B, _indexB());
 
@@ -1252,7 +1252,7 @@ abstract contract Round20SettlementHardening is Round19DebtSettlementBase {
         uint256 paidOut = usdc.balanceOf(treasury) + usdc.balanceOf(address(insuranceFund)) + usdc.balanceOf(address(feeRouter));
         uint256 badDebt = clearingHouse.totalBadDebt();
         vm.prank(gina);
-        clearingHouse.closePosition(MARKET_B, 300e18, 0);
+        clearingHouse.closePosition(MARKET_B, 300e18, 0, block.timestamp);
         clearingHouse.settleFunding(MARKET_A, gina);
         clearingHouse.recoupLiquidationDebt(gina, address(usdc));
         assertEq(clearingHouse.getPosition(gina, MARKET_A).liquidationPenaltyOwed, 0, "episode not ended");
@@ -1267,10 +1267,10 @@ abstract contract Round20SettlementHardening is Round19DebtSettlementBase {
 
         // a second account pushes B so that gina's close fills near her entry
         vm.prank(dave);
-        clearingHouse.openPosition(MARKET_B, !_aliceLong(), _aliceLong() ? 330e18 : 290e18, 0);
+        clearingHouse.openPosition(MARKET_B, !_aliceLong(), _aliceLong() ? 330e18 : 290e18, 0, block.timestamp);
         vm.prank(gina);
         vm.expectRevert(bytes4(keccak256("InsufficientQuoteCollateral()")));
-        clearingHouse.closePosition(MARKET_B, 300e18, 0);
+        clearingHouse.closePosition(MARKET_B, 300e18, 0, block.timestamp);
     }
 }
 

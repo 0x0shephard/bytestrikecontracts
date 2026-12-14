@@ -26,13 +26,13 @@ contract OpenInterestCapsTest is BaseTest {
 
     function _open(address trader, bool isLong, uint128 size) internal {
         vm.prank(trader);
-        clearingHouse.openPosition(ETH_PERP, isLong, size, 0);
+        clearingHouse.openPosition(ETH_PERP, isLong, size, 0, block.timestamp);
     }
 
     function _expectOpenRevert(address trader, bool isLong, uint128 size, bytes4 selector) internal {
         vm.prank(trader);
         vm.expectRevert(selector);
-        clearingHouse.openPosition(ETH_PERP, isLong, size, 0);
+        clearingHouse.openPosition(ETH_PERP, isLong, size, 0, block.timestamp);
     }
 
     function _net() internal view returns (uint256) {
@@ -211,7 +211,7 @@ contract OpenInterestCapsTest is BaseTest {
         _setCaps(1 ether, 1 ether);
 
         vm.prank(alice);
-        clearingHouse.closePosition(ETH_PERP, ethQty(5), 0);
+        clearingHouse.closePosition(ETH_PERP, ethQty(5), 0, block.timestamp);
         assertEq(_gross(), 0);
     }
 
@@ -260,7 +260,7 @@ contract OpenInterestCapsTest is BaseTest {
             uint256 markBefore = vamm.getMarkPrice();
             bool accepted;
             vm.prank(trader);
-            try clearingHouse.openPosition(ETH_PERP, sides[i], size, 0) {
+            try clearingHouse.openPosition(ETH_PERP, sides[i], size, 0, block.timestamp) {
                 accepted = true;
             } catch {}
             int256 sizeAfter = clearingHouse.getPosition(trader, ETH_PERP).size;

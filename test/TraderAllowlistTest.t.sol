@@ -37,7 +37,7 @@ contract TraderAllowlistTest is BaseTest {
         _enforce();
         fundAndDeposit(alice, DEPOSIT);
         vm.prank(alice);
-        clearingHouse.openPosition(ETH_PERP, true, SIZE, 0);
+        clearingHouse.openPosition(ETH_PERP, true, SIZE, 0, block.timestamp);
     }
 
     // --- Rollout ---
@@ -47,7 +47,7 @@ contract TraderAllowlistTest is BaseTest {
 
         fundAndDeposit(alice, DEPOSIT);
         vm.prank(alice);
-        clearingHouse.openPosition(ETH_PERP, true, SIZE, 0);
+        clearingHouse.openPosition(ETH_PERP, true, SIZE, 0, block.timestamp);
 
         assertGt(getPosition(alice).size, 0);
     }
@@ -81,7 +81,7 @@ contract TraderAllowlistTest is BaseTest {
         vm.startPrank(alice);
         clearingHouse.addMargin(ETH_PERP, AMOUNT);
         clearingHouse.removeMargin(ETH_PERP, AMOUNT / 2);
-        clearingHouse.closePosition(ETH_PERP, SIZE, 0);
+        clearingHouse.closePosition(ETH_PERP, SIZE, 0, block.timestamp);
         clearingHouse.withdraw(address(usdc), AMOUNT);
         vm.stopPrank();
 
@@ -102,7 +102,7 @@ contract TraderAllowlistTest is BaseTest {
         clearingHouse.deposit(address(usdc), AMOUNT);
 
         vm.expectRevert(ClearingHouse.TraderNotAllowed.selector);
-        clearingHouse.openPosition(ETH_PERP, true, SIZE, 0);
+        clearingHouse.openPosition(ETH_PERP, true, SIZE, 0, block.timestamp);
         vm.stopPrank();
     }
 
@@ -118,7 +118,7 @@ contract TraderAllowlistTest is BaseTest {
         clearingHouse.deposit(address(usdc), AMOUNT);
 
         vm.expectRevert(ClearingHouse.TraderNotAllowed.selector);
-        clearingHouse.openPosition(ETH_PERP, true, SIZE, 0);
+        clearingHouse.openPosition(ETH_PERP, true, SIZE, 0, block.timestamp);
         vm.stopPrank();
     }
 
@@ -130,7 +130,7 @@ contract TraderAllowlistTest is BaseTest {
         vm.startPrank(alice);
         clearingHouse.addMargin(ETH_PERP, AMOUNT);
         clearingHouse.removeMargin(ETH_PERP, AMOUNT / 2);
-        clearingHouse.closePosition(ETH_PERP, SIZE, 0);
+        clearingHouse.closePosition(ETH_PERP, SIZE, 0, block.timestamp);
         clearingHouse.withdraw(address(usdc), AMOUNT);
         vm.stopPrank();
 

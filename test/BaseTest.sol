@@ -237,7 +237,7 @@ abstract contract BaseTest is Test {
         uint256 margin
     ) public {
         vm.prank(user);
-        try clearingHouse.openPosition(marketId, isLong, size, amountLimit) {
+        try clearingHouse.openPosition(marketId, isLong, size, amountLimit, block.timestamp) {
             _topUpMargin(user, marketId, margin);
         } catch (bytes memory err) {
             if (margin == 0 || bytes4(err) != ClearingHouse.ImmediatelyLiquidatable.selector) {
@@ -246,10 +246,10 @@ abstract contract BaseTest is Test {
             uint128 seed = size / 1000;
             if (seed == 0) seed = 1;
             vm.prank(user);
-            clearingHouse.openPosition(marketId, isLong, seed, 0);
+            clearingHouse.openPosition(marketId, isLong, seed, 0, block.timestamp);
             _topUpMargin(user, marketId, margin);
             vm.prank(user);
-            clearingHouse.openPosition(marketId, isLong, size - seed, amountLimit);
+            clearingHouse.openPosition(marketId, isLong, size - seed, amountLimit, block.timestamp);
         }
     }
 
@@ -303,7 +303,7 @@ abstract contract BaseTest is Test {
             if (xTarget == x) continue;
             _setMarketFee(marketId, m, 0);
             vm.prank(restorer);
-            clearingHouse.openPosition(marketId, xTarget < x, uint128(xTarget < x ? x - xTarget : xTarget - x), 0);
+            clearingHouse.openPosition(marketId, xTarget < x, uint128(xTarget < x ? x - xTarget : xTarget - x), 0, block.timestamp);
             _setMarketFee(marketId, m, m.feeBps);
         }
         revert("liquidateFully: not closed");
@@ -334,7 +334,7 @@ abstract contract BaseTest is Test {
         uint256 amountLimit
     ) public {
         vm.prank(user);
-        clearingHouse.closePosition(ETH_PERP, size, amountLimit);
+        clearingHouse.closePosition(ETH_PERP, size, amountLimit, block.timestamp);
     }
 
     /// @notice Update oracle price

@@ -70,8 +70,8 @@ contract AuditFixesPart2Review4dTest is BaseTest {
         // alice opens a 50 ETH long and a 10 unit long on Z, and keeps SPARE of free collateral
         fundAndDeposit(alice, 20_000e18);
         vm.startPrank(alice);
-        clearingHouse.openPosition(ETH_PERP, true, ALICE_SIZE, 0);
-        clearingHouse.openPosition(MARKET_Z, true, ALICE_Z_SIZE, 0);
+        clearingHouse.openPosition(ETH_PERP, true, ALICE_SIZE, 0, block.timestamp);
+        clearingHouse.openPosition(MARKET_Z, true, ALICE_Z_SIZE, 0, block.timestamp);
         vm.stopPrank();
         uint256 excess = _free() - SPARE;
         vm.prank(alice);
@@ -83,7 +83,7 @@ contract AuditFixesPart2Review4dTest is BaseTest {
         (uint256 x, uint256 y) = getReserves();
         uint256 xTarget = _sqrtBase((x * y / INDEX) * 1e18);
         vm.prank(bob);
-        clearingHouse.openPosition(ETH_PERP, false, uint128(xTarget - x), 0);
+        clearingHouse.openPosition(ETH_PERP, false, uint128(xTarget - x), 0, block.timestamp);
         assertTrue(isLiquidatable(alice), "ETH long not liquidatable");
     }
 
@@ -100,14 +100,14 @@ contract AuditFixesPart2Review4dTest is BaseTest {
         ok = true;
         if (push > 0) {
             vm.prank(bob);
-            try clearingHouse.openPosition(MARKET_Z, false, uint128(push), 0) {}
+            try clearingHouse.openPosition(MARKET_Z, false, uint128(push), 0, block.timestamp) {}
             catch {
                 ok = false;
             }
         }
         if (ok) {
             vm.prank(alice);
-            try clearingHouse.closePosition(MARKET_Z, ALICE_Z_SIZE, 0) {}
+            try clearingHouse.closePosition(MARKET_Z, ALICE_Z_SIZE, 0, block.timestamp) {}
             catch {
                 ok = false;
             }
@@ -153,9 +153,9 @@ contract AuditFixesPart2Review4dTest is BaseTest {
         uint256 push = _largestPassingPush();
         uint256 aliceBefore = getCollateralBalance(alice);
         vm.prank(bob);
-        clearingHouse.openPosition(MARKET_Z, false, uint128(push), 0);
+        clearingHouse.openPosition(MARKET_Z, false, uint128(push), 0, block.timestamp);
         vm.prank(alice);
-        clearingHouse.closePosition(MARKET_Z, ALICE_Z_SIZE, 0);
+        clearingHouse.closePosition(MARKET_Z, ALICE_Z_SIZE, 0, block.timestamp);
         uint256 loss = aliceBefore - getCollateralBalance(alice);
 
         // the close lost at most Z's margin plus the free collateral net of the owed share

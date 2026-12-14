@@ -58,9 +58,9 @@ contract OwnerlessDustLedgerTest is BaseTest {
         fundAndDeposit(alice, 15_000e18);
         fundAndDeposit(bob, 200_000e18);
         vm.prank(alice);
-        clearingHouse.openPosition(ETH_PERP, true, 60e18, 0);
+        clearingHouse.openPosition(ETH_PERP, true, 60e18, 0, block.timestamp);
         vm.prank(bob);
-        clearingHouse.openPosition(ETH_PERP, false, 60e18, 0);
+        clearingHouse.openPosition(ETH_PERP, false, 60e18, 0, block.timestamp);
         uint256 t = vm.getBlockTimestamp();
         for (uint256 i; i < 80; ++i) {
             t += 1 hours;
@@ -69,7 +69,7 @@ contract OwnerlessDustLedgerTest is BaseTest {
             settleFunding(bob);
         }
         vm.prank(bob);
-        clearingHouse.closePosition(ETH_PERP, 60e18, 0);
+        clearingHouse.closePosition(ETH_PERP, 60e18, 0, block.timestamp);
         _withdrawAll(bob);
         _withdrawAll(dave);
         _withdrawAll(erin);

@@ -74,7 +74,7 @@ contract AuditFixesPart2Rescan26Test is BaseTest {
     function test_HoldingFeeBooksTheUnitsDebited() public {
         fundAndDeposit(alice, 10_000 * U);
         vm.prank(alice);
-        clearingHouse.openPosition(ETH_PERP, true, 1e18, 0);
+        clearingHouse.openPosition(ETH_PERP, true, 1e18, 0, block.timestamp);
         oracle.setPrice(vamm.getMarkPrice()); // eliminate ordinary funding from this test
         vm.prank(admin);
         clearingHouse.setHoldingFeeRate(ETH_PERP, 1); // one basis point per year

@@ -83,7 +83,7 @@ contract Round31Mode0EpisodeFixpointTest is BaseTest {
         uint256 xTarget = _sqrtBase((x * y / target) * 1e18);
         if (xTarget == x) return;
         vm.prank(arb);
-        clearingHouse.openPosition(marketId, xTarget < x, uint128(xTarget < x ? x - xTarget : xTarget - x), 0);
+        clearingHouse.openPosition(marketId, xTarget < x, uint128(xTarget < x ? x - xTarget : xTarget - x), 0, block.timestamp);
     }
 
     function _unitsWorthHaircut(uint256 valueX18) internal pure returns (uint256) {
@@ -106,8 +106,8 @@ contract Round31Mode0EpisodeFixpointTest is BaseTest {
         fundAndDeposit(victim, 40_000e18);
 
         vm.startPrank(victim);
-        clearingHouse.openPosition(ETH_PERP, true, 50e18, 0);
-        clearingHouse.openPosition(MARKET_B, true, 50e18, 0);
+        clearingHouse.openPosition(ETH_PERP, true, 50e18, 0, block.timestamp);
+        clearingHouse.openPosition(MARKET_B, true, 50e18, 0, block.timestamp);
         vm.stopPrank();
 
         uint256 keep0 = _unitsWorthHaircut(clearingHouse._totalReservedMargin(victim));
@@ -118,8 +118,8 @@ contract Round31Mode0EpisodeFixpointTest is BaseTest {
         setOraclePrice(1_850e18);
         oracleB.setPrice(1_850e18);
         vm.startPrank(bob);
-        clearingHouse.openPosition(ETH_PERP, false, 60e18, 0);
-        clearingHouse.openPosition(MARKET_B, false, 60e18, 0);
+        clearingHouse.openPosition(ETH_PERP, false, 60e18, 0, block.timestamp);
+        clearingHouse.openPosition(MARKET_B, false, 60e18, 0, block.timestamp);
         vm.stopPrank();
 
         vm.startPrank(liquidator);
@@ -226,7 +226,7 @@ contract Round31Mode0EpisodeFixpointTest is BaseTest {
         uint256 protocolBefore = _protocolHeld();
 
         vm.prank(victim);
-        clearingHouse.openPosition(ETH_PERP, false, uint128(sizeA), 0);
+        clearingHouse.openPosition(ETH_PERP, false, uint128(sizeA), 0, block.timestamp);
 
         assertEq(clearingHouse.getPosition(victim, ETH_PERP).size, 0, "A not closed");
         assertEq(clearingHouse.liquidationPenaltyOwedUnits(victim, ETH_PERP), 0, "owedA stranded");
@@ -267,7 +267,7 @@ contract Round31EpisodeEndSkipsQuoteOutageTest is BaseTest {
         uint256 xTarget = _sqrtBase((x * y / target) * 1e18);
         if (xTarget == x) return;
         vm.prank(bob);
-        clearingHouse.openPosition(ETH_PERP, xTarget < x, uint128(xTarget < x ? x - xTarget : xTarget - x), 0);
+        clearingHouse.openPosition(ETH_PERP, xTarget < x, uint128(xTarget < x ? x - xTarget : xTarget - x), 0, block.timestamp);
     }
 
     function _setup() internal {
@@ -277,7 +277,7 @@ contract Round31EpisodeEndSkipsQuoteOutageTest is BaseTest {
         vm.startPrank(alice);
         usdt.approve(address(vault), 1_000e18);
         clearingHouse.deposit(address(usdt), 1_000e18);
-        clearingHouse.openPosition(ETH_PERP, true, 50e18, 0);
+        clearingHouse.openPosition(ETH_PERP, true, 50e18, 0, block.timestamp);
         vm.stopPrank();
         uint256 freeUsdc = getCollateralBalance(alice) - clearingHouse._totalReservedMargin(alice);
         vm.prank(alice);
@@ -440,10 +440,10 @@ contract Round31SubRayCreditKeepsSiblingBackedTest is BaseTest {
         _deposit6(bankrupt, 3_800e6);
         _deposit6(whale, 30_000e6);
         vm.prank(bankrupt);
-        clearingHouse.openPosition(MARKET_A, true, 15e18, 0);
+        clearingHouse.openPosition(MARKET_A, true, 15e18, 0, block.timestamp);
         oracleA.setPrice(1_540e18);
         vm.prank(whale);
-        clearingHouse.openPosition(MARKET_A, false, 150e18, 0);
+        clearingHouse.openPosition(MARKET_A, false, 150e18, 0, block.timestamp);
         vm.prank(liquidator);
         clearingHouse.liquidate(bankrupt, MARKET_A, 15e18, 0);
         idx = vault.lossIndex(address(usdc6));
@@ -487,8 +487,8 @@ contract Round31SubRayCreditKeepsSiblingBackedTest is BaseTest {
 
         _deposit6(victim, 1_000e6);
         vm.startPrank(victim);
-        clearingHouse.openPosition(MARKET_A, true, 1e18, 0);
-        clearingHouse.openPosition(MARKET_B, true, 1e18, 0);
+        clearingHouse.openPosition(MARKET_A, true, 1e18, 0, block.timestamp);
+        clearingHouse.openPosition(MARKET_B, true, 1e18, 0, block.timestamp);
         vm.stopPrank();
 
         uint256 r0 = _alignShareRemainder(idx);
@@ -543,8 +543,8 @@ contract Round31SubRayCreditKeepsSiblingBackedTest is BaseTest {
         oracleA.setPrice(1_600e18);
         _deposit6(victim, 500e6);
         vm.startPrank(victim);
-        clearingHouse.openPosition(MARKET_A, true, 1e18, 0);
-        clearingHouse.openPosition(MARKET_B, true, 1e18, 0);
+        clearingHouse.openPosition(MARKET_A, true, 1e18, 0, block.timestamp);
+        clearingHouse.openPosition(MARKET_B, true, 1e18, 0, block.timestamp);
         vm.stopPrank();
 
         uint256 r0 = _alignShareRemainder(idx);
@@ -675,9 +675,9 @@ contract Round31UnderbackedSurplusDrawKeepsDonorHealthyTest is BaseTest {
     function test_UnderbackedSurplusDrawKeepsDonorAtMaintenance() public {
         fundAndDeposit(victim, 1_000e18);
         vm.startPrank(victim);
-        clearingHouse.openPosition(ETH_PERP, true, 1e18, 0);
-        clearingHouse.openPosition(MARKET_B, true, 1e18, 0);
-        clearingHouse.openPosition(MARKET_C, true, 5e18, 0);
+        clearingHouse.openPosition(ETH_PERP, true, 1e18, 0, block.timestamp);
+        clearingHouse.openPosition(MARKET_B, true, 1e18, 0, block.timestamp);
+        clearingHouse.openPosition(MARKET_C, true, 5e18, 0, block.timestamp);
         vm.stopPrank();
 
         uint256 free0 = getCollateralBalance(victim) - clearingHouse._totalReservedMargin(victim);

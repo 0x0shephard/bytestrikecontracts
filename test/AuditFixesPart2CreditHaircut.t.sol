@@ -29,9 +29,9 @@ contract AuditFixesPart2CreditHaircutTest is BaseTest {
         fundAndDeposit(alice, 10_000e18);
         fundAndDeposit(carol, 100_000e18);
         vm.prank(carol);
-        clearingHouse.openPosition(ETH_PERP, true, 10e18, 0);
+        clearingHouse.openPosition(ETH_PERP, true, 10e18, 0, block.timestamp);
         vm.prank(alice);
-        clearingHouse.openPosition(ETH_PERP, false, 5e18, 0);
+        clearingHouse.openPosition(ETH_PERP, false, 5e18, 0, block.timestamp);
         setOraclePrice(1_960e18); // mark above index: longs pay, shorts receive
 
         uint256 reserved = clearingHouse._totalReservedMargin(alice);

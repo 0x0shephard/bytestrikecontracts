@@ -344,7 +344,7 @@ contract LiquidationTest is BaseTest {
 
         // Close half the position to reduce risk
         vm.prank(alice);
-        clearingHouse.closePosition(ETH_PERP, size / 2, 0);
+        clearingHouse.closePosition(ETH_PERP, size / 2, 0, block.timestamp);
 
         // Continue price drop
         setOraclePrice(1300 * PRICE_PRECISION);

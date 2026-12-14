@@ -85,7 +85,7 @@ contract AuditFixesPart2Rescan69Test is BaseTest {
         uint256 newReceived = fundB.totalReceived();
         fundAndDeposit(alice, 10_000 * USDC_UNIT);
         vm.prank(alice);
-        clearingHouse.openPosition(ETH_PERP, true, 1e18, 0);
+        clearingHouse.openPosition(ETH_PERP, true, 1e18, 0, block.timestamp);
         assertGt(fundB.totalReceived(), newReceived, "market fund received no fee share");
         assertEq(insuranceFund.totalReceived(), oldReceived, "old fund still receives fees");
 

@@ -50,14 +50,14 @@ contract AuditFixesPart2FundingCapTest is BaseTest {
         fundAndDeposit(bob, 10_000e18);
         fundAndDeposit(carol, 100_000e18);
         vm.startPrank(alice);
-        clearingHouse.openPosition(MARKET_B, true, 10e18, 0);
-        clearingHouse.openPosition(ETH_PERP, true, 10e18, 0);
+        clearingHouse.openPosition(MARKET_B, true, 10e18, 0, block.timestamp);
+        clearingHouse.openPosition(ETH_PERP, true, 10e18, 0, block.timestamp);
         vm.stopPrank();
         vm.prank(bob);
-        clearingHouse.openPosition(ETH_PERP, false, 1e18, 0);
+        clearingHouse.openPosition(ETH_PERP, false, 1e18, 0, block.timestamp);
         setOraclePrice(2_150e18); // index above alice's entry, below the mark: longs pay
         vm.prank(carol);
-        clearingHouse.openPosition(ETH_PERP, true, 50e18, 0); // mark well above alice's entry
+        clearingHouse.openPosition(ETH_PERP, true, 50e18, 0, block.timestamp); // mark well above alice's entry
 
         uint256 free = getCollateralBalance(alice) - clearingHouse._totalReservedMargin(alice);
         vm.prank(alice);

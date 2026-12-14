@@ -59,8 +59,8 @@ contract SettledMarginParityFuzzTest is BaseTest {
         fundAndDeposit(bob, 200_000e18);
         fundAndDeposit(carol, 200_000e18);
         vm.startPrank(alice);
-        clearingHouse.openPosition(ETH_PERP, true, 10e18, 0);
-        clearingHouse.openPosition(MARKET_B, true, 10e18, 0);
+        clearingHouse.openPosition(ETH_PERP, true, 10e18, 0, block.timestamp);
+        clearingHouse.openPosition(MARKET_B, true, 10e18, 0, block.timestamp);
         vm.stopPrank();
         setOraclePrice(clearingHouse.getPosition(alice, ETH_PERP).entryPriceX18);
         oracleB.setPrice(clearingHouse.getPosition(alice, MARKET_B).entryPriceX18);
@@ -71,9 +71,9 @@ contract SettledMarginParityFuzzTest is BaseTest {
             if (wd > 0) { vm.prank(alice); try clearingHouse.withdraw(address(usdc), wd) {} catch { vm.assume(false); } }
         }
         vm.prank(bob);
-        clearingHouse.openPosition(ETH_PERP, true, 60e18, 0);
+        clearingHouse.openPosition(ETH_PERP, true, 60e18, 0, block.timestamp);
         vm.prank(carol);
-        clearingHouse.openPosition(ETH_PERP, false, 10e18, 0);
+        clearingHouse.openPosition(ETH_PERP, false, 10e18, 0, block.timestamp);
         settleFunding(carol);
 
         ICollateralVault.CollateralConfig memory cfg = vault.getConfig(address(usdc));
@@ -147,8 +147,8 @@ contract SettledMarginParityFuzzTest is BaseTest {
         fundAndDeposit(bob, 200_000e18);
         fundAndDeposit(carol, 200_000e18);
         vm.startPrank(alice);
-        clearingHouse.openPosition(ETH_PERP, true, 10e18, 0);
-        clearingHouse.openPosition(MARKET_B, !bShort, 10e18, 0);
+        clearingHouse.openPosition(ETH_PERP, true, 10e18, 0, block.timestamp);
+        clearingHouse.openPosition(MARKET_B, !bShort, 10e18, 0, block.timestamp);
         vm.stopPrank();
         // Leave no free collateral beyond a few wei, so A's debit reaches its cap.
         {
@@ -161,11 +161,11 @@ contract SettledMarginParityFuzzTest is BaseTest {
         }
         // Longs pay on both markets (index below mark): bob is long both, carol short A.
         vm.startPrank(bob);
-        clearingHouse.openPosition(ETH_PERP, true, 60e18, 0);
-        clearingHouse.openPosition(MARKET_B, true, 60e18, 0);
+        clearingHouse.openPosition(ETH_PERP, true, 60e18, 0, block.timestamp);
+        clearingHouse.openPosition(MARKET_B, true, 60e18, 0, block.timestamp);
         vm.stopPrank();
         vm.prank(carol);
-        clearingHouse.openPosition(ETH_PERP, false, 10e18, 0);
+        clearingHouse.openPosition(ETH_PERP, false, 10e18, 0, block.timestamp);
         setOraclePrice(1_800e18);
         oracleB.setPrice(1_900e18);
         settleFunding(carol);
@@ -345,8 +345,8 @@ contract SettlementFinalityFuzzTest is BaseTest {
 
         _dep(alice, 10_000 * unit);
         vm.startPrank(alice);
-        clearingHouse.openPosition(MARKET_A, true, 1e18, 0);
-        clearingHouse.openPosition(MARKET_B, true, 1e18, 0);
+        clearingHouse.openPosition(MARKET_A, true, 1e18, 0, block.timestamp);
+        clearingHouse.openPosition(MARKET_B, true, 1e18, 0, block.timestamp);
         vm.stopPrank();
         // Leave the fewest units worth the reserved margin plus a few, so A's debit reaches its cap.
         {
@@ -367,8 +367,8 @@ contract SettlementFinalityFuzzTest is BaseTest {
         }
         _dep(bob, 1_000_000 * unit);
         vm.startPrank(bob);
-        clearingHouse.openPosition(MARKET_A, true, 20e18, 0);
-        clearingHouse.openPosition(MARKET_B, bPays, 20e18, 0);
+        clearingHouse.openPosition(MARKET_A, true, 20e18, 0, block.timestamp);
+        clearingHouse.openPosition(MARKET_B, bPays, 20e18, 0, block.timestamp);
         vm.stopPrank();
 
         uint256 t = vm.getBlockTimestamp();

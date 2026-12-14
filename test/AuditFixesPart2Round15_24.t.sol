@@ -22,7 +22,7 @@ contract AuditFixesPart2Round15_24Test is BaseTest {
         vm.prank(alice);
         usdc.approve(address(vault), type(uint256).max);
         vm.prank(alice);
-        clearingHouse.openPosition(ETH_PERP, true, SIZE, 0);
+        clearingHouse.openPosition(ETH_PERP, true, SIZE, 0, block.timestamp);
         setOraclePrice(INITIAL_ETH_PRICE * 98 / 100);
         vm.prank(alice);
         clearingHouse.depositMargin(ETH_PERP, TOP_UP);
@@ -38,7 +38,7 @@ contract AuditFixesPart2Round15_24Test is BaseTest {
         // alice halves the long: half of the margin, the top-up's half included, is released
         uint256 marginBefore = clearingHouse.getPosition(alice, ETH_PERP).margin;
         vm.prank(alice);
-        clearingHouse.closePosition(ETH_PERP, HALF, 0);
+        clearingHouse.closePosition(ETH_PERP, HALF, 0, block.timestamp);
         assertEq(clearingHouse.getPosition(alice, ETH_PERP).margin, marginBefore - marginBefore * HALF / SIZE);
         (uint256 locked, uint256 lockedSize) = clearingHouse.marginLocks(alice, ETH_PERP);
         assertEq(locked, TOP_UP / 2, "lock not scaled with the close");
@@ -47,7 +47,7 @@ contract AuditFixesPart2Round15_24Test is BaseTest {
         // she buys the half back, reserving its initial margin from her own free balance: the lock
         // stays at the half of the top-up that is still in the margin
         vm.prank(alice);
-        clearingHouse.openPosition(ETH_PERP, true, HALF, 0);
+        clearingHouse.openPosition(ETH_PERP, true, HALF, 0, block.timestamp);
         assertEq(clearingHouse.getPosition(alice, ETH_PERP).size, int256(uint256(SIZE)));
         (locked,) = clearingHouse.marginLocks(alice, ETH_PERP);
         assertEq(locked, TOP_UP / 2, "released share locked again");
@@ -81,7 +81,7 @@ contract AuditFixesPart2Round15_24Test is BaseTest {
     function test_LockShrinksWithAReductionThroughOpenPosition() public {
         _openAndTopUp();
         vm.prank(alice);
-        clearingHouse.openPosition(ETH_PERP, false, SIZE / 4, 0);
+        clearingHouse.openPosition(ETH_PERP, false, SIZE / 4, 0, block.timestamp);
         (uint256 locked, uint256 lockedSize) = clearingHouse.marginLocks(alice, ETH_PERP);
         assertEq(locked, TOP_UP * 3 / 4);
         assertEq(lockedSize, SIZE * 3 / 4);
@@ -94,12 +94,12 @@ contract AuditFixesPart2Round15_24Test is BaseTest {
         fundAndDeposit(alice, 400_000e18);
         vm.startPrank(alice);
         clearingHouse.addMargin(ETH_PERP, 20_000e18);
-        clearingHouse.openPosition(ETH_PERP, true, HALF, 0);
+        clearingHouse.openPosition(ETH_PERP, true, HALF, 0, block.timestamp);
         vm.stopPrank();
         (uint256 locked,) = clearingHouse.marginLocks(alice, ETH_PERP);
         assertEq(locked, TOP_UP, "an increase changed the lock");
         vm.prank(alice);
-        clearingHouse.closePosition(ETH_PERP, (SIZE + HALF) / 2, 0);
+        clearingHouse.closePosition(ETH_PERP, (SIZE + HALF) / 2, 0, block.timestamp);
         uint256 lockedSize;
         (locked, lockedSize) = clearingHouse.marginLocks(alice, ETH_PERP);
         assertEq(locked, TOP_UP / 2, "lock not scaled from the grown size");
@@ -110,7 +110,7 @@ contract AuditFixesPart2Round15_24Test is BaseTest {
         _openAndTopUp();
         // the flip closes the topped-up long; the short it opens is a new position
         vm.prank(alice);
-        clearingHouse.openPosition(ETH_PERP, false, SIZE + HALF, 0);
+        clearingHouse.openPosition(ETH_PERP, false, SIZE + HALF, 0, block.timestamp);
         assertEq(clearingHouse.getPosition(alice, ETH_PERP).size, -int256(uint256(HALF)));
         (uint256 locked, uint256 lockedSize) = clearingHouse.marginLocks(alice, ETH_PERP);
         assertEq(locked, 0, "lock survived the flip");
@@ -118,7 +118,7 @@ contract AuditFixesPart2Round15_24Test is BaseTest {
 
         // flipping back and growing does not bring it back
         vm.prank(alice);
-        clearingHouse.openPosition(ETH_PERP, true, SIZE + HALF, 0);
+        clearingHouse.openPosition(ETH_PERP, true, SIZE + HALF, 0, block.timestamp);
         (locked,) = clearingHouse.marginLocks(alice, ETH_PERP);
         assertEq(locked, 0, "lock revived after the flip");
     }
@@ -126,7 +126,7 @@ contract AuditFixesPart2Round15_24Test is BaseTest {
     function test_CloseEndsTheLock() public {
         _openAndTopUp();
         vm.prank(alice);
-        clearingHouse.closePosition(ETH_PERP, SIZE, 0);
+        clearingHouse.closePosition(ETH_PERP, SIZE, 0, block.timestamp);
         (uint256 locked, uint256 lockedSize) = clearingHouse.marginLocks(alice, ETH_PERP);
         assertEq(locked + lockedSize, 0);
     }
@@ -140,7 +140,7 @@ contract AuditFixesPart2Round15_24Test is BaseTest {
         (uint256 x, uint256 y) = getReserves();
         uint256 xTarget = _sqrtBase((x * y / oracle.getPrice()) * 1e18);
         vm.prank(bob);
-        clearingHouse.openPosition(ETH_PERP, false, uint128(xTarget - x), 0);
+        clearingHouse.openPosition(ETH_PERP, false, uint128(xTarget - x), 0, block.timestamp);
         assertTrue(clearingHouse.isLiquidatable(alice, ETH_PERP), "long not liquidatable");
         vm.prank(liquidator);
         clearingHouse.liquidate(alice, ETH_PERP, SIZE, 0);

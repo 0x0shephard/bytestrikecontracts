@@ -97,12 +97,12 @@ contract AuditFixesPart2Rescan76Test is BaseTest {
         bob = makeAddr("bob");
         fundAndDeposit(bob, 100_000 * U);
         vm.prank(bob);
-        clearingHouse.openPosition(ETH_PERP, true, 1_234_567_891_234_567_891, 0);
+        clearingHouse.openPosition(ETH_PERP, true, 1_234_567_891_234_567_891, 0, block.timestamp);
         (uint256 size, uint256 quote, uint256 k) = _boundarySize();
 
         uint256 before = usdc.balanceOf(address(feeRouter)) + usdc.balanceOf(address(insuranceFund));
         vm.prank(alice);
-        clearingHouse.openPosition(ETH_PERP, true, uint128(size), 0);
+        clearingHouse.openPosition(ETH_PERP, true, uint128(size), 0, block.timestamp);
         uint256 feeUnits = usdc.balanceOf(address(feeRouter)) + usdc.balanceOf(address(insuranceFund)) - before;
 
         // 10 bps of the quote exchanged, rounded up to a token unit: one unit above the boundary.

@@ -121,18 +121,18 @@ contract ReplayZeroShareWipeParityTest is BaseTest {
         _deposit6(carol, 25_000e6);
 
         vm.prank(alice);
-        clearingHouse.openPosition(MARKET_A, true, 20e18, 0);
+        clearingHouse.openPosition(MARKET_A, true, 20e18, 0, block.timestamp);
 
         oracleA.setPrice(1_500e18);
         vm.prank(bob);
-        clearingHouse.openPosition(MARKET_A, false, 150e18, 0);
+        clearingHouse.openPosition(MARKET_A, false, 150e18, 0, block.timestamp);
 
         liquidateFully(alice, MARKET_A, bob);
         idx = vault.lossIndex(address(usdc6));
         assertLt(idx, 1e27, "lossIndex did not drop below RAY");
 
         vm.prank(bob);
-        clearingHouse.closePosition(MARKET_A, 150e18, 0);
+        clearingHouse.closePosition(MARKET_A, 150e18, 0, block.timestamp);
         oracleA.setPrice(2_000e18);
         _deposit6(bob, 200_000e6);
         _deposit6(carol, 200_000e6);
@@ -141,18 +141,18 @@ contract ReplayZeroShareWipeParityTest is BaseTest {
     function _prepareVictimZeroMargin() internal returns (uint256 t) {
         _deposit6(victim, 7_000e6);
         vm.startPrank(victim);
-        clearingHouse.openPosition(MARKET_A, true, 10e18, 0);
-        clearingHouse.openPosition(MARKET_B, true, 10e18, 0);
+        clearingHouse.openPosition(MARKET_A, true, 10e18, 0, block.timestamp);
+        clearingHouse.openPosition(MARKET_B, true, 10e18, 0, block.timestamp);
         vm.stopPrank();
 
         vm.startPrank(bob);
-        clearingHouse.openPosition(MARKET_A, true, 80e18, 0);
-        clearingHouse.openPosition(MARKET_B, true, 130e18, 0);
+        clearingHouse.openPosition(MARKET_A, true, 80e18, 0, block.timestamp);
+        clearingHouse.openPosition(MARKET_B, true, 130e18, 0, block.timestamp);
         vm.stopPrank();
 
         vm.startPrank(carol);
-        clearingHouse.openPosition(MARKET_A, false, 10e18, 0);
-        clearingHouse.openPosition(MARKET_B, false, 50e18, 0);
+        clearingHouse.openPosition(MARKET_A, false, 10e18, 0, block.timestamp);
+        clearingHouse.openPosition(MARKET_B, false, 50e18, 0, block.timestamp);
         vm.stopPrank();
 
         oracleA.setPrice(2_180e18);
@@ -205,7 +205,7 @@ contract ReplayZeroShareWipeParityTest is BaseTest {
         address dave = makeAddr("dave");
         _deposit6(dave, 200_000e6);
         vm.prank(dave);
-        clearingHouse.openPosition(MARKET_B, false, 30e18, 0);
+        clearingHouse.openPosition(MARKET_B, false, 30e18, 0, block.timestamp);
 
         vm.prank(admin);
         clearingHouse.setHoldingFeeRate(MARKET_B, 10);

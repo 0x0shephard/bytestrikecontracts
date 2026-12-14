@@ -14,9 +14,9 @@ contract AuditFixesPart2Round32_26Test is BaseTest {
         fundAndDeposit(alice, 20_000e18);
         fundAndDeposit(bob, 20_000e18);
         vm.prank(alice);
-        clearingHouse.openPosition(ETH_PERP, true, 1e18, 0);
+        clearingHouse.openPosition(ETH_PERP, true, 1e18, 0, block.timestamp);
         vm.prank(bob);
-        clearingHouse.openPosition(ETH_PERP, true, 1e18, 0);
+        clearingHouse.openPosition(ETH_PERP, true, 1e18, 0, block.timestamp);
     }
 
     function _cumulative() internal view returns (uint256 cum) {
@@ -111,7 +111,7 @@ contract AuditFixesPart2Round32_26Test is BaseTest {
         vm.warp(vm.getBlockTimestamp() + 1 hours);
         clearingHouse.settleFunding(ETH_PERP, alice);
         vm.prank(alice);
-        clearingHouse.closePosition(ETH_PERP, 1e18, 0);
+        clearingHouse.closePosition(ETH_PERP, 1e18, 0, block.timestamp);
         clearingHouse.settleFunding(ETH_PERP, bob);
         assertEq(_cumulative(), cumBefore, "index grew without the clock");
 

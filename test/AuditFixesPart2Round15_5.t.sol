@@ -139,8 +139,8 @@ contract AuditFixesPart2Round15_5Test is Test {
     function _build(uint16 haircutBps) internal {
         _fund(alice, 5_000 * UNIT);
         vm.startPrank(alice);
-        ch.openPosition(TARGET, true, TARGET_SIZE, 0);
-        ch.openPosition(SIBLING, true, 9_900e18, 0);
+        ch.openPosition(TARGET, true, TARGET_SIZE, 0, block.timestamp);
+        ch.openPosition(SIBLING, true, 9_900e18, 0, block.timestamp);
         vm.stopPrank();
 
         if (haircutBps != 0) {
@@ -163,7 +163,7 @@ contract AuditFixesPart2Round15_5Test is Test {
         (uint256 x, uint256 y) = targetVamm.getReserves();
         uint256 xTarget = _sqrt((x * y / targetOracle.getPrice()) * 1e18);
         vm.prank(mover);
-        ch.openPosition(TARGET, false, uint128(xTarget - x), 0);
+        ch.openPosition(TARGET, false, uint128(xTarget - x), 0, block.timestamp);
 
         // fully backed with about FREE_LEFT free, the long liquidatable and the sibling healthy
         int256 free = _freeValue();

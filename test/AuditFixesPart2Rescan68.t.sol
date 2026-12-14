@@ -146,7 +146,7 @@ contract AuditFixesPart2Rescan68Test is BaseTest {
         vault.setPause(address(usdc), false, true);
         fundAndDeposit(alice, 10_000 * USDC_UNIT);
         vm.prank(alice);
-        clearingHouse.openPosition(ETH_PERP, true, 1e18, 0);
+        clearingHouse.openPosition(ETH_PERP, true, 1e18, 0, block.timestamp);
         uint256 pending = clearingHouse.pendingTradeFees(address(feeRouter), address(usdc));
         assertGt(pending, 0, "fee should be pending");
 

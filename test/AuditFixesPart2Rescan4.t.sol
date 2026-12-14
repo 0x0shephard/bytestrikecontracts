@@ -86,13 +86,13 @@ contract AuditFixesPart2Rescan4Test is BaseTest {
         fundAndDeposit(carol, 20_000 * U);
         fundAndDeposit(alice, 16_000 * U);
         vm.startPrank(alice);
-        clearingHouse.openPosition(B_PERP, false, 10e18, 0);
-        clearingHouse.openPosition(ETH_PERP, true, 50e18, 0);
+        clearingHouse.openPosition(B_PERP, false, 10e18, 0, block.timestamp);
+        clearingHouse.openPosition(ETH_PERP, true, 50e18, 0, block.timestamp);
         vm.stopPrank();
         vm.prank(carol);
-        clearingHouse.openPosition(B_PERP, true, 5e18, 0);
+        clearingHouse.openPosition(B_PERP, true, 5e18, 0, block.timestamp);
         vm.prank(bob);
-        clearingHouse.openPosition(B_PERP, false, 40e18, 0);
+        clearingHouse.openPosition(B_PERP, false, 40e18, 0, block.timestamp);
         IClearingHouse.PositionView memory b0 = clearingHouse.getPosition(alice, B_PERP);
         uint256 bIndex0 = (b0.margin + b0.entryPriceX18 * 10) * 10_000 / 10_250 / 10;
         oracleB.setPrice(bIndex0);
@@ -103,7 +103,7 @@ contract AuditFixesPart2Rescan4Test is BaseTest {
         (uint256 x, uint256 y) = getReserves();
         uint256 xTarget = _sqrtBase((x * y / oracle.getPrice()) * 1e18);
         vm.prank(bob);
-        clearingHouse.openPosition(ETH_PERP, false, uint128(xTarget - x), 0);
+        clearingHouse.openPosition(ETH_PERP, false, uint128(xTarget - x), 0, block.timestamp);
     }
 
     function freeValue() public view returns (uint256) {
@@ -140,7 +140,7 @@ contract AuditFixesPart2Rescan4Test is BaseTest {
         IMarketRegistry.Market memory m = marketRegistry.getMarket(ETH_PERP);
         _setMarketFee(ETH_PERP, m, 0);
         vm.prank(restorer);
-        clearingHouse.openPosition(ETH_PERP, xTarget < x, uint128(xTarget < x ? x - xTarget : xTarget - x), 0);
+        clearingHouse.openPosition(ETH_PERP, xTarget < x, uint128(xTarget < x ? x - xTarget : xTarget - x), 0, block.timestamp);
         _setMarketFee(ETH_PERP, m, m.feeBps);
         uint256 beforePay = vammB.currentCumulativeShortPayPerUnitX18();
         uint256 beforeRecv = vammB.currentCumulativeShortReceivePerUnitX18();
@@ -284,10 +284,10 @@ contract AuditFixesPart2Rescan4CapTest is Test {
         _fund(alice, 200_000 * UNIT);
         _fund(mover, 2_000_000 * UNIT);
         vm.prank(alice);
-        ch.openPosition(TARGET, true, 400_000e18, 0);
+        ch.openPosition(TARGET, true, 400_000e18, 0, block.timestamp);
         // A counterparty takes the mark back below Alice's entry; the index then falls 7%.
         vm.prank(mover);
-        ch.openPosition(TARGET, false, 797_000e18, 0);
+        ch.openPosition(TARGET, false, 797_000e18, 0, block.timestamp);
         targetOracle.setPrice(1.86e18);
         assertTrue(ch.isLiquidatable(alice, TARGET));
         // Fill bound: index * (1 - (mmr - penalty)), rounded up.

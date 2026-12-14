@@ -4,6 +4,7 @@ pragma solidity 0.8.28;
 import {IVAMM} from "../src/Interfaces/IVAMM.sol";
 import {IMarketRegistry} from "../src/Interfaces/IMarketRegistry.sol";
 import {Calculations} from "../src/Libraries/Calculations.sol";
+import {Vm} from "forge-std/Vm.sol";
 
 /// @title SeedLimits
 /// @notice Slippage limits for a market's seed trades, a few bps from the fill expected at the vAMM's
@@ -19,8 +20,10 @@ library SeedLimits {
     /// @notice Room left between the expected fill and the limit (0.1%).
     uint256 internal constant SEED_SLIPPAGE_BPS = 10;
     uint256 internal constant BPS = 10_000;
-    /// @notice How long after the script reads its limits a seed trade may still execute.
-    uint256 internal constant SEED_DEADLINE_SECONDS = 10 minutes;
+    /// @notice Default for how long after the script reads its limits a trade may still execute;
+    ///         the DEADLINE_SECONDS environment variable overrides it.
+    uint256 internal constant SEED_DEADLINE_SECONDS = 5 minutes;
+    Vm private constant VM = Vm(address(uint160(uint256(keccak256("hevm cheat code")))));
 
     /// @notice The vAMM of a registered market.
     function vammOf(address registry, bytes32 marketId) internal view returns (address vamm) {
@@ -28,11 +31,12 @@ library SeedLimits {
         require(vamm != address(0), "SeedLimits: market not found");
     }
 
-    /// @notice Deadline for a seed trade (ClearingHouse.openPosition with a deadline): a trade included
-    ///         later than SEED_DEADLINE_SECONDS after the script ran reverts instead of executing
-    ///         against an index its limits were not read at.
+    /// @notice Deadline for a script's trade (every ClearingHouse.openPosition and closePosition takes
+    ///         one): a trade included later than DEADLINE_SECONDS (default SEED_DEADLINE_SECONDS)
+    ///         after the script ran reverts instead of executing against an index its limits were not
+    ///         read at.
     function deadline() internal view returns (uint256) {
-        return block.timestamp + SEED_DEADLINE_SECONDS;
+        return block.timestamp + VM.envOr("DEADLINE_SECONDS", SEED_DEADLINE_SECONDS);
     }
 
     /// @notice The trade fee rate of a registered market, in bps.

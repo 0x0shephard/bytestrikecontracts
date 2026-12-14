@@ -449,9 +449,9 @@ contract AuditFixesPart2Round32_30cTest is BaseTest {
         fundAndDeposit(alice, 100_000 * USDC_UNIT);
         fundAndDeposit(carol, 100_000 * USDC_UNIT);
         vm.prank(alice);
-        clearingHouse.openPosition(ETH_PERP, true, 10 ether, 0);
+        clearingHouse.openPosition(ETH_PERP, true, 10 ether, 0, block.timestamp);
         vm.prank(carol);
-        clearingHouse.openPosition(ETH_PERP, false, 10 ether, 0);
+        clearingHouse.openPosition(ETH_PERP, false, 10 ether, 0, block.timestamp);
     }
 
     /// @notice The publisher keeps the index fresh through a mistyped handover, and the owner takes the
@@ -501,7 +501,7 @@ contract AuditFixesPart2Round32_30cTest is BaseTest {
         vm.prank(pricePublisher);
         multi.updatePrice(ASSET, px);
         vm.prank(alice);
-        clearingHouse.closePosition(ETH_PERP, 10 ether, 0);
+        clearingHouse.closePosition(ETH_PERP, 10 ether, 0, block.timestamp);
 
         // levers live again a week after the last cancelled transfer started
         vm.warp(t0 + 31 minutes + 7 days);
@@ -537,7 +537,7 @@ contract AuditFixesPart2Round32_30cTest is BaseTest {
         u.updatePrice(px);
         clearingHouse.isLiquidatable(carol, ETH_PERP);
         vm.prank(alice);
-        clearingHouse.closePosition(ETH_PERP, 10 ether, 0);
+        clearingHouse.closePosition(ETH_PERP, 10 ether, 0, block.timestamp);
     }
 
     /// @notice A transfer cannot start while the owner is the only one able to publish

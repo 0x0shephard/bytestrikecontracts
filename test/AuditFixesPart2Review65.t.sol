@@ -34,12 +34,12 @@ contract AuditFixesPart2Review65Test is BaseTest {
         // Bob buys ahead of the seed long, which reads its limit at the reserves before his trade
         uint256 maxQuoteIn = SeedLimits.longMaxQuoteIn(v, SEED_SIZE, TRADE_FEE_BPS);
         vm.prank(bob);
-        clearingHouse.openPosition(ETH_PERP, true, FRONT_RUN_SIZE, 0);
+        clearingHouse.openPosition(ETH_PERP, true, FRONT_RUN_SIZE, 0, block.timestamp);
 
         // The seed long now reverts instead of overpaying
         vm.prank(seedLong);
         vm.expectRevert(bytes("slippage"));
-        clearingHouse.openPosition(ETH_PERP, true, SEED_SIZE, maxQuoteIn);
+        clearingHouse.openPosition(ETH_PERP, true, SEED_SIZE, maxQuoteIn, block.timestamp);
         assertEq(getPosition(seedLong).size, 0, "seed filled");
     }
 }

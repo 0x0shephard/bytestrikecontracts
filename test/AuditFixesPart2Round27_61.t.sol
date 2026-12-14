@@ -88,14 +88,14 @@ contract AuditFixesPart2Round27_61Test is BaseTest {
         fundAndDeposit(carol, 200_000e18);
 
         vm.prank(alice);
-        clearingHouse.openPosition(ETH_PERP, true, 10e18, 0);
+        clearingHouse.openPosition(ETH_PERP, true, 10e18, 0, block.timestamp);
         entry = getPosition(alice).entryPriceX18;
         setOraclePrice(entry);
 
         vm.prank(bob);
-        clearingHouse.openPosition(ETH_PERP, true, 60e18, 0);
+        clearingHouse.openPosition(ETH_PERP, true, 60e18, 0, block.timestamp);
         vm.prank(carol);
-        clearingHouse.openPosition(ETH_PERP, false, 10e18, 0);
+        clearingHouse.openPosition(ETH_PERP, false, 10e18, 0, block.timestamp);
         settleFunding(carol);
 
         if (discount == 0) oracle.setSymbolPrice("USDC", 0.5e18);
@@ -168,8 +168,8 @@ contract AuditFixesPart2Round27_61Test is BaseTest {
         fundAndDeposit(carol, 200_000e18);
 
         vm.startPrank(alice);
-        clearingHouse.openPosition(ETH_PERP, true, 10e18, 0);
-        clearingHouse.openPosition(MARKET_B, true, 10e18, 0);
+        clearingHouse.openPosition(ETH_PERP, true, 10e18, 0, block.timestamp);
+        clearingHouse.openPosition(MARKET_B, true, 10e18, 0, block.timestamp);
         vm.stopPrank();
         uint256 entryA = clearingHouse.getPosition(alice, ETH_PERP).entryPriceX18;
         setOraclePrice(entryA);
@@ -179,9 +179,9 @@ contract AuditFixesPart2Round27_61Test is BaseTest {
         clearingHouse.withdraw(address(usdc), free);
 
         vm.prank(bob);
-        clearingHouse.openPosition(ETH_PERP, true, 60e18, 0);
+        clearingHouse.openPosition(ETH_PERP, true, 60e18, 0, block.timestamp);
         vm.prank(carol);
-        clearingHouse.openPosition(ETH_PERP, false, 10e18, 0);
+        clearingHouse.openPosition(ETH_PERP, false, 10e18, 0, block.timestamp);
         settleFunding(carol);
 
         if (haircut) _setHaircut(3_500);
@@ -248,7 +248,7 @@ contract AuditFixesPart2Round27_61Test is BaseTest {
         fundAndDeposit(alice, 2_000e18);
         fundAndDeposit(bob, 200_000e18);
         vm.prank(alice);
-        clearingHouse.openPosition(ETH_PERP, true, 10e18, 0);
+        clearingHouse.openPosition(ETH_PERP, true, 10e18, 0, block.timestamp);
         uint256 topUp = 1_600e18 - getMargin(alice);
         vm.prank(alice);
         clearingHouse.addMargin(ETH_PERP, topUp);
@@ -261,11 +261,11 @@ contract AuditFixesPart2Round27_61Test is BaseTest {
     function _closeHealthy() internal {
         assertFalse(clearingHouse.isLiquidatable(alice, ETH_PERP), "Alice liquidatable before mark move");
         vm.prank(bob);
-        clearingHouse.openPosition(ETH_PERP, false, 30e18, 0);
+        clearingHouse.openPosition(ETH_PERP, false, 30e18, 0, block.timestamp);
         assertFalse(clearingHouse.isLiquidatable(alice, ETH_PERP), "Alice liquidatable after mark move");
 
         vm.prank(alice);
-        clearingHouse.closePosition(ETH_PERP, 10e18, 0);
+        clearingHouse.closePosition(ETH_PERP, 10e18, 0, block.timestamp);
         assertEq(getPosition(alice).size, 0, "healthy position could not close");
         assertGt(getCollateralBalance(alice), 390e18, "balance did not cover loss with surplus");
     }
@@ -293,17 +293,17 @@ contract AuditFixesPart2Round27_61Test is BaseTest {
         fundAndDeposit(alice, 4_000e18);
         fundAndDeposit(bob, 200_000e18);
         vm.prank(alice);
-        clearingHouse.openPosition(ETH_PERP, true, 10e18, 0);
+        clearingHouse.openPosition(ETH_PERP, true, 10e18, 0, block.timestamp);
         oracle.setSymbolPrice("USDC", 0.5e18);
         vm.prank(bob);
-        clearingHouse.openPosition(ETH_PERP, false, 60e18, 0);
+        clearingHouse.openPosition(ETH_PERP, false, 60e18, 0, block.timestamp);
 
         uint256 bal = getCollateralBalance(alice);
         uint256 val = _marginValue(bal);
         uint256 marginBefore = getMargin(alice);
         uint256 slice = marginBefore / 2;
         vm.prank(alice);
-        clearingHouse.closePosition(ETH_PERP, 5e18, 0);
+        clearingHouse.closePosition(ETH_PERP, 5e18, 0, block.timestamp);
         uint256 lossUnits = uint256(-getPosition(alice).realizedPnL);
         uint256 lossMargin = Calculations.mulDivRoundingUp(lossUnits, val, bal);
         assertGt(lossUnits, slice, "par loss does not exceed the slice margin");
