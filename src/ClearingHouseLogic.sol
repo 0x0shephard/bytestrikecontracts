@@ -30,6 +30,11 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
         _views = address(new ClearingHouseViews());
     }
 
+    /// @notice The ClearingHouseViews module this contract forwards to (an immutable of its code)
+    function viewsModule() external view returns (address) {
+        return _views;
+    }
+
     /// @dev Forwards the functions that live in ClearingHouseViews (the views, fillOpen, removeMargin,
     ///      lockMarginTopUp and the open-interest and close-fill checks). Reached only through ClearingHouse's delegatecall, so the second
     ///      delegatecall keeps ClearingHouse's storage, msg.sender and address(this).

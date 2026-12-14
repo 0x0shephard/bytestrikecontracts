@@ -49,7 +49,8 @@ interface IVerifyClearingHouse is IVerifyOwnable {
 ///      MarketRegistry.marketIds and resolved as in MultisigKeyCutover (CutoverBase.cutoverTargets;
 ///      MARKET_IDS and OWNERLESS_ORACLES are optional as there). Asserts ClearingHouse and every
 ///      market's vAMM, fee router and insurance fund are owned by MAIN_ADMIN_MULTISIG, every CuOracle,
-///      the owned contract behind every index oracle and the collateral Oracle by ORACLE_ADMIN_MULTISIG,
+///      every owned contract controlling an index (adapter chain and bound publisher) and the collateral
+///      Oracle by ORACLE_ADMIN_MULTISIG,
 ///      and that MAIN_ADMIN_MULTISIG (not OLD_ADMIN) holds the MarketRegistry and CollateralVault admin
 ///      roles. Also requires PAUSE_GUARDIAN_MULTISIG, NEW_LIQUIDATOR, TREASURY_MULTISIG and (when a
 ///      market reads a CuOracle) ORACLE_PUBLISHER, and asserts that nobody else holds a registry/vault
@@ -62,8 +63,11 @@ interface IVerifyClearingHouse is IVerifyOwnable {
 ///      parameters, and with EXPECT_PARAMS=true requires the EXPECT_* values (see AcceptMultisigOwnership).
 ///      Every MultiAssetOracle / UpdatableETHOracle must publish through ORACLE_PUBLISHER. Requires the
 ///      snapshot MultisigKeyCutover wrote (CUTOVER_SNAPSHOT) and fails on any recorded setting that
-///      differs from it (run it right after the acceptance), and on a proxy implementation other than
-///      EXPECT_CH_IMPL / EXPECT_VAMM_IMPL when set.
+///      differs from it (run it right after the acceptance). Requires the pinned build (EXPECT_CH_IMPL,
+///      EXPECT_VAMM_IMPL, EXPECT_CH_LOGIC, EXPECT_CH_FUNDING, EXPECT_CH_LIQUIDATION, EXPECT_CH_VIEWS and
+///      each one's _CODEHASH) by address and code hash, every incoming key to differ from every retiring
+///      one, and every handed-over contract and the registry/vault default admin to have no transfer
+///      pending and no cooldown left from a cancelled one.
 contract VerifyProtocolKeyState is CutoverBase {
     function run() external view {
         // OLD_ADMIN has no default: it must name the key actually being retired
@@ -77,9 +81,12 @@ contract VerifyProtocolKeyState is CutoverBase {
         _requireNonZero(c.mainAdmin, "MAIN_ADMIN_MULTISIG");
         _requireNonZero(c.oracleAdmin, "ORACLE_ADMIN_MULTISIG");
         _requireNonZero(c.oldAdmin, "OLD_ADMIN");
+        requireFreshKeys(c);
 
         Targets memory t = cutoverTargets(c);
         requireConsistent(c, t);
+        // The audited build, before anything else is reported
+        _requireExpectedImplementations(c, t);
 
         console.log("Protocol key state evidence");
         console.log("old admin:", c.oldAdmin);
@@ -110,6 +117,9 @@ contract VerifyProtocolKeyState is CutoverBase {
         _requireIndexPublishers(t, c.oraclePublisher);
         _checkParams(c, t);
         requireSnapshotUnchanged(c, t);
+        // No transfer pending and no cooldown left from a cancelled one: the multisigs' levers are live
+        _requireMainLeversLive(c, t);
+        _requireOracleLeversLive(c, t);
         console.log("Cutover end state verified.");
     }
 
@@ -172,13 +182,11 @@ contract VerifyProtocolKeyState is CutoverBase {
         address[] memory retiring
     ) internal view {
         IVerifyCuOracle oracle = IVerifyCuOracle(cuOracle);
+        // ORACLE_PUBLISHER is never a retiring key (requireFreshKeys), so nothing is skipped here
         for (uint256 i = 0; i < retiring.length; i++) {
-            if (retiring[i] == oraclePublisher) continue;
             require(!oracle.allowedRoles(retiring[i]), "CuOracle: retired publisher still authorized");
         }
-        if (oldAdmin != oraclePublisher) {
-            require(!oracle.allowedRoles(oldAdmin), "CuOracle: old admin still a publisher");
-        }
+        require(!oracle.allowedRoles(oldAdmin), "CuOracle: old admin still a publisher");
         if (oraclePublisher != address(0)) {
             require(oracle.allowedRoles(oraclePublisher), "CuOracle: new publisher not authorized");
             try oracle.publisherCount() returns (uint256 count) {

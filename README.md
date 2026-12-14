@@ -929,19 +929,33 @@ non-privileged seed wallets (`SEED_LONG_PK`, `SEED_SHORT_PK`) from the environme
   left. `MultisigKeyCutover`, `AcceptMultisigOwnership` and `VerifyProtocolKeyState` read every
   market from `MarketRegistry.marketIds` (`MARKET_IDS`, if set, must match it exactly) and hand
   over, accept and check, for each market, its vAMM, fee router and insurance fund (main multisig;
-  every router's `treasuryAdmin` becomes `TREASURY_MULTISIG`) and the owned contract behind its index
-  and its vAMM's funding oracle (oracle multisig): the oracle itself when it has an owner
-  (`MultiAssetOracle`, `UpdatableETHOracle`), or the `CuOracle` / `MultiAssetOracle` an adapter
-  reads. Every CuOracle found gets the publisher handover above. An index oracle with neither an
-  owner nor a known underlying oracle stops the run unless it is listed in `OWNERLESS_ORACLES`.
+  every router's `treasuryAdmin` becomes `TREASURY_MULTISIG`) and every owned contract that controls
+  its index (oracle multisig; `CutoverBase.indexControllers`). For the registry's oracle and the
+  vAMM's funding oracle, the adapter chain is walked and every contract in it that answers `owner()`
+  is collected (a `CuOracleAdapter` / `MultiAssetOracleAdapter` is followed to the oracle it reads,
+  also past an owned wrapper); separately, the publisher the registry binds the market to is read
+  from the index's `indexSource()`, the registry must list the market's vAMM under it
+  (`indexListeners`), and the publisher and its own chain are collected too. Every CuOracle found
+  gets the publisher handover above, and every other contract with a `publisher()` gets
+  `ORACLE_PUBLISHER` before its transfer starts. An index whose publisher cannot be resolved, or is
+  not the one the registry binds, stops the run, as does a contract with neither an owner nor a known
+  underlying oracle, or a publisher without an owner, unless it is listed in `OWNERLESS_ORACLES`.
   `FeeRouter`, `CuOracle`, `MultiAssetOracle` and `UpdatableETHOracle` freeze their owner levers
   while an ownership transfer is pending (`HandoverOwnable`): the outgoing owner can no longer set
   splits, the fund or the treasury admin, withdraw treasury fees, change a CuOracle parameter, grant
   or revoke publishers, commit or reveal as owner, publish a `MultiAssetOracle` / `UpdatableETHOracle`
-  price, or register or remove an asset, and it cannot cancel or redirect the transfer until
-  `HANDOVER_CANCEL_DELAY` (7 days) after it started. Granted publishers keep publishing; a
-  `MultiAssetOracle` or `UpdatableETHOracle` index is not updated until its new owner accepts, so
-  accept promptly. `MultisigKeyCutover` makes every change before it starts the transfers, and it and
+  price as owner, or register or remove an asset, and it cannot redirect the transfer until
+  `HANDOVER_CANCEL_DELAY` (7 days) after it started. It can take a transfer back at once (to zero or
+  to itself), but the levers then stay frozen until 7 days after the cancelled transfer started,
+  unless the address that finally accepts is the one whose transfer was taken back: that acceptance
+  ends the cooldown, so a cancel and a restart to the same multisig leaves the multisig nothing
+  frozen, while a restart to any other address (one the retiring key controls, or the right address
+  after a typo) stays frozen until the cooldown ends. `MarketRegistry` / `CollateralVault`
+  (`AdminHandoverRules`) apply the same rule to `cancelDefaultAdminTransfer`. The acceptance and the
+  verifier require every accepted contract and the registry/vault default admin to have no transfer
+  pending and no cooldown left. Granted publishers (CuOracle publishers, and the `ORACLE_PUBLISHER`
+  the cutover names on every `MultiAssetOracle` / `UpdatableETHOracle`) keep publishing through the
+  window. `MultisigKeyCutover` makes every change before it starts the transfers, and it and
   `AcceptMultisigOwnership` refuse a router or oracle without the freeze. Both acceptance and
   `VerifyProtocolKeyState` print every router's splits and every CuOracle's parameters, and with
   `EXPECT_PARAMS=true` require `EXPECT_TRADE_TO_FUND_BPS`, `EXPECT_LIQ_TO_FUND_BPS`,
@@ -962,6 +976,33 @@ non-privileged seed wallets (`SEED_LONG_PK`, `SEED_SHORT_PK`) from the environme
   so the acceptance sets every router's `treasuryAdmin` back to `TREASURY_MULTISIG`, repeats the
   liquidator, payout, allowlist and role sweeps, revokes the publisher roster again on every CuOracle
   and requires `ORACLE_PUBLISHER` to be its only publisher; the verifier checks all of these.
+  No incoming key (`MAIN_ADMIN_MULTISIG`, `ORACLE_ADMIN_MULTISIG`, `RISK_PARAM_MULTISIG`,
+  `PAUSE_GUARDIAN_MULTISIG`, `TREASURY_MULTISIG`, `ORACLE_PUBLISHER`, `NEW_LIQUIDATOR`,
+  `ALLOWLIST_MANAGER`) may be `OLD_ADMIN`, `OLD_ORACLE_PUBLISHER`, an `OLD_ORACLE_PUBLISHERS` address,
+  `OLD_LIQUIDATOR` or an `OLD_LIQUIDATORS` address: all three scripts refuse it
+  (`CutoverBase.requireFreshKeys`).
+  The cutover records a snapshot of every owner/admin-settable value (`CUTOVER_SNAPSHOT`) that the
+  acceptance and the verifier require unchanged; that only proves nothing moved after the cutover.
+  What runs must also be the audited build, and all three scripts refuse to run without these pins,
+  each an address plus the keccak256 of its runtime code: `EXPECT_CH_IMPL` /
+  `EXPECT_CH_IMPL_CODEHASH` (the ClearingHouse proxy's implementation), `EXPECT_CH_LOGIC`,
+  `EXPECT_CH_FUNDING`, `EXPECT_CH_LIQUIDATION`, `EXPECT_CH_VIEWS` and their `_CODEHASH` (the modules,
+  read from `ClearingHouse.modules()` and `ClearingHouseLogic.viewsModule()`), and `EXPECT_VAMM_IMPL`
+  / `EXPECT_VAMM_IMPL_CODEHASH` (comma-separated, pairwise: every implementation a vAMM proxy may
+  run). The multisig signers obtain these values independently of the retiring key:
+  1. Check out the audited commit and build it with the repository's `foundry.toml` (same compiler
+     version and settings): `forge build`.
+  2. Take each address from the deployment transaction the multisig reviewed (the implementation
+     deployment and `upgradeToAndCall`), not from the proxy, and read its runtime code:
+     `cast code <address> --rpc-url <rpc>`.
+  3. Compare that code with the compiled runtime code
+     (`forge inspect <Contract> deployedBytecode`), ignoring only the immutable positions listed by
+     `forge inspect <Contract> immutableReferences` (`ClearingHouse`: its logic, funding and
+     liquidation addresses and the UUPS self address; `ClearingHouseLogic`: the views address;
+     `ClearingHouseLiquidation`: the logic and funding addresses; `vAMM`: the UUPS self address), and
+     check that those immutables hold the expected module addresses. The CBOR metadata at the end
+     matches when the sources and settings match.
+  4. Pin the address and `cast keccak $(cast code <address> --rpc-url <rpc>)` of each.
   None of these scripts has a fallback address: `CLEARING_HOUSE`, `MARKET_REGISTRY`,
   `COLLATERAL_VAULT`, `FEE_ROUTER`, `INSURANCE_FUND`, `CU_ORACLE` (zero when no market reads a
   CuOracle), `COLLATERAL_ORACLE` and, for the acceptance and verification, `OLD_ADMIN` must be set.

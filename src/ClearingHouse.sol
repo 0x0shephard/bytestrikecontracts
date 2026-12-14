@@ -286,6 +286,12 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
         _disableInitializers();
     }
 
+    /// @notice The modules this implementation delegates to (immutables of its code), so an operator can
+    ///         compare each address and code hash with an independently built release.
+    function modules() external view returns (address logic, address funding, address liquidation) {
+        return (_logic, _funding, _liquidation);
+    }
+
     /// @notice Initializer replacing constructor for upgradeable deployment.
     /// @param _vault The address of the CollateralVault contract.
     /// @param _marketRegistry The address of the MarketRegistry contract.

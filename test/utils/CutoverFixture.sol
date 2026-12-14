@@ -14,6 +14,7 @@ import {MultiAssetOracle} from "../../src/Oracle/MultiAssetOracle.sol";
 import {MultiAssetOracleAdapter} from "../../src/Oracle/MultiAssetOracleAdapter.sol";
 import {UpdatableETHOracle} from "../../src/Oracle/UpdatableETHOracle.sol";
 import {CutoverBase} from "../../script/CutoverBase.sol";
+import {ClearingHouseLogic} from "../../src/ClearingHouseLogic.sol";
 
 /// @notice A local deployment with every kind of market the key cutover has to find: the base
 ///         ETH-PERP market (an ownerless mock index), a market with its own fee router and insurance
@@ -55,6 +56,10 @@ abstract contract CutoverFixture is BaseTest {
     /// @dev The snapshot the last cutover recorded (abi-encoded labels and values), passed to the
     ///      acceptance and the verifier by _config()
     bytes internal _snapBlob;
+
+    /// @dev The audited build the scripts are pinned to (abi-encoded CutoverBase.ImplementationPins),
+    ///      taken from the deployment at the end of setUp
+    bytes internal _pinsBlob;
 
     function setUp() public virtual override {
         super.setUp();
@@ -104,6 +109,44 @@ abstract contract CutoverFixture is BaseTest {
         cuOracle2.updatePrices(A100_ASSET, 3e18, bytes32(uint256(1)));
         cuOracle.updatePrices(B200_ASSET, 5e18, bytes32(uint256(1)));
         vm.stopPrank();
+        _pinCurrentBuild();
+    }
+
+    /// @dev Pins the ClearingHouse implementation and modules and every vAMM implementation deployed
+    ///      now as the audited build (EXPECT_* in the scripts)
+    function _pinCurrentBuild() internal {
+        _pinsBlob = abi.encode(_currentPins());
+    }
+
+    function _currentPins() internal view returns (CutoverBase.ImplementationPins memory p) {
+        p.chImpl = _implementationOf(address(clearingHouse));
+        p.chImplCodehash = p.chImpl.codehash;
+        (p.logic, p.funding, p.liquidation) = clearingHouse.modules();
+        p.views = ClearingHouseLogic(p.logic).viewsModule();
+        p.logicCodehash = p.logic.codehash;
+        p.fundingCodehash = p.funding.codehash;
+        p.liquidationCodehash = p.liquidation.codehash;
+        p.viewsCodehash = p.views.codehash;
+        address[] memory vamms = _allVamms();
+        p.vammImpls = new address[](vamms.length);
+        p.vammImplCodehashes = new bytes32[](vamms.length);
+        for (uint256 i = 0; i < vamms.length; i++) {
+            p.vammImpls[i] = _implementationOf(vamms[i]);
+            p.vammImplCodehashes[i] = p.vammImpls[i].codehash;
+        }
+    }
+
+    function _implementationOf(address proxy) internal view returns (address) {
+        return address(
+            uint160(uint256(vm.load(proxy, 0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc)))
+        );
+    }
+
+    /// @dev Every registered market's vAMM proxy
+    function _allVamms() internal view returns (address[] memory list) {
+        uint256 n = marketRegistry.marketCount();
+        list = new address[](n);
+        for (uint256 i = 0; i < n; i++) list[i] = marketRegistry.getMarket(marketRegistry.marketIds(i)).vamm;
     }
 
     function _addMarket(bytes32 id, address indexOracle, uint256 price, address router, address fund)
@@ -230,6 +273,7 @@ abstract contract CutoverFixture is BaseTest {
         if (_snapBlob.length != 0) {
             (c.snapshot.labels, c.snapshot.values) = abi.decode(_snapBlob, (string[], bytes32[]));
         }
+        if (_pinsBlob.length != 0) c.pins = abi.decode(_pinsBlob, (CutoverBase.ImplementationPins));
     }
 
     /// @dev Keeps the snapshot a cutover returned for later _config() calls

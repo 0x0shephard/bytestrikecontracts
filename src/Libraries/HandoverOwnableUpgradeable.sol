@@ -10,7 +10,8 @@ import {Ownable2StepUpgradeable} from "@openzeppelin/contracts-upgradeable/acces
 ///      gated by onlyActiveOwner (and _authorizeUpgrade) reverts, so what the new owner accepts is what
 ///      was configured, and running, when the transfer started. A mistyped transfer can be taken back at
 ///      once (to zero or the current owner), but the levers then stay frozen until
-///      HANDOVER_CANCEL_DELAY after its start, whoever owns the proxy by then; redirecting a pending
+///      HANDOVER_CANCEL_DELAY after its start, whoever owns the proxy by then, unless the address that
+///      accepts is the one whose transfer was taken back (then the cooldown ends); redirecting a pending
 ///      transfer to another address is refused for that delay. The new owner may accept at any time
 ///      (Ownable2Step has no delay), which ends the freeze of an uncancelled transfer.
 ///      The handover state lives in an ERC-7201 namespaced slot, like OpenZeppelin's own owner and
@@ -23,7 +24,12 @@ abstract contract HandoverOwnableUpgradeable is Ownable2StepUpgradeable {
     struct HandoverOwnableStorage {
         uint256 handoverStartedAt;
         uint256 handoverCooldownUntil;
+        /// @dev Appended: the pending owner whose transfer was taken back during the current cooldown
+        address handoverCancelledTo;
     }
+
+    /// @dev handoverCancelledTo once transfers to two different addresses were taken back in one cooldown
+    address internal constant HANDOVER_CANCELLED_MIXED = address(1);
 
     // keccak256(abi.encode(uint256(keccak256("bytestrike.storage.HandoverOwnable")) - 1)) & ~bytes32(uint256(0xff))
     bytes32 private constant HANDOVER_STORAGE_LOCATION =
@@ -59,6 +65,13 @@ abstract contract HandoverOwnableUpgradeable is Ownable2StepUpgradeable {
         return _getHandoverStorage().handoverCooldownUntil;
     }
 
+    /// @notice The pending owner whose transfer was taken back during the current cooldown
+    ///         (HANDOVER_CANCELLED_MIXED once transfers to different addresses were taken back). Its
+    ///         acceptance of a later transfer ends the cooldown.
+    function handoverCancelledTo() public view returns (address) {
+        return _getHandoverStorage().handoverCancelledTo;
+    }
+
     /// @notice Starts a transfer. While one is pending: naming the same pending owner again leaves it as
     ///         it is; naming zero or the current owner takes it back (the levers stay frozen until
     ///         HANDOVER_CANCEL_DELAY after its start); naming another address is refused until then.
@@ -69,6 +82,8 @@ abstract contract HandoverOwnableUpgradeable is Ownable2StepUpgradeable {
             if (newOwner == pending) return;
             uint256 frozenUntil = $.handoverStartedAt + HANDOVER_CANCEL_DELAY;
             if (newOwner == address(0) || newOwner == owner()) {
+                if (block.timestamp >= $.handoverCooldownUntil) $.handoverCancelledTo = pending;
+                else if ($.handoverCancelledTo != pending) $.handoverCancelledTo = HANDOVER_CANCELLED_MIXED;
                 if (frozenUntil > $.handoverCooldownUntil) $.handoverCooldownUntil = frozenUntil;
                 $.handoverStartedAt = 0;
                 super.transferOwnership(address(0));
@@ -81,6 +96,18 @@ abstract contract HandoverOwnableUpgradeable is Ownable2StepUpgradeable {
         $.handoverStartedAt = block.timestamp;
         super.transferOwnership(newOwner);
         emit HandoverStarted(newOwner, block.timestamp);
+    }
+
+    /// @notice Accepts the pending transfer. When the new owner is the address whose transfer was taken
+    ///         back during the current cooldown, the cooldown ends: it only keeps the outgoing owner, or
+    ///         an address it redirected to, from acting after a cancel.
+    function acceptOwnership() public virtual override {
+        super.acceptOwnership();
+        HandoverOwnableStorage storage $ = _getHandoverStorage();
+        if ($.handoverCancelledTo == msg.sender) {
+            delete $.handoverCooldownUntil;
+            delete $.handoverCancelledTo;
+        }
     }
 
     function _checkActiveOwner() internal view {

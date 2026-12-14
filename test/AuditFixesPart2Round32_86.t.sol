@@ -134,6 +134,8 @@ contract AuditFixesPart2Round32_86Test is CutoverFixture {
         c.oldAdmin = mainMs;
         c.mainAdmin = deployer;
         c.riskParamAdmin = deployer;
+        // the retiring key here is mainMs: deployer, an incoming key, cannot also be a retiring publisher
+        c.oldOraclePublisher = mainMs;
         c.acceptOracles = false;
         // the handover by hand records its own snapshot, as MultisigKeyCutover would
         c.snapshot = cutover.stateSnapshot(c, cutover.cutoverTargets(c));

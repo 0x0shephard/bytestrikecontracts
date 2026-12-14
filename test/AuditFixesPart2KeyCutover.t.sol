@@ -8,6 +8,7 @@ import {CuOracleAdapter} from "../src/Oracle/CuOracleAdapter.sol";
 import {MultisigKeyCutover} from "../script/MultisigKeyCutover.s.sol";
 import {AcceptMultisigOwnership} from "../script/AcceptMultisigOwnership.s.sol";
 import {VerifyProtocolKeyState} from "../script/VerifyProtocolKeyState.s.sol";
+import {ClearingHouseLogic} from "../src/ClearingHouseLogic.sol";
 
 /// @notice Runs the key cutover scripts against a locally deployed protocol (Cyfrin bytestrike part 2).
 /// @dev Scripts broadcast from DEFAULT_SENDER in tests, so it plays the deployer EOA. Everything runs in a
@@ -112,6 +113,28 @@ contract AuditFixesPart2KeyCutoverTest is BaseTest {
         vm.setEnv("NEW_LIQUIDATOR", vm.toString(liquidator));
         // Where the cutover writes its snapshot and the later scripts read it
         vm.setEnv("CUTOVER_SNAPSHOT", SNAPSHOT_PATH);
+        _setPinEnv();
+    }
+
+    /// @dev Pins the deployed ClearingHouse implementation, its modules and the vAMM implementation as
+    ///      the audited build (in production these come from an independent build, see README)
+    function _setPinEnv() internal {
+        bytes32 slot = 0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc;
+        address chImpl = address(uint160(uint256(vm.load(address(clearingHouse), slot))));
+        address vImpl = address(uint160(uint256(vm.load(address(vamm), slot))));
+        (address logic, address funding, address liquidation) = clearingHouse.modules();
+        address views = ClearingHouseLogic(logic).viewsModule();
+        _pin("EXPECT_CH_IMPL", chImpl);
+        _pin("EXPECT_VAMM_IMPL", vImpl);
+        _pin("EXPECT_CH_LOGIC", logic);
+        _pin("EXPECT_CH_FUNDING", funding);
+        _pin("EXPECT_CH_LIQUIDATION", liquidation);
+        _pin("EXPECT_CH_VIEWS", views);
+    }
+
+    function _pin(string memory name, address a) internal {
+        vm.setEnv(name, vm.toString(a));
+        vm.setEnv(string.concat(name, "_CODEHASH"), vm.toString(a.codehash));
     }
 
     string internal constant SNAPSHOT_PATH = "deployments/.cutover-snapshot-keycutover-test.json";
@@ -198,6 +221,8 @@ contract AuditFixesPart2KeyCutoverTest is BaseTest {
         vm.setEnv("MAIN_ADMIN_MULTISIG", vm.toString(deployer));
         vm.setEnv("ORACLE_ADMIN_MULTISIG", vm.toString(deployer));
         vm.setEnv("OLD_ADMIN", vm.toString(mainMs));
+        // the retiring key is now mainMs; the incoming deployer key cannot also be a retiring publisher
+        vm.setEnv("OLD_ORACLE_PUBLISHER", vm.toString(mainMs));
         _warpPastAdminDelay();
 
         new AcceptMultisigOwnership().run();

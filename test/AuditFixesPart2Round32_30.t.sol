@@ -159,6 +159,8 @@ contract AuditFixesPart2Round32_30Test is CutoverFixture {
         c.mainAdmin = deployer;
         c.oracleAdmin = deployer;
         c.oldOraclePublisher = mainMs;
+        // mainMs is the retiring key here, so it cannot stay the risk multisig either
+        c.riskParamAdmin = deployer;
         _multisigsAcceptByHand();
 
         address[] memory main = _mainOwnables();
@@ -373,7 +375,8 @@ contract AuditFixesPart2Round32_30Test is CutoverFixture {
         vm.store(address(clearingHouse), implSlot, bytes32(uint256(uint160(address(new ClearingHouse(address(new ClearingHouseLogic()), address(new ClearingHouseFunding())))))));
         CutoverBase.Config memory c = _config();
         AcceptMultisigOwnership accept = new AcceptMultisigOwnership();
-        vm.expectRevert(bytes("cutover snapshot: changed since the cutover: ClearingHouse implementation"));
+        // the mandatory implementation pins catch it before the snapshot comparison
+        vm.expectRevert(bytes("ClearingHouse implementation != EXPECT_CH_IMPL"));
         accept.execute(c);
         vm.store(address(clearingHouse), implSlot, realImpl);
 
@@ -407,12 +410,13 @@ contract AuditFixesPart2Round32_30Test is CutoverFixture {
 
         _snapBlob = "";
         CutoverBase.Config memory c = _config();
-        c.expectChImpl = address(0xBEEF);
+        address chImpl = c.pins.chImpl;
+        c.pins.chImpl = address(0xBEEF);
         vm.expectRevert(bytes("ClearingHouse implementation != EXPECT_CH_IMPL"));
         verifier.execute(c);
-        c.expectChImpl = cutover.implementationOf(address(clearingHouse));
-        c.expectVammImpl = address(0xBEEF);
-        vm.expectRevert(bytes("vAMM implementation != EXPECT_VAMM_IMPL"));
+        c.pins.chImpl = chImpl;
+        c.pins.vammImpls[0] = address(0xBEEF);
+        vm.expectRevert(bytes(string.concat("vAMM implementation != EXPECT_VAMM_IMPL: ", vm.toString(address(vamm)))));
         verifier.execute(c);
     }
 }

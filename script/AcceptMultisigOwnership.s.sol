@@ -60,8 +60,9 @@ interface IAcceptClearingHouse {
 ///   with the registry's markets (CutoverBase.requireConsistent)
 ///
 /// Markets are read from MarketRegistry.marketIds and resolved exactly as MultisigKeyCutover does
-/// (CutoverBase.cutoverTargets): every market's vAMM, fee router and insurance fund, and the owned
-/// contract behind every index oracle.
+/// (CutoverBase.cutoverTargets): every market's vAMM, fee router and insurance fund, and every owned
+/// contract controlling an index (each owned contract in the adapter chain and the publisher the
+/// registry binds the market to).
 ///
 /// Optional env:
 /// - MARKET_IDS: if set, must name exactly the registry's markets
@@ -92,8 +93,15 @@ interface IAcceptClearingHouse {
 ///   wrote. Required: before accepting anything, every recorded setting (proxy implementations and code
 ///   hashes, ClearingHouse modules and market settings, vAMM parameters, registry market configs, router
 ///   splits, fund grants, oracle publishers and parameters, vault collateral configs, collateral feeds)
-///   must be unchanged, or the run stops naming the setting. EXPECT_CH_IMPL / EXPECT_VAMM_IMPL, when set,
-///   pin the proxies' implementations as well.
+///   must be unchanged, or the run stops naming the setting.
+/// - EXPECT_CH_IMPL, EXPECT_VAMM_IMPL, EXPECT_CH_LOGIC, EXPECT_CH_FUNDING, EXPECT_CH_LIQUIDATION,
+///   EXPECT_CH_VIEWS and each one's _CODEHASH (required, as in MultisigKeyCutover): the audited build,
+///   checked by address and runtime code hash before anything is accepted.
+///
+/// Every incoming key must differ from every retiring one (CutoverBase.requireFreshKeys). After
+/// accepting, the run requires every accepted contract, and the registry/vault default admin, to have
+/// no transfer pending and no cooldown left from a cancelled transfer, so the multisigs' levers are
+/// live.
 ///
 /// Every accepted contract is checked to be owned by its expected owner before the run ends.
 contract AcceptMultisigOwnership is CutoverBase {
@@ -115,6 +123,7 @@ contract AcceptMultisigOwnership is CutoverBase {
         console.log("oracle admin:", c.oracleAdmin);
 
         _requireNonZero(c.oldAdmin, "OLD_ADMIN");
+        requireFreshKeys(c);
         Targets memory t = cutoverTargets(c);
         requireConsistent(c, t);
 
@@ -180,6 +189,12 @@ contract AcceptMultisigOwnership is CutoverBase {
         }
 
         vm.stopBroadcast();
+
+        // Nothing accepted may be left pending or frozen: a transfer taken back and restarted, or a
+        // cancelled default admin transfer, could otherwise leave the multisig's levers frozen for days
+        if (c.acceptMain) _requireMainLeversLive(c, t);
+        if (c.acceptOracles) _requireOracleLeversLive(c, t);
+        console.log("Every accepted contract: no transfer pending, no cooldown left.");
     }
 
     /// @dev What the old key granted to other addresses, revoked again now that the multisig owns the

@@ -11,8 +11,11 @@ import {Ownable2Step} from "@openzeppelin/contracts/access/Ownable2Step.sol";
 ///      A transfer to a wrong address can be taken back at once (transferOwnership to zero or to the
 ///      current owner), so a mistyped handover never strands the contract, but taking it back does not
 ///      reopen the levers: they stay frozen until HANDOVER_CANCEL_DELAY after the cancelled transfer
-///      started, whoever owns the contract by then. The outgoing owner therefore cannot use a cancel,
-///      or a cancel and a new transfer to an address it controls, to change anything in the window.
+///      started, unless the address that accepts ownership is the one whose transfer was taken back
+///      (the cooldown binds the outgoing owner, not the owner it was handing over to). The outgoing
+///      owner therefore cannot use a cancel, or a cancel and a new transfer to another address it
+///      controls, to change anything in the window, while a transfer taken back and restarted to the
+///      same new owner leaves that owner nothing frozen once it accepts.
 ///      Redirecting a pending transfer straight to another address is refused for the same delay.
 ///      Contracts with a price or publishing role keep it outside these levers, so a handover never
 ///      stops prices.
@@ -24,6 +27,13 @@ abstract contract HandoverOwnable is Ownable2Step {
     uint256 public handoverStartedAt;
     /// @notice Until when the owner levers stay frozen after a transfer was taken back
     uint256 public handoverCooldownUntil;
+    /// @notice The pending owner whose transfer was taken back during the current cooldown
+    ///         (HANDOVER_CANCELLED_MIXED once transfers to different addresses were taken back). Its
+    ///         acceptance of a later transfer ends the cooldown.
+    address public handoverCancelledTo;
+
+    /// @dev handoverCancelledTo once transfers to two different addresses were taken back in one cooldown
+    address internal constant HANDOVER_CANCELLED_MIXED = address(1);
 
     error OwnershipHandoverPending();
     error HandoverNotCancellable();
@@ -46,6 +56,8 @@ abstract contract HandoverOwnable is Ownable2Step {
             if (newOwner == pending) return;
             uint256 frozenUntil = handoverStartedAt + HANDOVER_CANCEL_DELAY;
             if (newOwner == address(0) || newOwner == owner()) {
+                if (block.timestamp >= handoverCooldownUntil) handoverCancelledTo = pending;
+                else if (handoverCancelledTo != pending) handoverCancelledTo = HANDOVER_CANCELLED_MIXED;
                 if (frozenUntil > handoverCooldownUntil) handoverCooldownUntil = frozenUntil;
                 handoverStartedAt = 0;
                 super.transferOwnership(address(0));
@@ -59,6 +71,17 @@ abstract contract HandoverOwnable is Ownable2Step {
         handoverStartedAt = block.timestamp;
         super.transferOwnership(newOwner);
         emit HandoverStarted(newOwner, block.timestamp);
+    }
+
+    /// @notice Accepts the pending transfer. When the new owner is the address whose transfer was taken
+    ///         back during the current cooldown, the cooldown ends: it only keeps the outgoing owner, or
+    ///         an address it redirected to, from acting after a cancel.
+    function acceptOwnership() public virtual override {
+        super.acceptOwnership();
+        if (handoverCancelledTo == msg.sender) {
+            delete handoverCooldownUntil;
+            delete handoverCancelledTo;
+        }
     }
 
     /// @dev The owner while its levers are live, else zero: the outgoing owner has no special rights

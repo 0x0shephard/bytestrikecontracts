@@ -86,14 +86,27 @@ interface IClearingHouseAdmin is IOwnableDirect {
 ///   run instead of falling back to another chain's address. The set must agree with itself and with the
 ///   registry's markets (CutoverBase.requireConsistent) before anything is sent.
 ///
+/// - EXPECT_CH_IMPL, EXPECT_VAMM_IMPL, EXPECT_CH_LOGIC, EXPECT_CH_FUNDING, EXPECT_CH_LIQUIDATION,
+///   EXPECT_CH_VIEWS and, for each, <NAME>_CODEHASH: the audited build, obtained independently of the
+///   deployed state (see README, "Key cutover"). The ClearingHouse proxy, every vAMM proxy and every
+///   ClearingHouse module must match by address and runtime code hash, here, on acceptance and in the
+///   verifier; a missing pin stops the run.
+///
+/// No incoming key (the multisigs, ORACLE_PUBLISHER, NEW_LIQUIDATOR, ALLOWLIST_MANAGER) may equal
+/// OLD_ADMIN, OLD_ORACLE_PUBLISHER, an OLD_ORACLE_PUBLISHERS address, OLD_LIQUIDATOR or an
+/// OLD_LIQUIDATORS address (CutoverBase.requireFreshKeys).
+///
 /// Every market is read from MarketRegistry.marketIds, and for each market the run hands over its vAMM,
 /// its fee router and its insurance fund (to MAIN_ADMIN_MULTISIG; every router's treasuryAdmin is set to
-/// TREASURY_MULTISIG) and the owned contract behind its index oracle and its vAMM's funding oracle (to
-/// ORACLE_ADMIN_MULTISIG): the oracle itself when it has an owner (MultiAssetOracle,
-/// UpdatableETHOracle, ...), or the CuOracle / MultiAssetOracle a CuOracleAdapter /
-/// MultiAssetOracleAdapter reads. Every CuOracle found that way gets the same publisher handover as
-/// CU_ORACLE. An index oracle with neither an owner nor a known underlying oracle fails the run unless
-/// it is listed in OWNERLESS_ORACLES.
+/// TREASURY_MULTISIG) and every owned contract that controls its index (to ORACLE_ADMIN_MULTISIG):
+/// for the registry's oracle and the vAMM's funding oracle, every contract in the adapter chain that
+/// has an owner (a CuOracleAdapter / MultiAssetOracleAdapter is followed to the oracle it reads, past
+/// any owned wrapper), and the publisher MarketRegistry binds the market to (the index's indexSource(),
+/// which the registry must list the vAMM under) with its own chain (CutoverBase.indexControllers).
+/// Every CuOracle found that way gets the same publisher handover as CU_ORACLE, and every other one
+/// with a publisher() gets ORACLE_PUBLISHER. An index whose publisher cannot be resolved stops the run,
+/// as does a contract with neither an owner nor a known underlying oracle, or a publisher without an
+/// owner, unless it is listed in OWNERLESS_ORACLES.
 ///
 /// Optional env:
 /// - MARKET_IDS: if set, must name exactly the registry's markets (a cross-check of a runbook list)
@@ -132,7 +145,10 @@ interface IClearingHouseAdmin is IOwnableDirect {
 /// HandoverOwnableUpgradeable), and the registry and vault freeze their default admin powers while the
 /// default admin transfer is pending (AdminHandoverRules). The retiring key cannot redirect a transfer for
 /// 7 days; it can take one back at once (for a mistyped address), but the levers then stay frozen until
-/// 7 days after its start. Prices keep flowing: CuOracle publishers and the ORACLE_PUBLISHER this run
+/// 7 days after its start, unless the address that finally accepts is the one whose transfer was taken
+/// back (a cancel and a restart to the same multisig leaves the multisig nothing frozen once it
+/// accepts; the acceptance and the verifier require every accepted contract to have no transfer
+/// pending and no cooldown left). Prices keep flowing: CuOracle publishers and the ORACLE_PUBLISHER this run
 /// names on every MultiAssetOracle / UpdatableETHOracle are not owner levers, and the run first requires
 /// every market's index to be readable. Emergencies stay covered: PAUSE_GUARDIAN_MULTISIG can pause
 /// markets and MAIN_ADMIN_MULTISIG (vault admin, market admin) can pause collateral and unpause markets
@@ -143,8 +159,8 @@ interface IClearingHouseAdmin is IOwnableDirect {
 /// risk settings, vAMM parameters, registry market configs, router splits, fund grants, oracle
 /// publishers and parameters, vault collateral configs, collateral feeds and stale periods) and writes
 /// it to CUTOVER_SNAPSHOT (default deployments/cutover-snapshot-<chainid>.json). AcceptMultisigOwnership
-/// and VerifyProtocolKeyState require it and fail on any difference. EXPECT_CH_IMPL / EXPECT_VAMM_IMPL
-/// optionally pin the proxies' implementations independently.
+/// and VerifyProtocolKeyState require it and fail on any difference. The snapshot only proves nothing
+/// changed after the cutover; the EXPECT_* implementation pins prove what runs is the audited build.
 ///
 /// The run ends with end-state checks and reverts unless every handed-over contract (each market's
 /// vAMM, router, fund and index oracle owner included) is owned by, or pending to, its new owner and
@@ -168,6 +184,8 @@ contract MultisigKeyCutover is CutoverBase {
         _requireNonZero(c.pauseGuardian, "PAUSE_GUARDIAN_MULTISIG");
         _requireNonZero(c.riskParamAdmin, "RISK_PARAM_MULTISIG");
         _requireNonZero(c.newLiquidator, "NEW_LIQUIDATOR");
+        // No incoming key may be a retiring one
+        requireFreshKeys(c);
 
         console.log("Multisig key cutover");
         console.log("old admin:", c.oldAdmin);
@@ -365,8 +383,9 @@ contract MultisigKeyCutover is CutoverBase {
     }
 
     /// @dev A MultiAssetOracle / UpdatableETHOracle publishes through ORACLE_PUBLISHER from now on: its
-    ///      rights are not owner levers, so prices keep flowing during the handover, and the retiring
-    ///      key stops publishing
+    ///      rights are not owner levers, so prices keep flowing during the handover. The retiring key
+    ///      keeps no publishing right on it once its transfer is accepted (an owner may publish only
+    ///      while its levers are live, and ORACLE_PUBLISHER is never a retiring key)
     function _handOverIndexPublisher(address oracle, address oraclePublisher) internal {
         try ICutoverIndexPublisher(oracle).publisher() returns (address current) {
             if (current != oraclePublisher) {

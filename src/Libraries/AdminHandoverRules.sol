@@ -15,7 +15,9 @@ import {AccessControlDefaultAdminRules} from "@openzeppelin/contracts/access/ext
 ///      an emergency.
 ///      A transfer to a wrong address can be cancelled at once, but the default admin powers then stay
 ///      frozen until HANDOVER_CANCEL_DELAY after the cancelled transfer's schedule, whoever is admin by
-///      then; redirecting a pending transfer straight to another admin is refused for the same delay.
+///      then, unless the admin that accepts is the one whose transfer was cancelled (then the cooldown
+///      ends: it binds the outgoing admin, not the admin it was handing over to); redirecting a pending
+///      transfer straight to another admin is refused for the same delay.
 ///      Naming the pending admin again changes nothing.
 abstract contract AdminHandoverRules is AccessControlDefaultAdminRules {
     /// @notice How long after a transfer's schedule the default admin powers stay frozen (and the
@@ -24,6 +26,13 @@ abstract contract AdminHandoverRules is AccessControlDefaultAdminRules {
 
     /// @notice Until when the default admin powers stay frozen after a transfer was cancelled
     uint256 public adminHandoverCooldownUntil;
+    /// @notice The pending admin whose transfer was cancelled during the current cooldown
+    ///         (ADMIN_HANDOVER_CANCELLED_MIXED once transfers to different admins were cancelled). Its
+    ///         acceptance of a later transfer ends the cooldown.
+    address public adminHandoverCancelledTo;
+
+    /// @dev adminHandoverCancelledTo once transfers to two different admins were cancelled in one cooldown
+    address internal constant ADMIN_HANDOVER_CANCELLED_MIXED = address(1);
 
     error AdminHandoverPending();
     error HandoverNotCancellable();
@@ -48,9 +57,21 @@ abstract contract AdminHandoverRules is AccessControlDefaultAdminRules {
         (address pending, uint48 schedule) = pendingDefaultAdmin();
         if (pending != address(0)) {
             uint256 frozenUntil = uint256(schedule) + HANDOVER_CANCEL_DELAY;
+            if (block.timestamp >= adminHandoverCooldownUntil) adminHandoverCancelledTo = pending;
+            else if (adminHandoverCancelledTo != pending) adminHandoverCancelledTo = ADMIN_HANDOVER_CANCELLED_MIXED;
             if (frozenUntil > adminHandoverCooldownUntil) adminHandoverCooldownUntil = frozenUntil;
         }
         _cancelDefaultAdminTransfer();
+    }
+
+    /// @notice Accepts the pending default admin transfer. When the new admin is the one whose transfer
+    ///         was cancelled during the current cooldown, the cooldown ends.
+    function acceptDefaultAdminTransfer() public virtual override {
+        super.acceptDefaultAdminTransfer();
+        if (adminHandoverCancelledTo == msg.sender) {
+            delete adminHandoverCooldownUntil;
+            delete adminHandoverCancelledTo;
+        }
     }
 
     /// @dev DEFAULT_ADMIN_ROLE does not pass while a default admin transfer is pending or cooling down

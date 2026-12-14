@@ -94,7 +94,33 @@ interface ICutoverFundBindings {
 ///      freeze while a transfer is pending, and the transfer cannot be cancelled for a week
 interface ICutoverHandover {
     function handoverStartedAt() external view returns (uint256);
+    function handoverCooldownUntil() external view returns (uint256);
     function HANDOVER_CANCEL_DELAY() external view returns (uint256);
+}
+
+/// @dev AdminHandoverRules (MarketRegistry, CollateralVault)
+interface ICutoverAdminHandover {
+    function pendingDefaultAdmin() external view returns (address newAdmin, uint48 schedule);
+    function adminHandoverCooldownUntil() external view returns (uint256);
+}
+
+/// @dev The index oracle extension the registry requires: the publisher it binds the market to
+interface ICutoverIndexSource {
+    function indexSource() external view returns (address publisher, bytes32 assetId);
+}
+
+/// @dev The vAMMs the registry pokes when `publisher` publishes `assetId`
+interface ICutoverIndexListeners {
+    function indexListeners(address publisher, bytes32 assetId) external view returns (address[] memory);
+}
+
+/// @dev ClearingHouse implementation modules (immutables of its code)
+interface ICutoverClearingHouseModules {
+    function modules() external view returns (address logic, address funding, address liquidation);
+}
+
+interface ICutoverLogicModules {
+    function viewsModule() external view returns (address);
 }
 
 /// @dev The settings the retiring key could otherwise have moved during the window
@@ -219,8 +245,9 @@ interface ISnapCollateralOracle {
 /// @dev Everything a market depends on is read from the registry itself, never from a hand-written
 ///      list: the market ids come from MarketRegistry.marketIds (so a market cannot be left out),
 ///      and for each market its vAMM, its fee router, its insurance fund and the owned contracts
-///      behind its index oracle (the registry's oracle and the vAMM's funding oracle, resolving
-///      CuOracleAdapter and MultiAssetOracleAdapter to the oracle they read). The env FEE_ROUTER,
+///      controlling its index (for the registry's oracle and the vAMM's funding oracle: every owned
+///      contract in the adapter chain, and the publisher the registry binds the market to, see
+///      indexControllers). The env FEE_ROUTER,
 ///      INSURANCE_FUND and CU_ORACLE are added to the same sets, so the three scripts hand over,
 ///      accept and check one identical set.
 ///      Each script reads the environment once into a Config (loadConfig) and runs from it
@@ -269,10 +296,29 @@ abstract contract CutoverBase is Script {
         /// @dev The state MultisigKeyCutover recorded when it started the handovers. Required by
         ///      AcceptMultisigOwnership and VerifyProtocolKeyState, which fail on any difference.
         Snapshot snapshot;
-        /// @dev Optional independent pins: the implementation every proxy must run (EXPECT_CH_IMPL,
-        ///      EXPECT_VAMM_IMPL; zero = not pinned)
-        address expectChImpl;
-        address expectVammImpl;
+        /// @dev The audited build every proxy and ClearingHouse module must run, by address and code
+        ///      hash (EXPECT_CH_IMPL, EXPECT_VAMM_IMPL, EXPECT_CH_LOGIC, EXPECT_CH_FUNDING,
+        ///      EXPECT_CH_LIQUIDATION, EXPECT_CH_VIEWS and each one's _CODEHASH). Required by all three
+        ///      scripts: the snapshot alone would take whatever runs at the cutover as the reference.
+        ImplementationPins pins;
+    }
+
+    /// @notice The independently verified build: each address and the keccak256 of its runtime code.
+    struct ImplementationPins {
+        address chImpl;
+        bytes32 chImplCodehash;
+        /// @dev Every vAMM implementation the markets may run (EXPECT_VAMM_IMPL, comma-separated) and its
+        ///      code hash at the same position (EXPECT_VAMM_IMPL_CODEHASH)
+        address[] vammImpls;
+        bytes32[] vammImplCodehashes;
+        address logic;
+        bytes32 logicCodehash;
+        address funding;
+        bytes32 fundingCodehash;
+        address liquidation;
+        bytes32 liquidationCodehash;
+        address views;
+        bytes32 viewsCodehash;
     }
 
     /// @notice A recorded value per setting: `values[i]` is the hash of what `labels[i]` names.
@@ -301,7 +347,9 @@ abstract contract CutoverBase is Script {
         address[] vamms;
         address[] routers;
         address[] funds;
-        /// @dev Owned index oracles other than CuOracles (MultiAssetOracle, UpdatableETHOracle, ...)
+        /// @dev Owned contracts controlling an index, other than CuOracles: every owned contract in each
+        ///      index's adapter chain and the publisher the registry binds the market to
+        ///      (MultiAssetOracle, UpdatableETHOracle, an owned wrapper, ...)
         address[] oracles;
         /// @dev CuOracles: owned, and with a publisher roster
         address[] cuOracles;
@@ -356,8 +404,20 @@ abstract contract CutoverBase is Script {
         c.snapshotPath = vm.envOr(
             "CUTOVER_SNAPSHOT", string.concat("deployments/cutover-snapshot-", vm.toString(block.chainid), ".json")
         );
-        c.expectChImpl = vm.envOr("EXPECT_CH_IMPL", address(0));
-        c.expectVammImpl = vm.envOr("EXPECT_VAMM_IMPL", address(0));
+        // Read as optional so a missing pin is reported by name (_requireExpectedImplementations)
+        ImplementationPins memory p = c.pins;
+        p.chImpl = vm.envOr("EXPECT_CH_IMPL", address(0));
+        p.chImplCodehash = vm.envOr("EXPECT_CH_IMPL_CODEHASH", bytes32(0));
+        p.vammImpls = vm.envOr("EXPECT_VAMM_IMPL", ",", new address[](0));
+        p.vammImplCodehashes = vm.envOr("EXPECT_VAMM_IMPL_CODEHASH", ",", new bytes32[](0));
+        p.logic = vm.envOr("EXPECT_CH_LOGIC", address(0));
+        p.logicCodehash = vm.envOr("EXPECT_CH_LOGIC_CODEHASH", bytes32(0));
+        p.funding = vm.envOr("EXPECT_CH_FUNDING", address(0));
+        p.fundingCodehash = vm.envOr("EXPECT_CH_FUNDING_CODEHASH", bytes32(0));
+        p.liquidation = vm.envOr("EXPECT_CH_LIQUIDATION", address(0));
+        p.liquidationCodehash = vm.envOr("EXPECT_CH_LIQUIDATION_CODEHASH", bytes32(0));
+        p.views = vm.envOr("EXPECT_CH_VIEWS", address(0));
+        p.viewsCodehash = vm.envOr("EXPECT_CH_VIEWS_CODEHASH", bytes32(0));
     }
 
     /// @notice Every registered market id, read from the registry. When MARKET_IDS is set it must
@@ -389,9 +449,9 @@ abstract contract CutoverBase is Script {
         t.vamms = new address[](n);
         t.routers = new address[](n + 1);
         t.funds = new address[](n + 1);
-        // Two index oracles per market (registry and vAMM), each resolving to at most one owned contract
-        t.oracles = new address[](2 * n);
-        t.cuOracles = new address[](2 * n + 1);
+        // Two indexes per market (registry and vAMM), each with at most 2 * MAX_ORACLE_DEPTH owned contracts
+        t.oracles = new address[](4 * MAX_ORACLE_DEPTH * n);
+        t.cuOracles = new address[](4 * MAX_ORACLE_DEPTH * n + 1);
         uint256 routers = _addUnique(t.routers, 0, c.feeRouter);
         uint256 funds = _addUnique(t.funds, 0, c.insuranceFund);
         uint256 oracles;
@@ -406,10 +466,11 @@ abstract contract CutoverBase is Script {
 
             address[2] memory indexOracles = [m.oracle, ICutoverVammOracle(m.vamm).oracle()];
             for (uint256 k = 0; k < 2; k++) {
-                (address owned, bool isCu) = resolveOwnedOracle(indexOracles[k], c.ownerlessOracles);
-                if (owned == address(0)) continue;
-                if (isCu) cuOracles = _addUnique(t.cuOracles, cuOracles, owned);
-                else oracles = _addUnique(t.oracles, oracles, owned);
+                (address[] memory owned,) = indexControllers(c.registry, m.vamm, indexOracles[k], c.ownerlessOracles);
+                for (uint256 j = 0; j < owned.length; j++) {
+                    if (isCuOracle(owned[j])) cuOracles = _addUnique(t.cuOracles, cuOracles, owned[j]);
+                    else oracles = _addUnique(t.oracles, oracles, owned[j]);
+                }
             }
         }
         _truncate(t.routers, routers);
@@ -418,28 +479,62 @@ abstract contract CutoverBase is Script {
         _truncate(t.cuOracles, cuOracles);
     }
 
-    /// @notice The owned contract that controls an index oracle's price.
-    /// @dev An oracle that answers owner() is the owned contract itself. A CuOracleAdapter or
-    ///      MultiAssetOracleAdapter has no owner and reads another oracle, which is resolved in turn. An
-    ///      oracle that has neither an owner nor a known underlying oracle fails the run unless it is
-    ///      listed in OWNERLESS_ORACLES: the operator then states that nobody can change its price, and
-    ///      `owned` is zero.
-    /// @return owned The owned oracle, or zero for a listed ownerless oracle
-    /// @return isCu Whether `owned` is a CuOracle (it also has a publisher roster to retire)
-    function resolveOwnedOracle(address oracle, address[] memory ownerless)
+    /// @notice Every owned contract that controls a market index, and the publisher the registry binds
+    ///         the market to.
+    /// @dev The index's adapter chain is walked from `index`: every contract in it that answers owner()
+    ///      is collected, and a CuOracleAdapter (`cuOracle()`) or MultiAssetOracleAdapter (`oracle()`) is
+    ///      followed to the oracle it reads, whether or not it has an owner, so an owned wrapper does not
+    ///      hide what is behind it. Independently, the publisher is read from the index's
+    ///      `indexSource()` (what MarketRegistry binds funding pokes to), the registry must list `vamm`
+    ///      under that (publisher, asset), and the publisher's own chain is walked the same way. An
+    ///      index whose publisher cannot be resolved, or is not the one the registry binds, stops the
+    ///      run. A contract in a chain with neither an owner nor a known underlying oracle, and a
+    ///      publisher without an owner, stop the run unless listed in OWNERLESS_ORACLES: the operator
+    ///      then states that nobody can change its price.
+    /// @return owned Every owned contract found (the publisher included when it has an owner)
+    /// @return publisher The publisher the registry binds the market to
+    function indexControllers(address registry, address vamm, address index, address[] memory ownerless)
         public
         view
-        returns (address owned, bool isCu)
+        returns (address[] memory owned, address publisher)
     {
-        address current = oracle;
+        owned = new address[](2 * MAX_ORACLE_DEPTH);
+        uint256 n = _walkIndexChain(index, ownerless, owned, 0);
+
+        bytes32 assetId;
+        (bool ok, bytes memory ret) = index.staticcall(abi.encodeCall(ICutoverIndexSource.indexSource, ()));
+        require(ok && ret.length == 64, "index publisher cannot be resolved: index has no indexSource()");
+        (publisher, assetId) = abi.decode(ret, (address, bytes32));
+        require(publisher != address(0) && publisher.code.length != 0, "index publisher cannot be resolved");
+        require(_listsVamm(registry, publisher, assetId, vamm), "registry does not bind the market to its index's publisher");
+
+        n = _walkIndexChain(publisher, ownerless, owned, n);
+        if (!_hasOwner(publisher) && !_contains(ownerless, publisher)) {
+            revert("index publisher has no owner: list it in OWNERLESS_ORACLES");
+        }
+        _truncate(owned, n);
+    }
+
+    /// @notice Whether `oracle` is a CuOracle (it keeps a publisher roster besides its owner)
+    function isCuOracle(address oracle) public view returns (bool) {
+        try ICutoverCuOracleProbe(oracle).allowedRoles(address(0)) returns (bool) {
+            return true;
+        } catch {
+            return false;
+        }
+    }
+
+    /// @dev Adds every owned contract on the adapter chain starting at `start` to `owned`
+    function _walkIndexChain(address start, address[] memory ownerless, address[] memory owned, uint256 n)
+        private
+        view
+        returns (uint256)
+    {
+        address current = start;
         for (uint256 depth = 0; depth < MAX_ORACLE_DEPTH; depth++) {
             require(current.code.length != 0, "index oracle has no code");
-            try ICutoverOwnable(current).owner() returns (address) {
-                try ICutoverCuOracleProbe(current).allowedRoles(address(0)) returns (bool) {
-                    isCu = true;
-                } catch {}
-                return (current, isCu);
-            } catch {}
+            bool hasOwner = _hasOwner(current);
+            if (hasOwner) n = _addUnique(owned, n, current);
             address next;
             try ICutoverCuOracleAdapter(current).cuOracle() returns (address u) {
                 next = u;
@@ -449,14 +544,38 @@ abstract contract CutoverBase is Script {
                 } catch {}
             }
             if (next == address(0)) {
-                for (uint256 i = 0; i < ownerless.length; i++) {
-                    if (ownerless[i] == current) return (address(0), false);
+                if (!hasOwner && !_contains(ownerless, current)) {
+                    revert("index oracle has no owner and no known underlying oracle: list it in OWNERLESS_ORACLES");
                 }
-                revert("index oracle has no owner and no known underlying oracle: list it in OWNERLESS_ORACLES");
+                return n;
             }
             current = next;
         }
         revert("index oracle adapter chain too deep");
+    }
+
+    function _hasOwner(address target) private view returns (bool) {
+        try ICutoverOwnable(target).owner() returns (address) {
+            return true;
+        } catch {
+            return false;
+        }
+    }
+
+    function _contains(address[] memory list, address a) private pure returns (bool) {
+        for (uint256 i = 0; i < list.length; i++) {
+            if (list[i] == a) return true;
+        }
+        return false;
+    }
+
+    /// @dev The registry pokes `vamm` when `publisher` publishes `assetId`
+    function _listsVamm(address registry, address publisher, bytes32 assetId, address vamm) private view returns (bool) {
+        try ICutoverIndexListeners(registry).indexListeners(publisher, assetId) returns (address[] memory list) {
+            return _contains(list, vamm);
+        } catch {
+            return false;
+        }
     }
 
     /// @notice The CuOracle publishers to retire: OLD_ORACLE_PUBLISHERS plus OLD_ORACLE_PUBLISHER
@@ -468,6 +587,42 @@ abstract contract CutoverBase is Script {
             roster[i] = c.oldOraclePublishers[i];
         }
         roster[c.oldOraclePublishers.length] = c.oldOraclePublisher;
+    }
+
+    /// @notice Refuses an incoming key that is also a retiring one.
+    /// @dev Every key the cutover hands authority to (MAIN_ADMIN_MULTISIG, ORACLE_ADMIN_MULTISIG,
+    ///      RISK_PARAM_MULTISIG, PAUSE_GUARDIAN_MULTISIG, TREASURY_MULTISIG, ORACLE_PUBLISHER,
+    ///      NEW_LIQUIDATOR, ALLOWLIST_MANAGER) must differ from OLD_ADMIN, OLD_ORACLE_PUBLISHER, every
+    ///      OLD_ORACLE_PUBLISHERS address, OLD_LIQUIDATOR and every OLD_LIQUIDATORS address. Otherwise
+    ///      the retiring key would keep publishing, liquidating or administering after a cutover every
+    ///      check reports as complete. Unset (zero) keys are left to each script's own requirements.
+    function requireFreshKeys(Config memory c) public pure {
+        address[] memory retired = new address[](c.oldOraclePublishers.length + c.oldLiquidators.length + 3);
+        retired[0] = c.oldAdmin;
+        retired[1] = c.oldOraclePublisher;
+        retired[2] = c.oldLiquidator;
+        for (uint256 i = 0; i < c.oldOraclePublishers.length; i++) retired[3 + i] = c.oldOraclePublishers[i];
+        for (uint256 i = 0; i < c.oldLiquidators.length; i++) {
+            retired[3 + c.oldOraclePublishers.length + i] = c.oldLiquidators[i];
+        }
+        _requireNotRetired(c.mainAdmin, retired, "MAIN_ADMIN_MULTISIG");
+        _requireNotRetired(c.oracleAdmin, retired, "ORACLE_ADMIN_MULTISIG");
+        _requireNotRetired(c.riskParamAdmin, retired, "RISK_PARAM_MULTISIG");
+        _requireNotRetired(c.pauseGuardian, retired, "PAUSE_GUARDIAN_MULTISIG");
+        _requireNotRetired(c.treasury, retired, "TREASURY_MULTISIG");
+        _requireNotRetired(c.oraclePublisher, retired, "ORACLE_PUBLISHER");
+        _requireNotRetired(c.newLiquidator, retired, "NEW_LIQUIDATOR");
+        _requireNotRetired(c.allowlistManager, retired, "ALLOWLIST_MANAGER");
+    }
+
+    function _requireNotRetired(address key, address[] memory retired, string memory name) private pure {
+        if (key == address(0)) return;
+        for (uint256 i = 0; i < retired.length; i++) {
+            require(
+                key != retired[i],
+                string.concat(name, " is a retiring key (OLD_ADMIN, OLD_ORACLE_PUBLISHER(S) or OLD_LIQUIDATOR(S))")
+            );
+        }
     }
 
     /// @notice Refuses a contract set that does not agree with itself, before any script acts on it.
@@ -517,13 +672,13 @@ abstract contract CutoverBase is Script {
         for (uint256 i = 0; i < t.oracles.length; i++) _requireOracleNamesRegistry(t.oracles[i], c.registry);
     }
 
-    /// @dev Whether some market's index resolves to `owned`
+    /// @dev Whether some market's index is controlled by `owned`
     function _readByAMarket(Config memory c, Targets memory t, address owned) private view returns (bool) {
         for (uint256 i = 0; i < t.marketIds.length; i++) {
             IMarketRegistry.Market memory m = IMarketRegistry(c.registry).getMarket(t.marketIds[i]);
-            (address a,) = resolveOwnedOracle(m.oracle, c.ownerlessOracles);
-            (address b,) = resolveOwnedOracle(ICutoverVammOracle(m.vamm).oracle(), c.ownerlessOracles);
-            if (a == owned || b == owned) return true;
+            (address[] memory a,) = indexControllers(c.registry, m.vamm, m.oracle, c.ownerlessOracles);
+            (address[] memory b,) = indexControllers(c.registry, m.vamm, ICutoverVammOracle(m.vamm).oracle(), c.ownerlessOracles);
+            if (_contains(a, owned) || _contains(b, owned)) return true;
         }
         return false;
     }
@@ -679,7 +834,7 @@ abstract contract CutoverBase is Script {
         require(o.allowedRoles(publisher), "CuOracle: new publisher not authorized");
         for (uint256 i = 0; i < retiring.length; i++) {
             address r = retiring[i];
-            if (r == address(0) || r == publisher) continue;
+            if (r == address(0)) continue;
             require(!o.allowedRoles(r), "CuOracle: retired publisher still authorized");
         }
         try o.publisherCount() returns (uint256 count) {
@@ -724,6 +879,54 @@ abstract contract CutoverBase is Script {
         catch {
             revert(string.concat(label, ": default admin does not freeze during the handover; redeploy it"));
         }
+    }
+
+    /// @dev After acceptance: `target` has no transfer pending and no cooldown left from a cancelled one,
+    ///      so its new owner's levers are live now
+    function _requireLeversLive(address target, string memory label) internal view {
+        try ICutoverPendingOwner(target).pendingOwner() returns (address p) {
+            require(p == address(0), string.concat(label, ": an ownership transfer is still pending"));
+        } catch {
+            revert(string.concat(label, ": no pendingOwner()"));
+        }
+        try ICutoverHandover(target).handoverCooldownUntil() returns (uint256 until) {
+            require(
+                until <= block.timestamp,
+                string.concat(label, ": owner levers frozen by a cancelled transfer until ", vm.toString(until))
+            );
+        } catch {
+            revert(string.concat(label, ": owner levers do not freeze during the handover; redeploy it"));
+        }
+    }
+
+    /// @dev After acceptance: no default admin transfer pending on `target` and no cooldown left from a
+    ///      cancelled one
+    function _requireAdminLive(address target, string memory label) internal view {
+        (address pending,) = ICutoverAdminHandover(target).pendingDefaultAdmin();
+        require(pending == address(0), string.concat(label, ": a default admin transfer is still pending"));
+        uint256 until = ICutoverAdminHandover(target).adminHandoverCooldownUntil();
+        require(
+            until <= block.timestamp,
+            string.concat(label, ": default admin frozen by a cancelled transfer until ", vm.toString(until))
+        );
+    }
+
+    /// @dev Every Ownable contract handed to `mainAdmin` (ClearingHouse, vAMMs, routers, funds) and the
+    ///      registry/vault default admin are live: nothing pending, nothing cooling down
+    function _requireMainLeversLive(Config memory c, Targets memory t) internal view {
+        _requireLeversLive(c.clearingHouse, "ClearingHouse");
+        for (uint256 i = 0; i < t.vamms.length; i++) _requireLeversLive(t.vamms[i], "vAMM");
+        for (uint256 i = 0; i < t.routers.length; i++) _requireLeversLive(t.routers[i], "FeeRouter");
+        for (uint256 i = 0; i < t.funds.length; i++) _requireLeversLive(t.funds[i], "InsuranceFund");
+        _requireAdminLive(c.registry, "MarketRegistry");
+        _requireAdminLive(c.vault, "CollateralVault");
+    }
+
+    /// @dev Every oracle handed to the oracle multisig is live: nothing pending, nothing cooling down
+    function _requireOracleLeversLive(Config memory c, Targets memory t) internal view {
+        for (uint256 i = 0; i < t.cuOracles.length; i++) _requireLeversLive(t.cuOracles[i], "CuOracle");
+        for (uint256 i = 0; i < t.oracles.length; i++) _requireLeversLive(t.oracles[i], "Index oracle");
+        if (c.transferCollateralOracle) _requireLeversLive(c.collateralOracle, "Collateral Oracle");
     }
 
     /// @dev Prints every router's splits and every CuOracle's parameters, and with EXPECT_PARAMS requires
@@ -788,14 +991,29 @@ abstract contract CutoverBase is Script {
     ///      sequencer uptime feed.
     function stateSnapshot(Config memory c, Targets memory t) public view returns (Snapshot memory s) {
         address[] memory tokens = _vaultTokens(c.vault);
-        uint256 cap = 16 + 7 * t.marketIds.length + t.routers.length + t.funds.length + t.cuOracles.length
+        uint256 cap = 16 + 8 * t.marketIds.length + t.routers.length + t.funds.length + t.cuOracles.length
             + t.oracles.length + 2 * tokens.length;
         s.labels = new string[](cap);
         s.values = new bytes32[](cap);
-        uint256 n;
+        uint256 n = _putClearingHouse(s, 0, c.clearingHouse);
+        for (uint256 i = 0; i < t.marketIds.length; i++) {
+            n = _putMarket(s, n, ISnapClearingHouse(c.clearingHouse), c.registry, t.marketIds[i], t.vamms[i]);
+        }
+        n = _put(s, n, "MarketRegistry clearingHouse", bytes32(uint256(uint160(IMarketRegistry(c.registry).clearingHouse()))));
+        n = _putRoutersAndFunds(s, n, t);
+        n = _putOracles(s, n, t);
+        n = _putCollateral(s, n, c.vault, c.collateralOracle, tokens);
+        string[] memory labels = s.labels;
+        bytes32[] memory values = s.values;
+        assembly {
+            mstore(labels, n)
+            mstore(values, n)
+        }
+    }
 
-        ISnapClearingHouse ch = ISnapClearingHouse(c.clearingHouse);
-        address chImpl = implementationOf(c.clearingHouse);
+    function _putClearingHouse(Snapshot memory s, uint256 n, address clearingHouse) private view returns (uint256) {
+        ISnapClearingHouse ch = ISnapClearingHouse(clearingHouse);
+        address chImpl = implementationOf(clearingHouse);
         n = _put(s, n, "ClearingHouse implementation", bytes32(uint256(uint160(chImpl))));
         n = _put(s, n, "ClearingHouse implementation code (and modules)", chImpl.codehash);
         n = _put(
@@ -804,22 +1022,10 @@ abstract contract CutoverBase is Script {
             "ClearingHouse vault/registry/allowlist",
             keccak256(abi.encode(ch.vault(), ch.marketRegistry(), ch.allowlistManager(), ch.allowlistEnforced()))
         );
-        n = _put(s, n, "ClearingHouse liquidator roster", _liquidatorRosterHash(ch));
+        return _put(s, n, "ClearingHouse liquidator roster", _liquidatorRosterHash(ch));
+    }
 
-        for (uint256 i = 0; i < t.marketIds.length; i++) {
-            bytes32 id = t.marketIds[i];
-            string memory mid = vm.toString(id);
-            n = _put(s, n, string.concat("ClearingHouse market ", mid), _chMarketHash(ch, id));
-            n = _put(s, n, string.concat("MarketRegistry market ", mid), _registryMarketHash(c.registry, id));
-            address vamm = t.vamms[i];
-            address vImpl = implementationOf(vamm);
-            string memory va = vm.toString(vamm);
-            n = _put(s, n, string.concat("vAMM ", va, " implementation"), bytes32(uint256(uint160(vImpl))));
-            n = _put(s, n, string.concat("vAMM ", va, " implementation code"), vImpl.codehash);
-            n = _put(s, n, string.concat("vAMM ", va, " config"), _vammHash(vamm));
-        }
-        n = _put(s, n, "MarketRegistry clearingHouse", bytes32(uint256(uint160(IMarketRegistry(c.registry).clearingHouse()))));
-
+    function _putRoutersAndFunds(Snapshot memory s, uint256 n, Targets memory t) private view returns (uint256) {
         for (uint256 i = 0; i < t.routers.length; i++) {
             ISnapRouter r = ISnapRouter(t.routers[i]);
             n = _put(
@@ -832,23 +1038,12 @@ abstract contract CutoverBase is Script {
         for (uint256 i = 0; i < t.funds.length; i++) {
             n = _put(s, n, string.concat("InsuranceFund ", vm.toString(t.funds[i])), _fundHash(t.funds[i], t.routers));
         }
+        return n;
+    }
+
+    function _putOracles(Snapshot memory s, uint256 n, Targets memory t) private view returns (uint256) {
         for (uint256 i = 0; i < t.cuOracles.length; i++) {
-            ISnapCuOracle o = ISnapCuOracle(t.cuOracles[i]);
-            n = _put(
-                s,
-                n,
-                string.concat("CuOracle ", vm.toString(t.cuOracles[i])),
-                keccak256(
-                    abi.encode(
-                        o.maxPriceMoveBps(),
-                        o.minTimeInterval(),
-                        o.minCommitRevealDelay(),
-                        o.maxCommitAge(),
-                        _registryOf(t.cuOracles[i]),
-                        _publisherCount(t.cuOracles[i])
-                    )
-                )
-            );
+            n = _put(s, n, string.concat("CuOracle ", vm.toString(t.cuOracles[i])), _cuOracleHash(t.cuOracles[i]));
         }
         for (uint256 i = 0; i < t.oracles.length; i++) {
             n = _put(
@@ -858,10 +1053,31 @@ abstract contract CutoverBase is Script {
                 keccak256(abi.encode(_registryOf(t.oracles[i]), indexPublisherOf(t.oracles[i])))
             );
         }
+        return n;
+    }
 
-        ISnapVault v = ISnapVault(c.vault);
+    function _cuOracleHash(address cuOracle) private view returns (bytes32) {
+        ISnapCuOracle o = ISnapCuOracle(cuOracle);
+        return keccak256(
+            abi.encode(
+                o.maxPriceMoveBps(),
+                o.minTimeInterval(),
+                o.minCommitRevealDelay(),
+                o.maxCommitAge(),
+                _registryOf(cuOracle),
+                _publisherCount(cuOracle)
+            )
+        );
+    }
+
+    function _putCollateral(Snapshot memory s, uint256 n, address vault, address collateralOracle, address[] memory tokens)
+        private
+        view
+        returns (uint256)
+    {
+        ISnapVault v = ISnapVault(vault);
         n = _put(s, n, "CollateralVault oracle/clearinghouse", keccak256(abi.encode(v.oracle(), v.clearinghouse())));
-        ISnapCollateralOracle co = ISnapCollateralOracle(c.collateralOracle);
+        ISnapCollateralOracle co = ISnapCollateralOracle(collateralOracle);
         n = _put(s, n, "Collateral Oracle sequencer uptime feed", bytes32(uint256(uint160(co.sequencerUptimeFeed()))));
         for (uint256 i = 0; i < tokens.length; i++) {
             ISnapVault.CollateralConfig memory cfg = v.getConfig(tokens[i]);
@@ -886,16 +1102,11 @@ abstract contract CutoverBase is Script {
                 )
             );
         }
-        string[] memory labels = s.labels;
-        bytes32[] memory values = s.values;
-        assembly {
-            mstore(labels, n)
-            mstore(values, n)
-        }
+        return n;
     }
 
-    /// @notice Requires the state to equal the snapshot MultisigKeyCutover recorded, and every proxy to
-    ///         run EXPECT_CH_IMPL / EXPECT_VAMM_IMPL when set. Reverts naming the first setting that
+    /// @notice Requires every proxy and ClearingHouse module to be the pinned build, and the state to
+    ///         equal the snapshot MultisigKeyCutover recorded. Reverts naming the first setting that
     ///         differs.
     function requireSnapshotUnchanged(Config memory c, Targets memory t) public view {
         _requireExpectedImplementations(c, t);
@@ -921,16 +1132,54 @@ abstract contract CutoverBase is Script {
         console.log("Cutover snapshot matches:", current.labels.length, "settings");
     }
 
-    /// @dev Every proxy runs the pinned implementation, when one is pinned
+    /// @notice The ClearingHouse proxy's implementation modules: logic, funding, liquidation and views
+    function clearingHouseModules(address clearingHouse)
+        public
+        view
+        returns (address logic, address funding, address liquidation, address views)
+    {
+        try ICutoverClearingHouseModules(clearingHouse).modules() returns (address l, address f, address q) {
+            (logic, funding, liquidation) = (l, f, q);
+        } catch {
+            revert("ClearingHouse implementation does not report its modules: upgrade to the audited build first");
+        }
+        views = ICutoverLogicModules(logic).viewsModule();
+    }
+
+    /// @dev The ClearingHouse proxy, every vAMM proxy and every ClearingHouse module run the pinned
+    ///      build: same address and same runtime code hash. Every pin is required, so a contract swapped
+    ///      in before the cutover cannot become the snapshot's reference.
     function _requireExpectedImplementations(Config memory c, Targets memory t) internal view {
-        if (c.expectChImpl != address(0)) {
-            require(implementationOf(c.clearingHouse) == c.expectChImpl, "ClearingHouse implementation != EXPECT_CH_IMPL");
+        ImplementationPins memory p = c.pins;
+        _requirePin(implementationOf(c.clearingHouse), p.chImpl, p.chImplCodehash, "EXPECT_CH_IMPL", "ClearingHouse implementation");
+        (address logic, address funding, address liquidation, address views) = clearingHouseModules(c.clearingHouse);
+        _requirePin(logic, p.logic, p.logicCodehash, "EXPECT_CH_LOGIC", "ClearingHouse logic module");
+        _requirePin(funding, p.funding, p.fundingCodehash, "EXPECT_CH_FUNDING", "ClearingHouse funding module");
+        _requirePin(liquidation, p.liquidation, p.liquidationCodehash, "EXPECT_CH_LIQUIDATION", "ClearingHouse liquidation module");
+        _requirePin(views, p.views, p.viewsCodehash, "EXPECT_CH_VIEWS", "ClearingHouse views module");
+        require(
+            p.vammImpls.length != 0 && p.vammImpls.length == p.vammImplCodehashes.length,
+            "EXPECT_VAMM_IMPL and EXPECT_VAMM_IMPL_CODEHASH must list the audited vAMM implementations pairwise"
+        );
+        for (uint256 i = 0; i < t.vamms.length; i++) {
+            address impl = implementationOf(t.vamms[i]);
+            uint256 k;
+            while (k < p.vammImpls.length && p.vammImpls[k] != impl) k++;
+            require(k < p.vammImpls.length, string.concat("vAMM implementation != EXPECT_VAMM_IMPL: ", vm.toString(t.vamms[i])));
+            _requirePin(impl, p.vammImpls[k], p.vammImplCodehashes[k], "EXPECT_VAMM_IMPL", "vAMM implementation");
         }
-        if (c.expectVammImpl != address(0)) {
-            for (uint256 i = 0; i < t.vamms.length; i++) {
-                require(implementationOf(t.vamms[i]) == c.expectVammImpl, "vAMM implementation != EXPECT_VAMM_IMPL");
-            }
-        }
+    }
+
+    function _requirePin(address actual, address expected, bytes32 codehash, string memory env, string memory what)
+        private
+        view
+    {
+        require(
+            expected != address(0) && codehash != bytes32(0),
+            string.concat(env, " and ", env, "_CODEHASH must be set to the audited build")
+        );
+        require(actual == expected, string.concat(what, " != ", env));
+        require(actual.codehash == codehash, string.concat(what, " code hash != ", env, "_CODEHASH"));
     }
 
     /// @notice Writes a snapshot to `path` as JSON (chainId, labels, values).
@@ -950,6 +1199,24 @@ abstract contract CutoverBase is Script {
         require(vm.parseJsonUint(json, ".chainId") == block.chainid, "cutover snapshot is for another chain");
         s.labels = vm.parseJsonStringArray(json, ".labels");
         s.values = vm.parseJsonBytes32Array(json, ".values");
+    }
+
+    /// @dev A market's entries: its ClearingHouse and registry settings, its vAMM's implementation and
+    ///      config, and the publisher its index names
+    function _putMarket(Snapshot memory s, uint256 n, ISnapClearingHouse ch, address registry, bytes32 id, address vamm)
+        private
+        view
+        returns (uint256)
+    {
+        string memory mid = vm.toString(id);
+        n = _put(s, n, string.concat("ClearingHouse market ", mid), _chMarketHash(ch, id));
+        n = _put(s, n, string.concat("MarketRegistry market ", mid), _registryMarketHash(registry, id));
+        address vImpl = implementationOf(vamm);
+        string memory va = vm.toString(vamm);
+        n = _put(s, n, string.concat("vAMM ", va, " implementation"), bytes32(uint256(uint160(vImpl))));
+        n = _put(s, n, string.concat("vAMM ", va, " implementation code"), vImpl.codehash);
+        n = _put(s, n, string.concat("vAMM ", va, " config"), _vammHash(vamm));
+        return _put(s, n, string.concat("Index source ", mid), _indexSourceHash(registry, id, vamm));
     }
 
     function _put(Snapshot memory s, uint256 n, string memory label, bytes32 value) private pure returns (uint256) {
@@ -979,6 +1246,15 @@ abstract contract CutoverBase is Script {
         return keccak256(
             abi.encode(m.vamm, m.feeBps, m.oracle, m.feeRouter, m.insuranceFund, m.baseAsset, m.quoteToken, m.baseUnit)
         );
+    }
+
+    /// @dev The publisher and asset the market's index and its vAMM's funding oracle name
+    function _indexSourceHash(address registry, bytes32 id, address vamm) private view returns (bytes32) {
+        address a = IMarketRegistry(registry).getMarket(id).oracle;
+        address b = ISnapVamm(vamm).oracle();
+        (address pa, bytes32 aa) = ICutoverIndexSource(a).indexSource();
+        (address pb, bytes32 ab) = ICutoverIndexSource(b).indexSource();
+        return keccak256(abi.encode(pa, aa, pb, ab));
     }
 
     function _vammHash(address vamm) private view returns (bytes32) {
