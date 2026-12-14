@@ -22,8 +22,10 @@ contract AuditFixesPart2SeedLimitsTest is BaseTest {
     function test_Finding65_seedLimitsFillAtExpectedPrice() public {
         address v = SeedLimits.vammOf(address(marketRegistry), ETH_PERP);
         uint256 expectedIn = SeedLimits.expectedLongQuoteIn(v, SEED);
-        uint256 maxIn = SeedLimits.longMaxQuoteIn(v, SEED);
-        assertLe(maxIn, expectedIn * 10_010 / 10_000, "long limit more than 10 bps above the fill");
+        uint256 maxIn = SeedLimits.longMaxQuoteIn(v, SEED, TRADE_FEE_BPS);
+        // The limit covers the quote and the trade fee (finding 88), then 10 bps of slippage
+        uint256 expectedInAllIn = expectedIn + (expectedIn * TRADE_FEE_BPS + 9_999) / 10_000;
+        assertLe(maxIn, expectedInAllIn * 10_010 / 10_000, "long limit more than 10 bps above the fill");
 
         (, uint256 quoteBefore) = getReserves();
         vm.prank(seedLong);
@@ -32,8 +34,9 @@ contract AuditFixesPart2SeedLimitsTest is BaseTest {
         assertEq(quoteAfter - quoteBefore, expectedIn, "long filled at the expected quote");
 
         uint256 expectedOut = SeedLimits.expectedShortQuoteOut(v, SEED);
-        uint256 minOut = SeedLimits.shortMinQuoteOut(v, SEED);
-        assertGe(minOut, expectedOut * 9_990 / 10_000, "short limit more than 10 bps below the fill");
+        uint256 minOut = SeedLimits.shortMinQuoteOut(v, SEED, TRADE_FEE_BPS);
+        uint256 expectedOutAllIn = expectedOut - (expectedOut * TRADE_FEE_BPS + 9_999) / 10_000;
+        assertGe(minOut, expectedOutAllIn * 9_990 / 10_000, "short limit more than 10 bps below the fill");
         vm.prank(seedShort);
         clearingHouse.openPosition(ETH_PERP, false, SEED, minOut);
         (, uint256 quoteEnd) = getReserves();
@@ -44,7 +47,7 @@ contract AuditFixesPart2SeedLimitsTest is BaseTest {
     /// at a worse price for the front-runner's profit.
     function test_Finding65_frontRunBuyRevertsSeedLong() public {
         address v = SeedLimits.vammOf(address(marketRegistry), ETH_PERP);
-        uint256 maxIn = SeedLimits.longMaxQuoteIn(v, SEED);
+        uint256 maxIn = SeedLimits.longMaxQuoteIn(v, SEED, TRADE_FEE_BPS);
 
         vm.prank(bob);
         clearingHouse.openPosition(ETH_PERP, true, 5 ether, 0);
@@ -57,7 +60,7 @@ contract AuditFixesPart2SeedLimitsTest is BaseTest {
     /// @notice Finding 65: a sell sequenced ahead of the seed short makes it revert.
     function test_Finding65_frontRunSellRevertsSeedShort() public {
         address v = SeedLimits.vammOf(address(marketRegistry), ETH_PERP);
-        uint256 minOut = SeedLimits.shortMinQuoteOut(v, SEED);
+        uint256 minOut = SeedLimits.shortMinQuoteOut(v, SEED, TRADE_FEE_BPS);
 
         vm.prank(bob);
         clearingHouse.openPosition(ETH_PERP, false, 5 ether, 0);

@@ -27,8 +27,10 @@ contract AuditFixesPart2Review26bTest is BaseTest {
         (, cum,) = clearingHouse.holdingFees(ETH_PERP);
     }
 
-    function _perSeconds(uint256 secs) internal pure returns (uint256) {
-        return RATE_BPS * 1e14 * secs / 365 days;
+    /// @dev Index growth over `secs` live seconds: the rate times the index price over the time
+    ///      (finding 26; the index is constant here).
+    function _perSeconds(uint256 secs) internal view returns (uint256) {
+        return RATE_BPS * 1e14 * (oracle.getPrice() * secs) / (365 days * 1e18);
     }
 
     function _pause(bool paused) internal {
@@ -94,6 +96,6 @@ contract AuditFixesPart2Review26bTest is BaseTest {
         clearingHouse.settleFunding(ETH_PERP, alice);
         vm.warp(t0 + 60 minutes);
         clearingHouse.settleFunding(ETH_PERP, alice);
-        assertEq(_feeCum(), cumBefore + _perSeconds(30 minutes) + _perSeconds(30 minutes), "live time not charged");
+        assertApproxEqAbs(_feeCum(), cumBefore + _perSeconds(30 minutes) + _perSeconds(30 minutes), 1, "live time not charged");
     }
 }

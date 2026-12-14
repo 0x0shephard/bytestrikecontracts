@@ -3,6 +3,7 @@ pragma solidity 0.8.28;
 
 import {Test} from "forge-std/Test.sol";
 import {CuOracle} from "../src/Oracle/CuOracle.sol";
+import {MarketRegistry} from "../src/MarketRegistry.sol";
 
 /// @notice Regression tests for CuOracle publishers (Cyfrin bytestrike part 2, findings 18 and 22).
 contract AuditFixesPart2CuOracleTest is Test {
@@ -67,7 +68,10 @@ contract AuditFixesPart2CuOracleTest is Test {
 
     /// @notice Finding 18: removing an asset clears its anchor, so publishers need a fresh owner price.
     function test_Finding18_removeAssetClearsAnchor() public {
+        // removal needs a registry to confirm no market reads the asset
+        MarketRegistry registry = new MarketRegistry();
         vm.startPrank(owner);
+        cu.setMarketRegistry(address(registry));
         cu.removeAsset(ASSET);
         cu.registerAsset(ASSET);
         vm.stopPrank();

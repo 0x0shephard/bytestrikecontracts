@@ -10,6 +10,8 @@ import {ClearingHouse} from "../src/ClearingHouse.sol";
 import {vAMM} from "../src/vAMM.sol";
 import {IMarketRegistry} from "../src/Interfaces/IMarketRegistry.sol";
 import {ERC1967Proxy} from "@openzeppelin/contracts/proxy/ERC1967/ERC1967Proxy.sol";
+import {ChainGuard} from "./ChainGuard.sol";
+import {IndexWiring} from "./IndexWiring.sol";
 
 /// @title DeployH100Market
 /// @notice Deploys an H100-PERP perpetual market on BattleChain testnet.
@@ -65,6 +67,7 @@ contract DeployH100Market is Script {
     bytes32 constant SEED_NONCE = keccak256("h100-seed-v1");
 
     function run() external {
+        ChainGuard.requireChain(ChainGuard.BATTLECHAIN_TESTNET);
         address deployer = msg.sender;
 
         bytes32 commitment = keccak256(abi.encodePacked(INITIAL_PRICE, SEED_NONCE));
@@ -76,6 +79,7 @@ contract DeployH100Market is Script {
         console.log("Commitment:    ", vm.toString(commitment));
         console.log("");
 
+        ChainGuard.requireChain(ChainGuard.BATTLECHAIN_TESTNET);
         vm.startBroadcast();
 
         // 1. Register H100 in existing CuOracle (onlyOwner)
@@ -88,6 +92,9 @@ contract DeployH100Market is Script {
 
         // 3. CuOracleAdapter for H100 (maxAge=0 disables staleness check on testnet)
         CuOracleAdapter h100Adapter = new CuOracleAdapter(address(CU_ORACLE), H100_ASSET_ID, 0);
+        // MarketRegistry only lists an adapter whose CuOracle names it (CuOracle.setMarketRegistry, oracle
+        // owner), so the oracle can refuse to remove an asset a listed market reads
+        require(CU_ORACLE.marketRegistry() == address(REGISTRY), "CuOracle must name the registry first");
         console.log("H100 CuOracleAdapter: ", address(h100Adapter));
 
         // 4. New vAMM proxy — reuses the existing vAMM impl, fresh storage/state
@@ -111,6 +118,7 @@ contract DeployH100Market is Script {
         console.log("vAMM registry wired");
 
         // Register H100-PERP in MarketRegistry
+        IndexWiring.requireListable(address(h100Adapter), address(REGISTRY));
         REGISTRY.addMarket(IMarketRegistry.AddMarketConfig({
             marketId:      H100_PERP,
             vamm:          address(h100Vamm),

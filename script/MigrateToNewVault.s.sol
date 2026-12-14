@@ -4,11 +4,13 @@ pragma solidity 0.8.28;
 import {Script} from "forge-std/Script.sol";
 import {console} from "forge-std/console.sol";
 import {ClearingHouse} from "../src/ClearingHouse.sol";
+import {ClearingHouseFunding} from "../src/ClearingHouseFunding.sol";
 import {ClearingHouseLogic} from "../src/ClearingHouseLogic.sol";
 import {CollateralVault} from "../src/CollateralVault.sol";
 import {ICollateralVault} from "../src/Interfaces/ICollateralVault.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {UUPSUpgradeable} from "@openzeppelin/contracts/proxy/utils/UUPSUpgradeable.sol";
+import {ChainGuard} from "./ChainGuard.sol";
 
 /**
  * @title MigrateToNewVault
@@ -35,6 +37,7 @@ contract MigrateToNewVault is Script {
     address constant USER_TO_MIGRATE = 0xCc624fFA5df1F3F4b30aa8abd30186a86254F406;
 
     function run() external {
+        ChainGuard.requireChain(ChainGuard.SEPOLIA);
         address deployer = msg.sender;
 
         console.log("=========================================");
@@ -51,10 +54,11 @@ contract MigrateToNewVault is Script {
         console.log("STEP 1: Deploying new ClearingHouse V4 implementation...");
         console.log("");
 
+        ChainGuard.requireChain(ChainGuard.SEPOLIA);
         vm.startBroadcast();
 
         ClearingHouseLogic chLogic = new ClearingHouseLogic();
-        ClearingHouse newClearingHouseImpl = new ClearingHouse(address(chLogic));
+        ClearingHouse newClearingHouseImpl = new ClearingHouse(address(chLogic), address(new ClearingHouseFunding()));
         console.log("  New ClearingHouse V4 impl:", address(newClearingHouseImpl));
         console.log("");
 

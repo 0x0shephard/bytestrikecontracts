@@ -11,6 +11,8 @@ import {MarketRegistry} from "../src/MarketRegistry.sol";
 import {ClearingHouse} from "../src/ClearingHouse.sol";
 import {vAMM} from "../src/vAMM.sol";
 import {IMarketRegistry} from "../src/Interfaces/IMarketRegistry.sol";
+import {ChainGuard} from "./ChainGuard.sol";
+import {IndexWiring} from "./IndexWiring.sol";
 
 /// @title DeployMoreMarkets
 /// @notice Batch-deploys the additional GPU-compute perpetual markets on top of the
@@ -62,6 +64,7 @@ contract DeployMoreMarkets is Script {
     }
 
     function run() external {
+        ChainGuard.requireChain(ChainGuard.SEPOLIA);
         bytes32 nonceBase  = vm.envBytes32("NONCE_BASE");
 
         Spec[] memory s = _buildSpecs();
@@ -76,6 +79,7 @@ contract DeployMoreMarkets is Script {
         console.log(" Batch deploy: ", s.length, "markets");
         console.log("============================================");
 
+        ChainGuard.requireChain(ChainGuard.SEPOLIA);
         vm.startBroadcast();
 
         for (uint256 i = 0; i < s.length; i++) {
@@ -128,6 +132,7 @@ contract DeployMoreMarkets is Script {
         vAMM(vammProxy).setRegistry(REGISTRY);
 
         // 5. Register market — addMarket leaves the market UNPAUSED.
+        IndexWiring.requireListable(adapter, REGISTRY);
         MarketRegistry(REGISTRY).addMarket(IMarketRegistry.AddMarketConfig({
             marketId:      marketId,
             vamm:          vammProxy,

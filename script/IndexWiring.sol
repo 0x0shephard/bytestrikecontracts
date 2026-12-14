@@ -1,0 +1,78 @@
+// SPDX-License-Identifier: MIT
+pragma solidity 0.8.28;
+
+import {IOracleHistory, IIndexSource, IIndexPublisher} from "../src/Interfaces/IOracle.sol";
+
+/// @dev The registry's listener roster (MarketRegistry.indexListeners / MAX_INDEX_LISTENERS).
+interface IIndexListenerRoster {
+    function indexListeners(address publisher, bytes32 assetId) external view returns (address[] memory);
+    function MAX_INDEX_LISTENERS() external view returns (uint256);
+}
+
+/// @dev The vAMM getters requireWired reads.
+interface IWiredVamm {
+    function registry() external view returns (address);
+    function oracle() external view returns (address);
+}
+
+/// @notice Pre-flight check every script runs before MarketRegistry.addMarket or setOracle with an
+///         index oracle. Funding prices each stretch at the index current in it only because the
+///         oracle lists its price history and its publisher pokes the market registry before every
+///         publish; MarketRegistry refuses any other index oracle. Checking here first makes a
+///         misconfigured run stop with a message naming the missing step, before anything is
+///         broadcast for the market.
+library IndexWiring {
+    /// @notice Requires `indexOracle` to list its history (IOracleHistory), name its publisher
+    ///         (IIndexSource), that publisher to notify `registry` (marketRegistry(); set it with the
+    ///         publisher's setMarketRegistry as its owner), and a free slot among the markets the
+    ///         registry pokes for that publisher's asset.
+    function requireListable(address indexOracle, address registry) internal view {
+        (address publisher, bytes32 assetId) = _requireWiredIndex(indexOracle, registry);
+        IIndexListenerRoster roster = IIndexListenerRoster(registry);
+        require(
+            roster.indexListeners(publisher, assetId).length < roster.MAX_INDEX_LISTENERS(),
+            "IndexWiring: the registry already lists the most markets on this index"
+        );
+    }
+
+    /// @notice Check every script runs before upgrading a listed market's vAMM in place. Requires the
+    ///         vAMM to name `registry`, its index oracle to pass the listing checks above, and
+    ///         `registry` to poke this vAMM on every publish of that index (indexListeners). A market
+    ///         listed before index histories existed reads a getPrice-only index, and a registry from
+    ///         then has no onIndexPublish; an upgraded vAMM would accrue no funding and no holding fee
+    ///         there (vAMM.IndexHistoryMissing). Such a market is first moved to a listable index
+    ///         through a current registry (MarketRegistry.setOracle), then upgraded.
+    function requireWired(address vamm, address registry) internal view {
+        require(IWiredVamm(vamm).registry() == registry, "IndexWiring: the vAMM must name the registry (setRegistry)");
+        (address publisher, bytes32 assetId) = _requireWiredIndex(IWiredVamm(vamm).oracle(), registry);
+        (bool ok, bytes memory ret) =
+            registry.staticcall(abi.encodeCall(IIndexListenerRoster.indexListeners, (publisher, assetId)));
+        require(
+            ok && ret.length >= 64,
+            "IndexWiring: the registry predates onIndexPublish: move the market to a current registry first"
+        );
+        address[] memory listeners = abi.decode(ret, (address[]));
+        bool found;
+        for (uint256 i = 0; i < listeners.length; i++) {
+            if (listeners[i] == vamm) found = true;
+        }
+        require(found, "IndexWiring: the registry does not poke this vAMM on publish: re-list its index (setOracle)");
+    }
+
+    /// @dev The listing checks shared by both entry points; returns the (publisher, asset) read.
+    function _requireWiredIndex(address indexOracle, address registry)
+        private
+        view
+        returns (address publisher, bytes32 assetId)
+    {
+        (bool ok, bytes memory ret) = indexOracle.staticcall(abi.encodeCall(IIndexSource.indexSource, ()));
+        require(ok && ret.length == 64, "IndexWiring: index oracle names no publisher (IIndexSource)");
+        (publisher, assetId) = abi.decode(ret, (address, bytes32));
+        (ok,) = indexOracle.staticcall(abi.encodeCall(IOracleHistory.priceUpdateCount, ()));
+        require(ok, "IndexWiring: index oracle lists no price history (IOracleHistory)");
+        require(
+            IIndexPublisher(publisher).marketRegistry() == registry,
+            "IndexWiring: the index publisher must name the registry first (setMarketRegistry)"
+        );
+    }
+}

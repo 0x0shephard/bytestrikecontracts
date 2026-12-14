@@ -6,6 +6,8 @@ import {console} from "forge-std/console.sol";
 import {ClearingHouse} from "../src/ClearingHouse.sol";
 import {IMarketRegistry} from "../src/Interfaces/IMarketRegistry.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
+import {ChainGuard} from "./ChainGuard.sol";
+import {IndexWiring} from "./IndexWiring.sol";
 
 /**
  * @title SetupETHPerpV2
@@ -32,6 +34,7 @@ contract SetupETHPerpV2 is Script {
     bytes32 public marketId;
 
     function run() external {
+        ChainGuard.requireChain(ChainGuard.SEPOLIA);
         address deployer = msg.sender;
 
         console.log("=========================================");
@@ -46,6 +49,7 @@ contract SetupETHPerpV2 is Script {
         console.log("Market ID:", vm.toString(marketId));
         console.log("");
 
+        ChainGuard.requireChain(ChainGuard.SEPOLIA);
         vm.startBroadcast();
 
         // STEP 1: Add market to registry
@@ -68,6 +72,7 @@ contract SetupETHPerpV2 is Script {
                 insuranceFund: INSURANCE_FUND
             });
 
+            IndexWiring.requireListable(ORACLE, address(registry));
             registry.addMarket(config);
             console.log("  Market added successfully!");
         } else {

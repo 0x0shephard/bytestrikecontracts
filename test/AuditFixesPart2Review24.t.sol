@@ -50,10 +50,10 @@ contract AuditFixesPart2Review24Test is BaseTest {
     }
 
     function _pauseDeposits() internal {
-        ICollateralVault.CollateralConfig memory cfg = vault.getConfig(address(usdc));
-        cfg.depositPaused = true;
+        // only setPause changes a registered token's pause flags
+        bool withdrawPaused = vault.isWithdrawPaused(address(usdc));
         vm.prank(admin);
-        vault.setCollateralParams(address(usdc), cfg);
+        vault.setPause(address(usdc), true, withdrawPaused);
     }
 
     function test_DepositMarginCuresDebtLiquidatablePositionInProfit() public {

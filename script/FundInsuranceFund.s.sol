@@ -5,6 +5,7 @@ import {Script} from "forge-std/Script.sol";
 import {console} from "forge-std/console.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {IInsuranceFund} from "../src/Interfaces/IInsuranceFund.sol";
+import {ChainGuard} from "./ChainGuard.sol";
 
 /**
  * @title FundInsuranceFund
@@ -17,6 +18,7 @@ contract FundInsuranceFund is Script {
     address constant MOCK_USDC = 0x8C68933688f94BF115ad2F9C8c8e251AE5d4ade7;
 
     function run() external {
+        ChainGuard.requireChain(ChainGuard.SEPOLIA);
         address deployer = msg.sender;
 
         console.log("=========================================");
@@ -30,6 +32,7 @@ contract FundInsuranceFund is Script {
         console.log("Deployer USDC balance:", deployerBalance);
         console.log("");
 
+        ChainGuard.requireChain(ChainGuard.SEPOLIA);
         vm.startBroadcast();
 
         // Donate 10,000 USDC to InsuranceFund

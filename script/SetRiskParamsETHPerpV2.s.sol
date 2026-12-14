@@ -4,6 +4,7 @@ pragma solidity 0.8.28;
 import {Script} from "forge-std/Script.sol";
 import {console} from "forge-std/console.sol";
 import {ClearingHouse} from "../src/ClearingHouse.sol";
+import {ChainGuard} from "./ChainGuard.sol";
 
 /**
  * @title SetRiskParamsETHPerpV2
@@ -22,6 +23,7 @@ contract SetRiskParamsETHPerpV2 is Script {
     uint256 constant MIN_POSITION_SIZE = 0; // 0 = no minimum
 
     function run() external {
+        ChainGuard.requireChain(ChainGuard.SEPOLIA);
         address deployer = msg.sender;
 
         console.log("=========================================");
@@ -39,6 +41,7 @@ contract SetRiskParamsETHPerpV2 is Script {
         console.log("  Penalty Cap: $1000");
         console.log("");
 
+        ChainGuard.requireChain(ChainGuard.SEPOLIA);
         vm.startBroadcast();
 
         ClearingHouse(CLEARING_HOUSE).setRiskParams(

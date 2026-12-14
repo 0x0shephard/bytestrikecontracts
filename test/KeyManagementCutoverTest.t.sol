@@ -4,6 +4,7 @@ pragma solidity 0.8.28;
 import {Test} from "forge-std/Test.sol";
 import {Ownable} from "@openzeppelin/contracts/access/Ownable.sol";
 import {CuOracle} from "../src/Oracle/CuOracle.sol";
+import {MarketRegistry} from "../src/MarketRegistry.sol";
 import {Oracle, Oracle_RenounceOwnershipDisabled} from "../src/Oracle/Oracle.sol";
 
 contract KeyManagementCutoverTest is Test {
@@ -238,8 +239,12 @@ contract KeyManagementCutoverTest is Test {
     function testRemovingAssetClearsCommitOwner() external {
         _publish(owner, price);
         _bareCommit(publisher, price, nonce);
-        vm.prank(owner);
+        // removal needs a registry to confirm no market reads the asset
+        MarketRegistry registry = new MarketRegistry();
+        vm.startPrank(owner);
+        cuOracle.setMarketRegistry(address(registry));
         cuOracle.removeAsset(assetId);
+        vm.stopPrank();
         assertEq(cuOracle.commitOwners(assetId), address(0));
     }
 
@@ -268,9 +273,14 @@ contract KeyManagementCutoverTest is Test {
         assertEq(cuOracle.owner(), owner);
     }
 
+    /// @dev A started transfer stays fixed for HANDOVER_CANCEL_DELAY, so the outgoing owner cannot
+    ///      reopen its frozen levers by redirecting it; a mistaken one is corrected after the delay
     function testCuOracleMistakenTransferCanBeCorrected() external {
         vm.startPrank(owner);
         cuOracle.transferOwnership(stranger);
+        vm.expectRevert(abi.encodeWithSignature("HandoverNotCancellable()"));
+        cuOracle.transferOwnership(multisig);
+        vm.warp(block.timestamp + cuOracle.HANDOVER_CANCEL_DELAY());
         cuOracle.transferOwnership(multisig);
         vm.stopPrank();
 

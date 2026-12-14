@@ -7,6 +7,7 @@ import {MockOracle} from "./mocks/MockOracle.sol";
 import {CollateralVault} from "../src/CollateralVault.sol";
 import {MarketRegistry} from "../src/MarketRegistry.sol";
 import {ClearingHouse} from "../src/ClearingHouse.sol";
+import {ClearingHouseFunding} from "../src/ClearingHouseFunding.sol";
 import {ClearingHouseLogic} from "../src/ClearingHouseLogic.sol";
 import {vAMM} from "../src/vAMM.sol";
 import {FeeRouter} from "../src/FeeRouter.sol";
@@ -87,10 +88,12 @@ abstract contract BaseTest is Test {
         vault.setOracle(address(oracle));
 
         marketRegistry = new MarketRegistry();
+        // Index publishes notify the registry first, as the production oracles do
+        oracle.setMarketRegistry(address(marketRegistry));
 
         // Deploy ClearingHouse with proxy
         ClearingHouseLogic chLogic = new ClearingHouseLogic();
-        ClearingHouse clearingHouseImpl = new ClearingHouse(address(chLogic));
+        ClearingHouse clearingHouseImpl = new ClearingHouse(address(chLogic), address(new ClearingHouseFunding()));
         bytes memory clearingHouseInitData = abi.encodeWithSelector(
             ClearingHouse.initialize.selector,
             address(vault),

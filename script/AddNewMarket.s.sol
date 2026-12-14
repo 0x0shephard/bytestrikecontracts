@@ -3,6 +3,8 @@ pragma solidity 0.8.28;
 
 import {Script} from "forge-std/Script.sol";
 import {console} from "forge-std/console.sol";
+import {ChainGuard} from "./ChainGuard.sol";
+import {IndexWiring} from "./IndexWiring.sol";
 
 interface IMarketRegistry {
     struct AddMarketConfig {
@@ -37,6 +39,7 @@ interface IMarketRegistry {
 contract AddNewMarketWithNewVAMM is Script {
     
     function run() external {
+        ChainGuard.requireChain(ChainGuard.SEPOLIA);
         address marketRegistryAddress = 0x937F40013B088832919992E0Bd0D0F48520dC964;
         address newVAMMAddress = 0x3f9b634b9f09e7F8e84348122c86d3C2324841b5;
         address oracleAddress = 0x3cA2Da03e4b6dB8fe5a24c22Cf5EB2A34B59cbad;
@@ -59,6 +62,7 @@ contract AddNewMarketWithNewVAMM is Script {
         console.log("Initial Mark Price: $3.75");
         console.log("");
         
+        ChainGuard.requireChain(ChainGuard.SEPOLIA);
         vm.startBroadcast();
         
         IMarketRegistry registry = IMarketRegistry(marketRegistryAddress);
@@ -76,6 +80,7 @@ contract AddNewMarketWithNewVAMM is Script {
             feeBps: 10 // 0.1% fee
         });
         
+        IndexWiring.requireListable(oracleAddress, marketRegistryAddress);
         registry.addMarket(config);
         
         console.log("New market added successfully!");

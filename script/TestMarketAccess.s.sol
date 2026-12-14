@@ -6,6 +6,7 @@ import "../src/ClearingHouse.sol";
 import "../src/MarketRegistry.sol";
 import "../src/CollateralVault.sol";
 import "../src/Interfaces/IMarketRegistry.sol";
+import {ChainGuard} from "./ChainGuard.sol";
 
 /**
  * @title TestMarketAccess
@@ -24,6 +25,7 @@ contract TestMarketAccess is Script {
     bytes32 constant NON_HYPERSCALERS_PERP = 0x9d2d658888da74a10ac9263fc14dcac4a834dd53e8edf664b4cc3b2b4a23f214;
 
     function run() external view {
+        ChainGuard.requireChain(ChainGuard.SEPOLIA);
         console.log("=== Testing Market Access ===\n");
 
         ClearingHouse clearingHouse = ClearingHouse(CLEARING_HOUSE);

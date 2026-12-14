@@ -105,6 +105,10 @@ abstract contract Round15FundingClockBase is BaseTest {
     uint256 internal longPayBefore;
     uint256 internal shortPayBefore;
     uint256 internal feeBefore;
+    /// @dev Wei allowed between the funding booked since _snap and one rounding over its seconds: a
+    ///      funding run that started before _snap books its total less what it booked before, which
+    ///      can add the wei an accrual-by-accrual rounding would drop (finding 83)
+    uint256 internal fundingTolerance = 1;
 
     function _openPositions() internal {
         fundAndDeposit(alice, 100_000e18);
@@ -125,9 +129,10 @@ abstract contract Round15FundingClockBase is BaseTest {
     /// @dev What the vAMM's views say the next settlement will accrue: `secs` live seconds
     function _assertPending(uint256 secs) internal view {
         assertEq(vamm.currentLiveFundingSeconds() - liveBefore, secs, "pending live seconds");
-        assertEq(
+        assertApproxEqAbs(
             vamm.currentCumulativeLongPayPerUnitX18() - longPayBefore,
             (vamm.getMarkPrice() - INDEX) * FUNDING_K * secs / (1 days * 1e18),
+            fundingTolerance,
             "pending long funding"
         );
     }
@@ -136,14 +141,17 @@ abstract contract Round15FundingClockBase is BaseTest {
     ///      the holding fee
     function _assertAccrued(uint256 secs) internal view {
         assertEq(vamm.liveFundingSeconds() - liveBefore, secs, "live seconds");
-        assertEq(
+        assertApproxEqAbs(
             vamm.cumulativeLongPayPerUnitX18() - longPayBefore,
             (vamm.getMarkPrice() - INDEX) * FUNDING_K * secs / (1 days * 1e18),
+            fundingTolerance,
             "long funding"
         );
         assertEq(vamm.cumulativeShortPayPerUnitX18(), shortPayBefore, "short funding");
         (, uint256 fee,) = clearingHouse.holdingFees(ETH_PERP);
-        assertEq(fee - feeBefore, FEE_RATE_BPS * 1e14 * secs / 365 days, "holding fee");
+        // The fee index grows by the rate times the index over the time (finding 26), up to a wei of
+        // rounding per accrual
+        assertApproxEqAbs(fee - feeBefore, FEE_RATE_BPS * 1e14 * (INDEX * secs) / (365 days * 1e18), 3, "holding fee");
     }
 }
 
@@ -691,9 +699,6 @@ contract AuditFixesPart2Round15_45IndexTest is Round15FundingClockBase {
         vm.warp(staleFrom + 300);
         vm.expectRevert(CuOracleAdapter.CuOracleAdapter_PriceStale.selector);
         adapter.getPrice();
-        (uint256 since, uint256 until) = adapter.lastPriceOutage();
-        assertEq(since, staleFrom);
-        assertEq(until, type(uint256).max);
         settleFunding(address(0));
         _assertAccrued(MAX_AGE - 1);
         _snap();
@@ -701,9 +706,6 @@ contract AuditFixesPart2Round15_45IndexTest is Round15FundingClockBase {
         // the next price is committed at +500 and revealed at +600, which ends the outage
         _publish(staleFrom + 500, staleFrom + 600);
         assertEq(adapter.getPrice(), INDEX);
-        (since, until) = adapter.lastPriceOutage();
-        assertEq(since, staleFrom);
-        assertEq(until, staleFrom + 600);
 
         // 200 seconds later a settlement accrues those 200 seconds, not the 300 of the outage that
         // no settlement saw
@@ -729,27 +731,15 @@ contract AuditFixesPart2Round15_45IndexTest is Round15FundingClockBase {
         _publish(staleFrom + 100, staleFrom + 100 + 40 minutes);
         vm.expectRevert(CuOracleAdapter.CuOracleAdapter_PriceStale.selector);
         adapter.getPrice();
-        (uint256 since, uint256 until) = adapter.lastPriceOutage();
-        assertEq(since, staleFrom, "outage restarted at the new price's stamp");
-        assertEq(until, type(uint256).max);
         settleFunding(address(0));
         _assertAccrued(MAX_AGE - 1);
     }
 
     function test_NoOutageWhilePricesArriveInTime() public {
         _publish(c0 + 10 minutes, c0 + 20 minutes);
-        (uint256 since, uint256 until) = adapter.lastPriceOutage();
-        assertEq(since, 0);
-        assertEq(until, 0);
         vm.warp(c0 + 25 minutes);
         settleFunding(address(0));
         _assertAccrued(25 minutes - 1);
-
-        CuOracleAdapter unbounded = new CuOracleAdapter(address(cuOracle), ASSET, 0);
-        vm.warp(c0 + 30 days);
-        (since, until) = unbounded.lastPriceOutage();
-        assertEq(since, 0);
-        assertEq(until, 0);
     }
 
     function test_IndexAndQuoteOutagesInOneIntervalAreBothSkipped() public {
@@ -789,6 +779,7 @@ contract AuditFixesPart2Round15_45IndexTest is Round15FundingClockBase {
 
     function test_MultiAssetIndexRecoverySkipsTheRestOfTheOutage() public {
         MultiAssetOracle underlying = new MultiAssetOracle();
+        underlying.setMarketRegistry(address(marketRegistry));
         underlying.registerAsset(ASSET, INDEX);
         MultiAssetOracleAdapter multi = new MultiAssetOracleAdapter(address(underlying), ASSET, MAX_AGE);
         vm.prank(admin);
@@ -799,9 +790,6 @@ contract AuditFixesPart2Round15_45IndexTest is Round15FundingClockBase {
         // stale from start + 30 minutes; a keeper settles 300 seconds into the outage
         uint256 staleFrom = start + MAX_AGE;
         vm.warp(staleFrom + 300);
-        (uint256 since, uint256 until) = multi.lastPriceOutage();
-        assertEq(since, staleFrom);
-        assertEq(until, type(uint256).max);
         settleFunding(address(0));
         _assertAccrued(MAX_AGE);
         _snap();
@@ -809,17 +797,8 @@ contract AuditFixesPart2Round15_45IndexTest is Round15FundingClockBase {
         // the owner updates the price at +600; a settlement 200 seconds later accrues 200 seconds
         vm.warp(staleFrom + 600);
         underlying.updatePrice(ASSET, INDEX);
-        (since, until) = multi.lastPriceOutage();
-        assertEq(since, staleFrom);
-        assertEq(until, staleFrom + 600);
         vm.warp(staleFrom + 800);
         settleFunding(address(0));
         _assertAccrued(200);
-
-        // an update that arrives in time leaves no outage behind
-        underlying.updatePrice(ASSET, INDEX);
-        (since, until) = multi.lastPriceOutage();
-        assertEq(since, 0);
-        assertEq(until, 0);
     }
 }

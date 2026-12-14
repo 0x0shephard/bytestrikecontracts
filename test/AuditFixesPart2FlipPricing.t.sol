@@ -57,7 +57,9 @@ contract AuditFixesPart2FlipPricingTest is BaseTest {
         (, uint256 yAfter) = getReserves();
         vm.revertToState(snap);
         (, uint256 yBefore) = getReserves();
+        // amountLimit is what the trader receives net of the trade fee on the summed quote (finding 88)
         uint256 quoteOut = yBefore - yAfter;
+        quoteOut -= (quoteOut * TRADE_FEE_BPS + 9_999) / 10_000;
 
         vm.prank(alice);
         vm.expectRevert(bytes("slippage"));

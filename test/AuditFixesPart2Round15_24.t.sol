@@ -152,7 +152,10 @@ contract AuditFixesPart2Round15_24Test is BaseTest {
         } else {
             assertLt(left, SIZE, "nothing liquidated");
             assertEq(lockedSize, left);
-            assertApproxEqAbs(locked, TOP_UP * left / SIZE, 1, "lock not scaled with the liquidation");
+            // Scaled with the size left, then spent by the margin the remainder lost beyond its share
+            // (the realized loss over the slice's margin, the penalty cut): never above either.
+            assertLe(locked, TOP_UP * left / SIZE + 1, "lock not scaled with the liquidation");
+            assertLe(locked, clearingHouse.getPosition(alice, ETH_PERP).margin, "lock above the margin left");
         }
     }
 

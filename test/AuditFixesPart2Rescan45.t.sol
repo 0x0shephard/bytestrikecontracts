@@ -100,7 +100,8 @@ contract AuditFixesPart2Rescan45Test is BaseTest {
         assertEq(vamm.liveFundingSeconds() - liveBefore, 600);
         assertEq(vamm.cumulativeLongPayPerUnitX18(), earnedBeforeOutage);
         (, uint256 feeAfter,) = clearingHouse.holdingFees(ETH_PERP);
-        assertEq(feeAfter - feeBefore, uint256(1000) * 1e14 * 600 / (365 days));
+        // the rate times the index over the time (finding 26)
+        assertApproxEqAbs(feeAfter - feeBefore, uint256(1000) * 1e14 * (1960e18 * 600) / (365 days * 1e18), 3);
 
         // a payer is settled as usual once the price is back
         vm.warp(t0 + 950);
@@ -133,7 +134,7 @@ contract AuditFixesPart2Rescan45Test is BaseTest {
         assertEq(vamm.liveFundingSeconds() - liveBefore, 900);
         assertEq(vamm.cumulativeLongPayPerUnitX18(), earnedPay);
         (, uint256 feeAfter,) = clearingHouse.holdingFees(ETH_PERP);
-        assertEq(feeAfter - feeBefore, uint256(1000) * 1e14 * 900 / (365 days));
+        assertApproxEqAbs(feeAfter - feeBefore, uint256(1000) * 1e14 * (1960e18 * 900) / (365 days * 1e18), 3);
     }
 }
 
@@ -298,6 +299,7 @@ contract AuditFixesPart2Rescan45AdapterTest is BaseTest {
     function setUp() public override {
         super.setUp();
         underlying = new MultiAssetOracle();
+        underlying.setMarketRegistry(address(marketRegistry));
         underlying.registerAsset(ASSET_ID, INDEX_PRICE);
         adapter = new MultiAssetOracleAdapter(address(underlying), ASSET_ID, MAX_AGE);
     }
@@ -327,15 +329,16 @@ contract AuditFixesPart2Rescan45AdapterTest is BaseTest {
 
         vm.warp(updatedAt + MAX_AGE);
         assertEq(adapter.getPrice(), INDEX_PRICE, "price is readable at the exact boundary");
-        assertEq(adapter.priceUnavailableSince(""), 0, "no outage while readable");
         vm.warp(staleSettleAt);
         vm.expectRevert(MultiAssetOracleAdapter.MultiAssetOracleAdapter_PriceStale.selector);
         adapter.getPrice();
-        assertEq(adapter.priceUnavailableSince(""), updatedAt + MAX_AGE, "stale boundary not reported");
+        (,, uint256 readableUntil) = adapter.priceUpdateAt(0);
+        assertEq(readableUntil, updatedAt + MAX_AGE, "stale boundary not listed");
 
         // The 25 live minutes since the last settlement are below the one-hour cap and unclamped
         uint256 expectedFunding = (mark - INDEX_PRICE) * FUNDING_K * LIVE_GAP / (1 days * 1e18);
-        uint256 expectedHolding = 1_000 * 1e14 * LIVE_GAP / 365 days;
+        // the rate times the index over the time (finding 26)
+        uint256 expectedHolding = 1_000 * 1e14 * (INDEX_PRICE * LIVE_GAP) / (365 days * 1e18);
         assertGt(expectedFunding, 0);
         assertLt(expectedFunding, FUNDING_MAX_BPS_PER_HOUR * LIVE_GAP * INDEX_PRICE / (1 hours * 10_000));
         assertGt(expectedHolding, 0);
@@ -344,16 +347,19 @@ contract AuditFixesPart2Rescan45AdapterTest is BaseTest {
         (, uint256 feeAfter,) = clearingHouse.holdingFees(ETH_PERP);
         assertEq(uint256(vamm.lastFundingTimestamp()), staleSettleAt);
         assertEq(vamm.liveFundingSeconds(), liveBefore + LIVE_GAP, "known live seconds dropped");
-        assertEq(vamm.cumulativeLongPayPerUnitX18(), payBefore + expectedFunding, "known live funding dropped");
+        // a funding run that started before payBefore books its total less what it booked before,
+        // which can add the wei a one-off rounding of this stretch drops (finding 83)
+        assertApproxEqAbs(vamm.cumulativeLongPayPerUnitX18(), payBefore + expectedFunding, 1, "known live funding dropped");
         assertEq(feeAfter, feeBefore + expectedHolding, "known live holding fee dropped");
     }
 
-    function test_BoundaryIsZeroWithoutAStalenessBoundOrAPrice() public {
+    function test_NoBoundWithoutAStalenessBoundAndNoPriceAfterRemoval() public {
         MultiAssetOracleAdapter unbounded = new MultiAssetOracleAdapter(address(underlying), ASSET_ID, 0);
-        vm.warp(block.timestamp + 30 days);
-        assertEq(unbounded.priceUnavailableSince(""), 0);
+        (,, uint256 readableUntil) = unbounded.priceUpdateAt(0);
+        assertEq(readableUntil, type(uint256).max);
 
+        // no market reads the asset through this registry, so the oracle may remove it
         underlying.removeAsset(ASSET_ID);
-        assertEq(adapter.priceUnavailableSince(""), 0);
+        assertEq(adapter.priceUpdateCount(), 0);
     }
 }

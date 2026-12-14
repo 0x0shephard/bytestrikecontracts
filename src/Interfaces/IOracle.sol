@@ -24,10 +24,44 @@ interface IOracleLiveTime {
         returns (uint256);
 }
 
-/// @notice Optional extension of an index oracle: the latest period in which getPrice() was unreadable.
-interface IOracleOutage {
-    /// @return since Start of the period (0 when unknown, or when the price was never readable before).
-    /// @return until End of the period: the moment the price became readable again,
-    ///         type(uint256).max while it still is unreadable, or 0 when no such period is known.
-    function lastPriceOutage() external view returns (uint256 since, uint256 until);
+/// @notice Index oracle extension a market's index oracle must implement (MarketRegistry refuses any
+///         other): every price it published, oldest first. Funding prices each stretch since its last
+///         accrual at the index that was current in it and leaves out every stretch in which the index
+///         could not be read. Because the publisher notifies the vAMMs before each publish
+///         (IIndexSource), an accrual normally reads only the newest update.
+interface IOracleHistory {
+    /// @return How many updates the oracle lists for its price (0 for none).
+    function priceUpdateCount() external view returns (uint256);
+
+    /// @notice The update at position `i` (0 is the oldest). It is current from `at` until the next
+    ///         update's `at`, and getPrice() returns it while block.timestamp <= `readableUntil`.
+    /// @return at When the price became current for readers.
+    /// @return price The price from then on.
+    /// @return readableUntil The last moment getPrice() could return it (type(uint256).max without a
+    ///         staleness bound); it may be earlier than `at` when the price was stale on arrival.
+    function priceUpdateAt(uint256 i) external view returns (uint256 at, uint256 price, uint256 readableUntil);
+}
+
+/// @notice Index oracle extension a market's index oracle must implement (MarketRegistry refuses any
+///         other): the contract that publishes its prices and the asset it publishes them under. Before
+///         it makes a new price visible, that publisher calls IIndexPublishListener.onIndexPublish on
+///         the market registry it names (`marketRegistry()`), which accrues the funding of every vAMM
+///         reading the asset up to that moment at the price being replaced.
+interface IIndexSource {
+    /// @return publisher The contract whose publishes change getPrice() (the oracle itself when it
+    ///         publishes directly).
+    /// @return assetId The asset key it publishes under (bytes32(0) for a single-price oracle).
+    function indexSource() external view returns (address publisher, bytes32 assetId);
+}
+
+/// @notice The market registry hook an index publisher calls before each publish.
+interface IIndexPublishListener {
+    /// @notice `msg.sender` is about to publish a new price of `assetId`: every vAMM reading it accrues
+    ///         funding up to now at the current price first.
+    function onIndexPublish(bytes32 assetId) external;
+}
+
+/// @notice The market registry an index publisher notifies.
+interface IIndexPublisher {
+    function marketRegistry() external view returns (address);
 }

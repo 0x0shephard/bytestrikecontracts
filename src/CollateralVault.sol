@@ -5,11 +5,15 @@ import {IClearingHouse} from "./Interfaces/IClearingHouse.sol";
 import {ICollateralVault} from "./Interfaces/ICollateralVault.sol";
 import {Oracle} from "./Oracle/Oracle.sol";
 import {AccessControlDefaultAdminRules} from "@openzeppelin/contracts/access/extensions/AccessControlDefaultAdminRules.sol";
+import {AdminHandoverRules} from "./Libraries/AdminHandoverRules.sol";
+import {AccessControlEnumerable} from "@openzeppelin/contracts/access/extensions/AccessControlEnumerable.sol";
+import {AccessControl} from "@openzeppelin/contracts/access/AccessControl.sol";
+import {IAccessControl} from "@openzeppelin/contracts/access/IAccessControl.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {IERC20Metadata} from "@openzeppelin/contracts/token/ERC20/extensions/IERC20Metadata.sol";
 import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
 import {Calculations} from "./Libraries/Calculations.sol";
-import {BudgetedTransfer} from "./Libraries/BudgetedTransfer.sol";
+import {BudgetedTransfer, IBudgetedSender} from "./Libraries/BudgetedTransfer.sol";
 
 
 /// @title CollateralVault
@@ -19,7 +23,9 @@ import {BudgetedTransfer} from "./Libraries/BudgetedTransfer.sol";
 /// - Admins configure per-token risk params, caps, and per-token pause flags.
 /// - Only Clearinghouse can move funds out (withdrawFor / seize / sweepFees).
 /// - Valuation helpers call an external Oracle by symbol and apply haircuts.
-contract CollateralVault is ICollateralVault, AccessControlDefaultAdminRules {
+/// - While a default admin transfer is pending the outgoing default admin has no powers at all
+///   (AdminHandoverRules); VAULT_ADMIN_ROLE holders keep working, so a token can still be paused.
+contract CollateralVault is ICollateralVault, IBudgetedSender, AdminHandoverRules, AccessControlEnumerable {
 
     using SafeERC20 for IERC20;
 
@@ -90,7 +96,7 @@ contract CollateralVault is ICollateralVault, AccessControlDefaultAdminRules {
 
     /// @dev Allow DEFAULT_ADMIN_ROLE or VAULT_ADMIN_ROLE.
     modifier onlyAllowed() {
-        require(hasRole(DEFAULT_ADMIN_ROLE, msg.sender) || hasRole(VAULT_ADMIN_ROLE, msg.sender), "CV: not allowed");
+        require(_isActiveAdmin(msg.sender) || hasRole(VAULT_ADMIN_ROLE, msg.sender), "CV: not allowed");
         _;  
     }
 
@@ -109,16 +115,78 @@ contract CollateralVault is ICollateralVault, AccessControlDefaultAdminRules {
     ///      delay); renouncing it goes through the same delayed two steps.
     constructor() AccessControlDefaultAdminRules(INITIAL_DEFAULT_ADMIN_DELAY, msg.sender) {}
 
+    // Role membership is enumerable (getRoleMemberCount, getRoleMember) so a key handover can list and
+    // revoke every holder of the roles the default admin administers. The overrides below only join
+    // AccessControlDefaultAdminRules and AccessControlEnumerable.
+
+    function supportsInterface(bytes4 interfaceId)
+        public
+        view
+        override(AccessControlDefaultAdminRules, AccessControlEnumerable)
+        returns (bool)
+    {
+        return super.supportsInterface(interfaceId);
+    }
+
+    function grantRole(bytes32 role, address account)
+        public
+        override(AccessControl, AccessControlDefaultAdminRules, IAccessControl)
+    {
+        super.grantRole(role, account);
+    }
+
+    function revokeRole(bytes32 role, address account)
+        public
+        override(AccessControl, AccessControlDefaultAdminRules, IAccessControl)
+    {
+        super.revokeRole(role, account);
+    }
+
+    function renounceRole(bytes32 role, address account)
+        public
+        override(AccessControl, AccessControlDefaultAdminRules, IAccessControl)
+    {
+        super.renounceRole(role, account);
+    }
+
+    function _grantRole(bytes32 role, address account)
+        internal
+        override(AccessControlDefaultAdminRules, AccessControlEnumerable)
+        returns (bool)
+    {
+        return super._grantRole(role, account);
+    }
+
+    function _revokeRole(bytes32 role, address account)
+        internal
+        override(AccessControlDefaultAdminRules, AccessControlEnumerable)
+        returns (bool)
+    {
+        return super._revokeRole(role, account);
+    }
+
+    function _checkRole(bytes32 role, address account) internal view override(AccessControl, AdminHandoverRules) {
+        super._checkRole(role, account);
+    }
+
+    function _setRoleAdmin(bytes32 role, bytes32 adminRole) internal override(AccessControl, AccessControlDefaultAdminRules) {
+        super._setRoleAdmin(role, adminRole);
+    }
+
     /// @notice Set the global Oracle contract used for valuation.
     /// @dev The oracle cannot be zero, and it must return a non-zero price now for the symbol of every
-    ///      registered token the vault holds: valuing a held balance through an oracle that cannot
-    ///      price it reverts top-ups, closes, liquidations and withdrawals for its holders.
+    ///      registered token the vault owes to a holder (a positive liability, totalBalances): valuing
+    ///      a credited balance through an oracle that cannot price it reverts top-ups, closes,
+    ///      liquidations and withdrawals for its holders. Which tokens need a price is read from the
+    ///      vault's own ledger, never from its raw token balance: tokens sent to the vault outside
+    ///      deposit belong to no holder and are never valued, so a plain transfer cannot make a
+    ///      migration revert.
     /// @param _oracle Oracle address implementing getPrice(symbol) returning 1e18 price.
     function setOracle(address _oracle) external onlyAllowed override {
         require(_oracle != address(0), "CV: oracle=0");
         address[] memory tokens = registeredTokens;
         for (uint256 i = 0; i < tokens.length; i++) {
-            if (IERC20(tokens[i]).balanceOf(address(this)) == 0) continue;
+            if (_liability(tokens[i]) == 0) continue;
             try Oracle(_oracle).getPrice(collateralConfigs[tokens[i]].oracleSymbol) returns (uint256 pxX18) {
                 require(pxX18 > 0, "CV: oracle price 0");
             } catch {
@@ -139,55 +207,64 @@ contract CollateralVault is ICollateralVault, AccessControlDefaultAdminRules {
     }
 
     /// @notice Register a new collateral token with full params.
-    /// @dev If the token already exists, config is updated but not re-added to array.
+    /// @dev If the token already exists, config is updated but not re-added to array, and its stored
+    /// pause flags are kept (see _storeConfig).
     /// baseUnit must be 10**decimals of the token and cannot change once the token is registered.
     /// Be mindful that changing oracleSymbol affects valuation.
     function registerCollateral(CollateralConfig calldata cfg) external onlyAllowed override {
         require(cfg.token != address(0), "CV: token=0");
-        _validateConfig(cfg);
-
-        // Only add to array if this is a new token (prevents duplicates)
-        if (collateralConfigs[cfg.token].token == address(0)) {
-            registeredTokens.push(cfg.token);
-        }
-
-        collateralConfigs[cfg.token] = cfg;
+        CollateralConfig memory stored = _storeConfig(cfg);
         emit CollateralRegistered(
             cfg.token,
-            cfg.baseUnit,
-            cfg.haircutBps,
-            cfg.liqIncentiveBps,
-            cfg.cap,
-            cfg.accountCap,
-            cfg.enabled,
-            cfg.depositPaused,
-            cfg.withdrawPaused,
-            cfg.oracleSymbol
+            stored.baseUnit,
+            stored.haircutBps,
+            stored.liqIncentiveBps,
+            stored.cap,
+            stored.accountCap,
+            stored.enabled,
+            stored.depositPaused,
+            stored.withdrawPaused,
+            stored.oracleSymbol
         );
     }
 
     /// @notice Update an existing token's configuration.
+    /// @dev The stored pause flags of a registered token are kept (see _storeConfig).
     /// @param token Collateral token address to update.
     /// @param cfg New configuration values.
     function setCollateralParams(address token, CollateralConfig calldata cfg) external onlyAllowed override {
         require(cfg.token == token, "CV: token mismatch");
-        _validateConfig(cfg);
-        if (collateralConfigs[token].token == address(0)) {
-            registeredTokens.push(token);
-        }
-        collateralConfigs[token] = cfg;
+        CollateralConfig memory stored = _storeConfig(cfg);
         emit CollateralParamsUpdated(
             token,
-            cfg.baseUnit,
-            cfg.haircutBps,
-            cfg.liqIncentiveBps,
-            cfg.cap,
-            cfg.accountCap,
-            cfg.enabled,
-            cfg.depositPaused,
-            cfg.withdrawPaused,
-            cfg.oracleSymbol
+            stored.baseUnit,
+            stored.haircutBps,
+            stored.liqIncentiveBps,
+            stored.cap,
+            stored.accountCap,
+            stored.enabled,
+            stored.depositPaused,
+            stored.withdrawPaused,
+            stored.oracleSymbol
         );
+    }
+
+    /// @dev Validates and stores `cfg`. A token registered for the first time is added to
+    ///      registeredTokens and takes the supplied pause flags. An already registered token keeps
+    ///      its stored depositPaused and withdrawPaused: only setPause changes them (and a wipe-out
+    ///      sets depositPaused), so a parameter update composed before an emergency pause cannot
+    ///      lift it. Returns the config as stored.
+    function _storeConfig(CollateralConfig calldata cfg) internal returns (CollateralConfig memory stored) {
+        _validateConfig(cfg);
+        stored = cfg;
+        CollateralConfig storage slot = collateralConfigs[cfg.token];
+        if (slot.token == address(0)) {
+            registeredTokens.push(cfg.token);
+        } else {
+            stored.depositPaused = slot.depositPaused;
+            stored.withdrawPaused = slot.withdrawPaused;
+        }
+        collateralConfigs[cfg.token] = stored;
     }
 
     /// @notice Update per-token deposit/withdraw pause flags.
@@ -200,7 +277,9 @@ contract CollateralVault is ICollateralVault, AccessControlDefaultAdminRules {
     }
 
     /// @notice Deposit collateral into the vault for a user.
-    /// @dev Uses balance delta to support fee-on-transfer tokens. Caps of 0 mean unlimited.
+    /// @dev Uses balance delta to support fee-on-transfer tokens. Caps of 0 mean unlimited. Both caps
+    /// are read from the ledger: accountCap against the holder's balance, cap against the token's
+    /// total credited liability (totalBalances), never against the vault's raw token balance.
     /// Reverts if token disabled or deposits paused. Caller must have approved tokens.
     /// @param token ERC20 collateral token.
     /// @param amount Amount to transferFrom.
@@ -222,10 +301,13 @@ contract CollateralVault is ICollateralVault, AccessControlDefaultAdminRules {
         if (cfg.accountCap != 0) {
             require(_balanceOf(onBehalfOf, token) + received <= cfg.accountCap, "CV: account cap");
         }
-        if (cfg.cap != 0) {
-            require(IERC20(token).balanceOf(address(this)) <= cfg.cap, "CV: token cap");
-        }
         _credit(onBehalfOf, token, received);
+        // The token cap bounds the deposits the vault has credited (its liability, totalBalances),
+        // not its raw token balance: tokens sent to the vault outside deposit belong to no holder and
+        // must not use up deposit capacity.
+        if (cfg.cap != 0) {
+            require(_liability(token) <= cfg.cap, "CV: token cap");
+        }
         emit Deposit(msg.sender, token, amount, onBehalfOf, received);
         return received;
 
@@ -292,8 +374,9 @@ contract CollateralVault is ICollateralVault, AccessControlDefaultAdminRules {
     /// @dev withdrawFor sends `amount` and charges a sender-side surcharge to the rest of the user's
     ///      balance, which suits a trader. The protocol's own withdrawals (a fee router's booked fees,
     ///      a market's funding surplus) hold exactly the amount they send, so here the surcharge comes
-    ///      out of `budget` itself: less is sent (BudgetedTransfer.sendWithin) and the caller keeps
-    ///      what was not debited booked.
+    ///      out of `budget` itself: less is sent (BudgetedTransfer.sendWithin), nothing when not even
+    ///      half the budget fits with its surcharge, and the caller keeps what was not debited booked.
+    ///      A surcharge never makes it revert.
     function withdrawWithin(address user, address token, uint256 budget, address to)
         external
         onlyClearingHouse
@@ -308,14 +391,10 @@ contract CollateralVault is ICollateralVault, AccessControlDefaultAdminRules {
         if (user != address(0)) require(_balanceOf(user, token) >= budget, "CV: insufficient balance");
 
         uint256 balanceBefore = IERC20(token).balanceOf(to);
-        // A token without a surcharge goes out whole in one transfer. sendWhole reverts when the
-        // vault would lose more than `budget`; the amount is then sent in two parts, sized to fit.
-        uint256 sent = budget;
-        try this.sendWhole(token, to, budget) returns (uint256 loss) {
-            debited = loss;
-        } catch {
-            (sent, debited) = BudgetedTransfer.sendWithin(IERC20(token), to, budget, budget);
-        }
+        // A token without a surcharge goes out whole in one transfer; with one, less is sent so the
+        // vault's loss fits `budget`, possibly nothing when not even half of it fits.
+        uint256 sent;
+        (sent, debited) = BudgetedTransfer.sendWithin(IERC20(token), to, budget, budget);
         received = IERC20(token).balanceOf(to) - balanceBefore;
         // The ledger never keeps more than the vault kept.
         if (debited < sent) debited = sent;
@@ -325,12 +404,15 @@ contract CollateralVault is ICollateralVault, AccessControlDefaultAdminRules {
         emit Withdraw(msg.sender, user, token, sent, to, received);
     }
 
-    /// @dev Self-call of withdrawWithin: transfers `amount` and reverts, undoing the transfer, when
-    ///      the vault's balance fell by more than `amount`. Returns by how much it fell.
-    function sendWhole(address token, address to, uint256 amount) external returns (uint256 loss) {
-        require(msg.sender == address(this), "CV: self only");
-        loss = BudgetedTransfer.send(IERC20(token), to, amount);
-        require(loss <= amount, "BT: over budget");
+    /// @inheritdoc IBudgetedSender
+    /// @dev Self-call of withdrawWithin (BudgetedTransfer.sendWithin): transfers `amount` and reverts,
+    ///      undoing the transfer, when the vault's balance fell by more than `maxLoss`.
+    function budgetedSend(address token, address to, uint256 amount, uint256 maxLoss)
+        external
+        override
+        returns (uint256 loss)
+    {
+        return BudgetedTransfer.sendCapped(token, to, amount, maxLoss);
     }
 
     /// @notice Move collateral internally between users (e.g., liquidation). CH only.
@@ -629,7 +711,8 @@ contract CollateralVault is ICollateralVault, AccessControlDefaultAdminRules {
         return usdX18;
     }
 
-    /// @notice Whether deposits are paused for a token.
+    /// @notice The token's depositPaused flag. Deposits (deposit, depositForMargin) are also refused while
+    ///         the token is wipedOut, which this does not report.
     function isDepositPaused(address token) external view override returns (bool) {
         return collateralConfigs[token].depositPaused;
     }

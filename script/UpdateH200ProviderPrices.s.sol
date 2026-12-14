@@ -3,6 +3,7 @@ pragma solidity 0.8.28;
 
 import "forge-std/Script.sol";
 import "../src/Oracle/MultiAssetOracle.sol";
+import {ChainGuard} from "./ChainGuard.sol";
 
 /**
  * @title UpdateH200ProviderPrices
@@ -31,6 +32,7 @@ contract UpdateH200ProviderPrices is Script {
     uint256 constant GCP_H200_PRICE = 6_600_000_000_000_000_000; // $6.60/hour
 
     function run() external {
+        ChainGuard.requireChain(ChainGuard.SEPOLIA);
         address deployer = msg.sender;
 
         console.log("=== Updating H200 Provider Prices ===");
@@ -38,6 +40,7 @@ contract UpdateH200ProviderPrices is Script {
         console.log("MultiAssetOracle:", MULTI_ASSET_ORACLE);
         console.log("");
 
+        ChainGuard.requireChain(ChainGuard.SEPOLIA);
         vm.startBroadcast();
 
         MultiAssetOracle oracle = MultiAssetOracle(MULTI_ASSET_ORACLE);

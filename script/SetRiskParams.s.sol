@@ -4,6 +4,7 @@ pragma solidity 0.8.28;
 import {Script} from "forge-std/Script.sol";
 import {console} from "forge-std/console.sol";
 import "../src/ClearingHouse.sol";
+import {ChainGuard} from "./ChainGuard.sol";
 
 /**
  * @title SetRiskParams
@@ -30,6 +31,7 @@ contract SetRiskParams is Script {
 
     function run() external {
 
+        ChainGuard.requireChain(ChainGuard.SEPOLIA);
         vm.startBroadcast();
 
         ClearingHouse clearingHouse = ClearingHouse(CLEARING_HOUSE);

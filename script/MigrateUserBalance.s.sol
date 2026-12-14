@@ -6,6 +6,7 @@ import {console} from "forge-std/console.sol";
 import {ClearingHouse} from "../src/ClearingHouse.sol";
 import {CollateralVault} from "../src/CollateralVault.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
+import {ChainGuard} from "./ChainGuard.sol";
 
 /**
  * @title MigrateUserBalance
@@ -25,6 +26,7 @@ contract MigrateUserBalance is Script {
     address constant CORRECT_MUSDC = 0x8C68933688f94BF115ad2F9C8c8e251AE5d4ade7;
 
     function run() external {
+        ChainGuard.requireChain(ChainGuard.SEPOLIA);
         address user = msg.sender;
 
         console.log("=========================================");
@@ -57,6 +59,7 @@ contract MigrateUserBalance is Script {
             return;
         }
 
+        ChainGuard.requireChain(ChainGuard.SEPOLIA);
         vm.startBroadcast();
 
         // STEP 1: Withdraw from old vault

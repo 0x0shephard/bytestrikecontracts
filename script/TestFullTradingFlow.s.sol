@@ -5,6 +5,7 @@ import "forge-std/Script.sol";
 import "../src/ClearingHouse.sol";
 import "../src/Interfaces/IClearingHouse.sol";
 import "../src/Interfaces/ICollateralVault.sol";
+import {ChainGuard} from "./ChainGuard.sol";
 
 interface IERC20Mintable {
     function balanceOf(address) external view returns (uint256);
@@ -24,6 +25,7 @@ contract TestFullTradingFlow is Script {
     bytes32 constant H100_MARKET = 0x2bc0c3f3ef82289c7da8a9335c83ea4f2b5b8bd62b67c4f4e0dba00b304c2937;
 
     function run() external {
+        ChainGuard.requireChain(ChainGuard.SEPOLIA);
         address deployer = msg.sender;
 
         console.log("=== FULL TRADING FLOW TEST ===");
@@ -49,6 +51,7 @@ contract TestFullTradingFlow is Script {
         console.log("  Account value:", uint256(accountValue >= 0 ? accountValue : -accountValue) / 1e18, "USD (1e18)");
         console.log("");
 
+        ChainGuard.requireChain(ChainGuard.SEPOLIA);
         vm.startBroadcast();
 
         // Step 1: Mint if needed

@@ -1,21 +1,34 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.28;
 
-import {Ownable, Ownable2Step} from "@openzeppelin/contracts/access/Ownable2Step.sol";
+import {Ownable} from "@openzeppelin/contracts/access/Ownable2Step.sol";
+import {HandoverOwnable} from "../Libraries/HandoverOwnable.sol";
+import {IIndexPublishListener} from "../Interfaces/IOracle.sol";
+
+/// @dev MarketRegistry's view of which oracle assets its markets read.
+interface IMarketRegistryAssetUse {
+    function isOracleAssetRead(address source, bytes32 assetId) external view returns (bool);
+}
 
 /**
  * @title MultiAssetOracle
  * @notice Simple oracle that stores index prices for multiple assets with owner update capability
  * @dev Each asset is identified by a bytes32 assetId. Prices are stored in 1e18 format.
- *      Ownership moves in two steps (Ownable2Step) and cannot be renounced: the owner is the only
- *      price writer.
+ *      Ownership moves in two steps (Ownable2Step) and cannot be renounced. Prices are written by the
+ *      publisher (and by the owner while its levers are live). While a transfer is pending the outgoing
+ *      owner can neither publish nor change anything (HandoverOwnable), and the publisher keeps
+ *      publishing, so a handover never leaves the index stale.
  */
-contract MultiAssetOracle is Ownable2Step {
+contract MultiAssetOracle is HandoverOwnable {
     // --- Errors ---
     error InvalidPrice();
     error InvalidAssetId();
     error AssetNotRegistered();
     error AssetAlreadyRegistered();
+    error InvalidAddress();
+    error MarketRegistryNotSet();
+    error MarketRegistryInUse();
+    error AssetInUse();
 
     // --- State Variables ---
     /// @notice Mapping from assetId to price in 1e18 format
@@ -23,18 +36,30 @@ contract MultiAssetOracle is Ownable2Step {
 
     /// @notice Mapping from assetId to last update timestamp
     mapping(bytes32 => uint256) public lastUpdated;
-    /// @notice lastUpdated of the price the latest update replaced (0 right after registration). Lets
-    ///         an adapter with a staleness bound tell whether, and since when, the previous price was
-    ///         stale when the latest one arrived.
-    mapping(bytes32 => uint256) public previousUpdated;
+    /// @dev One price an asset was registered or updated with, and when.
+    struct PriceUpdate {
+        uint256 price;
+        uint64 at;
+    }
+    /// @dev Every price of an asset, oldest first. Funding settlement reads the index history from it
+    ///      through the adapters (IOracleHistory).
+    mapping(bytes32 => PriceUpdate[]) internal _priceUpdates;
+    /// @dev Where the list of an asset's current registration starts: a removed asset's prices are skipped.
+    mapping(bytes32 => uint256) internal _priceUpdatesFrom;
 
     /// @notice Mapping to track registered assets
     mapping(bytes32 => bool) public registeredAssets;
+
+    /// @notice The MarketRegistry whose markets read this oracle through MultiAssetOracleAdapters.
+    ///         MarketRegistry only lists such an adapter when this names it, and every price update
+    ///         first calls its publish hook, so those markets accrue funding at the price being replaced.
+    address public marketRegistry;
 
     // --- Events ---
     event PriceUpdated(bytes32 indexed assetId, uint256 indexed newPrice, uint256 timestamp);
     event AssetRegistered(bytes32 indexed assetId, uint256 initialPrice);
     event AssetRemoved(bytes32 indexed assetId);
+    event MarketRegistrySet(address indexed marketRegistry);
 
     // --- Modifiers ---
     modifier assetExists(bytes32 assetId) {
@@ -43,14 +68,44 @@ contract MultiAssetOracle is Ownable2Step {
     }
 
     // --- Constructor ---
-    constructor() Ownable(msg.sender) {}
+    constructor() Ownable(msg.sender) {
+        publisher = msg.sender;
+        emit PublisherSet(msg.sender);
+    }
+
+    /// @notice The price publisher, besides the owner. Its rights are not owner levers: it keeps
+    ///         publishing while an ownership transfer is pending or cooling down, so a handover (or a
+    ///         mistyped one) never stops prices, while the outgoing owner cannot publish in that window.
+    ///         Starts as the deployer; the owner replaces it with setPublisher.
+    address public publisher;
+
+    event PublisherSet(address indexed publisher);
+    error NotPublisher();
+
+    /// @dev The publisher, or the owner while its levers are live
+    modifier onlyPublisher() {
+        if (msg.sender != publisher && msg.sender != _activeOwner()) revert NotPublisher();
+        _;
+    }
+
+    /// @dev A handover freezes the owner's own publishing, so a publisher must be named first
+    function _requirePublishingSurvivesHandover() internal view override {
+        if (publisher == address(0)) revert NotPublisher();
+    }
+
+    /// @notice Names the price publisher (zero: the owner alone)
+    function setPublisher(address _publisher) external onlyActiveOwner {
+        publisher = _publisher;
+        emit PublisherSet(_publisher);
+    }
+
 
     // --- Asset Management ---
 
     /// @notice Register a new asset with an initial price
     /// @param assetId The unique identifier for the asset (e.g., keccak256("H100_HOURLY"))
     /// @param initialPrice The initial price in 1e18 format
-    function registerAsset(bytes32 assetId, uint256 initialPrice) external onlyOwner {
+    function registerAsset(bytes32 assetId, uint256 initialPrice) external onlyActiveOwner {
         if (assetId == bytes32(0)) revert InvalidAssetId();
         if (registeredAssets[assetId]) revert AssetAlreadyRegistered();
         if (initialPrice == 0) revert InvalidPrice();
@@ -58,33 +113,55 @@ contract MultiAssetOracle is Ownable2Step {
         registeredAssets[assetId] = true;
         prices[assetId] = initialPrice;
         lastUpdated[assetId] = block.timestamp;
+        _recordPriceUpdate(assetId, initialPrice);
 
         emit AssetRegistered(assetId, initialPrice);
         emit PriceUpdated(assetId, initialPrice, block.timestamp);
     }
 
-    /// @notice Remove an asset from the oracle
+    /// @notice Names the MarketRegistry whose markets read this oracle. It cannot be replaced while
+    ///         one of its markets still reads this oracle through an adapter, so a swap cannot hide a
+    ///         read from removeAsset.
+    /// @param _marketRegistry The registry
+    function setMarketRegistry(address _marketRegistry) external onlyActiveOwner {
+        if (_marketRegistry == address(0)) revert InvalidAddress();
+        address current = marketRegistry;
+        if (
+            current != address(0) && current != _marketRegistry
+                && IMarketRegistryAssetUse(current).isOracleAssetRead(address(this), bytes32(0))
+        ) revert MarketRegistryInUse();
+        marketRegistry = _marketRegistry;
+        emit MarketRegistrySet(_marketRegistry);
+    }
+
+    /// @notice Remove an asset from the oracle. Reverts while the market registry is not set, or while
+    ///         one of its markets' adapters reads the asset: its closes and liquidations would revert
+    ///         until the asset was restored.
     /// @param assetId The asset identifier to remove
-    function removeAsset(bytes32 assetId) external onlyOwner assetExists(assetId) {
+    function removeAsset(bytes32 assetId) external onlyActiveOwner assetExists(assetId) {
+        address registry = marketRegistry;
+        if (registry == address(0)) revert MarketRegistryNotSet();
+        if (IMarketRegistryAssetUse(registry).isOracleAssetRead(address(this), assetId)) revert AssetInUse();
         delete registeredAssets[assetId];
         delete prices[assetId];
         delete lastUpdated[assetId];
-        delete previousUpdated[assetId];
+        _priceUpdatesFrom[assetId] = _priceUpdates[assetId].length;
 
         emit AssetRemoved(assetId);
     }
 
     // --- Price Updates ---
 
-    /// @notice Update the price for a registered asset (owner only)
+    /// @notice Update the price for a registered asset (publisher, or the owner while its levers are live)
     /// @param assetId The asset identifier
     /// @param newPrice New price in 1e18 format (e.g., 3.79e18 for $3.79)
-    function updatePrice(bytes32 assetId, uint256 newPrice) external onlyOwner assetExists(assetId) {
+    function updatePrice(bytes32 assetId, uint256 newPrice) external onlyPublisher assetExists(assetId) {
         if (newPrice == 0) revert InvalidPrice();
 
+        _notifyPublish(assetId);
         prices[assetId] = newPrice;
-        previousUpdated[assetId] = lastUpdated[assetId];
         lastUpdated[assetId] = block.timestamp;
+        _recordPriceUpdate(assetId, newPrice);
 
         emit PriceUpdated(assetId, newPrice, block.timestamp);
     }
@@ -92,7 +169,7 @@ contract MultiAssetOracle is Ownable2Step {
     /// @notice Batch update prices for multiple assets
     /// @param assetIds Array of asset identifiers
     /// @param newPrices Array of new prices in 1e18 format
-    function batchUpdatePrices(bytes32[] calldata assetIds, uint256[] calldata newPrices) external onlyOwner {
+    function batchUpdatePrices(bytes32[] calldata assetIds, uint256[] calldata newPrices) external onlyPublisher {
         require(assetIds.length == newPrices.length, "Length mismatch");
 
         for (uint256 i = 0; i < assetIds.length; i++) {
@@ -102,15 +179,49 @@ contract MultiAssetOracle is Ownable2Step {
             if (!registeredAssets[assetId]) revert AssetNotRegistered();
             if (newPrice == 0) revert InvalidPrice();
 
+            _notifyPublish(assetId);
             prices[assetId] = newPrice;
-            previousUpdated[assetId] = lastUpdated[assetId];
             lastUpdated[assetId] = block.timestamp;
+            _recordPriceUpdate(assetId, newPrice);
 
             emit PriceUpdated(assetId, newPrice, block.timestamp);
         }
     }
 
+    /// @dev Lists a price. A second one in the same second (also within one batch) replaces the
+    ///      first, which no reader could see, so each listed price was current from its own second on.
+    function _recordPriceUpdate(bytes32 assetId, uint256 price) internal {
+        PriceUpdate[] storage list = _priceUpdates[assetId];
+        uint256 n = list.length;
+        if (n > _priceUpdatesFrom[assetId] && list[n - 1].at == block.timestamp) {
+            list[n - 1].price = price;
+        } else {
+            list.push(PriceUpdate(price, uint64(block.timestamp)));
+        }
+    }
+
+    /// @dev Calls the market registry's publish hook (IIndexPublishListener) before a price of `assetId`
+    ///      changes, so every vAMM reading it accrues funding at the price being replaced. A market is
+    ///      only listed with an adapter whose oracle names its registry.
+    function _notifyPublish(bytes32 assetId) internal {
+        address registry = marketRegistry;
+        if (registry != address(0)) IIndexPublishListener(registry).onIndexPublish(assetId);
+    }
+
     // --- View Functions ---
+
+    /// @notice How many prices the asset's current registration has been set to.
+    function priceUpdateCount(bytes32 assetId) external view returns (uint256) {
+        return _priceUpdates[assetId].length - _priceUpdatesFrom[assetId];
+    }
+
+    /// @notice The price at position `i` of the asset's current registration (0 is the oldest).
+    /// @return at When it was set.
+    /// @return price The price.
+    function priceUpdateAt(bytes32 assetId, uint256 i) external view returns (uint256 at, uint256 price) {
+        PriceUpdate storage u = _priceUpdates[assetId][_priceUpdatesFrom[assetId] + i];
+        return (u.at, u.price);
+    }
 
     /// @notice Get the price for a registered asset
     /// @param assetId The asset identifier
@@ -136,7 +247,7 @@ contract MultiAssetOracle is Ownable2Step {
 
     // --- Ownership ---
 
-    /// @notice Disabled: renouncing would permanently remove the oracle's only price writer.
+    /// @notice Disabled: renouncing would permanently remove the oracle's administrator.
     function renounceOwnership() public pure override {
         revert("Oracle: renounce disabled");
     }

@@ -7,6 +7,7 @@ import {ClearingHouse} from "../src/ClearingHouse.sol";
 import {IClearingHouse} from "../src/Interfaces/IClearingHouse.sol";
 import {ICollateralVault} from "../src/Interfaces/ICollateralVault.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
+import {ChainGuard} from "./ChainGuard.sol";
 
 contract TestOpenPositionSimple is Script {
     address constant CLEARING_HOUSE = 0x0BE85ed0948779a01efFB6b017ae87A4E9EB7FD6;
@@ -16,6 +17,7 @@ contract TestOpenPositionSimple is Script {
     bytes32 constant MARKET_ID = 0x923fe13d72f8a442cb473c31c3f8b89b76ea47edc7f5071ccdae6717ad84fe6e;
 
     function run() external {
+        ChainGuard.requireChain(ChainGuard.SEPOLIA);
         address trader = msg.sender;
 
         console.log("=== SIMPLE POSITION OPEN TEST ===");
@@ -29,6 +31,7 @@ contract TestOpenPositionSimple is Script {
         uint256 usdcBalance = usdc.balanceOf(trader);
         console.log("USDC Balance:", usdcBalance);
 
+        ChainGuard.requireChain(ChainGuard.SEPOLIA);
         vm.startBroadcast();
 
         // Deposit large amount to avoid any shortfall

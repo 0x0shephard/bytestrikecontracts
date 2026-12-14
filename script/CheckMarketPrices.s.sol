@@ -3,6 +3,7 @@ pragma solidity 0.8.28;
 
 import {Script} from "forge-std/Script.sol";
 import {console} from "forge-std/console.sol";
+import {ChainGuard} from "./ChainGuard.sol";
 
 interface IOracle {
     function getPrice() external view returns (uint256);
@@ -18,6 +19,7 @@ interface IVAMM {
 contract CheckMarketPrices is Script {
     
     function run() external view {
+        ChainGuard.requireChain(ChainGuard.SEPOLIA);
         address oracleAddress = 0x3cA2Da03e4b6dB8fe5a24c22Cf5EB2A34B59cbad;
         address vammAddress = 0xF8908F7B4a1AaaD69bF0667FA83f85D3d0052739;
         

@@ -10,6 +10,7 @@ import {MockOracle} from "../mocks/MockOracle.sol";
 import {CollateralVault} from "../../src/CollateralVault.sol";
 import {MarketRegistry} from "../../src/MarketRegistry.sol";
 import {ClearingHouse} from "../../src/ClearingHouse.sol";
+import {ClearingHouseFunding} from "../../src/ClearingHouseFunding.sol";
 import {ClearingHouseLogic} from "../../src/ClearingHouseLogic.sol";
 import {vAMM} from "../../src/vAMM.sol";
 import {FeeRouter} from "../../src/FeeRouter.sol";
@@ -65,7 +66,7 @@ abstract contract ReexpressedRound15SurchargeBase is BaseTest {
         marketRegistry = new MarketRegistry();
         ClearingHouseLogic logic = new ClearingHouseLogic();
         clearingHouse = ClearingHouse(address(new ERC1967Proxy(
-            address(new ClearingHouse(address(logic))),
+            address(new ClearingHouse(address(logic), address(new ClearingHouseFunding()))),
             abi.encodeCall(ClearingHouse.initialize, (address(vault), address(marketRegistry), admin))
         )));
         vAMM impl = new vAMM();
@@ -455,10 +456,12 @@ contract ReexpressedAuditFixesPart2Round15_66VaultTest is Test {
         assertEq(vault.balanceOf(other, address(token)), 900 * UNIT, "another account paid the surcharge");
         assertEq(token.balanceOf(address(vault)), _claims(token), "claims underbacked");
 
-        // a budget the surcharge alone exceeds cannot be withdrawn
+        // a budget the surcharge alone exceeds sends nothing and stays booked
         vault.seize(other, router, address(token), 5);
-        vm.expectRevert(bytes("BT: over budget"));
-        vault.withdrawWithin(router, address(token), 5, router);
+        (received, debited) = vault.withdrawWithin(router, address(token), 5, router);
+        assertEq(received, 0);
+        assertEq(debited, 0);
+        assertEq(vault.balanceOf(router, address(token)), 5);
     }
 
     function test_ChecksOfAWithdrawal() public {

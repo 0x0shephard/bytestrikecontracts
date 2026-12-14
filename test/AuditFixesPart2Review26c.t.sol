@@ -158,8 +158,8 @@ contract AuditFixesPart2Review26cTest is BaseTest {
         assertGt(payDelta, receiveDelta, "long does not pay funding");
         fundingX18 = Calculations.mulDivRoundingUp(payDelta - receiveDelta, absSize, 1e18);
         (, uint256 cumulativeX18,) = clearingHouse.holdingFees(ETH_PERP);
-        uint256 notional = Calculations.mulDivRoundingUp(absSize, oracle.getPrice(), 1e18);
-        feeX18 = Calculations.mulDivRoundingUp(notional, cumulativeX18 - p.lastHoldingFeeIndexX18, 1e18);
+        // the holding fee index is already the fee per unit of base in quote value
+        feeX18 = Calculations.mulDivRoundingUp(absSize, cumulativeX18 - p.lastHoldingFeeIndexX18, 1e18);
     }
 
     function test_HoldingFeeSplitDoesNotFlagHealthyPosition() public {

@@ -3,6 +3,7 @@ pragma solidity 0.8.28;
 
 import "forge-std/Script.sol";
 import {ERC20} from "@openzeppelin/contracts/token/ERC20/ERC20.sol";
+import {ChainGuard} from "./ChainGuard.sol";
 
 /// @title MockERC20
 /// @notice Simple ERC20 token for testing
@@ -37,9 +38,12 @@ contract DeployMockTokens is Script {
     MockERC20 public wbtc;
 
     function run() external {
+        // Writes deployments/sepolia-tokens.json: refuse any other chain
+        ChainGuard.requireChain(ChainGuard.SEPOLIA);
         console.log("Deploying mock test tokens on Sepolia...");
         console.log("Deployer:", msg.sender);
 
+        ChainGuard.requireChain(ChainGuard.SEPOLIA);
         vm.startBroadcast();
 
         // Deploy Mock USDC (6 decimals)

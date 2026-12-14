@@ -160,6 +160,8 @@ contract AuditFixesPart2ReservesTest is BaseTest {
         (uint256 base,) = getReserves();
         uint256 markRead = getMarkPrice();
         uint256 target = markRead * 110 / 100; // planned on the limit from the mark read earlier
+        // the index is still there when the reset lands (resetReserves never steps past the live index)
+        setOraclePrice(target);
 
         // A trade lowers the mark before the reset lands.
         vm.prank(address(clearingHouse));
@@ -180,7 +182,8 @@ contract AuditFixesPart2ReservesTest is BaseTest {
         (uint256 base,) = getReserves();
         uint256 mark = getMarkPrice();
 
-        // Target far below: one call moves the mark down by the 10% limit.
+        // Target far below, with the index there: one call moves the mark down by the 10% limit.
+        setOraclePrice(mark / 2);
         vm.prank(admin);
         vamm.resetReserves(mark / 2, base);
         assertApproxEqRel(getMarkPrice(), mark * 90 / 100, 1e9, "one 10% step down");
@@ -189,6 +192,7 @@ contract AuditFixesPart2ReservesTest is BaseTest {
         _pastCooldown();
         uint256 markNow = getMarkPrice();
         uint256 near = markNow * 103 / 100;
+        setOraclePrice(near);
         vm.prank(admin);
         vamm.resetReserves(near, base);
         assertApproxEqRel(getMarkPrice(), near, 1e9, "target within the limit");

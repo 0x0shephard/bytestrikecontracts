@@ -7,6 +7,7 @@ import {MockOracle} from "../test/mocks/MockOracle.sol";
 import {CollateralVault} from "../src/CollateralVault.sol";
 import {MarketRegistry} from "../src/MarketRegistry.sol";
 import {ClearingHouse} from "../src/ClearingHouse.sol";
+import {ClearingHouseFunding} from "../src/ClearingHouseFunding.sol";
 import {ClearingHouseLogic} from "../src/ClearingHouseLogic.sol";
 import {vAMM} from "../src/vAMM.sol";
 import {FeeRouter} from "../src/FeeRouter.sol";
@@ -14,6 +15,8 @@ import {InsuranceFund} from "../src/InsuranceFund.sol";
 import {IMarketRegistry} from "../src/Interfaces/IMarketRegistry.sol";
 import {ICollateralVault} from "../src/Interfaces/ICollateralVault.sol";
 import {ERC1967Proxy} from "@openzeppelin/contracts/proxy/ERC1967/ERC1967Proxy.sol";
+import {ChainGuard} from "./ChainGuard.sol";
+import {IndexWiring} from "./IndexWiring.sol";
 
 /// @title Deploy Protocol with Mock Oracle
 /// @notice Simplified deployment script using MockOracle instead of Chainlink
@@ -48,6 +51,8 @@ contract DeployWithMocks is Script {
     bytes32 public constant ETH_PERP_MARKET_ID = keccak256("ETH-PERP");
 
     function run() external {
+        // Prices collateral with a MockOracle anyone can set: test networks only
+        ChainGuard.requireTestnet();
         admin = vm.envOr("ADMIN_ADDRESS", tx.origin);
         treasury = vm.envOr("TREASURY_ADDRESS", tx.origin);
         initialOraclePriceX18 = vm.envOr("INITIAL_ORACLE_PRICE_X18", uint256(2000 * 1e18)); // $2000
@@ -101,7 +106,7 @@ contract DeployWithMocks is Script {
         marketRegistry = new MarketRegistry();
 
         ClearingHouseLogic chLogic = new ClearingHouseLogic();
-        ClearingHouse clearingHouseImplementation = new ClearingHouse(address(chLogic));
+        ClearingHouse clearingHouseImplementation = new ClearingHouse(address(chLogic), address(new ClearingHouseFunding()));
         bytes memory clearingHouseInitData = abi.encodeCall(
             ClearingHouse.initialize,
             (address(vault), address(marketRegistry), admin)
@@ -200,6 +205,8 @@ contract DeployWithMocks is Script {
         });
         vamm.setRegistry(address(marketRegistry)); // addMarket requires the vAMM to name the registry
         marketRegistry.setClearingHouse(address(clearingHouse)); // one-shot; addMarket checks the vAMM against it
+        oracle.setMarketRegistry(address(marketRegistry)); // index publishes notify the registry first
+        IndexWiring.requireListable(address(oracle), address(marketRegistry));
         marketRegistry.addMarket(marketConfig);
         console.log("ETH-PERP market registered");
         console.log("");

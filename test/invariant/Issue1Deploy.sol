@@ -7,6 +7,7 @@ import {MockOracle} from "../mocks/MockOracle.sol";
 import {CollateralVault} from "../../src/CollateralVault.sol";
 import {MarketRegistry} from "../../src/MarketRegistry.sol";
 import {ClearingHouse} from "../../src/ClearingHouse.sol";
+import {ClearingHouseFunding} from "../../src/ClearingHouseFunding.sol";
 import {ClearingHouseLogic} from "../../src/ClearingHouseLogic.sol";
 import {vAMM} from "../../src/vAMM.sol";
 import {FeeRouter} from "../../src/FeeRouter.sol";
@@ -73,8 +74,10 @@ abstract contract Issue1Deploy is Test {
         sys.vault = new CollateralVault();
         sys.vault.setOracle(address(sys.qOracle));
         sys.reg = new MarketRegistry();
+        // the registry only lists adapters whose oracle names it (so the oracle cannot remove a read asset)
+        sys.cu.setMarketRegistry(address(sys.reg));
         ClearingHouseLogic chLogic = new ClearingHouseLogic();
-        ClearingHouse chImpl = new ClearingHouse(address(chLogic));
+        ClearingHouse chImpl = new ClearingHouse(address(chLogic), address(new ClearingHouseFunding()));
         sys.ch = ClearingHouse(
             address(
                 new ERC1967Proxy(

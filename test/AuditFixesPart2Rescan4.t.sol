@@ -8,6 +8,7 @@ import {MockERC20} from "script/MockERC20.sol";
 import {CollateralVault} from "src/CollateralVault.sol";
 import {MarketRegistry} from "src/MarketRegistry.sol";
 import {ClearingHouse} from "src/ClearingHouse.sol";
+import {ClearingHouseFunding} from "src/ClearingHouseFunding.sol";
 import {ClearingHouseLogic} from "src/ClearingHouseLogic.sol";
 import {vAMM} from "src/vAMM.sol";
 import {FeeRouter} from "src/FeeRouter.sol";
@@ -45,7 +46,7 @@ contract AuditFixesPart2Rescan4Test is BaseTest {
         vault.setOracle(address(oracle));
         marketRegistry = new MarketRegistry();
         ClearingHouseLogic logic = new ClearingHouseLogic();
-        clearingHouse = ClearingHouse(address(new ERC1967Proxy(address(new ClearingHouse(address(logic))), abi.encodeCall(ClearingHouse.initialize, (address(vault), address(marketRegistry), admin)))));
+        clearingHouse = ClearingHouse(address(new ERC1967Proxy(address(new ClearingHouse(address(logic), address(new ClearingHouseFunding()))), abi.encodeCall(ClearingHouse.initialize, (address(vault), address(marketRegistry), admin)))));
         vAMM vimpl = new vAMM();
         vamm = vAMM(address(new ERC1967Proxy(address(vimpl), abi.encodeCall(vAMM.initialize, (address(clearingHouse), address(oracle), INITIAL_ETH_PRICE, INITIAL_BASE_RESERVE, LIQUIDITY_INDEX, VAMM_FEE_BPS, FUNDING_MAX_BPS_PER_HOUR, FUNDING_K)))));
         insuranceFund = new InsuranceFund(address(usdc), address(clearingHouse));
@@ -173,7 +174,12 @@ contract AuditFixesPart2Rescan4Test is BaseTest {
         uint256 topup = (topupX18 + 1e12 - 1) / 1e12;
         emit log_named_uint("topup", topup);
         uint256 badBefore = clearingHouse.totalBadDebt();
-        uint256 penaltyUnits = (a.liquidationPenaltyOwed * U + oracle.getPrice("USDC") - 1) / oracle.getPrice("USDC");
+        // The owed share is booked at the haircut value of the protocol's units (finding 4), and the
+        // episode end collects the fewest units worth it after the 1% haircut, but never more than
+        // the units it was booked from. The quote price has fallen since the booking (at par), so
+        // the cap binds: the protocol gets its booked units, the inversion at par.
+        uint256 owedGross = (a.liquidationPenaltyOwed * 10_000 + 9_899) / 9_900;
+        uint256 penaltyUnits = (owedGross * U + 1e18 - 1) / 1e18;
         // No settleFunding(B) first: the top-up itself settles the sibling before the episode closes,
         // so the whole owed share is collected against the updated backing.
         vm.recordLogs();
@@ -233,7 +239,7 @@ contract AuditFixesPart2Rescan4CapTest is Test {
         registry = new MarketRegistry();
         logic = new ClearingHouseLogic();
         ch = ClearingHouse(address(new ERC1967Proxy(
-            address(new ClearingHouse(address(logic))),
+            address(new ClearingHouse(address(logic), address(new ClearingHouseFunding()))),
             abi.encodeCall(ClearingHouse.initialize, (address(vault), address(registry), address(this)))
         )));
         vault.setClearinghouse(address(ch));

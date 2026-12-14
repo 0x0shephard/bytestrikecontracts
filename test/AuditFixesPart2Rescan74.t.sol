@@ -9,6 +9,7 @@ import {MockOracle} from "test/mocks/MockOracle.sol";
 import {CollateralVault} from "src/CollateralVault.sol";
 import {MarketRegistry} from "src/MarketRegistry.sol";
 import {ClearingHouse} from "src/ClearingHouse.sol";
+import {ClearingHouseFunding} from "src/ClearingHouseFunding.sol";
 import {ClearingHouseLogic} from "src/ClearingHouseLogic.sol";
 import {vAMM} from "src/vAMM.sol";
 import {FeeRouter} from "src/FeeRouter.sol";
@@ -37,7 +38,7 @@ contract AuditFixesPart2Rescan74Test is BaseTest {
         marketRegistry = new MarketRegistry();
         ClearingHouseLogic logic = new ClearingHouseLogic();
         clearingHouse = ClearingHouse(address(new ERC1967Proxy(
-            address(new ClearingHouse(address(logic))),
+            address(new ClearingHouse(address(logic), address(new ClearingHouseFunding()))),
             abi.encodeCall(ClearingHouse.initialize, (address(vault), address(marketRegistry), admin))
         )));
         vAMM impl = new vAMM();

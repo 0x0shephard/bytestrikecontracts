@@ -5,6 +5,7 @@ import {Script} from "forge-std/Script.sol";
 import {console} from "forge-std/console.sol";
 import {CollateralVault} from "../src/CollateralVault.sol";
 import {ICollateralVault} from "../src/Interfaces/ICollateralVault.sol";
+import {ChainGuard} from "./ChainGuard.sol";
 
 /**
  * @title EnableUSDCCollateral
@@ -15,6 +16,7 @@ contract EnableUSDCCollateral is Script {
     address constant MOCK_USDC = 0x71075745A2A63dff3BD4819e9639D0E412c14AA9;
 
     function run() external {
+        ChainGuard.requireChain(ChainGuard.SEPOLIA);
         address deployer = msg.sender;
 
         console.log("=========================================");
@@ -26,6 +28,7 @@ contract EnableUSDCCollateral is Script {
         console.log("USDC:", MOCK_USDC);
         console.log("");
 
+        ChainGuard.requireChain(ChainGuard.SEPOLIA);
         vm.startBroadcast();
 
         CollateralVault vault = CollateralVault(COLLATERAL_VAULT);
@@ -61,6 +64,11 @@ contract EnableUSDCCollateral is Script {
         });
 
         vault.registerCollateral(config);
+        // registerCollateral keeps the pause flags of an already registered token: only setPause
+        // changes them, so this script never lifts an emergency pause.
+        if (vault.isDepositPaused(MOCK_USDC) || vault.isWithdrawPaused(MOCK_USDC)) {
+            console.log("  NOTE: the token stays paused; lift a pause only with vault.setPause");
+        }
 
         console.log("SUCCESS: USDC enabled as collateral!");
 

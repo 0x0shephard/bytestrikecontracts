@@ -4,6 +4,7 @@ pragma solidity 0.8.28;
 import {BaseTest} from "./BaseTest.sol";
 import {vAMM} from "../src/vAMM.sol";
 import {ClearingHouse} from "../src/ClearingHouse.sol";
+import {ClearingHouseFunding} from "../src/ClearingHouseFunding.sol";
 import {ClearingHouseLogic} from "../src/ClearingHouseLogic.sol";
 import {MarketRegistry} from "../src/MarketRegistry.sol";
 import {FeeRouter} from "../src/FeeRouter.sol";
@@ -44,7 +45,7 @@ contract AuditFixesPart2Rescan60Test is BaseTest {
         vm.startPrank(admin);
         // A second ClearingHouse that reads the same registry
         ClearingHouseLogic secondLogic = new ClearingHouseLogic();
-        ClearingHouse secondImpl = new ClearingHouse(address(secondLogic));
+        ClearingHouse secondImpl = new ClearingHouse(address(secondLogic), address(new ClearingHouseFunding()));
         ClearingHouse secondCH = ClearingHouse(address(new ERC1967Proxy(
             address(secondImpl),
             abi.encodeWithSelector(ClearingHouse.initialize.selector, address(vault), address(marketRegistry), admin)

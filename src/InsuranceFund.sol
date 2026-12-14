@@ -4,8 +4,10 @@ pragma solidity 0.8.28;
 import {IInsuranceFund} from "./Interfaces/IInsuranceFund.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
-import {Ownable2Step, Ownable} from "@openzeppelin/contracts/access/Ownable2Step.sol";
-import {BudgetedTransfer} from "./Libraries/BudgetedTransfer.sol";
+import {Ownable} from "@openzeppelin/contracts/access/Ownable2Step.sol";
+import {HandoverOwnable} from "./Libraries/HandoverOwnable.sol";
+import {EnumerableSet} from "@openzeppelin/contracts/utils/structs/EnumerableSet.sol";
+import {BudgetedTransfer, IBudgetedSender} from "./Libraries/BudgetedTransfer.sol";
 
 /// @dev MarketRegistry dependency records the fund reads before revoking a permission.
 interface IFundDependencies {
@@ -29,27 +31,34 @@ interface IFundRouterSplits {
 /// @title InsuranceFund
 /// @notice Minimal ERC20-based fund that holds quote reserves, receives fee share, and pays out bad debt.
 /// @dev Caller auth is intentionally simple: owner sets router and authorized modules (e.g., Clearinghouse).
-contract InsuranceFund is IInsuranceFund, Ownable2Step {
+///      Every owner function reverts while an ownership transfer is pending (HandoverOwnable), so an
+///      outgoing owner cannot authorize itself, rescue tokens or rewire routers before the new owner
+///      accepts.
+contract InsuranceFund is IInsuranceFund, IBudgetedSender, HandoverOwnable {
     using SafeERC20 for IERC20;
+    using EnumerableSet for EnumerableSet.AddressSet;
 
     // ========= Roles / Wiring =========
     address private _clearinghouse;
     address private _quoteToken;
     mapping(address => bool) private _routers; // fee routers allowed to push fees
-    mapping(address => bool) private _authorized; // modules allowed to request payouts
+    /// @dev Modules allowed to request payouts, enumerable so a key handover can list every grantee
+    EnumerableSet.AddressSet private _authorized;
 
     // ========= Accounting =========
     uint256 private _totalReceived;
     uint256 private _totalPaid;
 
     /// @param quoteToken_ ERC20 token used for all accounting and payouts (e.g., USDC/WETH).
-    /// @param clearinghouse_ Core clearinghouse authorized to request payouts (optional at deploy time).
+    /// @param clearinghouse_ Core clearinghouse authorized to request payouts. There is no later setter and
+    ///        MarketRegistry only lists a fund that names its ClearingHouse, so pass the proxy here; a
+    ///        fund constructed with zero can never back a market.
     constructor(address quoteToken_, address clearinghouse_) Ownable(msg.sender) {
         require(quoteToken_ != address(0), "IF: quote=0");
         _quoteToken = quoteToken_;
         if (clearinghouse_ != address(0)) {
             _clearinghouse = clearinghouse_;
-            _authorized[clearinghouse_] = true;
+            _authorized.add(clearinghouse_);
             emit ClearinghouseUpdated(clearinghouse_);
             emit AuthorizedUpdated(clearinghouse_, true);
         }
@@ -66,6 +75,7 @@ contract InsuranceFund is IInsuranceFund, Ownable2Step {
         uint256 balanceBefore = IERC20(_quoteToken).balanceOf(address(this));
         IERC20(_quoteToken).safeTransferFrom(msg.sender, address(this), amount);
         uint256 received = IERC20(_quoteToken).balanceOf(address(this)) - balanceBefore;
+        // FeeRouter matches this exact reason to keep a share delivered as nothing with the treasury.
         require(received > 0, "IF: no tokens received");
         
         _totalReceived += received;
@@ -76,10 +86,10 @@ contract InsuranceFund is IInsuranceFund, Ownable2Step {
     /// @dev Books what the fund actually lost. A quote token that takes a surcharge from the sender
     ///      costs the fund more than it pays out, so the payout is sized for the payout and its
     ///      surcharge together to fit the tracked balance and the tokens held
-    ///      (BudgetedTransfer.sendWithin): the fund then pays what it can instead of reverting, and
-    ///      the tracked balance never exceeds the tokens behind it.
+    ///      (BudgetedTransfer.sendWithin): the fund then pays what it can, possibly nothing, instead of
+    ///      reverting, and the tracked balance never exceeds the tokens behind it.
     function payout(address to, uint256 amount) external override returns (uint256 paid) {
-        require(_authorized[msg.sender], "IF: not authorized");
+        require(_authorized.contains(msg.sender), "IF: not authorized");
         require(to != address(0), "IF: to=0");
         require(amount > 0, "IF: amount=0");
         uint256 budget = _totalReceived - _totalPaid;
@@ -91,6 +101,17 @@ contract InsuranceFund is IInsuranceFund, Ownable2Step {
         (paid, loss) = BudgetedTransfer.sendWithin(IERC20(_quoteToken), to, amount, budget);
         _totalPaid += loss;
         emit Payout(to, paid);
+    }
+
+    /// @inheritdoc IBudgetedSender
+    /// @dev Self-call of payout (BudgetedTransfer.sendWithin): transfers `amount` and reverts,
+    ///      undoing the transfer, when the fund's balance fell by more than `maxLoss`.
+    function budgetedSend(address token, address to, uint256 amount, uint256 maxLoss)
+        external
+        override
+        returns (uint256 loss)
+    {
+        return BudgetedTransfer.sendCapped(token, to, amount, maxLoss);
     }
 
     /// @inheritdoc IInsuranceFund
@@ -114,7 +135,7 @@ contract InsuranceFund is IInsuranceFund, Ownable2Step {
     ///      uses this fund (MarketRegistry.fundMarketCount): the market's uncovered losses and keeper
     ///      incentives would then be refused although the reserves are here. Move every such market to
     ///      a funded, authorized replacement fund (MarketRegistry.setMarketParams) first.
-    function setAuthorized(address caller, bool allowed) external override onlyOwner {
+    function setAuthorized(address caller, bool allowed) external override onlyActiveOwner {
         if (!allowed && caller == _clearinghouse) {
             address registry = _marketRegistry();
             require(
@@ -122,7 +143,8 @@ contract InsuranceFund is IInsuranceFund, Ownable2Step {
                 "IF: fund in use"
             );
         }
-        _authorized[caller] = allowed;
+        if (allowed) _authorized.add(caller);
+        else _authorized.remove(caller);
         emit AuthorizedUpdated(caller, allowed);
     }
 
@@ -132,7 +154,7 @@ contract InsuranceFund is IInsuranceFund, Ownable2Step {
     ///      sends a share of fees here, nor while the ClearingHouse still holds fees booked for it
     ///      (sweep them first with ClearingHouse.sweepFees): its pushes would be refused and the fees
     ///      left pending. Move the markets to another router and fund, sweep, then disable.
-    function setFeeRouter(address router_, bool allowed) external override onlyOwner {
+    function setFeeRouter(address router_, bool allowed) external override onlyActiveOwner {
         require(router_ != address(0), "IF: router=0");
         if (!allowed && _routers[router_]) require(!_routerInUse(router_), "IF: router in use");
         _routers[router_] = allowed;
@@ -145,7 +167,7 @@ contract InsuranceFund is IInsuranceFund, Ownable2Step {
     ///      Only tokens that are in the fund and not yet tracked can be booked, and no more than
     ///      `amount`: other plain transfers stay untracked until the owner's `sync`.
     function onSurplusReceived(uint256 amount) external override returns (uint256 booked) {
-        require(_authorized[msg.sender], "IF: not authorized");
+        require(_authorized.contains(msg.sender), "IF: not authorized");
         uint256 tokenBalance = IERC20(_quoteToken).balanceOf(address(this));
         uint256 tracked = _totalReceived - _totalPaid;
         if (tokenBalance > tracked) {
@@ -159,7 +181,7 @@ contract InsuranceFund is IInsuranceFund, Ownable2Step {
     /// @inheritdoc IInsuranceFund
     /// @dev Books quote tokens that reached the fund without `donate`/`onFeeReceived` (plain
     /// transfers) into `_totalReceived`, so they become available for payouts.
-    function sync() external override onlyOwner returns (uint256 booked) {
+    function sync() external override onlyActiveOwner returns (uint256 booked) {
         uint256 tokenBalance = IERC20(_quoteToken).balanceOf(address(this));
         uint256 tracked = _totalReceived - _totalPaid;
         if (tokenBalance > tracked) {
@@ -170,7 +192,7 @@ contract InsuranceFund is IInsuranceFund, Ownable2Step {
     }
 
     /// @inheritdoc IInsuranceFund
-    function rescueToken(address token, address to, uint256 amount) external override onlyOwner {
+    function rescueToken(address token, address to, uint256 amount) external override onlyActiveOwner {
         require(token != _quoteToken, "IF: cannot rescue quote");
         require(to != address(0), "IF: to=0");
         IERC20(token).safeTransfer(to, amount);
@@ -215,7 +237,17 @@ contract InsuranceFund is IInsuranceFund, Ownable2Step {
 
     /// @inheritdoc IInsuranceFund
     function isAuthorized(address caller) external view override returns (bool) {
-        return _authorized[caller];
+        return _authorized.contains(caller);
+    }
+
+    /// @notice Number of addresses that may request payouts.
+    function authorizedCount() external view returns (uint256) {
+        return _authorized.length();
+    }
+
+    /// @notice The `index`-th address that may request payouts (order changes on removal).
+    function authorizedAt(uint256 index) external view returns (address) {
+        return _authorized.at(index);
     }
 
     /// @inheritdoc IInsuranceFund

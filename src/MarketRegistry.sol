@@ -6,7 +6,12 @@ import {IVAMM} from "./Interfaces/IVAMM.sol";
 import {IInsuranceFund} from "./Interfaces/IInsuranceFund.sol";
 import {IFeeRouter} from "./Interfaces/IFeeRouter.sol";
 import {IClearingHouse} from "./Interfaces/IClearingHouse.sol";
+import {IOracleHistory, IIndexSource, IIndexPublishListener, IIndexPublisher} from "./Interfaces/IOracle.sol";
 import {AccessControlDefaultAdminRules} from "@openzeppelin/contracts/access/extensions/AccessControlDefaultAdminRules.sol";
+import {AdminHandoverRules} from "./Libraries/AdminHandoverRules.sol";
+import {AccessControlEnumerable} from "@openzeppelin/contracts/access/extensions/AccessControlEnumerable.sol";
+import {AccessControl} from "@openzeppelin/contracts/access/AccessControl.sol";
+import {IAccessControl} from "@openzeppelin/contracts/access/IAccessControl.sol";
 
 
 /// @dev The clearing house a vAMM or fee router is bound to (both expose it under this name).
@@ -21,9 +26,8 @@ interface IFeeRouterSplits {
     function liqToFundBps() external view returns (uint16);
 }
 
-/// @dev CuOracle commit cadence, and the registry it reads its freshness limit from.
+/// @dev CuOracle commit cadence.
 interface ICuOracleCadence {
-    function marketRegistry() external view returns (address);
     function minTimeInterval() external view returns (uint256);
     function minCommitRevealDelay() external view returns (uint256);
 }
@@ -31,8 +35,10 @@ interface ICuOracleCadence {
 /// @title MarketRegistry
 /// @notice Registers, updates, and pauses perpetual markets (vAMM + Oracle + params) keyed by marketId.
 /// @dev Uses AccessControlDefaultAdminRules for role-separated permissions with a two-step, delayed
-///      default admin transfer. Events are inherited from the interface.
-contract MarketRegistry is IMarketRegistry, AccessControlDefaultAdminRules {
+///      default admin transfer. While that transfer is pending the outgoing default admin has no
+///      powers at all (AdminHandoverRules); the market, parameter and pause guardian roles keep
+///      working, so markets can still be paused in an emergency. Events are inherited from the interface.
+contract MarketRegistry is IMarketRegistry, IIndexPublishListener, AdminHandoverRules, AccessControlEnumerable {
     // marketId => Market data
     mapping(bytes32 MarketId => Market) public markets;
     /// @notice Whether a vAMM already backs a registered market (a vAMM serves exactly one market).
@@ -54,6 +60,27 @@ contract MarketRegistry is IMarketRegistry, AccessControlDefaultAdminRules {
     /// @notice Registered market ids per quote token, in registration order (a market's quote token
     ///         never changes). The clearing house's shortfall waterfall walks only these.
     mapping(address quoteToken => bytes32[]) private _quoteMarketIds;
+    /// @dev The vAMMs of the registered markets whose index oracle reads each (publisher, asset)
+    ///      (IIndexSource); onIndexPublish pokes them. At most MAX_INDEX_LISTENERS per pair.
+    mapping(address publisher => mapping(bytes32 assetId => address[])) private _indexListeners;
+    /// @dev Registered markets reading any asset of each publisher.
+    mapping(address publisher => uint256) private _publisherMarketCount;
+    /// @dev The (publisher, asset) each registered vAMM is listed under.
+    mapping(address vamm => IndexBinding) private _indexBindings;
+
+    struct IndexBinding {
+        address publisher;
+        bytes32 assetId;
+    }
+
+    /// @notice Most markets that may read one (publisher, asset): bounds what one publish costs.
+    uint256 public constant MAX_INDEX_LISTENERS = 8;
+    /// @notice Gas each vAMM poke on a publish is given. A poke that fails (reverts or runs out of it) is
+    ///         skipped; the vAMM then walks the missed update at its next accrual.
+    uint256 public constant INDEX_POKE_GAS = 500_000;
+
+    /// @notice A vAMM's poke on a publish failed; it accrues the missed stretch at its next accrual.
+    event IndexPokeFailed(address indexed publisher, bytes32 indexed assetId, address indexed vamm);
 
     /// @notice Max trade fee in basis points that governance allows (3.00%).
     uint16 public constant MAX_FEE_BPS = 300; // 3.00% cap
@@ -69,7 +96,7 @@ contract MarketRegistry is IMarketRegistry, AccessControlDefaultAdminRules {
     /// @dev Helper modifier: either MARKET_ADMIN or DEFAULT_ADMIN.
     modifier onlyAllowed() {
         require(
-            hasRole(MARKET_ADMIN_ROLE, msg.sender) || hasRole(DEFAULT_ADMIN_ROLE, msg.sender),
+            hasRole(MARKET_ADMIN_ROLE, msg.sender) || _isActiveAdmin(msg.sender),
             "Not market admin"
         );
         _;
@@ -84,6 +111,64 @@ contract MarketRegistry is IMarketRegistry, AccessControlDefaultAdminRules {
     ///      (beginDefaultAdminTransfer, then acceptDefaultAdminTransfer by the new admin after the
     ///      delay); renouncing it goes through the same delayed two steps.
     constructor() AccessControlDefaultAdminRules(INITIAL_DEFAULT_ADMIN_DELAY, msg.sender) {}
+
+    // Role membership is enumerable (getRoleMemberCount, getRoleMember) so a key handover can list and
+    // revoke every holder of the roles the default admin administers. The overrides below only join
+    // AccessControlDefaultAdminRules and AccessControlEnumerable.
+
+    function supportsInterface(bytes4 interfaceId)
+        public
+        view
+        override(AccessControlDefaultAdminRules, AccessControlEnumerable)
+        returns (bool)
+    {
+        return super.supportsInterface(interfaceId);
+    }
+
+    function grantRole(bytes32 role, address account)
+        public
+        override(AccessControl, AccessControlDefaultAdminRules, IAccessControl)
+    {
+        super.grantRole(role, account);
+    }
+
+    function revokeRole(bytes32 role, address account)
+        public
+        override(AccessControl, AccessControlDefaultAdminRules, IAccessControl)
+    {
+        super.revokeRole(role, account);
+    }
+
+    function renounceRole(bytes32 role, address account)
+        public
+        override(AccessControl, AccessControlDefaultAdminRules, IAccessControl)
+    {
+        super.renounceRole(role, account);
+    }
+
+    function _grantRole(bytes32 role, address account)
+        internal
+        override(AccessControlDefaultAdminRules, AccessControlEnumerable)
+        returns (bool)
+    {
+        return super._grantRole(role, account);
+    }
+
+    function _revokeRole(bytes32 role, address account)
+        internal
+        override(AccessControlDefaultAdminRules, AccessControlEnumerable)
+        returns (bool)
+    {
+        return super._revokeRole(role, account);
+    }
+
+    function _checkRole(bytes32 role, address account) internal view override(AccessControl, AdminHandoverRules) {
+        super._checkRole(role, account);
+    }
+
+    function _setRoleAdmin(bytes32 role, bytes32 adminRole) internal override(AccessControl, AccessControlDefaultAdminRules) {
+        super._setRoleAdmin(role, adminRole);
+    }
 
 
     /// @notice Names the ClearingHouse proxy that trades this registry's markets. Set once: the proxy
@@ -103,12 +188,14 @@ contract MarketRegistry is IMarketRegistry, AccessControlDefaultAdminRules {
     ///      The vAMM must be bound to this registry's ClearingHouse: a vAMM takes trades only from the
     ///      ClearingHouse it was initialized with and cannot be rebound, so a market registered with
     ///      another one could never trade and its ID could not be reused.
+    ///      The index oracle must be one funding can price exactly (_checkIndexOracle); the vAMM is
+    ///      listed to be poked before each of its publishes (onIndexPublish).
     /// @param config Packed market configuration including routing and metadata.
     function addMarket(AddMarketConfig calldata config) external override onlyAllowed {
         // Uniqueness and basic sanity checks
         Market storage market = markets[config.marketId];
         _validateConfig(config, market);
-        _checkOracleCadence(config.oracle);
+        IndexBinding memory binding = _checkIndexOracle(config.oracle);
         _storeMarket(config, market);
         marketIds.push(config.marketId);
         _quoteMarketIds[config.quoteToken].push(config.marketId);
@@ -118,6 +205,7 @@ contract MarketRegistry is IMarketRegistry, AccessControlDefaultAdminRules {
         require(vamm.clearinghouse() == clearingHouse, "vAMM CH mismatch");
         _bindRouting(address(0), address(0), config.feeRouter, config.insuranceFund);
         if (vamm.oracle() != config.oracle) vamm.setOracle(config.oracle);
+        _bindIndex(config.vamm, binding);
         emit MarketAdded(config.marketId, config.vamm);
     }
 
@@ -176,23 +264,96 @@ contract MarketRegistry is IMarketRegistry, AccessControlDefaultAdminRules {
         routerMarketCount[feeRouter]++;
     }
 
-    /// @dev A CuOracleAdapter's freshness clock starts at the commit. A CuOracle holds one pending
+    /// @dev Refuses an index oracle funding cannot price exactly, and returns the (publisher, asset) it
+    ///      reads. The oracle must list its price history (IOracleHistory) and name its publisher
+    ///      (IIndexSource), and that publisher must name this registry (marketRegistry()): it then
+    ///      calls onIndexPublish before every publish, so each vAMM accrues up to that moment at the
+    ///      price being replaced, and it refuses to remove an asset a market reads, or to change its
+    ///      registry while one does (isOracleAssetRead).
+    ///      A CuOracleAdapter's freshness clock starts at the commit. A CuOracle holds one pending
     ///      commitment per asset, so the next commit can only be made once the current one is
     ///      revealed (minCommitRevealDelay after it) and minTimeInterval has passed, and is revealed
     ///      minCommitRevealDelay after that. An adapter with a staleness bound is therefore only
     ///      accepted when max(minTimeInterval, minCommitRevealDelay) + minCommitRevealDelay <= maxAge,
-    ///      so the earliest next reveal can land before the current price goes stale, and when its
-    ///      CuOracle reads this registry, so the oracle's cadence setters keep that bound afterwards
-    ///      (minActiveMaxAge). Oracles that are not CuOracleAdapters, and adapters with maxAge 0, are
-    ///      not bounded.
-    function _checkOracleCadence(address oracle) private view {
+    ///      so the earliest next reveal can land before the current price goes stale; its CuOracle's
+    ///      cadence setters keep that bound afterwards (minActiveMaxAge).
+    function _checkIndexOracle(address oracle) private view returns (IndexBinding memory binding) {
+        (bool ok, bytes memory ret) = oracle.staticcall(abi.encodeCall(IIndexSource.indexSource, ()));
+        require(ok && ret.length == 64, "Index oracle unsupported");
+        (binding.publisher, binding.assetId) = abi.decode(ret, (address, bytes32));
+        require(binding.publisher != address(0), "Index oracle unsupported");
+        (ok, ret) = oracle.staticcall(abi.encodeCall(IOracleHistory.priceUpdateCount, ()));
+        require(ok && ret.length == 32, "Index oracle unsupported");
+        (ok, ret) = binding.publisher.staticcall(abi.encodeCall(IIndexPublisher.marketRegistry, ()));
+        require(ok && ret.length == 32 && abi.decode(ret, (address)) == address(this), "Oracle registry mismatch");
+
         (address cuOracle, uint256 maxAge) = _cuOracleAdapter(oracle);
-        if (maxAge == 0) return;
+        if (maxAge == 0) return binding;
         ICuOracleCadence cu = ICuOracleCadence(cuOracle);
-        require(cu.marketRegistry() == address(this), "CuOracle registry mismatch");
         uint256 interval = cu.minTimeInterval();
         uint256 delay = cu.minCommitRevealDelay();
         require((interval > delay ? interval : delay) + delay <= maxAge, "Oracle cadence exceeds maxAge");
+    }
+
+    /// @dev Lists `vamm` under the (publisher, asset) its index oracle reads, after removing it from
+    ///      the one it was listed under (none on addMarket).
+    function _bindIndex(address vamm, IndexBinding memory binding) private {
+        IndexBinding memory old = _indexBindings[vamm];
+        if (old.publisher != address(0)) {
+            address[] storage list = _indexListeners[old.publisher][old.assetId];
+            uint256 n = list.length;
+            for (uint256 i = 0; i < n; i++) {
+                if (list[i] == vamm) {
+                    list[i] = list[n - 1];
+                    list.pop();
+                    break;
+                }
+            }
+            _publisherMarketCount[old.publisher]--;
+        }
+        address[] storage listeners = _indexListeners[binding.publisher][binding.assetId];
+        require(listeners.length < MAX_INDEX_LISTENERS, "Too many markets on index");
+        listeners.push(vamm);
+        _publisherMarketCount[binding.publisher]++;
+        _indexBindings[vamm] = binding;
+    }
+
+    /// @inheritdoc IIndexPublishListener
+    /// @dev Pokes every vAMM listed under (msg.sender, `assetId`) with INDEX_POKE_GAS each, so each
+    ///      accrues funding up to now at the current index before the publisher makes the new one
+    ///      visible. Any caller is only answered for its own publishes, and a caller that is not a
+    ///      publisher of a listed market has no vAMM to poke. A failing poke (a revert, or a vAMM
+    ///      using more than its gas) is skipped, its return data is never copied, and the list is
+    ///      bounded, so no vAMM can block a publish or make it run out of gas. The publisher must
+    ///      forward enough gas for every poke: a publish cannot skip them through its gas limit.
+    function onIndexPublish(bytes32 assetId) external override {
+        address[] storage list = _indexListeners[msg.sender][assetId];
+        uint256 n = list.length;
+        bytes4 selector = IVAMM.onIndexPublish.selector;
+        uint256 pokeGas = INDEX_POKE_GAS;
+        for (uint256 i = 0; i < n; i++) {
+            address vamm = list[i];
+            // The call forwards at most 63/64 of what is left after its own cost
+            require(gasleft() >= pokeGas + pokeGas / 63 + 10_000, "Index poke gas");
+            bool ok;
+            assembly ("memory-safe") {
+                let ptr := mload(0x40)
+                mstore(ptr, selector)
+                ok := call(pokeGas, vamm, 0, ptr, 4, 0, 0)
+            }
+            if (!ok) emit IndexPokeFailed(msg.sender, assetId, vamm);
+        }
+    }
+
+    /// @notice The vAMMs poked when `publisher` publishes `assetId`.
+    function indexListeners(address publisher, bytes32 assetId) external view returns (address[] memory) {
+        return _indexListeners[publisher][assetId];
+    }
+
+    /// @inheritdoc IMarketRegistry
+    function isOracleAssetRead(address source, bytes32 assetId) external view override returns (bool) {
+        if (assetId == bytes32(0)) return _publisherMarketCount[source] != 0;
+        return _indexListeners[source][assetId].length != 0;
     }
 
     /// @dev The CuOracle and maxAge of `oracle` when it is a CuOracleAdapter, else (0, 0).
@@ -284,8 +445,8 @@ contract MarketRegistry is IMarketRegistry, AccessControlDefaultAdminRules {
     /// WARNING: The new oracle price takes effect immediately for all risk calculations
     /// (margin checks, liquidation eligibility). Positions healthy under the old oracle
     /// may become instantly liquidatable if the new oracle returns a different price.
-    /// A CuOracleAdapter with a staleness bound must leave room for the CuOracle's commit cadence
-    /// (see _checkOracleCadence).
+    /// The new oracle must be one funding can price exactly, and a CuOracleAdapter with a staleness
+    /// bound must leave room for the CuOracle's commit cadence (see _checkIndexOracle).
     /// Consider pausing the market before switching oracles to give users time to adjust.
     /// @param marketId The ID of the market to update.
     /// @param newOracle The new oracle contract address.
@@ -293,11 +454,12 @@ contract MarketRegistry is IMarketRegistry, AccessControlDefaultAdminRules {
         Market storage market = markets[marketId];
         require(market.vamm != address(0), "No such market");
         require(newOracle != address(0), "Oracle addr(0)");
-        _checkOracleCadence(newOracle);
-        
+        IndexBinding memory binding = _checkIndexOracle(newOracle);
+
         address oldOracle = market.oracle;
         market.oracle = newOracle;
         IVAMM(market.vamm).setOracle(newOracle);
+        _bindIndex(market.vamm, binding);
         emit OracleUpdated(marketId, oldOracle, newOracle);
     }
 
@@ -309,12 +471,12 @@ contract MarketRegistry is IMarketRegistry, AccessControlDefaultAdminRules {
         require(market.vamm != address(0), "No such market");
         if (paused) {
             require(
-                hasRole(PAUSE_GUARDIAN_ROLE, msg.sender) || hasRole(DEFAULT_ADMIN_ROLE, msg.sender),
+                hasRole(PAUSE_GUARDIAN_ROLE, msg.sender) || _isActiveAdmin(msg.sender),
                 "No pause role"
             );
         } else {
             require(
-                hasRole(MARKET_ADMIN_ROLE, msg.sender) || hasRole(DEFAULT_ADMIN_ROLE, msg.sender),
+                hasRole(MARKET_ADMIN_ROLE, msg.sender) || _isActiveAdmin(msg.sender),
                 "No unpause role"
             );
         }

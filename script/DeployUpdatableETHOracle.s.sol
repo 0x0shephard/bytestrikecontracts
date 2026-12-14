@@ -4,6 +4,8 @@ pragma solidity 0.8.28;
 import {Script} from "forge-std/Script.sol";
 import {console} from "forge-std/console.sol";
 import {UpdatableETHOracle} from "../src/Oracle/UpdatableETHOracle.sol";
+import {ChainGuard} from "./ChainGuard.sol";
+import {IndexWiring} from "./IndexWiring.sol";
 
 interface IVAMM {
     function oracle() external view returns (address);
@@ -20,6 +22,7 @@ contract DeployUpdatableETHOracle is Script {
     uint256 constant INITIAL_PRICE = 3_790_000_000_000_000_000; // $3.79
 
     function run() external {
+        ChainGuard.requireChain(ChainGuard.SEPOLIA);
         address deployer = msg.sender;
 
         console.log("=========================================");
@@ -30,6 +33,7 @@ contract DeployUpdatableETHOracle is Script {
         console.log("Initial ETH Price: $3.79");
         console.log("");
 
+        ChainGuard.requireChain(ChainGuard.SEPOLIA);
         vm.startBroadcast();
 
         // Deploy oracle
@@ -45,6 +49,9 @@ contract DeployUpdatableETHOracle is Script {
         // Move the market's oracle (risk and vAMM funding)
         console.log("");
         console.log("Step 2: Setting market oracle...");
+        // The oracle notifies the registry before every update, so funding accrues at the replaced price
+        oracle.setMarketRegistry(MARKET_REGISTRY);
+        IndexWiring.requireListable(address(oracle), MARKET_REGISTRY);
         IMarketRegistryOracle(MARKET_REGISTRY).setOracle(MARKET_ID, address(oracle));
         console.log("  Oracle set!");
 

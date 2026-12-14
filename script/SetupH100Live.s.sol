@@ -17,6 +17,8 @@ import {IMarketRegistry} from "../src/Interfaces/IMarketRegistry.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {ERC1967Proxy} from "@openzeppelin/contracts/proxy/ERC1967/ERC1967Proxy.sol";
 import {SeedLimits} from "./SeedLimits.sol";
+import {ChainGuard} from "./ChainGuard.sol";
+import {IndexWiring} from "./IndexWiring.sol";
 
 /// @title SetupH100Live
 /// @notice Sets up a fully tradeable H100-PERP-LIVE market and opens a test position.
@@ -69,12 +71,16 @@ contract SetupH100Live is Script {
     uint128 constant POSITION_SIZE   = 1e18;       // 1 H100 GPU hour
 
     function run() external {
+        ChainGuard.requireChain(ChainGuard.BATTLECHAIN_TESTNET);
+        // Points the vault at a MockOracle anyone can set: test networks only
+        ChainGuard.requireChain(ChainGuard.BATTLECHAIN_TESTNET);
         address deployer = msg.sender;
 
         console.log("=== SetupH100Live ===");
         console.log("Deployer:", deployer);
         console.log("H100-PERP-LIVE ID:", vm.toString(H100_PERP_LIVE));
 
+        ChainGuard.requireChain(ChainGuard.BATTLECHAIN_TESTNET);
         vm.startBroadcast();
 
         // ── 1. Mint USDC to deployer ─────────────────────────────────────────
@@ -140,6 +146,7 @@ contract SetupH100Live is Script {
         // ── 8. Wire vAMM to registry (addMarket requires it) and register H100-PERP-LIVE ──
         h100Vamm.setRegistry(REGISTRY);
         console.log("vAMM registry wired");
+        IndexWiring.requireListable(H100_ADAPTER, REGISTRY);
         MarketRegistry(REGISTRY).addMarket(IMarketRegistry.AddMarketConfig({
             marketId:      H100_PERP_LIVE,
             vamm:          address(h100Vamm),
@@ -175,7 +182,7 @@ contract SetupH100Live is Script {
         // ── 12. Open long position: 1 H100 GPU hour ──────────────────────────
         // Limit a few bps from the expected fill, so a trade sequenced ahead of it reverts it
         ClearingHouse(payable(CH)).openPosition(
-            H100_PERP_LIVE, true, POSITION_SIZE, SeedLimits.longMaxQuoteIn(address(h100Vamm), POSITION_SIZE)
+            H100_PERP_LIVE, true, POSITION_SIZE, SeedLimits.longMaxQuoteIn(address(h100Vamm), POSITION_SIZE, SeedLimits.feeBpsOf(REGISTRY, H100_PERP_LIVE)), SeedLimits.deadline()
         );
         console.log("Opened LONG 1 H100 GPU hour on H100-PERP-LIVE");
 

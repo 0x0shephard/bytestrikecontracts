@@ -39,9 +39,12 @@ contract FeeRouterTest is BaseTest {
     }
 
     function test_OnTradeFee_ZeroAmount() public {
-        vm.expectRevert("FR: amount=0");
+        // A zero push (a budgeted withdrawal that a sender surcharge left nothing to send) routes
+        // nothing instead of reverting, so it cannot block the sweep of another ledger
+        uint256 fundBefore = usdc.balanceOf(address(insuranceFund));
         vm.prank(address(clearingHouse));
         feeRouter.onTradeFee(0);
+        assertEq(usdc.balanceOf(address(insuranceFund)), fundBefore);
     }
 
     function test_RevertWhen_OnTradeFee_NotClearinghouse() public {
@@ -74,9 +77,12 @@ contract FeeRouterTest is BaseTest {
     }
 
     function test_OnLiquidationPenalty_ZeroAmount() public {
-        vm.expectRevert("FR: amount=0");
+        // A zero push (a budgeted withdrawal that a sender surcharge left nothing to send) routes
+        // nothing instead of reverting, so it cannot block the sweep of another ledger
+        uint256 fundBefore = usdc.balanceOf(address(insuranceFund));
         vm.prank(address(clearingHouse));
         feeRouter.onLiquidationPenalty(0);
+        assertEq(usdc.balanceOf(address(insuranceFund)), fundBefore);
     }
 
     function test_RevertWhen_OnLiquidationPenalty_NotClearinghouse() public {

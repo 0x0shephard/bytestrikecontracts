@@ -3,6 +3,7 @@ pragma solidity 0.8.28;
 
 import {Script} from "forge-std/Script.sol";
 import {console} from "forge-std/console.sol";
+import {ChainGuard} from "./ChainGuard.sol";
 
 interface IMarketRegistry {
     function isMarketRegistered(bytes32 marketId) external view returns (bool);
@@ -29,6 +30,7 @@ contract CheckMarket is Script {
     bytes32 constant ETH_PERP = keccak256("ETH-PERP");
     
     function run() external view {
+        ChainGuard.requireChain(ChainGuard.SEPOLIA);
         console.log("=================================");
         console.log("ByteStrike Market Status Check");
         console.log("=================================");

@@ -1,12 +1,16 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.28;
 
-import {Ownable, Ownable2Step} from "@openzeppelin/contracts/access/Ownable2Step.sol";
+import {Ownable} from "@openzeppelin/contracts/access/Ownable2Step.sol";
+import {HandoverOwnable} from "../Libraries/HandoverOwnable.sol";
+import {IIndexPublishListener} from "../Interfaces/IOracle.sol";
 
 /// @dev MarketRegistry's freshness limit for a CuOracle: the smallest positive maxAge among the
 ///      registered markets' adapters that read it (0 when there is none).
 interface ICuOracleFreshness {
     function minActiveMaxAge(address cuOracle) external view returns (uint256);
+
+    function isOracleAssetRead(address source, bytes32 assetId) external view returns (bool);
 }
 
 /**
@@ -19,8 +23,11 @@ interface ICuOracleFreshness {
  * Publishers cannot set an asset's first price. Only the owner can reveal outside those bounds, which also
  * re-centres the anchor. A commitment can only be revealed by its maker or the owner, so a publisher cannot
  * consume the owner's commitment and leave the anchor behind.
+ * While an ownership transfer is pending the outgoing owner has none of these rights (HandoverOwnable):
+ * it cannot commit, reveal, change a parameter, grant or revoke publishers, or register or remove an
+ * asset, so the new owner accepts the oracle as it was handed over.
  */
-contract CuOracle is Ownable2Step {
+contract CuOracle is HandoverOwnable {
     // --- Custom Errors ---
     error OnlyAllowedRole();
     error InvalidAddress();
@@ -45,6 +52,8 @@ contract CuOracle is Ownable2Step {
     error RenounceOwnershipDisabled();
     error CadenceExceedsFreshness(uint256 cadence, uint256 smallestMaxAge);
     error MarketRegistryInUse();
+    error MarketRegistryNotSet();
+    error AssetInUse();
 
     // --- Constants ---
     uint256 public constant BPS_DENOMINATOR = 10_000;
@@ -62,9 +71,10 @@ contract CuOracle is Ownable2Step {
     ///         allowedRoles cannot be enumerated, so a key cutover checks this to prove no publisher
     ///         outside its roster is left.
     uint256 public publisherCount;
-    /// @notice MarketRegistry whose markets read this oracle through CuOracleAdapters. The cadence
-    ///         setters keep max(minTimeInterval, minCommitRevealDelay) + minCommitRevealDelay within
-    ///         its minActiveMaxAge.
+    /// @notice MarketRegistry whose markets read this oracle through CuOracleAdapters. Every reveal
+    ///         first calls its publish hook, so those markets accrue funding at the price being
+    ///         replaced. The cadence setters keep max(minTimeInterval, minCommitRevealDelay) +
+    ///         minCommitRevealDelay within its minActiveMaxAge.
     address public marketRegistry;
 
     // --- Events ---
@@ -100,17 +110,27 @@ contract CuOracle is Ownable2Step {
     mapping(bytes32 => address) public commitOwners; // Who made each asset's pending commit
     mapping(bytes32 => uint256) public ownerAnchorPrices; // Owner's last revealed price per asset
     mapping(bytes32 => uint256) public slotTimestamps; // When each asset's pending commit slot was first taken by its maker
-    /// @notice When each asset's latest price was revealed. A price is stamped with its commit time,
-    ///         so this is when it replaced the previous one for readers.
-    mapping(bytes32 => uint256) public revealedAt;
-    /// @notice lastUpdatedAt of the price the latest reveal replaced (0 if there was none). With
-    ///         revealedAt it lets an adapter with a staleness bound tell whether, and since when, the
-    ///         previous price was stale when the latest one arrived.
-    mapping(bytes32 => uint256) public previousUpdatedAt;
+    /// @dev One revealed price: when it reached readers (its reveal) and the commit time it is stamped with.
+    struct PriceUpdate {
+        uint256 price;
+        uint64 revealedAt;
+        uint64 stampedAt;
+    }
+    /// @dev Every reveal of an asset, oldest first. Funding settlement reads the index history from it
+    ///      through the adapters (IOracleHistory).
+    mapping(bytes32 => PriceUpdate[]) internal _priceUpdates;
+    /// @dev Where the list of an asset's current registration starts: a removed asset's reveals are skipped.
+    mapping(bytes32 => uint256) internal _priceUpdatesFrom;
+
+    /// @dev A handover freezes the owner's own commit and reveal rights, so a granted publisher must
+    ///      exist first: prices keep flowing through it while the owner levers are frozen
+    function _requirePublishingSurvivesHandover() internal view override {
+        if (publisherCount == 0) revert OnlyAllowedRole();
+    }
 
     // --- Modifiers ---
     modifier onlyAllowedRole() {
-        if (msg.sender != owner() && !allowedRoles[msg.sender]) revert OnlyAllowedRole();
+        if (msg.sender != _activeOwner() && !allowedRoles[msg.sender]) revert OnlyAllowedRole();
         _;
     }
 
@@ -149,15 +169,15 @@ contract CuOracle is Ownable2Step {
         // longer authorized, can be replaced by anyone.
         address maker = commitOwners[_assetId];
         bool live = priceCommits[_assetId] != 0 && block.timestamp <= slotTimestamps[_assetId] + maxCommitAge
-            && (maker == owner() || allowedRoles[maker]);
-        if (live && msg.sender != maker && msg.sender != owner()) {
+            && (maker == _activeOwner() || allowedRoles[maker]);
+        if (live && msg.sender != maker && msg.sender != _activeOwner()) {
             revert CommitPendingFromAnotherPublisher();
         }
 
         // A publisher renewing its own live commit keeps the slot's original start, so the slot still
         // expires maxCommitAge after the first commit however often it renews; the owner's renewals
         // restart it as before.
-        if (!(live && msg.sender == maker && maker != owner())) {
+        if (!(live && msg.sender == maker && maker != _activeOwner())) {
             slotTimestamps[_assetId] = block.timestamp;
         }
 
@@ -186,7 +206,7 @@ contract CuOracle is Ownable2Step {
         // Only the commitment's maker or the owner can reveal it, so a publisher that learns another
         // party's nonce (for example the owner's, from a pending multisig proposal) cannot consume it
         address maker = commitOwners[_assetId];
-        if (msg.sender != maker && msg.sender != owner()) revert NotCommitOwner();
+        if (msg.sender != maker && msg.sender != _activeOwner()) revert NotCommitOwner();
 
         uint256 commitTime = commitTimestamps[_assetId];
 
@@ -207,7 +227,7 @@ contract CuOracle is Ownable2Step {
 
         // A publisher can only reach this point with its own commitment, so the anchor moves only on a
         // price the owner itself chose to publish (its own commitment, or a publisher's it reveals)
-        if (msg.sender != owner()) {
+        if (msg.sender != _activeOwner()) {
             _checkPriceMove(latestPrices[_assetId].price, _price);
             _checkPriceMove(ownerAnchorPrices[_assetId], _price);
         } else {
@@ -220,10 +240,10 @@ contract CuOracle is Ownable2Step {
         delete commitTimestamps[_assetId];
         delete slotTimestamps[_assetId];
 
-        // Keep when the replaced price was stamped and when this one arrives, for the adapters'
-        // outage history
-        previousUpdatedAt[_assetId] = latestPrices[_assetId].price != 0 ? latestPrices[_assetId].lastUpdatedAt : 0;
-        revealedAt[_assetId] = block.timestamp;
+        // The markets reading the asset accrue funding up to now at the price being replaced, before
+        // the new one becomes visible
+        _notifyPublish(_assetId);
+        _recordPriceUpdate(_assetId, _price, commitTime);
 
         // Update the price using commit time (when price was observed, not reveal time)
         latestPrices[_assetId] = PriceData({
@@ -238,7 +258,7 @@ contract CuOracle is Ownable2Step {
      * @dev Allows owner to grant addresses permission to commit and reveal prices.
      * @param _role The address to be granted publisher permissions.
      */
-    function grantRole(address _role) external onlyOwner {
+    function grantRole(address _role) external onlyActiveOwner {
         if (_role == address(0)) revert InvalidAddress();
         if (allowedRoles[_role]) revert RoleAlreadyGranted();
 
@@ -251,7 +271,7 @@ contract CuOracle is Ownable2Step {
      * @dev Allows owner to revoke publisher permissions from an address.
      * @param _role The address to have permissions revoked.
      */
-    function revokeRole(address _role) external onlyOwner {
+    function revokeRole(address _role) external onlyActiveOwner {
         if (!allowedRoles[_role]) revert RoleNotGranted();
 
         allowedRoles[_role] = false;
@@ -263,7 +283,7 @@ contract CuOracle is Ownable2Step {
      * @dev Allows owner to update the minimum time interval between commits.
      * @param _newMinTimeInterval The new minimum time interval in seconds.
      */
-    function updateMinTimeInterval(uint256 _newMinTimeInterval) external onlyOwner {
+    function updateMinTimeInterval(uint256 _newMinTimeInterval) external onlyActiveOwner {
         if (_newMinTimeInterval == 0) revert InvalidInterval();
         if (_newMinTimeInterval == minTimeInterval) revert InvalidInterval();
         _checkCadence(_newMinTimeInterval, minCommitRevealDelay);
@@ -276,7 +296,7 @@ contract CuOracle is Ownable2Step {
      * @dev Allows owner to update the minimum delay between commit and reveal.
      * @param _newDelay The new minimum delay in seconds.
      */
-    function updateCommitRevealDelay(uint256 _newDelay) external onlyOwner {
+    function updateCommitRevealDelay(uint256 _newDelay) external onlyActiveOwner {
         // The delay must stay below the maximum commit age, or no commit could ever be revealed
         if (_newDelay >= maxCommitAge) revert InvalidInterval();
         _checkCadence(minTimeInterval, _newDelay);
@@ -285,20 +305,21 @@ contract CuOracle is Ownable2Step {
     }
 
     /**
-     * @dev Names the MarketRegistry whose markets read this oracle. MarketRegistry only accepts a
-     * CuOracleAdapter with a staleness bound when its CuOracle names that registry, and from then on
+     * @dev Names the MarketRegistry whose markets read this oracle; every reveal calls its publish
+     * hook first. MarketRegistry only lists a CuOracleAdapter whose CuOracle names it, and from then on
      * updateMinTimeInterval and updateCommitRevealDelay keep
-     * max(minTimeInterval, minCommitRevealDelay) + minCommitRevealDelay <= the smallest such bound,
+     * max(minTimeInterval, minCommitRevealDelay) + minCommitRevealDelay <= the smallest staleness bound,
      * so the earliest next reveal can always land before the current price goes stale. The registry
-     * cannot be replaced while one of its markets still reads this oracle through a bounded adapter.
+     * cannot be replaced while one of its markets still reads this oracle through any adapter, and
+     * removeAsset refuses an asset one of its markets reads.
      * @param _marketRegistry The registry; its current freshness limit must already hold.
      */
-    function setMarketRegistry(address _marketRegistry) external onlyOwner {
+    function setMarketRegistry(address _marketRegistry) external onlyActiveOwner {
         if (_marketRegistry == address(0)) revert InvalidAddress();
         address current = marketRegistry;
         if (
             current != address(0) && current != _marketRegistry
-                && ICuOracleFreshness(current).minActiveMaxAge(address(this)) != 0
+                && ICuOracleFreshness(current).isOracleAssetRead(address(this), bytes32(0))
         ) revert MarketRegistryInUse();
         marketRegistry = _marketRegistry;
         _checkCadence(minTimeInterval, minCommitRevealDelay);
@@ -309,7 +330,7 @@ contract CuOracle is Ownable2Step {
      * @dev Allows owner to update the maximum age of commits before expiration.
      * @param _newMaxAge The new maximum age in seconds.
      */
-    function updateMaxCommitAge(uint256 _newMaxAge) external onlyOwner {
+    function updateMaxCommitAge(uint256 _newMaxAge) external onlyActiveOwner {
         if (_newMaxAge == 0) revert InvalidInterval();
         if (_newMaxAge <= minCommitRevealDelay) revert InvalidInterval();
         if (_newMaxAge > MAX_COMMIT_AGE) revert InvalidInterval();
@@ -321,7 +342,7 @@ contract CuOracle is Ownable2Step {
      * @dev Allows owner to update the largest price move a publisher can make.
      * @param _newMaxPriceMoveBps The new limit in basis points of the last price and of the owner's anchor.
      */
-    function updateMaxPriceMoveBps(uint256 _newMaxPriceMoveBps) external onlyOwner {
+    function updateMaxPriceMoveBps(uint256 _newMaxPriceMoveBps) external onlyActiveOwner {
         if (_newMaxPriceMoveBps == 0 || _newMaxPriceMoveBps > BPS_DENOMINATOR) revert InvalidPriceMoveLimit();
 
         maxPriceMoveBps = _newMaxPriceMoveBps;
@@ -349,7 +370,7 @@ contract CuOracle is Ownable2Step {
      * @dev Registers a new asset id so that prices can be committed and updated.
      * @param _assetId The identifier used to represent the asset (e.g., keccak256 hash of a symbol).
      */
-    function registerAsset(bytes32 _assetId) external onlyOwner {
+    function registerAsset(bytes32 _assetId) external onlyActiveOwner {
         if (_assetId == 0) revert InvalidAssetId();
         if (supportedAssets[_assetId]) revert AssetAlreadyRegistered();
 
@@ -358,11 +379,16 @@ contract CuOracle is Ownable2Step {
     }
 
     /**
-     * @dev Removes an asset from the oracle and clears its pending data.
+     * @dev Removes an asset from the oracle and clears its pending data. Reverts while the market
+     * registry is not set, or while one of its markets' adapters reads the asset: its closes and
+     * liquidations would revert until the asset was restored.
      * @param _assetId The identifier of the asset to remove.
      */
-    function removeAsset(bytes32 _assetId) external onlyOwner {
+    function removeAsset(bytes32 _assetId) external onlyActiveOwner {
         if (!supportedAssets[_assetId]) revert AssetNotRegistered();
+        address registry = marketRegistry;
+        if (registry == address(0)) revert MarketRegistryNotSet();
+        if (ICuOracleFreshness(registry).isOracleAssetRead(address(this), _assetId)) revert AssetInUse();
 
         delete supportedAssets[_assetId];
         delete priceCommits[_assetId];
@@ -372,13 +398,56 @@ contract CuOracle is Ownable2Step {
         delete lastCommitTimestamp[_assetId];
         delete latestPrices[_assetId];
         delete ownerAnchorPrices[_assetId];
-        delete revealedAt[_assetId];
-        delete previousUpdatedAt[_assetId];
+        _priceUpdatesFrom[_assetId] = _priceUpdates[_assetId].length;
 
         emit AssetRemoved(_assetId);
     }
 
+    /**
+     * @notice How many prices the asset's current registration has had revealed.
+     */
+    function priceUpdateCount(bytes32 _assetId) external view returns (uint256) {
+        return _priceUpdates[_assetId].length - _priceUpdatesFrom[_assetId];
+    }
+
+    /**
+     * @notice The reveal at position `_i` of the asset's current registration (0 is the oldest).
+     * @return revealedAt When the price reached readers.
+     * @return price The price.
+     * @return stampedAt The commit time the price is stamped with (lastUpdatedAt).
+     */
+    function priceUpdateAt(bytes32 _assetId, uint256 _i)
+        external
+        view
+        returns (uint256 revealedAt, uint256 price, uint256 stampedAt)
+    {
+        PriceUpdate storage u = _priceUpdates[_assetId][_priceUpdatesFrom[_assetId] + _i];
+        return (u.revealedAt, u.price, u.stampedAt);
+    }
+
     // --- Internal Functions ---
+
+    /// @dev Calls the market registry's publish hook (IIndexPublishListener), which accrues the funding
+    ///      of every vAMM reading the asset at the current price before it is replaced. Every listed
+    ///      market's adapter reads an oracle that names its registry, so no listed market is missed.
+    function _notifyPublish(bytes32 _assetId) internal {
+        address registry = marketRegistry;
+        if (registry != address(0)) IIndexPublishListener(registry).onIndexPublish(_assetId);
+    }
+
+    /**
+     * @dev Lists a reveal. A second reveal in the same second replaces the first, which no reader
+     * could see, so each listed price was current for readers from its own second on.
+     */
+    function _recordPriceUpdate(bytes32 _assetId, uint256 _price, uint256 _stampedAt) internal {
+        PriceUpdate[] storage list = _priceUpdates[_assetId];
+        uint256 n = list.length;
+        if (n > _priceUpdatesFrom[_assetId] && list[n - 1].revealedAt == block.timestamp) {
+            list[n - 1] = PriceUpdate(_price, uint64(block.timestamp), uint64(_stampedAt));
+        } else {
+            list.push(PriceUpdate(_price, uint64(block.timestamp), uint64(_stampedAt)));
+        }
+    }
 
     /**
      * @dev Rejects a commit cadence longer than the smallest staleness bound of the live-market

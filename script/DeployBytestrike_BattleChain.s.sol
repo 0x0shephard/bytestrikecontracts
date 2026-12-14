@@ -13,6 +13,7 @@ import { CuOracleAdapter } from "../src/Oracle/CuOracleAdapter.sol";
 import { MarketRegistry } from "../src/MarketRegistry.sol";
 import { CollateralVault } from "../src/CollateralVault.sol";
 import { ClearingHouse } from "../src/ClearingHouse.sol";
+import {ClearingHouseFunding} from "../src/ClearingHouseFunding.sol";
 import { ClearingHouseLogic } from "../src/ClearingHouseLogic.sol";
 import { InsuranceFund } from "../src/InsuranceFund.sol";
 import { FeeRouter } from "../src/FeeRouter.sol";
@@ -20,6 +21,8 @@ import { vAMM } from "../src/vAMM.sol";
 import { ICollateralVault } from "../src/Interfaces/ICollateralVault.sol";
 import { IMarketRegistry } from "../src/Interfaces/IMarketRegistry.sol";
 import { ERC1967Proxy } from "@openzeppelin/contracts/proxy/ERC1967/ERC1967Proxy.sol";
+import {ChainGuard} from "./ChainGuard.sol";
+import {IndexWiring} from "./IndexWiring.sol";
 
 /// @title DeployBytestrike_BattleChain
 /// @notice Full ByteStrike protocol deployment for BattleChain testnet (chain 627).
@@ -103,6 +106,8 @@ contract DeployBytestrike_BattleChain is BCScript {
     // -------------------------------------------------------------------------
 
     function run() external {
+        // Prices collateral with a MockOracle anyone can set: BattleChain testnet only
+        ChainGuard.requireChain(ChainGuard.BATTLECHAIN_TESTNET);
         address deployer = msg.sender;
 
         vm.startBroadcast();
@@ -135,6 +140,9 @@ contract DeployBytestrike_BattleChain is BCScript {
         // ===== 5. MarketRegistry =====
         MarketRegistry marketRegistry = new MarketRegistry();
         console.log("MarketRegistry deployed at:", address(marketRegistry));
+        // MarketRegistry only lists an adapter whose oracle names it, so the oracle can refuse to remove
+        // an asset a listed market reads
+        cuOracle.setMarketRegistry(address(marketRegistry));
 
         // ===== 6. CollateralVault =====
         CollateralVault vault = new CollateralVault();
@@ -146,7 +154,9 @@ contract DeployBytestrike_BattleChain is BCScript {
         ClearingHouseLogic chLogic = new ClearingHouseLogic();
         console.log("ClearingHouseLogic deployed at:", address(chLogic));
 
-        ClearingHouse chImpl = new ClearingHouse(address(chLogic));
+        ClearingHouseFunding chFunding = new ClearingHouseFunding();
+        console.log("ClearingHouseFunding deployed at:", address(chFunding));
+        ClearingHouse chImpl = new ClearingHouse(address(chLogic), address(chFunding));
         bytes memory chInit = abi.encodeWithSelector(
             ClearingHouse.initialize.selector,
             address(vault),
@@ -217,6 +227,7 @@ contract DeployBytestrike_BattleChain is BCScript {
         // One-shot: addMarket only lists vAMMs bound to this ClearingHouse
         marketRegistry.setClearingHouse(address(clearingHouse));
         console.log("vAMM registry set to MarketRegistry");
+        IndexWiring.requireListable(address(cuAdapter), address(marketRegistry));
         marketRegistry.addMarket(IMarketRegistry.AddMarketConfig({
             marketId: CU_PERP,
             vamm: address(vamm),

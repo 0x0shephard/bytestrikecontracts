@@ -3,6 +3,7 @@ pragma solidity 0.8.28;
 
 import {Script} from "forge-std/Script.sol";
 import {console} from "forge-std/console.sol";
+import {ChainGuard} from "./ChainGuard.sol";
 
 interface ICuOracle {
     function updatePrices(bytes32 assetId, uint256 price, uint256 nonce) external;
@@ -24,6 +25,7 @@ contract RevealCuOracleETH is Script {
     uint256 constant NONCE = 12345;
 
     function run() external {
+        ChainGuard.requireChain(ChainGuard.SEPOLIA);
         address deployer = msg.sender;
 
         console.log("=========================================");
@@ -37,6 +39,7 @@ contract RevealCuOracleETH is Script {
         console.log("Nonce:", NONCE);
         console.log("");
 
+        ChainGuard.requireChain(ChainGuard.SEPOLIA);
         vm.startBroadcast();
 
         console.log("Revealing price...");

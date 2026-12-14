@@ -4,6 +4,7 @@ pragma solidity 0.8.28;
 import {Script} from "forge-std/Script.sol";
 import {console} from "forge-std/console.sol";
 import {CuOracle} from "../src/Oracle/CuOracle.sol";
+import {ChainGuard} from "./ChainGuard.sol";
 
 /// @title SeedCuOracle
 /// @notice Commits and reveals an initial price for the CU-PERP market oracle.
@@ -29,6 +30,7 @@ contract SeedCuOracle is Script {
     bytes32 constant NONCE = keccak256("bytestrike-seed-v1");
 
     function run() external {
+        ChainGuard.requireChain(ChainGuard.BATTLECHAIN_TESTNET);
 
         bytes32 commitment = keccak256(abi.encodePacked(INITIAL_PRICE, NONCE));
 
@@ -44,6 +46,7 @@ contract SeedCuOracle is Script {
 
         // ── Step 1: Commit ──────────────────────────────────────────────────
         console.log("Step 1: Committing price hash...");
+        ChainGuard.requireChain(ChainGuard.BATTLECHAIN_TESTNET);
         vm.startBroadcast();
         ORACLE.commitPrice(CU_ASSET_ID, commitment);
         vm.stopBroadcast();
@@ -55,6 +58,7 @@ contract SeedCuOracle is Script {
 
         // ── Step 2: Reveal ──────────────────────────────────────────────────
         console.log("Step 2: Revealing price...");
+        ChainGuard.requireChain(ChainGuard.BATTLECHAIN_TESTNET);
         vm.startBroadcast();
         ORACLE.updatePrices(CU_ASSET_ID, INITIAL_PRICE, NONCE);
         vm.stopBroadcast();

@@ -4,6 +4,7 @@ pragma solidity 0.8.28;
 import {Script} from "forge-std/Script.sol";
 import {console} from "forge-std/console.sol";
 import {ICollateralVault} from "../src/Interfaces/ICollateralVault.sol";
+import {ChainGuard} from "./ChainGuard.sol";
 
 /**
  * @title RegisterUSDCInOldVault
@@ -14,6 +15,7 @@ contract RegisterUSDCInOldVault is Script {
     address constant MOCK_USDC = 0x8C68933688f94BF115ad2F9C8c8e251AE5d4ade7;
 
     function run() external {
+        ChainGuard.requireChain(ChainGuard.SEPOLIA);
         address deployer = msg.sender;
 
         console.log("=========================================");
@@ -25,6 +27,7 @@ contract RegisterUSDCInOldVault is Script {
         console.log("Mock USDC:", MOCK_USDC);
         console.log("");
 
+        ChainGuard.requireChain(ChainGuard.SEPOLIA);
         vm.startBroadcast();
 
         ICollateralVault.CollateralConfig memory config = ICollateralVault.CollateralConfig({

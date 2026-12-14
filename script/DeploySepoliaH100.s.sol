@@ -7,18 +7,21 @@ import {ERC1967Proxy} from "@openzeppelin/contracts/proxy/ERC1967/ERC1967Proxy.s
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 
 import {MockERC20} from "./MockERC20.sol";
+import {ChainGuard} from "./ChainGuard.sol";
 import {Oracle} from "../src/Oracle/Oracle.sol";
 import {CuOracle} from "../src/Oracle/CuOracle.sol";
 import {CuOracleAdapter} from "../src/Oracle/CuOracleAdapter.sol";
 import {MarketRegistry} from "../src/MarketRegistry.sol";
 import {CollateralVault} from "../src/CollateralVault.sol";
 import {ClearingHouse} from "../src/ClearingHouse.sol";
+import {ClearingHouseFunding} from "../src/ClearingHouseFunding.sol";
 import {ClearingHouseLogic} from "../src/ClearingHouseLogic.sol";
 import {InsuranceFund} from "../src/InsuranceFund.sol";
 import {FeeRouter} from "../src/FeeRouter.sol";
 import {vAMM} from "../src/vAMM.sol";
 import {IMarketRegistry} from "../src/Interfaces/IMarketRegistry.sol";
 import {ICollateralVault} from "../src/Interfaces/ICollateralVault.sol";
+import {IndexWiring} from "./IndexWiring.sol";
 
 /// @title DeploySepoliaH100
 /// @notice End-to-end Sepolia deployment for the ByteStrike H100-PERP market.
@@ -101,6 +104,7 @@ contract DeploySepoliaH100 is Script {
         MarketRegistry registry;
         CollateralVault vault;
         ClearingHouseLogic chLogic;
+        ClearingHouseFunding chFunding;
         ClearingHouse chImpl;
         ClearingHouse ch;
         InsuranceFund insuranceFund;
@@ -112,6 +116,8 @@ contract DeploySepoliaH100 is Script {
     Deployment internal d;
 
     function run() external {
+        // Deploys mock tokens and an Oracle without a sequencer uptime feed (Sepolia is an L1)
+        ChainGuard.requireChain(ChainGuard.SEPOLIA);
         d.deployer  = msg.sender;
         d.treasury  = vm.envAddress("TREASURY_ADDR");
         d.seedLong  = vm.envAddress("SEED_LONG_ADDR");
@@ -195,7 +201,8 @@ contract DeploySepoliaH100 is Script {
 
         // ClearingHouse logic + impl + UUPS proxy. Slots 0-10 of logic mirror impl.
         d.chLogic = new ClearingHouseLogic();
-        d.chImpl  = new ClearingHouse(address(d.chLogic));
+        d.chFunding = new ClearingHouseFunding();
+        d.chImpl  = new ClearingHouse(address(d.chLogic), address(d.chFunding));
         bytes memory chInit = abi.encodeCall(
             ClearingHouse.initialize,
             (address(d.vault), address(d.registry), d.deployer)
@@ -239,6 +246,7 @@ contract DeploySepoliaH100 is Script {
         console.log("  MarketRegistry:    ", address(d.registry));
         console.log("  CollateralVault:   ", address(d.vault));
         console.log("  ClearingHouseLogic:", address(d.chLogic));
+        console.log("  ClearingHouseFunding:", address(d.chFunding));
         console.log("  ClearingHouse impl:", address(d.chImpl));
         console.log("  ClearingHouse:     ", address(d.ch));
         console.log("  InsuranceFund:     ", address(d.insuranceFund));
@@ -278,6 +286,7 @@ contract DeploySepoliaH100 is Script {
         }));
 
         // 4.3 add H100-PERP to MarketRegistry (audit L-05: defaults to paused)
+        IndexWiring.requireListable(address(d.h100Adapter), address(d.registry));
         d.registry.addMarket(IMarketRegistry.AddMarketConfig({
             marketId:      H100_PERP,
             vamm:          address(d.vamm),
@@ -333,6 +342,7 @@ contract DeploySepoliaH100 is Script {
         vm.serializeAddress(key, "registry",        address(d.registry));
         vm.serializeAddress(key, "vault",           address(d.vault));
         vm.serializeAddress(key, "chLogic",         address(d.chLogic));
+        vm.serializeAddress(key, "chFunding",       address(d.chFunding));
         vm.serializeAddress(key, "chImpl",          address(d.chImpl));
         vm.serializeAddress(key, "clearingHouse",   address(d.ch));
         vm.serializeAddress(key, "insuranceFund",   address(d.insuranceFund));

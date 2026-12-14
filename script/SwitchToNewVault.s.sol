@@ -4,6 +4,7 @@ pragma solidity 0.8.28;
 import {Script} from "forge-std/Script.sol";
 import {console} from "forge-std/console.sol";
 import {ClearingHouse} from "../src/ClearingHouse.sol";
+import {ChainGuard} from "./ChainGuard.sol";
 
 /**
  * @title SwitchToNewVault
@@ -17,11 +18,13 @@ contract SwitchToNewVault is Script {
     address constant NEW_VAULT = 0x86A10164eB8F55EA6765185aFcbF5e073b249Dd2;
 
     function run() external {
+        ChainGuard.requireChain(ChainGuard.SEPOLIA);
 
         console.log("Switching ClearingHouse to new vault...");
         console.log("ClearingHouse:", CLEARING_HOUSE_PROXY);
         console.log("New Vault:", NEW_VAULT);
 
+        ChainGuard.requireChain(ChainGuard.SEPOLIA);
         vm.startBroadcast();
 
         // NOTE: setVault() was removed from ClearingHouse. This script is no longer functional.

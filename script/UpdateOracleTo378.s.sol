@@ -3,6 +3,7 @@ pragma solidity 0.8.28;
 
 import {Script} from "forge-std/Script.sol";
 import {console} from "forge-std/console.sol";
+import {ChainGuard} from "./ChainGuard.sol";
 
 
 interface IUpdatableOracle {
@@ -17,6 +18,7 @@ contract UpdateOracleTo378 is Script {
     address constant ORACLE = 0x3cA2Da03e4b6dB8fe5a24c22Cf5EB2A34B59cbad;
 
     function run() external {
+        ChainGuard.requireChain(ChainGuard.SEPOLIA);
 
         // New price: $3.78 in 1e18 format
         uint256 newPrice = 3_78e16; // 3.78 * 1e18 = 3780000000000000000
@@ -28,6 +30,7 @@ contract UpdateOracleTo378 is Script {
         console.log("New Price: $3.78 (H100 GPU rental rate)");
         console.log("");
 
+        ChainGuard.requireChain(ChainGuard.SEPOLIA);
         vm.startBroadcast();
 
         IUpdatableOracle oracle = IUpdatableOracle(ORACLE);

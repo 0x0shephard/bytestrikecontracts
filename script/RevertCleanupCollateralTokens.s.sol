@@ -5,6 +5,7 @@ import {Script} from "forge-std/Script.sol";
 import {console} from "forge-std/console.sol";
 import {CollateralVault} from "../src/CollateralVault.sol";
 import {ICollateralVault} from "../src/Interfaces/ICollateralVault.sol";
+import {ChainGuard} from "./ChainGuard.sol";
 
 /**
  * @title RevertCleanupCollateralTokens
@@ -26,6 +27,7 @@ contract RevertCleanupCollateralTokens is Script {
     address constant OLD_MUSDC = 0x71075745A2A63dff3BD4819e9639D0E412c14AA9;
 
     function run() external {
+        ChainGuard.requireChain(ChainGuard.SEPOLIA);
         address deployer = msg.sender;
 
         console.log("=========================================");
@@ -54,6 +56,7 @@ contract RevertCleanupCollateralTokens is Script {
             }
         }
 
+        ChainGuard.requireChain(ChainGuard.SEPOLIA);
         vm.startBroadcast();
 
         console.log("STEP 2: Re-enabling previously disabled tokens...");

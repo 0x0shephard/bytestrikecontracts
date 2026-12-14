@@ -3,6 +3,7 @@ pragma solidity 0.8.28;
 
 import {Script} from "forge-std/Script.sol";
 import {console} from "forge-std/console.sol";
+import {ChainGuard} from "./ChainGuard.sol";
 
 interface ICuOracle {
     function updatePrice(uint256 newPrice) external;
@@ -20,6 +21,7 @@ contract SetCuOracleETHPrice is Script {
     uint256 constant ETH_PRICE = 3_790_000_000_000_000_000; // 3.79e18
 
     function run() external {
+        ChainGuard.requireChain(ChainGuard.SEPOLIA);
         address deployer = msg.sender;
 
         console.log("=========================================");
@@ -32,6 +34,7 @@ contract SetCuOracleETHPrice is Script {
         console.log("Target Price (USD): 3.79");
         console.log("");
 
+        ChainGuard.requireChain(ChainGuard.SEPOLIA);
         vm.startBroadcast();
 
         try ICuOracle(CU_ORACLE).updatePrice(ETH_PRICE) {

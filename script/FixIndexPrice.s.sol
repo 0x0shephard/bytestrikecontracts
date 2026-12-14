@@ -4,6 +4,8 @@ pragma solidity 0.8.28;
 import {Script} from "forge-std/Script.sol";
 import {console} from "forge-std/console.sol";
 import {CuOracleAdapter} from "../src/Oracle/CuOracleAdapter.sol";
+import {ChainGuard} from "./ChainGuard.sol";
+import {IndexWiring} from "./IndexWiring.sol";
 
 interface ICuOracle {
     function updatePrices(bytes32 assetId, uint256 price, uint256 nonce) external;
@@ -32,6 +34,7 @@ contract FixIndexPrice is Script {
     uint256 constant NONCE = 99999;
 
     function run() external {
+        ChainGuard.requireChain(ChainGuard.SEPOLIA);
         address deployer = msg.sender;
 
         console.log("=========================================");
@@ -42,6 +45,7 @@ contract FixIndexPrice is Script {
         console.log("ETH Price: $3.79");
         console.log("");
 
+        ChainGuard.requireChain(ChainGuard.SEPOLIA);
         vm.startBroadcast();
 
         // Step 1: Register ETH asset if needed
@@ -68,6 +72,7 @@ contract FixIndexPrice is Script {
         vm.roll(block.number + 2);
         vm.warp(block.timestamp + 30);
 
+        ChainGuard.requireChain(ChainGuard.SEPOLIA);
         vm.startBroadcast();
 
         // Step 2: Reveal price
@@ -99,6 +104,7 @@ contract FixIndexPrice is Script {
         // Step 5: Move the market's oracle (risk and vAMM funding) to the adapter
         console.log("");
         console.log("Step 4: Setting market oracle to adapter...");
+        IndexWiring.requireListable(address(adapter), MARKET_REGISTRY);
         IMarketRegistryOracle(MARKET_REGISTRY).setOracle(MARKET_ID, address(adapter));
         console.log("  Oracle updated!");
 

@@ -45,7 +45,7 @@ contract AuditFixesPart2Rescan72Test is BaseTest {
 
     function test_BoundedAdapterNeedsItsOracleToReadTheRegistry() public {
         vm.startPrank(admin);
-        vm.expectRevert(bytes("CuOracle registry mismatch"));
+        vm.expectRevert(bytes("Oracle registry mismatch"));
         marketRegistry.setOracle(ETH_PERP, address(adapter));
         vm.stopPrank();
 

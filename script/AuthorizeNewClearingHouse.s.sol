@@ -4,6 +4,7 @@ pragma solidity 0.8.28;
 import "forge-std/Script.sol";
 import "../src/CollateralVault.sol";
 import "../src/MarketRegistry.sol";
+import {ChainGuard} from "./ChainGuard.sol";
 
 /**
  * @title AuthorizeNewClearingHouse
@@ -24,6 +25,7 @@ contract AuthorizeNewClearingHouse is Script {
     address constant COLLATERAL_VAULT_NEW = 0x86A10164eB8F55EA6765185aFcbF5e073b249Dd2;
 
     function run() external {
+        ChainGuard.requireChain(ChainGuard.SEPOLIA);
         address deployer = msg.sender;
 
         // Get new ClearingHouse address from environment
@@ -34,6 +36,7 @@ contract AuthorizeNewClearingHouse is Script {
         console.log("New ClearingHouse:", newClearingHouse);
         console.log("");
 
+        ChainGuard.requireChain(ChainGuard.SEPOLIA);
         vm.startBroadcast();
 
         // Step 1: Authorize in CollateralVault

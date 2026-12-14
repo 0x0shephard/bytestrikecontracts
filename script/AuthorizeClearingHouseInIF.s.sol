@@ -4,6 +4,7 @@ pragma solidity 0.8.28;
 import {Script} from "forge-std/Script.sol";
 import {console} from "forge-std/console.sol";
 import {IInsuranceFund} from "../src/Interfaces/IInsuranceFund.sol";
+import {ChainGuard} from "./ChainGuard.sol";
 
 /**
  * @title AuthorizeClearingHouseInIF
@@ -14,6 +15,7 @@ contract AuthorizeClearingHouseInIF is Script {
     address constant CLEARING_HOUSE = 0x0BE85ed0948779a01efFB6b017ae87A4E9EB7FD6;
 
     function run() external {
+        ChainGuard.requireChain(ChainGuard.SEPOLIA);
         address deployer = msg.sender;
 
         console.log("=========================================");
@@ -25,6 +27,7 @@ contract AuthorizeClearingHouseInIF is Script {
         console.log("ClearingHouse:", CLEARING_HOUSE);
         console.log("");
 
+        ChainGuard.requireChain(ChainGuard.SEPOLIA);
         vm.startBroadcast();
 
         IInsuranceFund(INSURANCE_FUND).setAuthorized(CLEARING_HOUSE, true);

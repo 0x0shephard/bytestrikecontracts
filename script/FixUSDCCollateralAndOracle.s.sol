@@ -6,6 +6,7 @@ import {console} from "forge-std/console.sol";
 import {CollateralVault} from "../src/CollateralVault.sol";
 import {ICollateralVault} from "../src/Interfaces/ICollateralVault.sol";
 import {Oracle} from "../src/Oracle/Oracle.sol";
+import {ChainGuard} from "./ChainGuard.sol";
 
 /**
  * @title FixUSDCCollateralAndOracle
@@ -30,6 +31,7 @@ contract FixUSDCCollateralAndOracle is Script {
     address constant ORACLE = 0x7d1cc77Cb9C0a30a9aBB3d052A5542aB5E254c9c; // CuOracle used by CollateralVault
 
     function run() external {
+        ChainGuard.requireChain(ChainGuard.SEPOLIA);
         address deployer = msg.sender;
 
         console.log("=========================================");
@@ -42,6 +44,7 @@ contract FixUSDCCollateralAndOracle is Script {
         console.log("Oracle:", ORACLE);
         console.log("");
 
+        ChainGuard.requireChain(ChainGuard.SEPOLIA);
         vm.startBroadcast();
 
         CollateralVault vault = CollateralVault(COLLATERAL_VAULT);
@@ -69,6 +72,11 @@ contract FixUSDCCollateralAndOracle is Script {
         });
 
         vault.registerCollateral(config);
+        // registerCollateral keeps the pause flags of an already registered token: only setPause
+        // changes them, so this script never lifts an emergency pause.
+        if (vault.isDepositPaused(MOCK_USDC) || vault.isWithdrawPaused(MOCK_USDC)) {
+            console.log("  NOTE: the token stays paused; lift a pause only with vault.setPause");
+        }
         console.log("SUCCESS: mUSDC registered in vault!");
         console.log("");
 

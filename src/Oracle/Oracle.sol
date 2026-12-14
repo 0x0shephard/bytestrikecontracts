@@ -3,7 +3,8 @@ pragma solidity 0.8.28;
 
 //@dev - having same stale time period for uptime and price staleness check
 
-import {Ownable, Ownable2Step} from "@openzeppelin/contracts/access/Ownable2Step.sol";
+import {Ownable} from "@openzeppelin/contracts/access/Ownable2Step.sol";
+import {HandoverOwnable} from "../Libraries/HandoverOwnable.sol";
 import {AggregatorV3Interface, AggregatorInterface} from "./Interfaces/AggregatorV3Interface.sol";
 
 // --- Errors ---
@@ -23,8 +24,11 @@ error Oracle_ProbeOutOfGas();
  * @title Oracle
  * @dev This contract retrieves asset prices using Chainlink Price Feeds.
  * It includes a check for L2 sequencer uptime to prevent stale prices.
+ * Every owner function (feeds, base units, sequencer feed, stale periods) reverts while an ownership
+ * transfer is pending (HandoverOwnable), so an outgoing owner cannot repoint a feed before the new
+ * owner accepts.
  */
-contract Oracle is Ownable2Step {
+contract Oracle is HandoverOwnable {
     mapping(string => AggregatorV3Interface) public priceFeeds;
     mapping(string => uint256) public baseUnits;
     /// @notice Maximum age of a price update per feed. There is no default: a feed whose period was
@@ -158,16 +162,23 @@ contract Oracle is Ownable2Step {
      *      most RESUME_LOOKBACK_ROUNDS rounds, and returns the updatedAt of the first round that ended
      *      an unreadable period: one that landed more than the stale period after the round before
      *      it, or whose previous round getPrice could not have read (non-positive answer, incomplete
-     *      or carried-over round, answer at or outside the aggregator's bounds). Only readable rounds
-     *      are walked, so a round that left the price unreadable never starts the clock. Returns 0
-     *      when no such round is found, when the latest round is itself unreadable, when no feed or
-     *      stale period is set, or when a previous round cannot be fetched (e.g. the first round of a
-     *      new aggregator phase).
+     *      or carried-over round, answer at or outside the aggregator's bounds). Each gap is judged
+     *      under the settings in force just before the later round landed (feedEpochs), as
+     *      priceLiveSeconds judges it, so a later change of the stale period never reclassifies it:
+     *      a gap read under a disabled (zero) stale period is not one this round ended, since the
+     *      change re-enabling the price is the recovery (priceRestoredAt), and the walk stops at a
+     *      round that landed before the current feed was in force, whose recoveries were recorded when
+     *      the feed changed. Only readable rounds are walked, so a round that left the price
+     *      unreadable never starts the clock. Returns 0 when no such round is found, when the latest
+     *      round is itself unreadable, when no feed or stale period is set, or when a previous round
+     *      cannot be fetched (e.g. the first round of a new aggregator phase).
      */
     function _scanResume(string memory _tokenSymbol, uint256 _within) internal view returns (uint256) {
-        uint256 stalePeriod = priceStalePeriods[_tokenSymbol];
         AggregatorV3Interface priceFeed = priceFeeds[_tokenSymbol];
-        if (stalePeriod == 0 || address(priceFeed) == address(0)) return 0;
+        if (priceStalePeriods[_tokenSymbol] == 0 || address(priceFeed) == address(0)) return 0;
+        FeedEpoch[] storage epochs = feedEpochs[_tokenSymbol];
+        // Cursor into the settings: the walk goes back in time, so it only moves back
+        uint256 k = epochs.length;
         (bool bounded, int256 minAnswer, int256 maxAnswer, ) = _answerBounds(priceFeed);
         uint80 roundId;
         uint256 updatedAt;
@@ -191,12 +202,18 @@ contract Oracle is Ownable2Step {
                 uint80, int256 prevAnswer, uint256 prevStartedAt, uint256 prevUpdatedAt, uint80 prevAnsweredInRound
             ) {
                 if (prevUpdatedAt == 0 || prevUpdatedAt > updatedAt) return 0;
-                if (
-                    !_roundReadable(
-                        roundId - 1, prevAnswer, prevStartedAt, prevAnsweredInRound, bounded, minAnswer, maxAnswer
-                    )
-                ) return updatedAt;
-                if (updatedAt - prevUpdatedAt > stalePeriod) return updatedAt;
+                // The settings the price was read with just before this round landed
+                while (k > 0 && epochs[k - 1].from >= updatedAt) k--;
+                if (k == 0 || epochs[k - 1].feed != priceFeed) return 0;
+                uint256 stalePeriod = epochs[k - 1].stalePeriod;
+                if (stalePeriod != 0) {
+                    if (
+                        !_roundReadable(
+                            roundId - 1, prevAnswer, prevStartedAt, prevAnsweredInRound, bounded, minAnswer, maxAnswer
+                        )
+                    ) return updatedAt;
+                    if (updatedAt - prevUpdatedAt > stalePeriod) return updatedAt;
+                }
                 updatedAt = prevUpdatedAt;
             } catch {
                 _requireGas(g2);
@@ -582,7 +599,7 @@ contract Oracle is Ownable2Step {
      */
     function setPriceFeed(string memory _tokenSymbol, address _priceFeedAddress)
         external
-        onlyOwner
+        onlyActiveOwner
         keepsPriceRecovery(_tokenSymbol)
     {
         if (_priceFeedAddress == address(0) || _priceFeedAddress.code.length == 0) revert Oracle_InvalidAddress();
@@ -619,7 +636,7 @@ contract Oracle is Ownable2Step {
      * @param _tokenSymbol The symbol of the token (e.g., "ETH").
      * @param _baseUnit The base unit of the token.
      */
-    function setBaseUnit(string memory _tokenSymbol, uint256 _baseUnit) external onlyOwner {
+    function setBaseUnit(string memory _tokenSymbol, uint256 _baseUnit) external onlyActiveOwner {
         baseUnits[_tokenSymbol] = _baseUnit;
         emit BaseUnitSet(_tokenSymbol, _baseUnit);
     }
@@ -629,7 +646,7 @@ contract Oracle is Ownable2Step {
      * @dev Find addresses in the Chainlink documentation. Set to address(0) to disable.
      * @param _uptimeFeedAddress The address of the uptime feed contract.
      */
-    function setSequencerUptimeFeed(address _uptimeFeedAddress) external onlyOwner {
+    function setSequencerUptimeFeed(address _uptimeFeedAddress) external onlyActiveOwner {
         // Zero disables the check; any other address must be a contract that answers latestRoundData.
         if (_uptimeFeedAddress != address(0)) {
             if (_uptimeFeedAddress.code.length == 0) revert Oracle_InvalidAddress();
@@ -674,7 +691,7 @@ contract Oracle is Ownable2Step {
      */
     function setPriceStalePeriodForToken(string memory _tokenSymbol, uint256 _stalePeriod)
         external
-        onlyOwner
+        onlyActiveOwner
         keepsPriceRecovery(_tokenSymbol)
     {
         priceStalePeriods[_tokenSymbol] = _stalePeriod;

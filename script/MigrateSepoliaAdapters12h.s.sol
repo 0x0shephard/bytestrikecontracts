@@ -8,6 +8,8 @@ import {CuOracleAdapter} from "../src/Oracle/CuOracleAdapter.sol";
 import {MarketRegistry} from "../src/MarketRegistry.sol";
 import {vAMM} from "../src/vAMM.sol";
 import {IMarketRegistry} from "../src/Interfaces/IMarketRegistry.sol";
+import {ChainGuard} from "./ChainGuard.sol";
+import {IndexWiring} from "./IndexWiring.sol";
 
 interface ICuOracleAdapterView {
     function assetId() external view returns (bytes32);
@@ -41,9 +43,11 @@ contract MigrateSepoliaAdapters12h is Script {
     }
 
     function run() external {
+        ChainGuard.requireChain(ChainGuard.SEPOLIA);
         MarketSpec[] memory specs = _activeFrontendMarkets();
         MigrationResult[] memory results = new MigrationResult[](specs.length);
 
+        ChainGuard.requireChain(ChainGuard.SEPOLIA);
         vm.startBroadcast();
         for (uint256 i = 0; i < specs.length; i++) {
             results[i] = _migrateOne(specs[i]);
@@ -81,6 +85,7 @@ contract MigrateSepoliaAdapters12h is Script {
         }
 
         address newAdapter = address(new CuOracleAdapter(CU_ORACLE, assetId, NEW_MAX_AGE));
+        IndexWiring.requireListable(newAdapter, REGISTRY);
         MarketRegistry(REGISTRY).setOracle(spec.marketId, newAdapter);
 
         IMarketRegistry.Market memory updated = MarketRegistry(REGISTRY).getMarket(spec.marketId);

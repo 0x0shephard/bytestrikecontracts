@@ -3,6 +3,8 @@ pragma solidity 0.8.28;
 
 import {Script} from "forge-std/Script.sol";
 import {console} from "forge-std/console.sol";
+import {ChainGuard} from "./ChainGuard.sol";
+import {IndexWiring} from "./IndexWiring.sol";
 
 interface IVAMM {
     function oracle() external view returns (address);
@@ -23,6 +25,7 @@ contract FixVAMMOracle is Script {
     bytes32 constant MARKET_ID = keccak256("ETH-PERP-V2");
 
     function run() external {
+        ChainGuard.requireChain(ChainGuard.SEPOLIA);
         address deployer = msg.sender;
 
         console.log("=========================================");
@@ -40,9 +43,11 @@ contract FixVAMMOracle is Script {
         console.log("Current Oracle:", currentOracle);
         console.log("");
 
+        ChainGuard.requireChain(ChainGuard.SEPOLIA);
         vm.startBroadcast();
 
         console.log("Setting oracle...");
+        IndexWiring.requireListable(CHAINLINK_ORACLE, MARKET_REGISTRY);
         IMarketRegistryOracle(MARKET_REGISTRY).setOracle(MARKET_ID, CHAINLINK_ORACLE);
         console.log("Oracle updated!");
 

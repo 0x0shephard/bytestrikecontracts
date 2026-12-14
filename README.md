@@ -88,26 +88,29 @@ A perpetual futures DEX for trading GPU compute pricing. Traders can hedge or sp
 
 **Key State**:
 ```solidity
-mapping(bytes32 marketId => mapping(address user => Position)) public positions;
-mapping(bytes32 marketId => RiskParams) public marketRiskParams;
+mapping(address user => mapping(bytes32 marketId => PositionView)) public positions;
+mapping(bytes32 marketId => MarketRiskParams) public marketRiskParams;
 mapping(address user => bytes32[] marketIds) private _userActiveMarkets;
 mapping(address user => mapping(bytes32 marketId => bool)) private _isMarketActive;
 ```
 
 **Position Structure**:
 ```solidity
-struct Position {
-    int256 size;              // Positive = long, negative = short
-    uint256 margin;           // Collateral backing this position
-    uint256 entryPriceX18;    // Weighted average entry price (18 decimals)
-    int256 lastFundingIndex;  // Funding index at last settlement
-    int256 realizedPnL;       // Accumulated realized profit/loss
+struct PositionView {                // IClearingHouse.PositionView (abridged)
+    int256 size;                      // Positive = long, negative = short
+    uint256 margin;                   // Collateral backing this position
+    uint256 entryPriceX18;            // Weighted average entry price (18 decimals)
+    uint256 lastFundingPayIndex;      // Pay index of the position's side at last settlement
+    uint256 lastFundingReceiveIndex;  // Receive index of the position's side at last settlement
+    int256 realizedPnL;               // Accumulated realized profit/loss
+    uint256 fundingDebt;              // Funding the account could not pay yet (see "Funding debt")
+    // ... surplus index and debt surplus share, see IClearingHouse.PositionView
 }
 ```
 
 **Risk Parameters Structure**:
 ```solidity
-struct RiskParams {
+struct MarketRiskParams {
     uint256 imrBps;                  // Initial Margin Requirement in basis points
     uint256 mmrBps;                  // Maintenance Margin Requirement in basis points
     uint256 liquidationPenaltyBps;   // Penalty charged on liquidation
@@ -118,9 +121,11 @@ struct RiskParams {
 ```
 
 **Access Control**:
-- `admin`: Can set risk parameters, pause markets, whitelist liquidators
+- `owner` (Ownable2Step): Can set risk parameters, open-interest caps, liquidation price bands and
+  holding fees, whitelist liquidators, set the allowlist manager and enforcement, and upgrade the proxy.
+  Markets are paused through `MarketRegistry`, not the ClearingHouse
 - `whitelistedLiquidator`: Can execute liquidations
-- Anyone: Can deposit, trade, withdraw (with restrictions)
+- Anyone: Can deposit, trade, withdraw (opening positions needs an allowlisted wallet while the allowlist is enforced)
 
 ---
 
@@ -137,7 +142,7 @@ struct RiskParams {
 
 **Key State**:
 ```solidity
-mapping(address user => mapping(address token => uint256)) public userBalances;
+mapping(address user => mapping(address token => uint256 shares)) internal _shares; // balances are shares of totalBalances
 mapping(address token => CollateralConfig) public collateralConfigs;
 address public clearinghouse;  // Only authorized caller for withdrawFor
 address public oracle;         // For collateral price lookup
@@ -149,22 +154,27 @@ struct CollateralConfig {
     address token;
     uint256 baseUnit;        // Token decimals (1e6 for USDC, 1e18 for ETH)
     uint16 haircutBps;       // Discount for volatile collateral (0 for stables)
-    uint16 liqIncentiveBps;  // Bonus to liquidator
-    uint256 cap;             // Max total deposits
+    uint16 liqIncentiveBps;  // Stored and range-checked only; no liquidation path reads it
+    uint256 cap;             // Max total deposits (credited liability, totalBalances; tokens sent outside deposit do not count)
     uint256 accountCap;      // Max per-account deposits
     bool enabled;
-    bool depositPaused;
-    bool withdrawPaused;
+    bool depositPaused;      // Only setPause changes it on a registered token
+    bool withdrawPaused;     // Only setPause changes it on a registered token
     string oracleSymbol;     // For price lookup
 }
 ```
 
-**Fee-on-Transfer Support**: Uses balance-delta pattern for accurate accounting with deflationary tokens:
+**Fee-on-Transfer Support**: deposits credit the vault's balance increase; `withdrawFor` reports what the
+destination received and debits any extra amount the token took from the vault (a sender-side surcharge)
+from the withdrawing account:
 ```solidity
 function withdrawFor(...) external returns (uint256 received) {
+    _debit(user, token, amount);
     uint256 balanceBefore = IERC20(token).balanceOf(to);
+    uint256 vaultBefore = IERC20(token).balanceOf(address(this));
     IERC20(token).safeTransfer(to, amount);
     received = IERC20(token).balanceOf(to) - balanceBefore;
+    // vault lost more than `amount`: the account pays the surcharge too (reverts if it cannot)
 }
 ```
 
@@ -178,22 +188,25 @@ function withdrawFor(...) external returns (uint256 received) {
 **Key State**:
 ```solidity
 struct Market {
-    bytes32 marketId;
     address vamm;
+    uint16 feeBps;
+    bool paused;
     address oracle;
+    address feeRouter;
+    address insuranceFund;
     address baseAsset;
     address quoteToken;
     uint256 baseUnit;
-    uint16 feeBps;
-    address feeRouter;
-    address insuranceFund;
-    bool paused;
 }
 mapping(bytes32 => Market) public markets;
-bytes32[] public marketIds;
+bytes32[] public marketIds;   // every registered id, in registration order (marketCount())
 ```
 
-**Access Control**: `MARKET_ADMIN_ROLE` required for adding/modifying markets.
+**Access Control** (`AccessControlDefaultAdminRules` + `AccessControlEnumerable`):
+- `addMarket`, `setOracle`, unpausing: `MARKET_ADMIN_ROLE` or `DEFAULT_ADMIN_ROLE`
+- `setMarketParams` (fee, fee router, insurance fund): `PARAM_ADMIN_ROLE` only
+- pausing: `PAUSE_GUARDIAN_ROLE` or `DEFAULT_ADMIN_ROLE`
+- `setClearingHouse` (once) and role administration: `DEFAULT_ADMIN_ROLE` (single holder, delayed two-step transfer)
 
 ---
 
@@ -206,18 +219,17 @@ bytes32[] public marketIds;
 
 **Key State**:
 ```solidity
-uint256 public baseReserve;     // Virtual base tokens (GPU hours)
-uint256 public quoteReserve;    // Virtual quote tokens (USD)
-uint128 public liquidity;       // Scaling factor for k
+uint256 private reserveBase;    // Virtual base tokens (GPU hours), read with getReserves()
+uint256 private reserveQuote;   // Virtual quote tokens (USD)
 
-// Funding rate
-int256 public cumulativeFundingPerUnitX18;  // Accumulated funding rate
-uint256 public lastFundingTime;              // Last funding calculation timestamp
-
-// TWAP
-uint256[64] public observations;  // Ring buffer for TWAP
-uint8 public observationIndex;
-uint32 public observationWindow;  // TWAP window in seconds
+// Funding: separate pay and receive indices per side, plus a surplus index per side
+uint256 private _cumulativeLongPayPerUnitX18;      // cumulativeLongPayPerUnitX18()
+uint256 private _cumulativeLongReceivePerUnitX18;  // cumulativeLongReceivePerUnitX18()
+uint256 private _cumulativeShortPayPerUnitX18;     // cumulativeShortPayPerUnitX18()
+uint256 private _cumulativeShortReceivePerUnitX18; // cumulativeShortReceivePerUnitX18()
+uint256 private _cumulativeLongSurplusPerUnitX18;  // payers' excess over receivers' credit
+uint256 private _cumulativeShortSurplusPerUnitX18;
+uint64 public lastFundingTimestamp;                // Last funding accrual
 
 // Parameters
 uint16 public feeBps;             // Swap fee, fixed at 0 (the trading fee is the market fee)
@@ -252,13 +264,7 @@ baseReserve += baseIn
 quoteReserve -= quoteOut
 ```
 
-**Funding Rate Mechanism**:
-```solidity
-// Calculated every time funding is settled
-premiumFraction = (markPrice - oraclePrice) * 1e18 / oraclePrice
-fundingRate = clamp(kFundingX18 * premiumFraction / 1e18, -frMaxBpsPerHour, +frMaxBpsPerHour)
-cumulativeFundingPerUnitX18 += fundingRate * elapsedHours
-```
+**Funding Rate Mechanism** (`vAMM._fundingRateX18`, `_bookFunding`): see "Funding Rate" below.
 
 ---
 
@@ -271,8 +277,8 @@ cumulativeFundingPerUnitX18 += fundingRate * elapsedHours
 ```solidity
 address public quoteToken;
 address public insuranceFund;
-address public treasury;
-address public clearingHouse;
+address public treasuryAdmin;   // may withdraw the treasury share (as may the owner)
+address public clearinghouse;   // the only caller of onTradeFee / onLiquidationPenalty
 uint16 public tradeToFundBps;    // % of trade fees to insurance (e.g., 5000 = 50%)
 uint16 public liqToFundBps;      // % of liquidation penalties to insurance
 ```
@@ -281,8 +287,12 @@ uint16 public liqToFundBps;      // % of liquidation penalties to insurance
 1. ClearingHouse collects fee from trader
 2. ClearingHouse transfers fee to FeeRouter
 3. FeeRouter splits: `tradeToFundBps` to InsuranceFund, remainder to Treasury
+4. Dust: a fee the token delivers to the router as nothing (a fee taken from the recipient) skips
+   the router hook, and a fund share the token would deliver to the fund as nothing stays with the
+   treasury, so neither reverts a push or a `sweepFees` of the router's other ledger
 
-**Fee-on-Transfer Support**:
+**Fee-on-Transfer Support**: the hooks take no balance delta; they split at most the router's whole
+token balance, so a fee whose transfer delivered less is split as what is held:
 ```solidity
 function onTradeFee(uint256 amount) external onlyCH {
     uint256 actualBalance = IERC20(quoteToken).balanceOf(address(this));
@@ -300,9 +310,12 @@ function onTradeFee(uint256 amount) external onlyCH {
 
 **Key State**:
 ```solidity
-address public quoteToken;
-mapping(address => bool) public isFeeRouter;
-mapping(address => bool) public isAuthorized;
+function quoteToken() external view returns (address);
+function clearinghouse() external view returns (address);   // fixed at construction, authorized for payouts
+function isRouter(address router) external view returns (bool);
+function isAuthorized(address caller) external view returns (bool);
+function authorizedCount() external view returns (uint256); // payout grantees, enumerable
+function authorizedAt(uint256 index) external view returns (address);
 ```
 
 **Responsibilities**:
@@ -321,7 +334,13 @@ mapping(address => bool) public isAuthorized;
 
 #### 1. Opening a Position
 ```
-User calls: clearingHouse.openPosition(marketId, isLong, size, priceLimit)
+User calls: clearingHouse.openPosition(marketId, isLong, size, amountLimit, deadline)
+
+The trade reverts with DeadlineExpired when it executes after `deadline`: amountLimit bounds the
+fill, but the index the trade's margin and fill loss are measured at is read at execution, so a
+transaction included late (sequencer downtime, the delayed inbox) must not execute against an index
+the trader never saw. The four-argument form without a deadline is kept for existing integrations
+and never expires; frontends and scripts should pass a deadline.
 
 Flow:
 1. Settle any pending funding for user
@@ -331,8 +350,11 @@ Flow:
 5. Execute swap on vAMM:
    - Long: Buy base (size), pay quote
    - Short: Sell base (size), receive quote
-6. Apply slippage check against priceLimit
-7. Calculate fees: (size * executionPrice * feeBps / 10000)
+6. Apply the slippage check against amountLimit, all in: a long's quote plus the trade fee may not
+   exceed it, a short's quote less the trade fee may not fall below it (0 = no limit). The fee is
+   the one step 7 charges, at the market's rate read in the same transaction, so a fee raised
+   while the trade is in flight refuses the trade instead of charging past the limit
+7. Calculate fees: (quote exchanged * feeBps / 10000, rounded up)
 8. Update position state:
    - size += deltaSize (positive for long, negative for short)
    - Update entry price (weighted average for same-direction increase)
@@ -345,7 +367,8 @@ Flow:
 
 #### 2. Closing a Position
 ```
-User calls: clearingHouse.closePosition(marketId, size, priceLimit)
+User calls: clearingHouse.closePosition(marketId, size, amountLimit, deadline)
+(DeadlineExpired after `deadline`; the three-argument form never expires)
 
 Flow:
 1. Settle pending funding
@@ -358,7 +381,8 @@ Flow:
 4. Execute reverse swap on vAMM:
    - Long closing: Sell base, receive quote
    - Short closing: Buy base, pay quote
-5. Apply slippage check
+5. Apply the slippage check against amountLimit with the trade fee, as for an open (closing a long:
+   quote less fee at least amountLimit; closing a short: quote plus fee at most amountLimit)
 6. Calculate realized PnL:
    - Long: (exitPrice - entryPrice) * closedSize / 1e18
    - Short: (entryPrice - exitPrice) * closedSize / 1e18
@@ -412,10 +436,16 @@ clearingHouse.depositMargin(marketId, tokenAmount)
 // (being retired); reverts if the position's equity after it
 // (margin + min(unrealizedPnL at the index, 0) - funding debt) exceeds IMR * size * index.
 // The index alone bounds it: a mark pushed up for one block cannot enlarge the top-up.
+// While the position's own index cannot be read the top-up stays open (the position cannot be
+// liquidated until the index is back): the bound is then the full notional (100% rate) at the
+// last index the vAMM cached, so the position can be fully collateralized before the index returns.
 // The amount is locked in the position (marginLocks): removeMargin does not count it towards
 // the initial margin it must leave, so it is released only as the position is reduced or closed.
 // Each reduction scales the lock down with the size that stays open (growing back does not raise
-// it again), and a close or a flip ends it.
+// it again), and a close or a flip ends it. Margin the position loses without a size change
+// (funding, holding fees, funding debt, a liquidation penalty, a surplus draw for a sibling, a
+// realized loss beyond the closed slice's margin) spends the locked top-up first, so the lock
+// never holds back margin added later.
 
 // Remove margin from position to collateral
 clearingHouse.removeMargin(marketId, amount)
@@ -453,23 +483,36 @@ Flow:
    bot next to the liquidation keepers, with collateral to trade the mark back after each
    capped call.
 4. Calculate liquidation penalty:
-   penalty = min(notional * liquidationPenaltyBps / 10000, penaltyCap - alreadyCharged)
-   where alreadyCharged is the penalty the position has paid since it last became liquidatable,
-   so a liquidation split over several calls pays at most penaltyCap in total. The running
-   total resets once the position is no longer liquidatable, at the first of: a liquidation
-   that leaves it healthy or closed, a top-up (addMargin, depositMargin) that cures it, the
-   settlement before the account opens or changes a position with openPosition or withdraws
-   (every one of its positions), or a settlement of that position's own market (closePosition
-   or settleFunding on it). closePosition, settleFunding and liquidate on another market leave
-   the position's episode open. A top-up that leaves it liquidatable keeps the running total.
+   penalty = min(notional * liquidationPenaltyBps / 10000, penaltyCap * filled / sizeRef)
+   where sizeRef (PositionView.liquidationSizeRef) is the absolute size the position had at its
+   first liquidation since its owner last traded it (openPosition or closePosition). The cap is
+   shared out over that size in proportion to what each call fills, so all the liquidations
+   between two trades of the owner pay at most penaltyCap together: a liquidation split over
+   several calls pays no more than one done at once, and a position that recovers and becomes
+   liquidatable again pays the share of the cap left for the size it still has, whether or not
+   anyone settled it while it was healthy (no caller can change a penalty by choosing when to
+   settle). Only the owner's next trade starts a new sizeRef. The episode's running total
+   (PositionView.liquidationPenaltyCharged) is kept for reference and resets once the position is
+   no longer liquidatable, at the first of: a liquidation that leaves it healthy or closed, a
+   top-up (addMargin, depositMargin) that cures it, the settlement before the account opens or
+   changes a position with openPosition or withdraws (every one of its positions), or a
+   settlement of that position's own market (closePosition or settleFunding on it).
+   closePosition, settleFunding and liquidate on another market leave the position's episode
+   open. A top-up that leaves it liquidatable keeps the episode open.
    A call that leaves size open collects only the keeper's half of its penalty; the protocol's
    half stays owed on the position (PositionView.liquidationPenaltyOwed) until the episode ends,
    so the account's collateral first covers the loss of the later calls and the insurance fund
    never pays for loss that half would have covered. At the end of the episode the owed half is
    collected (free collateral, then surplus margin); what the account cannot pay is dropped (it is
    protocol income, never a loss to anyone else, and is not recorded as bad debt).
+   The owed share is booked at the value the balance checks give its token units (the haircut,
+   par-capped quote value) and collected as the fewest units worth it, so every check that keeps
+   it out of free collateral reserves exactly what its units are worth. The units are booked with
+   it, and the collection never takes more of them: if the quote price has fallen since, the
+   protocol receives the units it was allocated, so the keeper's and the protocol's shares never
+   take more than the units the penalty was converted to.
    While an episode is open its owed share stays out of the free collateral the account can
-   spend: a later penalty, addMargin, a voluntary trade's realized loss, fee or margin
+   spend: a later penalty (the keeper's share of a later call included), addMargin, a voluntary trade's realized loss, fee or margin
    reservation, and a funding or holding-fee debit (including the funding debt a voluntary
    close settles) on any position on the same quote token use only free collateral net of the
    owed shares. Funding the cap leaves unpaid stays on the position as funding debt; only a
@@ -492,12 +535,35 @@ Flow:
 6. The keeper's share and the protocol's share of the penalty are collected only from what the
    account has left after step 5: when nothing is left both are zero, the insurance fund never
    pays the keeper, and an uncollected protocol share is dropped. Both shares are also capped at
-   the balance left above what the account's open positions on the quote token would lose at the
-   index plus their funding debt (the protocol's share when its episode ends, by a liquidation,
-   a margin top-up or a funding settlement), so splitting a bankrupt position into capped calls,
-   or liquidating one position beside a bankrupt sibling, pays neither the keeper nor the
-   protocol out of collateral those losses need; the protocol share the cap drops is forgiven
-   with the episode, never owed later.
+   the balance left above what the account's open positions on the quote token would lose at
+   their liquidation fill bound (the index moved against each position by mmrBps -
+   liquidationPenaltyBps, the worst average fill a later liquidation call may get) plus their
+   funding debt (the protocol's share when its episode ends, by a liquidation, a margin top-up or
+   a funding settlement), so splitting a bankrupt position into capped calls, or liquidating one
+   position beside a bankrupt sibling, pays neither the keeper nor the protocol out of collateral
+   those losses need; the protocol share the cap drops is forgiven with the episode, never owed
+   later. A same-quote position whose index cannot be read counts as needing the whole balance,
+   since its loss cannot be measured:
+     - the keeper's share is deferred, not paid: it is booked for that keeper
+       (`deferredKeeperShares(account, quoteToken, keeper)`: its value, its units and when it was
+       last added to) and kept out of free collateral like an owed protocol share. Once every loss
+       on the token can be measured it is paid to the keeper, capped as above (at most its booked
+       units), by the account's next settlement on the token (a trade, a margin top-up or a
+       withdrawal of the token) or by `claimKeeperShare(account, quoteToken, keeper)`, which anyone
+       may call (the payout always goes to the keeper). What the cap leaves unpaid stays deferred,
+       so whoever triggers the payment cannot make the keeper lose it by picking a moment when the
+       losses leave little room. `DEFERRED_KEEPER_SHARE_EXPIRY` (7 days) after it was last added
+       to, whatever is still unpaid is released to the account (`KeeperShareReleased`), so a share
+       nobody claims never keeps the account's collateral reserved. Keepers keep an incentive to
+       liquidate during the outage, and a bankrupt sibling's loss still comes first;
+     - an open position keeps its owed protocol share until an episode end that can read every
+       index;
+     - a position that closes (a voluntary full close, or a liquidation's own close) moves its owed
+       share onto the unreadable sibling (event `PenaltyShareMoved`), where it stays owed and
+       backed, junior to that sibling's loss, until that sibling's episode ends. The close is never
+       blocked by the outage and does not forgive the share. Only while the quote price itself is
+       unreadable does a voluntary full close of a position still owing a share revert
+       (`QuoteOracleUnavailable`), since the share cannot be sized.
    Liquidating a bankrupt account is therefore unpaid work for the protocol's whitelisted keepers.
 7. The account owes nothing after the liquidation: there is no liquidation debt, no debtor state,
    no backstop and no index settlement. It trades under the ordinary rules.
@@ -509,32 +575,40 @@ Flow:
 
 **Purpose**: Keep perpetual price aligned with oracle (spot) price.
 
-**Calculation** (on each funding settlement):
+**Calculation** (on each accrual, for each stretch of it with one index, over the stretch's `elapsed` readable seconds at that stretch's `indexPrice`; see "Oracle outages and setting changes"):
 ```solidity
-elapsedTime = block.timestamp - lastFundingTime
-elapsedHours = elapsedTime / 3600
+// Funding per unit of base, in quote (1e18): the absolute premium over a one-day base, scaled by k,
+// clamped per hour at frMaxBpsPerHour of the index
+premiumAbs = |markPrice - indexPrice|
+maxRate    = indexPrice * frMaxBpsPerHour * elapsed / (1 hours * 10_000)
+rate       = min(premiumAbs * kFundingX18 * elapsed / (1 days * 1e18), maxRate)
 
-markPrice = vamm.getMarkPrice()
-oraclePrice = oracle.getPrice()
-
-premiumFraction = (markPrice - oraclePrice) * 1e18 / oraclePrice
-fundingRatePerHour = clamp(kFundingX18 * premiumFraction / 1e18, -frMaxBpsPerHour, +frMaxBpsPerHour)
-
-cumulativeFundingPerUnitX18 += fundingRatePerHour * elapsedHours
-lastFundingTime = block.timestamp
+// mark > index: longs pay, shorts receive (and the reverse when mark < index)
+longPayIndex     += rate
+shortReceiveIndex += longOI > shortOI ? rate : rate * longOI / shortOI
+longSurplusIndex += longOI > shortOI ? rate * (longOI - shortOI) / longOI : 0   // owed to the insurance fund
+lastFundingTimestamp = block.timestamp
 ```
+Only seconds in which both the index and the quote-token price were readable accrue (see "Oracle
+outages and setting changes"). Each stretch is booked with its own premium, direction and hourly
+clamp, so an index that crosses the mark within one accrual books both directions. Rounding and the
+clamp do not depend on how accruals split the time either: the vAMM remembers the funding run the last
+accrual ended in (the index, mark, open interest, `kFundingX18` and `frMaxBpsPerHour`, which fix the
+rate per second) and how many seconds of it are booked, and a stretch that continues that run books the
+formula above over the run's whole length less what was booked before. Any sequence of pokes,
+settlements and publishes therefore books exactly the same funding and `liveIndexSeconds` as one
+accrual over the same time (up to the one-hour accrual cap below).
 
 **Accrual cap and funding keeper**: one accrual covers at most `MAX_FUNDING_ELAPSED` (1 hour); the funding clock still moves to the current time, so the part of a gap past the first hour is never charged. The cap is kept because it bounds what the first settlement after an oracle outage that no settlement observed can charge. A keeper must therefore call `ClearingHouse.settleFunding(marketId, address(0))` on every market at least every 30 minutes (`script/FundingKeeper.s.sol`, run with `CLEARING_HOUSE` and a comma-separated `MARKET_IDS`). That call only moves the market's indices; it settles no account, so it neither records a payer's funding debt nor moves anything into the market's funding pot (see "Funding pots and claims"). The script has no account list: the accounts that matter are the ones whose pending funding exceeds what they can pay, which `isLiquidatable` already reports, so the liquidation keepers, which watch that view, settle them (`liquidate` settles first; a keeper that cannot liquidate yet, e.g. inside the reaction window, should call `settleFunding(marketId, account)` on them). Receivers are paid only once payers are settled, so operators should also run a per-account funding keeper: `settleFunding(marketId, account)` for every account with an open position (payers first) at the same cadence, from their indexer. While the quote-token oracle or the index is down, settlement accrues funding for the time before the outage and skips only the outage itself; an outage that ended before any settlement saw it is skipped the same way (see "Oracle outages and setting changes").
 
 **Settlement for User**:
 ```solidity
-fundingDelta = cumulativeFundingPerUnitX18 - position.lastFundingIndex
-fundingPayment = position.size * fundingDelta / 1e18
-
-// Positive fundingPayment = user pays (longs when funding positive)
-// Negative fundingPayment = user receives
-position.margin -= fundingPayment  // Can go negative, triggering liquidatability
-position.lastFundingIndex = cumulativeFundingPerUnitX18
+// A long pays (longPayIndex - lastFundingPayIndex) * size and is credited
+// (longReceiveIndex - lastFundingReceiveIndex) * size; a short uses the short indices.
+// Receivers are paid from the market's funding pot; what the pot cannot pay yet is kept as a claim.
+// What a payer cannot pay is kept as fundingDebt (see below).
+position.lastFundingPayIndex = payIndex
+position.lastFundingReceiveIndex = receiveIndex
 ```
 
 **Funding debt**: a funding debit larger than what the paying position can pay (its backed margin plus the account's free collateral) is not written off. The unpaid part is kept on the position as `fundingDebt` (with its surplus share in `fundingDebtSurplus`), netted against later funding, retried at every settlement, and subtracted from equity in every margin check. A position carrying funding debt, or whose pending funding would leave it with debt, is liquidatable. A voluntary close that cannot pay it reverts; a liquidation collects it from the account's whole balance and passes what is left to the shortfall waterfall, which pays the market's pot.
@@ -542,7 +616,7 @@ position.lastFundingIndex = cumulativeFundingPerUnitX18
 **Paying at par from a balance valued below par.** Funding, the holding fee, funding debt and realized losses are paid in tokens at par, while the balance backs margin at its own rate, min(price, 1) * (1 - haircut). Every value cap on such a debit (the paying position's backed margin plus free collateral) is converted to tokens at that rate, and the margin a debit uses is the nominal margin of the tokens it took: their value at that rate while the balance covers the reserved margin, or tokens * reserved / balance while it does not (so the other positions keep their backing ratio). A debit the cap bounds uses the whole paying margin. Below par or under a haircut a debit therefore lowers the paying margin by less than its par amount, exactly as much as it lowers the balance's value, and a healthy position is not pushed below maintenance by its own funding. The health views replay the same rule.
 
 **Funding pots and claims.** Funding moves through a per-market pot (`fundingPot(marketId)`, in quote token units), never from the insurance fund:
-- A payer's settled debit goes into the pot (its surplus share, owed to the insurance fund, to `fundingSurplus`).
+- A payer's settled debit goes into the pot (its surplus share, owed to the insurance fund, to `fundingSurplus`). A debit rounded up to whole token units credits what it took beyond the debit to the position (`fundingRoundCreditX18`, held in the pot), and the position's next debit, a close or flip paying its funding debt included, is reduced by that credit first. The surplus share is booked in whole units; the fraction of a unit left over stays in the pot and is carried for the market until it adds up to a unit, so settling a position often moves no surplus into the pot.
 - A receiver is paid only from the pot, rounded down to token units; what the pot cannot pay stays the receiver's claim (`fundingClaims(account, marketId)`, quote value 1e18) and is paid at its next settlement (any settlement of the position, a close, or `settleFunding` after the position closed). Payment from a short pot is first come, first served.
 - A position that both owes and is owed (a reversal, or a claim next to new debt) is netted first; only the net amount moves, and netting never credits anyone without tokens.
 - The health views (`isLiquidatable`, `getMarginRatio`) replay the settlement exactly, the pot included, so a pending credit counts only as far as the pot can pay it. The balance is replayed as the vault holds it, in shares at the token's loss index: after a socialized loss every debit burns shares rounded up and every credit mints them rounded down, and the balance is read rounded down, so the views agree with `liquidate` to the unit.
@@ -555,7 +629,8 @@ A payer that nobody has settled has no recorded debt yet: its debit is still ins
 **Oracle outages and setting changes**: funding and the holding fee accrue only over time in which the quote token's price and the market's index were both readable. At each accrual the vAMM counts those seconds since its last accrual, accrues them (one hour at most) and moves its clock past the rest, so it does not matter where in the interval an outage lay, how many there were, or whether the last one is over: a settlement during an outage accrues the readable time before it, and the first settlement after a recovery accrues only the time since the price came back. The vAMM's `current*` views count the same seconds.
 
 - *Quote price.* `Oracle.priceLiveSeconds(symbol, from, to, cap)` reads the history from the feeds: it walks the price feed's rounds back from the latest (a round is readable from its `updatedAt` for the stale period at most, until the next round lands, unless its answer is non-positive, incomplete or at the aggregator's bounds) and the sequencer uptime feed's status rounds (down, or up for less than the grace period, blocks the price). Each moment is classified under the settings in force at that moment: every change of a symbol's feed or stale period (zero included) and of the uptime feed is recorded with its time (`Oracle.feedEpochs`, `Oracle.uptimeEpochs`), so a change never reclassifies the time before it and no settlement is needed in the transaction that makes it. `Oracle.priceUnavailableSince` reports the start of the current unreadable period from the same history. Where a feed's previous round cannot be fetched (the first round of a new aggregator phase), the time before the oldest round seen counts as readable when that round is readable and as unreadable otherwise; time further back than 256 rounds of one feed setting counts as unreadable. Time before a symbol was first given a feed and a stale period counts as unreadable.
-- *Index.* A `CuOracleAdapter` or `MultiAssetOracleAdapter` with a `maxAge` reports its latest unreadable period (`lastPriceOutage`): from the previous price's `maxAge` until the next price arrived (for a `CuOracle`, its reveal, which the oracle now records in `revealedAt`). Only that latest period is known; an index that went stale twice between two settlements has the earlier period counted as readable, within the one-hour cap. An adapter in front of a `CuOracle` or `MultiAssetOracle` deployed before these records existed only reports an outage while it lasts.
+- *Index.* Every index publish (a `CuOracle` reveal, a `MultiAssetOracle` update, an `UpdatableETHOracle` update) first calls `MarketRegistry.onIndexPublish`, which pokes each listed market reading that publisher and asset (`vAMM.onIndexPublish`), and only then makes the new price visible. Each vAMM therefore accrues up to the publish at the price being replaced, so an accrual interval normally holds one index value. The interval's stretches come from the oracle's price list (`IOracleHistory.priceUpdateAt`: each update's arrival, for a `CuOracle` its reveal, its price, and `readableUntil`, the stamp plus the adapter's staleness bound): an update is current from its arrival to the next one's and counts only up to `readableUntil`, so a price that went stale, or arrived stale, counts nothing past that point. Within each stretch only the seconds in which the quote token's price was readable count (`priceLiveSeconds` per stretch), so neither oracle's outage is ever charged. A failed poke is recovered by the next accrual, which reads at most `MAX_INDEX_UPDATES_PER_ACCRUAL` (8) updates newest first and leaves anything older uncharged, so the cost of an accrual does not grow with the number of publishes. Each poke runs with `INDEX_POKE_GAS` (500,000) and a failing vAMM only emits `IndexPokeFailed`; a publish given too little gas for every listed market reverts ("Index poke gas") instead of skipping them. `MarketRegistry.addMarket` and `setOracle` only accept an index oracle that names its publisher and asset (`IIndexSource.indexSource`), lists its prices, and whose publisher names the registry (`marketRegistry()`, set with the publisher's `setMarketRegistry`); at most `MAX_INDEX_LISTENERS` (8) markets may read one publisher and asset. There is no per-bound tracking to configure: any staleness bound works. The deployment scripts check all of this before listing (`script/IndexWiring.sol`).
+- *Removing an index asset.* `CuOracle.removeAsset` and `MultiAssetOracle.removeAsset` revert while a market of the registry the oracle names reads the asset (`MarketRegistry.isOracleAssetRead`), and while the oracle names no registry; neither oracle can swap its registry while one of its markets reads it. `MarketRegistry.addMarket` and `setOracle` only list an adapter whose oracle names the registry. To retire an asset, first move every market that reads it to another index with `MarketRegistry.setOracle`.
 - *Replacing the vault's oracle.* `CollateralVault.setOracle` points the vault at another oracle contract, and a change of the quote token's oracle symbol points it at another symbol; neither history includes what the old one showed. Settle every market (`settleFunding(marketId, address(0))`) in the transaction that makes such a change.
 
 An oracle read that fails because the caller supplied too little gas is not taken for an outage: the call reverts (`OracleProbeOutOfGas`).
@@ -611,7 +686,7 @@ if (canLiquidate) {
 | `imrBps` | Initial Margin Requirement | 1000 (10%) | 10x |
 | `mmrBps` | Maintenance Margin Requirement | 500 (5%) | Liquidation at 5% |
 | `liquidationPenaltyBps` | Penalty on liquidation | 250 (2.5%) | - |
-| `penaltyCap` | Maximum penalty in USD per liquidatable episode (all calls together) | 1000e18 ($1000) | - |
+| `penaltyCap` | Maximum penalty in USD for all liquidations of a position between two trades of its owner (shared pro rata by size filled) | 1000e18 ($1000) | - |
 | `maxPositionSize` | Maximum position per user | 0 (unlimited) | - |
 | `minPositionSize` | Minimum position size | 1e18 (1 unit) | Prevents dust |
 
@@ -630,14 +705,17 @@ if (canLiquidate) {
 ### Holding Fee
 - Optional per market, set by the owner with `setHoldingFeeRate(marketId, rateBpsPerYear)` (0 = off,
   at most 10,000 = 100% a year); a change applies from the moment it is set
-- Every open position pays `|size| * indexPrice * rate * time` at each funding settlement, so a
+- Every open position pays `|size| * rate * (integral of indexPrice over time)` at each funding settlement, so a
   delta-neutral pair parked on the gross OI cap pays for the capacity it blocks
 - Charged after funding, up to the position's margin plus free collateral, and booked to the market's
   fee router like a trade fee (pushed by `sweepFees`); without a router it goes to the funding
   surplus. What the balance cannot pay is carried as funding debt (the position becomes liquidatable)
   and goes to the insurance fund once paid
-- The fee runs on the vAMM's funding clock (`vAMM.liveFundingSeconds`): it is charged for exactly the
-  seconds funding accrues. Time in which funding is skipped (market paused, quote or index oracle down)
+- The fee runs on the vAMM's funding clock, weighted by the index (`vAMM.liveIndexSeconds`): each live
+  second is priced at the index current in it, the same stretches and prices funding uses, so the fee
+  per unit of base is the rate times the index integrated over time. A position's fee does not depend
+  on when it is settled (by its holder or by anyone calling `settleFunding`), only on the index path.
+  It is charged for exactly the seconds funding accrues. Time in which funding is skipped (market paused, quote or index oracle down)
   is not charged, the live time before a pause or an oracle outage still is, and a gap no settlement
   observes counts at most one hour (`MAX_FUNDING_ELAPSED`), as for funding, so the funding keeper's
   30-minute cadence also keeps the holding fee whole. A rate change first brings the market's funding
@@ -751,6 +829,16 @@ non-privileged seed wallets (`SEED_LONG_PK`, `SEED_SHORT_PK`) from the environme
 
 ### Deployment and Operations Notes
 
+- **Sequencer uptime feed (L2).** On an L2 the collateral `Oracle` must read the chain's Chainlink
+  sequencer uptime feed (`Oracle.setSequencerUptimeFeed`): without it prices are served while the
+  sequencer is down, there is no post-restart grace period and liquidation opens without the
+  reaction window. `DeployConfig.getConfigForChain` selects the configuration by chain id (Sepolia,
+  Arbitrum One with uptime feed `0xFdB631F5EE196F0ed6FAa767959853A9F217697D`; any other chain
+  reverts) and refuses an L2 whose uptime feed is zero; `DeployBytestrike` sets the feed and reverts
+  unless the Oracle reads it. On Arbitrum One set `ETH_STALE_PERIOD`, `USDC_STALE_PERIOD` and
+  `BTC_STALE_PERIOD` from each feed's heartbeat. `DeploySepoliaH100` runs only on Sepolia, and the
+  scripts that price collateral with a `MockOracle` (`DeployWithMocks`, `SetupH100Live`,
+  `DeployBytestrike_BattleChain`) only on test networks (`script/ChainGuard.sol`).
 - **Registry binding.** After deploying the ClearingHouse proxy, the registry's default admin calls
   `MarketRegistry.setClearingHouse(proxy)` once, before the first `addMarket`. The proxy must already
   read that registry, the value cannot be changed afterwards, and every market's vAMM must be
@@ -794,8 +882,12 @@ non-privileged seed wallets (`SEED_LONG_PK`, `SEED_SHORT_PK`) from the environme
   bear the shortfall pro rata (and a cut can make positions close to maintenance liquidatable), and a depositor that withdraws before a
   loss is recognized keeps full value (first mover). Run liquidation keepers and the mark-restoring
   arbitrage promptly; the per-token withdrawal pause (`CollateralVault.setPause`) is the emergency
-  tool. Fees parked on a router's vault balance are cut like any balance; `sweepFees` pays what
-  is left.
+  tool. Fees parked on a router's vault balance are cut like any balance, and each cut falls only
+  on the pending trade-fee and penalty ledgers present when it happened, pro rata: every booking
+  first scales both ledgers to the router's balance as it was before the new amount, and
+  `sweepFees` and `reroutePendingFees` scale them to the live balance once more. So a fee booked
+  after a cut is never charged part of it, and the router's different splits move no value
+  between the insurance fund and the treasury.
 - **Funding keeper per account.** Receivers are paid from the pot only after payers are settled.
   Besides the market keeper (`settleFunding(marketId, address(0))`), settle every account with an
   open position (`settleFunding(marketId, account)`) at the same cadence, payers first, and
@@ -804,12 +896,42 @@ non-privileged seed wallets (`SEED_LONG_PK`, `SEED_SHORT_PK`) from the environme
   was compacted: slots 20-23 are now `marginLocks`, `fundingPot`, `fundingClaims` and
   `shortfallStats` (liquidation debt, recovered advances, the backstop account and funding advances
   are gone, and with them `ClearingHouseSettlement`). ClearingHouseLogicBase mirrors the layout;
-  `script/check-storage-layout.sh` checks ClearingHouse, ClearingHouseLogic and ClearingHouseViews
-  slot for slot. Deploy ClearingHouseLogic (its constructor deploys ClearingHouseViews), then the
-  ClearingHouse implementation built on it; they go together. Removed entry points:
+  `script/check-storage-layout.sh` checks ClearingHouse, ClearingHouseLogic, ClearingHouseViews,
+  ClearingHouseFunding and ClearingHouseLiquidation slot for slot. Deploy ClearingHouseLogic (its
+  constructor deploys ClearingHouseViews) and ClearingHouseFunding, then the ClearingHouse
+  implementation with both addresses (`new ClearingHouse(logic, funding)`; its constructor deploys
+  ClearingHouseLiquidation); they go together. Removed entry points:
   `settleDebtFromPosition`, `recoupLiquidationDebt`, `setBackstopAccount`, `syncFundingAdvance`,
   `sweepRecoveredAdvances`, `rerouteRecoveredAdvances`. Indexers read `ShortfallCovered` and
   `FundingPotMoved` instead of `BadDebtRecorded`, `LiquidationDebtRecorded` and the advance events.
+- **Holding fee upgrade (issue 26).** The holding fee index changed units: it was rate times live
+  seconds (a fraction of notional, the price applied at settlement) and is now rate times the
+  index integrated over live seconds (quote value per unit of base, `vAMM.liveIndexSeconds`), with
+  its clock in a new slot (`holdingFeeIndexSecondsAt`, slot 24; slot 19 is no longer read). Every
+  ClearingHouse upgrade script (`UpgradeClearingHouse`, and `UpgradeClearingHouseV2`, `V3` and
+  `RiskControls`, which run the same procedure) therefore refuses to run if any market's raw
+  `holdingFees` slots (18) are non-zero, since positions' fee snapshots in the old units would be
+  charged against the new index. It then upgrades every market's vAMM (`MARKET_IDS`, checked
+  against `MarketRegistry.marketCount`) before the ClearingHouse, upgrades the ClearingHouse with
+  fresh modules, and checkpoints each market (`settleFunding(marketId, address(0))`). Without
+  ownership of a proxy it prints the calldata for the owner in that order. The ClearingHouse also
+  tolerates a vAMM that has no `liveIndexSeconds` yet: it accrues no holding fee for that market
+  and leaves the clock unmoved, so settlements and trades do not revert. The recorded deployments
+  (`deployments/sepolia.json`, `deployments/battlechain-testnet-deployment.json`, last changed in
+  `3b778a5`) predate the holding fee (`7593572`, which descends from `3b778a5`), so no recorded
+  ClearingHouse holds holding fee state and the refusal does not trigger on them.
+- **Legacy index markets (issue 45).** A market listed before index price histories existed reads a
+  `getPrice`-only index through a registry without `onIndexPublish`. An in-place upgraded vAMM finds
+  no stretch to price there and would book no funding and no holding fee. The upgrade scripts
+  (`UpgradeClearingHouse` and the scripts running its procedure, `UpgradeVAMMWithReserveProtection`)
+  therefore refuse such a market before broadcasting (`IndexWiring.requireWired`: the index lists
+  its history, its publisher names the registry, and the registry pokes this vAMM on publish), and
+  every vAMM upgrade calls `vAMM.requireIndexHistory` as its `upgradeToAndCall` data, so the upgrade
+  transaction itself (also the calldata printed for a multisig) reverts. Move such a market to a
+  listable index through a current registry first. If a vAMM nevertheless reads an index without a
+  price list, each accrual that finds nothing emits `IndexHistoryMissing(oracle, timestamp)`; it
+  charges nothing rather than pricing the whole interval at the index read at settlement, and
+  settlements, trades and liquidations go on.
 - **CuOracle cadence.** Before a `CuOracleAdapter` with a non-zero `maxAge` is listed (`addMarket` or
   `setOracle`), the oracle owner calls `CuOracle.setMarketRegistry(registry)`.
   `max(minTimeInterval, minCommitRevealDelay) + minCommitRevealDelay` must stay at or below the
@@ -822,14 +944,99 @@ non-privileged seed wallets (`SEED_LONG_PK`, `SEED_SHORT_PK`) from the environme
   time under the earlier settings. Replacing the vault's oracle contract
   (`CollateralVault.setOracle`) or the quote token's oracle symbol does: settle every market in the
   same transaction (see "Oracle outages and setting changes"). The funding clock reads
-  `Oracle.priceLiveSeconds`, `CuOracle.revealedAt` / `previousUpdatedAt` and
-  `MultiAssetOracle.previousUpdated`, so these oracles and their adapters are redeployed with the
-  vAMM and ClearingHouseLogic upgrade; in front of an older oracle the clock only sees an outage
-  while it lasts.
+  `Oracle.priceLiveSeconds` and the index oracles' price lists, and the index oracles poke the
+  registry on every publish, so these oracles, their adapters and the MarketRegistry are redeployed
+  with the vAMM upgrade; the registry refuses an index oracle that cannot be listed this way.
 - **Key cutover.** `MultisigKeyCutover` revokes `OLD_ORACLE_PUBLISHER` (default `OLD_ADMIN`) and every
   address in `OLD_ORACLE_PUBLISHERS` (comma-separated). List every retiring publisher there: on a
   CuOracle that reports `publisherCount`, the run reverts unless the new publisher is the only one
-  left.
+  left. `MultisigKeyCutover`, `AcceptMultisigOwnership` and `VerifyProtocolKeyState` read every
+  market from `MarketRegistry.marketIds` (`MARKET_IDS`, if set, must match it exactly) and hand
+  over, accept and check, for each market, its vAMM, fee router and insurance fund (main multisig;
+  every router's `treasuryAdmin` becomes `TREASURY_MULTISIG`) and every owned contract that controls
+  its index (oracle multisig; `CutoverBase.indexControllers`). For the registry's oracle and the
+  vAMM's funding oracle, the adapter chain is walked and every contract in it that answers `owner()`
+  is collected (a `CuOracleAdapter` / `MultiAssetOracleAdapter` is followed to the oracle it reads,
+  also past an owned wrapper); separately, the publisher the registry binds the market to is read
+  from the index's `indexSource()`, the registry must list the market's vAMM under it
+  (`indexListeners`), and the publisher and its own chain are collected too. Every CuOracle found
+  gets the publisher handover above, and every other contract with a `publisher()` gets
+  `ORACLE_PUBLISHER` before its transfer starts. An index whose publisher cannot be resolved, or is
+  not the one the registry binds, stops the run, as does a contract with neither an owner nor a known
+  underlying oracle, or a publisher without an owner, unless it is listed in `OWNERLESS_ORACLES`.
+  `FeeRouter`, `CuOracle`, `MultiAssetOracle` and `UpdatableETHOracle` freeze their owner levers
+  while an ownership transfer is pending (`HandoverOwnable`): the outgoing owner can no longer set
+  splits, the fund or the treasury admin, withdraw treasury fees, change a CuOracle parameter, grant
+  or revoke publishers, commit or reveal as owner, publish a `MultiAssetOracle` / `UpdatableETHOracle`
+  price as owner, or register or remove an asset, and it cannot redirect the transfer until
+  `HANDOVER_CANCEL_DELAY` (7 days) after it started. It can take a transfer back at once (to zero or
+  to itself), but the levers then stay frozen until 7 days after the cancelled transfer started,
+  unless the address that finally accepts is the one whose transfer was taken back: that acceptance
+  ends the cooldown, so a cancel and a restart to the same multisig leaves the multisig nothing
+  frozen, while a restart to any other address (one the retiring key controls, or the right address
+  after a typo) stays frozen until the cooldown ends. `MarketRegistry` / `CollateralVault`
+  (`AdminHandoverRules`) apply the same rule to `cancelDefaultAdminTransfer`. The acceptance and the
+  verifier require every accepted contract and the registry/vault default admin to have no transfer
+  pending and no cooldown left. Granted publishers (CuOracle publishers, and the `ORACLE_PUBLISHER`
+  the cutover names on every `MultiAssetOracle` / `UpdatableETHOracle`) keep publishing through the
+  window. `MultisigKeyCutover` makes every change before it starts the transfers, and it and
+  `AcceptMultisigOwnership` refuse a router or oracle without the freeze. Both acceptance and
+  `VerifyProtocolKeyState` print every router's splits and every CuOracle's parameters, and with
+  `EXPECT_PARAMS=true` require `EXPECT_TRADE_TO_FUND_BPS`, `EXPECT_LIQ_TO_FUND_BPS`,
+  `EXPECT_CU_MAX_PRICE_MOVE_BPS`, `EXPECT_CU_MIN_TIME_INTERVAL`, `EXPECT_CU_MIN_COMMIT_REVEAL_DELAY`
+  and `EXPECT_CU_MAX_COMMIT_AGE`.
+  The scripts also revoke what the retiring key granted to other addresses, read from each
+  contract's own enumeration: payout authorizations on every insurance fund
+  (`InsuranceFund.authorizedCount` / `authorizedAt`; the ClearingHouse keeps its own), whitelisted
+  liquidators (`ClearingHouse.whitelistedLiquidatorCount` / `whitelistedLiquidatorAt`; only the
+  required `NEW_LIQUIDATOR` stays), the allowlist manager (set to `ALLOWLIST_MANAGER`, default
+  none), and `MarketRegistry` / `CollateralVault` role holders (`AccessControlEnumerable`; only the
+  multisigs stay). The cutover sweeps before the handover, the acceptance sweeps again once the
+  multisig holds the authority, and the verifier fails on any grantee left. A ClearingHouse proxy
+  upgraded in place only lists liquidators whitelisted after the upgrade, so list every liquidator
+  the retiring key ever whitelisted in `OLD_LIQUIDATORS` (from the `LiquidatorWhitelisted` events):
+  those, `OLD_LIQUIDATOR` and `OLD_ADMIN` are removed and checked by mapping in all three scripts.
+  Between the cutover and the acceptance the retiring key still owns every router, fund and oracle,
+  so the acceptance sets every router's `treasuryAdmin` back to `TREASURY_MULTISIG`, repeats the
+  liquidator, payout, allowlist and role sweeps, revokes the publisher roster again on every CuOracle
+  and requires `ORACLE_PUBLISHER` to be its only publisher; the verifier checks all of these.
+  No incoming key (`MAIN_ADMIN_MULTISIG`, `ORACLE_ADMIN_MULTISIG`, `RISK_PARAM_MULTISIG`,
+  `PAUSE_GUARDIAN_MULTISIG`, `TREASURY_MULTISIG`, `ORACLE_PUBLISHER`, `NEW_LIQUIDATOR`,
+  `ALLOWLIST_MANAGER`) may be `OLD_ADMIN`, `OLD_ORACLE_PUBLISHER`, an `OLD_ORACLE_PUBLISHERS` address,
+  `OLD_LIQUIDATOR` or an `OLD_LIQUIDATORS` address: all three scripts refuse it
+  (`CutoverBase.requireFreshKeys`).
+  The cutover records a snapshot of every owner/admin-settable value (`CUTOVER_SNAPSHOT`) that the
+  acceptance and the verifier require unchanged; that only proves nothing moved after the cutover.
+  What runs must also be the audited build, and all three scripts refuse to run without these pins,
+  each an address plus the keccak256 of its runtime code: `EXPECT_CH_IMPL` /
+  `EXPECT_CH_IMPL_CODEHASH` (the ClearingHouse proxy's implementation), `EXPECT_CH_LOGIC`,
+  `EXPECT_CH_FUNDING`, `EXPECT_CH_LIQUIDATION`, `EXPECT_CH_VIEWS` and their `_CODEHASH` (the modules,
+  read from `ClearingHouse.modules()` and `ClearingHouseLogic.viewsModule()`), and `EXPECT_VAMM_IMPL`
+  / `EXPECT_VAMM_IMPL_CODEHASH` (comma-separated, pairwise: every implementation a vAMM proxy may
+  run). The multisig signers obtain these values independently of the retiring key:
+  1. Check out the audited commit and build it with the repository's `foundry.toml` (same compiler
+     version and settings): `forge build`.
+  2. Take each address from the deployment transaction the multisig reviewed (the implementation
+     deployment and `upgradeToAndCall`), not from the proxy, and read its runtime code:
+     `cast code <address> --rpc-url <rpc>`.
+  3. Compare that code with the compiled runtime code
+     (`forge inspect <Contract> deployedBytecode`), ignoring only the immutable positions listed by
+     `forge inspect <Contract> immutableReferences` (`ClearingHouse`: its logic, funding and
+     liquidation addresses and the UUPS self address; `ClearingHouseLogic`: the views address;
+     `ClearingHouseLiquidation`: the logic and funding addresses; `vAMM`: the UUPS self address), and
+     check that those immutables hold the expected module addresses. The CBOR metadata at the end
+     matches when the sources and settings match.
+  4. Pin the address and `cast keccak $(cast code <address> --rpc-url <rpc>)` of each.
+  None of these scripts has a fallback address: `CLEARING_HOUSE`, `MARKET_REGISTRY`,
+  `COLLATERAL_VAULT`, `FEE_ROUTER`, `INSURANCE_FUND`, `CU_ORACLE` (zero when no market reads a
+  CuOracle), `COLLATERAL_ORACLE` and, for the acceptance and verification, `OLD_ADMIN` must be set.
+  Before acting, each script requires every address to hold code and the set to agree with itself
+  (`CutoverBase.requireConsistent`): the registry, ClearingHouse and vault name each other, the vault
+  prices through `COLLATERAL_ORACLE`, every market's router, fund and vAMM belong together and to this
+  ClearingHouse, and the env router, fund and CuOracle are ones the markets use. The ClearingHouse
+  upgrade scripts likewise require `CLEARING_HOUSE_PROXY`. Every other script that acts on a
+  hard-coded testnet address checks the chain first (`ChainGuard.requireChain`, Sepolia or
+  BattleChain testnet) and checks it again before each broadcast.
 - **Sender-surcharge collateral.** For a collateral token that takes an extra amount from the sender
   on transfer, a withdrawal also debits that surcharge from the withdrawing account's vault balance,
   and reverts when the remaining balance cannot cover it. The protocol's own transfers of such a
@@ -838,6 +1045,11 @@ non-privileged seed wallets (`SEED_LONG_PK`, `SEED_SHORT_PK`) from the environme
   booked amount (what was not debited stays booked and backed, and goes out with a later sweep);
   `InsuranceFund.payout` books what the fund actually lost and pays what fits its balance; and the
   fee router pulls the fund's share in two parts when the treasury's share cannot absorb the surcharge.
+  These budgeted transfers (`BudgetedTransfer.sendWithin`) never revert because of a surcharge: the
+  whole amount is tried first, then half of it (rounded down) followed by what still fits, and when
+  not even the first half fits nothing is sent and the amount stays booked. A zero push to the fee
+  router routes nothing, so a dust ledger cannot block the sweep of the other. A failure of the token
+  unrelated to the budget (for example a refused recipient) still reverts.
 - **Versions that go together.** The ClearingHouse calls `CollateralVault.withdrawWithin`,
   `InsuranceFund.onSurplusReceived` (the funding surplus is paid from the vault straight into the
   fund) and reads the amount `InsuranceFund.payout` returns. Run a ClearingHouse implementation of

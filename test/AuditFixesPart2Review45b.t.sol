@@ -5,6 +5,8 @@ import {BaseTest} from "./BaseTest.sol";
 import {Oracle, PriceOutOfBounds} from "../src/Oracle/Oracle.sol";
 import {CuOracle} from "../src/Oracle/CuOracle.sol";
 import {CuOracleAdapter} from "../src/Oracle/CuOracleAdapter.sol";
+import {MultiAssetOracle} from "../src/Oracle/MultiAssetOracle.sol";
+import {MultiAssetOracleAdapter} from "../src/Oracle/MultiAssetOracleAdapter.sol";
 
 /// @notice Regression for finding 45 (mitigation review): the vAMM's own funding flushes (pause, oracle
 /// change, parameter change, reserve reset) skip time in which the quote token cannot be valued, as
@@ -102,43 +104,51 @@ contract AuditFixesPart2Review45bTest is BaseTest {
 
     function test_IndexOutageAccruesLiveTimeBeforeStaleness() public {
         uint256 t0 = vm.getBlockTimestamp() + 1 hours;
+        // the index comes from an adapter whose price goes stale 5 minutes after the settlement
+        MultiAssetOracle underlying = new MultiAssetOracle();
+        underlying.setMarketRegistry(address(marketRegistry));
+        vm.warp(t0 - 25 minutes);
+        underlying.registerAsset(keccak256("ETH_INDEX"), INDEX_PRICE);
+        MultiAssetOracleAdapter adapter =
+            new MultiAssetOracleAdapter(address(underlying), keccak256("ETH_INDEX"), 30 minutes);
+        vm.prank(admin);
+        marketRegistry.setOracle(ETH_PERP, address(adapter));
         vm.warp(t0);
         settleFunding(alice);
         uint256 payBefore = vamm.cumulativeLongPayPerUnitX18();
 
-        // the index stops being readable at t1 and its oracle reports that moment
+        // the index stops being readable at t1
         uint256 t1 = t0 + 5 minutes;
         vm.warp(t1);
         uint256 expected = vamm.currentCumulativeLongPayPerUnitX18();
         assertGt(expected, payBefore, "no funding owed before the outage");
-        vm.mockCallRevert(address(oracle), abi.encodeWithSignature("getPrice()"), "stale");
-        vm.mockCall(
-            address(oracle), abi.encodeWithSignature("priceUnavailableSince(string)", ""), abi.encode(t1)
-        );
 
         // a settlement 15 minutes into the outage accrues the five live minutes and skips the rest
         vm.warp(t1 + 15 minutes);
+        vm.expectRevert(MultiAssetOracleAdapter.MultiAssetOracleAdapter_PriceStale.selector);
+        adapter.getPrice();
         settleFunding(alice);
         assertEq(vamm.cumulativeLongPayPerUnitX18(), expected, "live time before the index outage not accrued");
         assertEq(uint256(vamm.lastFundingTimestamp()), t1 + 15 minutes, "clock not advanced");
     }
 
     function test_CuOracleAdapterReportsStaleBoundary() public {
-        address cu = makeAddr("cuOracle");
-        CuOracleAdapter adapter = new CuOracleAdapter(cu, keccak256("H100"), 1 hours);
+        // the adapter reads the oracle's reveal list, so the price comes from a real commit and reveal
+        CuOracle cu = new CuOracle(address(this), 1);
+        cu.registerAsset(keccak256("H100"));
         uint256 updated = vm.getBlockTimestamp();
-        vm.mockCall(
-            cu,
-            abi.encodeWithSelector(CuOracle.getLatestPrice.selector, keccak256("H100")),
-            abi.encode(CuOracle.PriceData({price: 4e18, lastUpdatedAt: updated}))
-        );
-        // fresh: readable, no outage
-        assertEq(adapter.priceUnavailableSince(""), 0);
-        // stale: unreadable since lastUpdatedAt + maxAge
+        cu.commitPrice(keccak256("H100"), keccak256(abi.encodePacked(uint256(4e18), bytes32(uint256(1)))));
+        vm.warp(updated + 1);
+        cu.updatePrices(keccak256("H100"), 4e18, bytes32(uint256(1)));
+        CuOracleAdapter adapter = new CuOracleAdapter(address(cu), keccak256("H100"), 1 hours);
+        // listed from its reveal, readable until its commit time plus maxAge
+        (uint256 at,, uint256 readableUntil) = adapter.priceUpdateAt(0);
+        assertEq(at, updated + 1);
+        assertEq(readableUntil, updated + 1 hours);
+        // stale: unreadable after that
         vm.warp(updated + 2 hours);
         vm.expectRevert(CuOracleAdapter.CuOracleAdapter_PriceStale.selector);
         adapter.getPrice();
-        assertEq(adapter.priceUnavailableSince("H100"), updated + 1 hours);
     }
 }
 
@@ -278,6 +288,11 @@ contract AuditFixesPart2Review45bBoundsTest is BaseTest {
         assertGt(payAtLanding, payBefore);
         assertEq(vamm.lastFundingTimestamp(), _now, "clock not advanced");
         (, uint256 feeCum,) = clearingHouse.holdingFees(ETH_PERP);
-        assertEq(feeCum - feeCumBefore, uint256(1_000) * 1e14 * 5 minutes / 365 days, "outage holding fee charged");
+        // The fee index grows by the rate times the index price over the five live minutes
+        assertEq(
+            feeCum - feeCumBefore,
+            uint256(1_000) * 1e14 * (1960e18 * 5 minutes) / (365 days * 1e18),
+            "outage holding fee charged"
+        );
     }
 }

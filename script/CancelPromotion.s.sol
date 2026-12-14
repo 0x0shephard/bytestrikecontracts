@@ -4,6 +4,7 @@ pragma solidity 0.8.28;
 import { BCScript } from "battlechain-lib/BCScript.sol";
 import { Contact } from "battlechain-lib/types/AgreementTypes.sol";
 import { console } from "forge-std/console.sol";
+import {ChainGuard} from "./ChainGuard.sol";
 
 interface IAttackRegistryInfo {
     struct AgreementInfo {
@@ -45,6 +46,7 @@ contract CancelPromotion is BCScript {
     function _recoveryAddress() internal view override returns (address) { return msg.sender; }
 
     function run() external {
+        ChainGuard.requireChain(ChainGuard.BATTLECHAIN_TESTNET);
         IAttackRegistryInfo registry = IAttackRegistryInfo(_bcAttackRegistry());
         IAttackRegistryInfo.AgreementInfo memory info = registry.getAgreementInfo(AGREEMENT);
 
@@ -52,6 +54,7 @@ contract CancelPromotion is BCScript {
         if (block.timestamp >= info.promotionRequestedTimestamp + 3 days) revert PromotionAlreadyFinalized();
 
 
+        ChainGuard.requireChain(ChainGuard.BATTLECHAIN_TESTNET);
         vm.startBroadcast();
         registry.cancelPromotion(AGREEMENT);
         vm.stopBroadcast();

@@ -3,6 +3,7 @@ pragma solidity 0.8.28;
 
 import {Script} from "forge-std/Script.sol";
 import {console} from "forge-std/console.sol";
+import {ChainGuard} from "./ChainGuard.sol";
 
 interface IMockOracle {
     function setPrice(uint256 newPrice) external;
@@ -16,6 +17,7 @@ contract UpdateOracleTo375 is Script {
     address constant ORACLE = 0x3cA2Da03e4b6dB8fe5a24c22Cf5EB2A34B59cbad;
     
     function run() external {
+        ChainGuard.requireChain(ChainGuard.SEPOLIA);
         
         // New price: $3.75 in 1e18 format
         uint256 newPrice = 3_75e16; // 3.75 * 1e18 = 3750000000000000000
@@ -27,6 +29,7 @@ contract UpdateOracleTo375 is Script {
         console.log("New Price: $3.75");
         console.log("");
         
+        ChainGuard.requireChain(ChainGuard.SEPOLIA);
         vm.startBroadcast();
         
         IMockOracle oracle = IMockOracle(ORACLE);
