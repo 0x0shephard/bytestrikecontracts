@@ -104,7 +104,8 @@ struct MarketRiskParams {
   (`setWhitelistedLiquidator`), set the allowlist manager and enforcement, reroute pending fees
   (`reroutePendingFees`), and upgrade the proxy. These levers, the upgrade included, are frozen while
   an ownership transfer is pending. Markets are paused through `MarketRegistry`, not the ClearingHouse
-- `allowlistManager`, or the owner: `setAllowedTraders`
+- `allowlistManager`, or the owner while its levers are live (its path is frozen while an ownership
+  transfer is pending; the allowlist manager's is not): `setAllowedTraders`
 - Whitelisted liquidators (`whitelistedLiquidators`, set by the owner): Can call `liquidate`
 - Anyone: Can deposit, trade, withdraw. While the allowlist is enforced (`allowlistEnforced`),
   opening a position needs an allowlisted wallet, and `deposit` refuses a wallet that is neither
@@ -260,7 +261,7 @@ quoteReserve -= quoteOut
 ```solidity
 address public immutable quoteToken;
 address public insuranceFund;
-address public treasuryAdmin;   // may withdraw the treasury share (as may the owner)
+address public treasuryAdmin;   // may withdraw the treasury share (as may the owner while its levers are live)
 address public clearinghouse;   // the only caller of onTradeFee / onLiquidationPenalty
 uint16 public tradeToFundBps;    // % of trade fees to insurance (e.g., 5000 = 50%)
 uint16 public liqToFundBps;      // % of liquidation penalties to insurance
@@ -307,7 +308,7 @@ function authorizedAt(uint256 index) external view returns (address);
 - Cover liquidation shortfalls: when a liquidation realizes a loss (or settles funding debt) beyond the account's whole vault balance in the quote token, ClearingHouse pays the uncovered part from the market's fund into the CollateralVault (only what the vault receives counts). It is the only payout the fund makes for losses: there are no funding advances, no liquidation debt and the fund never pays a liquidator
 - Track `totalReceived` / `totalPaid`; payouts are limited to the tracked balance `totalReceived - totalPaid`. `totalPaid` counts what the fund lost (a payout plus any surcharge the token takes from the sender), and `payout` returns the amount it sent, which is less than asked when the surcharge has to fit the balance too
 
-**Graceful Degradation**: ClearingHouse sizes every payout by the fund's tracked balance, so an underfunded fund pays what it can rather than reverting. What it cannot pay goes down the shortfall waterfall (see "Liquidation shortfalls"): the unswept funding surplus of the quote token's markets, then a pro-rata cut of every vault balance in the token, then its funding pots once every balance is gone, and only what exceeds all of them is recorded as uncovered. A payout whose token transfer reverts (the quote token paused, or the fund's address blocked) reverts the liquidation rather than socializing what the fund holds. `totalBadDebt` is a statistic of socialized plus uncovered amounts. A voluntary trade whose realized loss exceeds the trader's vault balance reverts instead of creating a shortfall.
+**Graceful Degradation**: ClearingHouse sizes every payout by the fund's tracked balance, so an underfunded fund pays what it can rather than reverting. What it cannot pay goes down the shortfall waterfall (see "Liquidation shortfalls"): the unswept funding surplus of the quote token's markets, then a pro-rata cut of every vault balance in the token, then its funding pots once every balance is gone, and only what exceeds all of them is recorded as uncovered. A payout pays less (possibly nothing) only when the fund is shown to lack the tokens for the payout and its surcharge (see "Sender-surcharge collateral"); a payout whose token transfer fails for any other reason (the quote token paused, the fund's or the vault's address blocked, a per-transfer limit) reverts the liquidation rather than socializing what the fund holds. Two shortages cannot be shown and also revert (the `BudgetedTransfer` NatSpec names them): those of a quote token which reports a shortage only with its own message or by returning false, when not even one unit fits and a zero transfer costs nothing, is refused or does not fit either, or when its surcharge grows with the amount and the fund's balance lies between the payout plus the surcharge measured on half of it and the payout plus its own surcharge. `totalBadDebt` is a statistic of socialized plus uncovered amounts. A voluntary trade whose realized loss exceeds the trader's vault balance reverts instead of creating a shortfall.
 
 ---
 
@@ -757,7 +758,7 @@ Liquidation Penalty
 1. The owner (while its levers are live) or a publisher granted with `grantRole` commits:
    `commitPrice(assetId, keccak256(abi.encodePacked(price, nonce)))` (nonce a non-zero bytes32)
 2. Wait minimum delay
-3. The commit's maker (or the owner) reveals: `updatePrices(assetId, price, nonce)`
+3. The commit's maker (or the owner while its levers are live) reveals: `updatePrices(assetId, price, nonce)`
 
 **Publisher bounds**: a publisher (non-owner) reveal must be within `maxPriceMoveBps` (default 300 = 3%)
 of both the asset's last price and the owner's last revealed price (`ownerAnchorPrices`), so chained
@@ -1018,11 +1019,21 @@ non-privileged seed wallets (`SEED_LONG_PK`, `SEED_SHORT_PK`) from the environme
   `ALLOWLIST_MANAGER`) may be `OLD_ADMIN`, `OLD_ORACLE_PUBLISHER`, an `OLD_ORACLE_PUBLISHERS` address,
   `OLD_LIQUIDATOR` or an `OLD_LIQUIDATORS` address: all three scripts refuse it
   (`CutoverBase.requireFreshKeys`).
-  The cutover records a snapshot of every owner/admin-settable value (`CUTOVER_SNAPSHOT`) that the
-  acceptance and the verifier require unchanged; that only proves nothing moved after the cutover.
-  It records configuration only, so trades, funding settlements, price publishes, liquidations and
-  fee sweeps during the window do not invalidate it: reserves, open interest, funding indices and
-  clocks, prices, balances and pending fee ledgers are left out. A vAMM's quote token, which the
+  The cutover records a snapshot of the owner/admin-settable configuration (`CUTOVER_SNAPSHOT`,
+  listed in `CutoverBase.stateSnapshot`) that the acceptance and the verifier require unchanged; that
+  only proves nothing it records moved after the cutover. Sets a contract cannot enumerate are
+  recorded over what the scripts know. For each CuOracle it records, next to the publisher count,
+  whether ORACLE_PUBLISHER is a publisher; the cutover leaves it the only one, so a count of one pins
+  the publisher set. For each fund it records which of the market routers and of the accounts the
+  scripts name (the keys and core contracts, `CutoverBase.knownAccounts`) it accepts as fee routers.
+  For the assets a market's index or funding oracle reads it records which each CuOracle supports and
+  each MultiAssetOracle registers. The vAMM reserves move with every trade, so only the time of the
+  owner's last `resetReserves` is recorded. Not recorded: the allowlisted trader set (not enumerable,
+  and managed in the window by `ALLOWLIST_MANAGER`, while the owner's path is frozen), a router
+  outside those named that a fund accepts, and assets no market reads. It records configuration only,
+  so trades, funding settlements, price publishes, liquidations and fee sweeps during the window do
+  not invalidate it: reserves, open interest, funding indices and clocks, prices, balances and
+  pending fee ledgers are left out. A vAMM's quote token, which the
   first funding settlement of its market binds, is recorded as the registry market's quote token
   while unbound, and all three scripts require a bound one to equal it.
   What runs must also be the audited build, and all three scripts refuse to run without these pins,
@@ -1062,20 +1073,32 @@ non-privileged seed wallets (`SEED_LONG_PK`, `SEED_SHORT_PK`) from the environme
   through `CollateralVault.withdrawWithin`, which sends less so that the vault's whole debit fits the
   booked amount (what was not debited stays booked and backed, and goes out with a later sweep);
   `InsuranceFund.payout` books what the fund actually lost and pays what fits its balance; and the
-  fee router pulls the fund's share in two parts when the treasury's share cannot absorb the surcharge.
-  These budgeted transfers (`BudgetedTransfer.sendWithin`) never revert because of a surcharge: the
-  whole amount is tried first, then half of it (rounded down) followed by what still fits, and when
-  not even the first half fits nothing is sent and the amount stays booked. A zero push to the fee
-  router routes nothing, so a dust ledger cannot block the sweep of the other. A failed transfer is
-  read as a shortage whatever the ratio of the holder's balance to the amount (a flat surcharge can
-  exceed the amount): when the holder holds less than the amount, when the token reports an
-  insufficient balance, or when a smaller transfer to the same recipient (one unit, or nothing) goes
-  through (`BudgetedTransfer.isShortage`). The fee router classifies a failed pull of the fund's
-  share, or of its first half, the same way and leaves it with the treasury. A failure of the token
-  unrelated to the budget (a pause, a blocked sender or recipient, a refused recipient) fails every
-  smaller transfer too and still reverts. The one shortage no probe can show is that of a token
-  which reports it with its own message (or by returning false) while not even a zero transfer
-  goes through; it reverts.
+  fee router sends the fund's share within the router's balance when the treasury's share cannot absorb
+  the surcharge.
+  These budgeted transfers (`BudgetedTransfer.sendWithin`) never revert because a surcharge makes the
+  whole cost more than the budget, and try the whole amount first. When it goes through but costs
+  more than the budget, a smaller part is sent instead; when it fails outright, it sends less
+  (possibly nothing, the rest staying booked) only when the holder is shown to lack the tokens for
+  the amount and its surcharge, and bubbles every other failure. It is shown when the token reports
+  it (OpenZeppelin's `ERC20InsufficientBalance` naming the holder, or the 4.x / USDC message "ERC20:
+  transfer amount exceeds balance"), or when a smaller transfer to the same recipient (one unit; half
+  the amount; the amount that would fit at the one-unit surcharge; or nothing when not even one unit
+  fits) goes through and the holder's balance is below the amount plus the surcharge that transfer
+  cost. This assumes a surcharge that does not shrink as the amount grows (flat, proportional, or
+  both). A balance below the amount is not a shortage on its own, so a pause, a deny list, a
+  per-transfer limit, a fund refusing the router or any other failure unrelated to the balance
+  reverts, whatever the balance and the amount. The part sent instead of the whole is sized so that
+  it fits: the budget less the whole's surcharge when the whole went through over budget, or the
+  largest probe that went through cut by its surcharge; a second part no larger than the first is cut
+  by the first part's surcharge. The fee router sends the fund's share the same way, and every move,
+  probes included, is the fund's real pull (`InsuranceFund.onFeeReceived`), so the fund's own checks
+  run each time; a part the fund refuses because it delivered nothing (dust under a recipient-side
+  fee) stays with the treasury, and a zero push routes nothing, so a dust ledger cannot block the
+  sweep of the other. Two shortages cannot be shown and revert instead (the NatSpec of
+  `BudgetedTransfer` says so): a token that reports its shortage only with its own message or by
+  returning false when (a) not even one unit fits and a zero transfer costs nothing, is refused, or
+  does not fit either, or (b) its surcharge grows with the amount and the balance lies between the
+  amount plus the surcharge measured on half of it and the amount plus its own surcharge.
 - **Versions that go together.** The ClearingHouse calls `CollateralVault.withdrawWithin`,
   `InsuranceFund.onSurplusReceived` (the funding surplus is paid from the vault straight into the
   fund) and reads the amount `InsuranceFund.payout` returns. Run a ClearingHouse implementation of
