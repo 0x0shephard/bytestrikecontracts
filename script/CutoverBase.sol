@@ -187,6 +187,7 @@ interface ISnapVamm {
     function minReserveBase() external view returns (uint256);
     function minReserveQuote() external view returns (uint256);
     function getLiquidity() external view returns (uint128);
+    function lastResetTimestamp() external view returns (uint64);
 }
 
 interface ISnapRouter {
@@ -211,6 +212,12 @@ interface ISnapCuOracle {
     function minCommitRevealDelay() external view returns (uint256);
     function maxCommitAge() external view returns (uint256);
     function publisherCount() external view returns (uint256);
+    function allowedRoles(address account) external view returns (bool);
+    function supportedAssets(bytes32 assetId) external view returns (bool);
+}
+
+interface ISnapAssetOracle {
+    function registeredAssets(bytes32 assetId) external view returns (bool);
 }
 
 interface ISnapVault {
@@ -972,8 +979,9 @@ abstract contract CutoverBase is Script {
     }
 
     // ------------------------------------------------------------------------------------------
-    // State snapshot. MultisigKeyCutover records every setting an owner or admin can change on the
-    // handed-over contracts when it starts the handovers; AcceptMultisigOwnership (before it accepts
+    // State snapshot. MultisigKeyCutover records the settings an owner or admin can change on the
+    // handed-over contracts when it starts the handovers (stateSnapshot lists them, and what it
+    // leaves out); AcceptMultisigOwnership (before it accepts
     // anything) and VerifyProtocolKeyState recompute it and fail on any difference, naming the
     // setting. The contracts already refuse every owner/admin call from the retiring key while a
     // handover is pending; the snapshot proves it on the deployed state, so a lever nobody thought
@@ -995,18 +1003,28 @@ abstract contract CutoverBase is Script {
         return address(uint160(uint256(vm.load(proxy, IMPLEMENTATION_SLOT))));
     }
 
-    /// @notice Every owner/admin-settable value of the handed-over contracts, one entry per setting.
+    /// @notice The owner/admin-settable configuration of the handed-over contracts, one entry per
+    ///         setting. Sets a contract cannot enumerate are recorded over the addresses and assets
+    ///         the scripts know (see below); what lies outside them is not recorded.
     /// @dev Proxies: the ERC-1967 implementation and its code hash (the ClearingHouse's logic, funding,
     ///      liquidation and views modules are immutables of its implementation, so the code hash pins
     ///      them). ClearingHouse: vault, registry, allowlist manager and enforcement, liquidator
     ///      roster, and per market the risk parameters, open interest caps, holding fee rate and
-    ///      liquidation price band. vAMMs: bindings, fee and funding parameters, minimum reserves and
-    ///      liquidity. Registry: ClearingHouse and every market's config (pause excluded). Routers:
-    ///      bindings, treasury admin and splits. Funds: bindings, payout grantees and which of the
-    ///      routers may push fees. CuOracles: parameters, registry and publisher count. Index oracles:
-    ///      registry. Vault: oracle, ClearingHouse and every collateral config (pause flags excluded).
+    ///      liquidation price band. vAMMs: bindings, fee and funding parameters, minimum reserves,
+    ///      liquidity and the time of the last owner reserve reset (resetReserves; the reserves
+    ///      themselves move with every trade). Registry: ClearingHouse and every market's config
+    ///      (pause excluded). Routers: bindings, treasury admin and splits. Funds: bindings, payout
+    ///      grantees, and which of the routers and of the accounts the scripts name (knownAccounts)
+    ///      may push fees. CuOracles: parameters, registry, publisher count, whether ORACLE_PUBLISHER
+    ///      is a publisher (the cutover leaves it the only one, so with a count of one this pins the
+    ///      publisher set) and whether each asset a market's index or funding oracle reads is
+    ///      supported. Index oracles: registry, publisher and the registration of the same
+    ///      assets. Vault: oracle, ClearingHouse and every collateral config (pause flags excluded).
     ///      Collateral Oracle: the feed, base unit and stale period of every collateral symbol, and the
     ///      sequencer uptime feed.
+    ///      Not recorded: the allowlisted trader set (not enumerable; ALLOWLIST_MANAGER keeps managing
+    ///      it in the window, the owner's path is frozen), a router outside those named that a fund
+    ///      accepts, assets no market reads, and every value ordinary activity moves.
     function stateSnapshot(Config memory c, Targets memory t) public view returns (Snapshot memory s) {
         address[] memory tokens = _vaultTokens(c.vault);
         uint256 cap = 16 + 8 * t.marketIds.length + t.routers.length + t.funds.length + t.cuOracles.length
@@ -1018,8 +1036,9 @@ abstract contract CutoverBase is Script {
             n = _putMarket(s, n, ISnapClearingHouse(c.clearingHouse), c.registry, t.marketIds[i], t.vamms[i]);
         }
         n = _put(s, n, "MarketRegistry clearingHouse", bytes32(uint256(uint160(IMarketRegistry(c.registry).clearingHouse()))));
-        n = _putRoutersAndFunds(s, n, t);
-        n = _putOracles(s, n, t);
+        address[] memory accounts = knownAccounts(c);
+        n = _putRoutersAndFunds(s, n, t, accounts);
+        n = _putOracles(s, n, t, c.oraclePublisher, marketAssets(c.registry, t));
         n = _putCollateral(s, n, c.vault, c.collateralOracle, tokens);
         string[] memory labels = s.labels;
         bytes32[] memory values = s.values;
@@ -1043,7 +1062,11 @@ abstract contract CutoverBase is Script {
         return _put(s, n, "ClearingHouse liquidator roster", _liquidatorRosterHash(ch));
     }
 
-    function _putRoutersAndFunds(Snapshot memory s, uint256 n, Targets memory t) private view returns (uint256) {
+    function _putRoutersAndFunds(Snapshot memory s, uint256 n, Targets memory t, address[] memory accounts)
+        private
+        view
+        returns (uint256)
+    {
         for (uint256 i = 0; i < t.routers.length; i++) {
             ISnapRouter r = ISnapRouter(t.routers[i]);
             n = _put(
@@ -1054,28 +1077,46 @@ abstract contract CutoverBase is Script {
             );
         }
         for (uint256 i = 0; i < t.funds.length; i++) {
-            n = _put(s, n, string.concat("InsuranceFund ", vm.toString(t.funds[i])), _fundHash(t.funds[i], t.routers));
+            n = _put(s, n, string.concat("InsuranceFund ", vm.toString(t.funds[i])), _fundHash(t.funds[i], t.routers, accounts));
         }
         return n;
     }
 
-    function _putOracles(Snapshot memory s, uint256 n, Targets memory t) private view returns (uint256) {
+    function _putOracles(
+        Snapshot memory s,
+        uint256 n,
+        Targets memory t,
+        address publisher,
+        bytes32[] memory assets
+    ) private view returns (uint256) {
         for (uint256 i = 0; i < t.cuOracles.length; i++) {
-            n = _put(s, n, string.concat("CuOracle ", vm.toString(t.cuOracles[i])), _cuOracleHash(t.cuOracles[i]));
+            n = _put(
+                s, n, string.concat("CuOracle ", vm.toString(t.cuOracles[i])), _cuOracleHash(t.cuOracles[i], publisher, assets)
+            );
         }
         for (uint256 i = 0; i < t.oracles.length; i++) {
             n = _put(
                 s,
                 n,
                 string.concat("Index oracle ", vm.toString(t.oracles[i])),
-                keccak256(abi.encode(_registryOf(t.oracles[i]), indexPublisherOf(t.oracles[i])))
+                keccak256(
+                    abi.encode(_registryOf(t.oracles[i]), indexPublisherOf(t.oracles[i]), _registeredFlags(t.oracles[i], assets))
+                )
             );
         }
         return n;
     }
 
-    function _cuOracleHash(address cuOracle) private view returns (bytes32) {
+    function _cuOracleHash(address cuOracle, address publisher, bytes32[] memory assets)
+        private
+        view
+        returns (bytes32)
+    {
         ISnapCuOracle o = ISnapCuOracle(cuOracle);
+        bytes memory supported = new bytes(assets.length);
+        for (uint256 i = 0; i < assets.length; i++) {
+            if (o.supportedAssets(assets[i])) supported[i] = 0x01;
+        }
         return keccak256(
             abi.encode(
                 o.maxPriceMoveBps(),
@@ -1083,9 +1124,58 @@ abstract contract CutoverBase is Script {
                 o.minCommitRevealDelay(),
                 o.maxCommitAge(),
                 _registryOf(cuOracle),
-                _publisherCount(cuOracle)
+                _publisherCount(cuOracle),
+                o.allowedRoles(publisher),
+                supported
             )
         );
+    }
+
+    /// @dev Whether `oracle` registers each asset (MultiAssetOracle.registeredAssets); 0x02 for every
+    ///      asset of an oracle without that getter.
+    function _registeredFlags(address oracle, bytes32[] memory assets) private view returns (bytes memory flags) {
+        flags = new bytes(assets.length);
+        for (uint256 i = 0; i < assets.length; i++) {
+            try ISnapAssetOracle(oracle).registeredAssets(assets[i]) returns (bool registered) {
+                if (registered) flags[i] = 0x01;
+            } catch {
+                flags[i] = 0x02;
+            }
+        }
+    }
+
+    /// @notice Every account the scripts name: the retiring and incoming keys, the retired publishers
+    ///         and liquidators, and the core contracts. The snapshot records which of them each fund
+    ///         accepts as a fee router.
+    function knownAccounts(Config memory c) public pure returns (address[] memory list) {
+        list = new address[](14 + c.oldOraclePublishers.length + c.oldLiquidators.length);
+        list[0] = c.oldAdmin;
+        list[1] = c.mainAdmin;
+        list[2] = c.oracleAdmin;
+        list[3] = c.riskParamAdmin;
+        list[4] = c.pauseGuardian;
+        list[5] = c.treasury;
+        list[6] = c.oraclePublisher;
+        list[7] = c.oldOraclePublisher;
+        list[8] = c.oldLiquidator;
+        list[9] = c.newLiquidator;
+        list[10] = c.allowlistManager;
+        list[11] = c.clearingHouse;
+        list[12] = c.vault;
+        list[13] = c.registry;
+        uint256 k = 14;
+        for (uint256 i = 0; i < c.oldOraclePublishers.length; i++) list[k++] = c.oldOraclePublishers[i];
+        for (uint256 i = 0; i < c.oldLiquidators.length; i++) list[k++] = c.oldLiquidators[i];
+    }
+
+    /// @notice The asset every market's index oracle and its vAMM's funding oracle read (indexSource),
+    ///         in market order (an asset may repeat).
+    function marketAssets(address registry, Targets memory t) public view returns (bytes32[] memory assets) {
+        assets = new bytes32[](2 * t.marketIds.length);
+        for (uint256 i = 0; i < t.marketIds.length; i++) {
+            (, assets[2 * i]) = ICutoverIndexSource(IMarketRegistry(registry).getMarket(t.marketIds[i]).oracle).indexSource();
+            (, assets[2 * i + 1]) = ICutoverIndexSource(ISnapVamm(t.vamms[i]).oracle()).indexSource();
+        }
     }
 
     function _putCollateral(Snapshot memory s, uint256 n, address vault, address collateralOracle, address[] memory tokens)
@@ -1296,19 +1386,46 @@ abstract contract CutoverBase is Script {
                 v.kFundingX18(),
                 v.minReserveBase(),
                 v.minReserveQuote(),
-                v.getLiquidity()
+                v.getLiquidity(),
+                v.lastResetTimestamp()
             )
         );
     }
 
-    function _fundHash(address fund, address[] memory routers) private view returns (bytes32) {
+    function _fundHash(address fund, address[] memory routers, address[] memory accounts)
+        private
+        view
+        returns (bytes32)
+    {
         ISnapFund f = ISnapFund(fund);
         uint256 count = f.authorizedCount();
         address[] memory grantees = new address[](count);
         for (uint256 i = 0; i < count; i++) grantees[i] = f.authorizedAt(i);
         bool[] memory pushers = new bool[](routers.length);
         for (uint256 i = 0; i < routers.length; i++) pushers[i] = f.isRouter(routers[i]);
-        return keccak256(abi.encode(f.clearinghouse(), f.quoteToken(), grantees, pushers));
+        bool[] memory accountPushers = new bool[](accounts.length);
+        for (uint256 i = 0; i < accounts.length; i++) accountPushers[i] = f.isRouter(accounts[i]);
+        return keccak256(
+            abi.encode(f.clearinghouse(), f.quoteToken(), grantees, pushers, _sortedSubset(accounts, accountPushers))
+        );
+    }
+
+    /// @dev The distinct accounts whose flag is set, in ascending order, so the value does not depend
+    ///      on how many of the known accounts a script names or in which order.
+    function _sortedSubset(address[] memory accounts, bool[] memory flags) private pure returns (address[] memory out) {
+        out = new address[](accounts.length);
+        uint256 n;
+        for (uint256 i = 0; i < accounts.length; i++) {
+            if (!flags[i]) continue;
+            address a = accounts[i];
+            uint256 j = 0;
+            while (j < n && out[j] < a) j++;
+            if (j < n && out[j] == a) continue;
+            for (uint256 k = n; k > j; k--) out[k] = out[k - 1];
+            out[j] = a;
+            n++;
+        }
+        _truncate(out, n);
     }
 
     /// @dev The vault's registered collateral tokens (registeredTokens has no length getter)
