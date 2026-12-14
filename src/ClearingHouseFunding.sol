@@ -13,7 +13,6 @@ import {ClearingHouseLogicBase} from "./ClearingHouseLogicBase.sol";
 
 interface IClearingHouseSelfCalls {
     function endPenaltyEpisode(address account, bytes32 marketId, uint256 kind) external;
-    function settleKeeperShares(address account, address quoteToken) external;
 }
 
 /// @notice Funding settlement of ClearingHouse (per market and per account), the holding fee rate
@@ -117,16 +116,10 @@ contract ClearingHouseFunding is ClearingHouseLogicBase {
     ///      forgiving a share then frees nothing a debt could use, and no margin is drawn. Otherwise
     ///      the share waits for the account's next action. One settlement is final: a second one in
     ///      the same block changes nothing.
-    ///      Mode 4 (withdraw) is mode 0 with the withdrawn token passed in `marketId`. In modes 0 (with
-    ///      a market), 1 and 4 the keeper shares deferred on the quote token (`marketId`'s, or the
-    ///      withdrawn token) are then released once expired or paid, and the protocol shares of
-    ///      closed positions on it paid (ClearingHouse.settleKeeperShares), before any episode ends,
-    ///      so a share is settled at the account's next action on the token and never needs anyone
-    ///      to claim it.
+    ///      Mode 4 (withdraw) is mode 0; `marketId` then carries the withdrawn token and is ignored.
     function settleAccountFunding(address account, bytes32 marketId, uint256 mode) external {
         address quote;
         if (mode == 4) {
-            quote = address(uint160(uint256(marketId)));
             marketId = bytes32(0);
             mode = 0;
         } else if (mode != 0 || marketId != bytes32(0)) {
@@ -144,14 +137,6 @@ contract ClearingHouseFunding is ClearingHouseLogicBase {
         }
         if (marketId != bytes32(0) && !_isMarketActive[account][marketId]) {
             _settleFundingInternal(marketId, account);
-        }
-        // Not in a public settlement (mode 2), which the health views replay, nor in a liquidation's
-        // (mode 3).
-        if (
-            mode < 2 && quote != address(0)
-                && (_deferredKeepers[account][quote].length != 0 || _closedShareMarkets[account][quote].length != 0)
-        ) {
-            IClearingHouseSelfCalls(address(this)).settleKeeperShares(account, quote);
         }
         bool debt;
         // Round 0 and each round that ends an owed share can change state (at most n + 1 rounds);

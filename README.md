@@ -491,11 +491,14 @@ Flow:
    have covered. At the end of the episode the owed half is collected (free collateral, then
    surplus margin); what the account cannot pay is dropped (it is protocol income, never a loss to
    anyone else, and is not recorded as bad debt).
-   Every owed share, the protocol's and a deferred keeper share (step 6) alike, is held as token
-   units only (`liquidationPenaltyOwedUnits(account, marketId)`, `deferredKeeperShares(account,
-   quoteToken, keeper).units`); no value is stored with it. The penalty is converted to units once
-   and split, and each share is paid exactly its units, never more, so the two shares never take
-   more than the units the penalty was converted to, whatever the quote price does in between.
+   The owed protocol share is the only penalty state that outlives a liquidation call. It is held
+   as token units only (`liquidationPenaltyOwedUnits(account, marketId)`), on an open position
+   only: no value is stored with it, it never moves to another market, and it is collected or
+   forgiven when the position's episode ends, at the latest when the position closes. The keeper's
+   share is never owed: it is paid in the liquidation call or not at all (step 6). The penalty is
+   converted to units once and split, and each share is paid at most its units, so the two shares
+   never take more than the units the penalty was converted to, whatever the quote price does in
+   between.
    Every check that keeps owed shares out of free collateral values the balance without the owed
    units, exactly as it values the balance (the quote price capped at par, less the haircut): it
    reserves what those units take from the balance's value at the live price, no more and no
@@ -507,7 +510,7 @@ Flow:
    voluntary close settles) on any position on the same quote token use only the balance without
    the owed units. Funding the cap leaves unpaid stays on the position as funding debt; only a
    liquidation's settlement of funding debt may still spend the owed shares, so counterparties
-   are paid before the protocol's deferred share. The health check replays pending funding under
+   are paid before the protocol's owed share. The health check replays pending funding under
    the same cap, so a position whose settlement would leave funding debt that only its owed shares
    could pay stays liquidatable and its episode stays open (running total and owed share kept).
 5. Realize the fill's PnL and settle the position's funding debt against the account's WHOLE
@@ -532,49 +535,27 @@ Flow:
    a funding settlement), so splitting a bankrupt position into capped calls, or liquidating one
    position beside a bankrupt sibling, pays neither the keeper nor the protocol out of collateral
    those losses need; the protocol share the cap drops is forgiven with the episode, never owed
-   later. A same-quote position whose index cannot be read counts as needing the whole balance,
-   since its loss cannot be measured. A share booked during such an outage (a deferred keeper
-   share, or a closing position's kept protocol share) is booked only up to what the balance can
-   pay at that moment: its free units above the reserved margin, not owed as other shares, and
-   above the losses of the positions that can be measured; the rest is dropped at once. So a
-   share booked during the outage never exceeds what the balance could pay at that moment, and a
-   bankrupt account owes nothing:
-     - the keeper's share is deferred, not paid: its units are booked for that keeper
-       (`deferredKeeperShares(account, quoteToken, keeper)`: its units and when it was last added
-       to) and kept out of free collateral like an owed protocol share. Once every loss on the
-       token can be measured it is paid to the keeper, capped as above, by the account's next
-       settlement on the token (a trade, a margin top-up or a withdrawal of the token) or by
-       `claimKeeperShare(account, quoteToken, keeper)`, which anyone may call (the payout always
-       goes to the keeper). Only the units paid leave the share: what the cap leaves stays deferred
-       at its remaining units, whatever the quote price, so whoever triggers the payment cannot
-       make the keeper lose any of it by picking a moment when the losses leave little room or the
-       quote price is high. `DEFERRED_KEEPER_SHARE_EXPIRY` (7 days) after it was last added to,
-       whatever is still unpaid is released to the account (`KeeperShareReleased`). Expiry is
-       checked before anything reads a price, so it never depends on an oracle; a share still
-       unpaid at expiry goes back to the account even if it could have been paid, so keepers must
-       claim before it expires. Keepers keep an incentive to liquidate during the outage, and a
-       bankrupt sibling's loss still comes first;
+   later. The keeper is paid in the liquidation call or never: nothing is booked for a keeper
+   to collect later.
+   A same-quote position whose index cannot be read (a reverting or zero index) has a loss that
+   cannot be measured, and nothing a readable price could be bounds it (a short's loss has no
+   bound, and a long's pending funding and holding fee are priced from the index), so it counts as
+   needing the whole balance: while it lasts the room is zero.
+     - the keeper's share of a liquidation during such an outage is not paid, and forgiven;
      - an open position keeps its owed protocol share until an episode end that can read every
-       index;
-     - a position that closes (a voluntary full close, or a liquidation's own close) while its share
-       cannot be collected (an unreadable sibling index) keeps the share owed to its own market
-       (event `PenaltyShareKept`): the units stay in `liquidationPenaltyOwedUnits(account,
-       marketId)` (capped as above), the market is recorded with them, and they stay in the
-       balance, junior to the open losses. The account's next settlement on the token, or
-       `claimKeeperShare(account, quoteToken, address(0))` (anyone; it settles every deferred share
-       of the account on the token), pays them to that market's fee router, so with several
-       markets on one quote token each market's router and insurance fund receive its own penalty
-       income. A payment the open losses leave no room for keeps the rest owed while the account
-       holds an open position on the token. The share never moves to another market; the close is
-       never blocked by the outage and does not forgive what the balance can pay. A voluntary
-       close or a liquidation reverts while the quote price is unreadable, so a share is never
-       kept for that reason;
-     - when a liquidation or a trade ends the account's last position on the quote token, every
-       deferred keeper share and kept protocol share it owes on the token is settled in the same
-       transaction: the balance pays what it can and the rest is dropped (an unpaid keeper share is
-       released, `KeeperShareReleased`). A position-free account therefore never owes a share,
-       and a later deposit can never pay one. A liquidation also releases expired keeper shares
-       before it counts the owed units.
+       index (it stays out of free collateral meanwhile);
+     - a position that closes during the outage (a voluntary full close, or a liquidation's own
+       close) ends its episode with the close: its protocol share is paid what the room allows,
+       which is nothing during the outage, and the rest is forgiven. The close is never blocked by
+       the outage, and nothing is kept for a later settlement. A voluntary close or a liquidation
+       reverts while the quote price is unreadable, so a share is never forgiven for that reason.
+   So a liquidation during a sibling's outage pays the keeper and the protocol nothing beyond what
+   is provably payable at that moment (nothing), never more than the same liquidation pays with
+   every price readable, and a later deposit never pays a penalty share of a closed position. The
+   trade-off is that keepers and the protocol forgo the penalty share of liquidations that close a
+   position during a same-quote sibling's index outage. Liquidation itself stays open and never
+   reverts for the outage; like a bankrupt account's, it is then unpaid work for the protocol's
+   whitelisted keepers.
    Liquidating a bankrupt account is therefore unpaid work for the protocol's whitelisted keepers.
 7. The account owes nothing after the liquidation: there is no liquidation debt, no debtor state,
    no backstop and no index settlement. It trades under the ordinary rules.
@@ -684,11 +665,10 @@ bool canLiquidate = clearingHouse.isLiquidatable(user, marketId);
 if (canLiquidate) {
     // Execute liquidation
     clearingHouse.liquidate(user, marketId, size, amountLimit);
-    // Keeper share: half of the penalty's token units, paid only from the balance left after the
-    // position's loss and what the account's other positions on the quote token need. If a
-    // sibling's loss cannot be measured, the share is deferred in units: paid at the account's next
-    // settlement on the token or by claimKeeperShare, and released to the account if unpaid at
-    // expiry, so claim it before it expires.
+    // Keeper share: half of the penalty's token units, paid in this call only from the balance left
+    // after the position's loss and what the account's other positions on the quote token need.
+    // What that cannot pay is forgiven; if a same-quote sibling's index cannot be read, nothing is
+    // paid. Nothing is ever owed to the keeper later.
 }
 ```
 

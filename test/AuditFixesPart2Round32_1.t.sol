@@ -10,7 +10,6 @@ import {FeeRouter} from "../src/FeeRouter.sol";
 import {IMarketRegistry} from "../src/Interfaces/IMarketRegistry.sol";
 import {IClearingHouse} from "../src/Interfaces/IClearingHouse.sol";
 import {ERC1967Proxy} from "@openzeppelin/contracts/proxy/ERC1967/ERC1967Proxy.sol";
-import {ClearingHouseLiquidation} from "../src/ClearingHouseLiquidation.sol";
 
 // Finding 1, round 32.
 // (1) A same-quote sibling whose index cannot be read needs the whole balance: no keeper share is
@@ -19,9 +18,7 @@ import {ClearingHouseLiquidation} from "../src/ClearingHouseLiquidation.sol";
 //     liquidation split by the fill cap never sends part of the keeper's share to the waterfall.
 // (3) A socialized cut of a fee router's vault balance is charged pro rata to the trade-fee and
 //     penalty ledgers present when it happened, never to a fee booked after it.
-// (4) A deferred keeper share is paid by the account's next settlement on the token or by anyone,
-//     and released at its expiry, so it never locks the account's collateral.
-// (5) Liquidation gas measured cold (vm.cool) after elapsed funding.
+// (4) Liquidation gas measured cold (vm.cool) after elapsed funding.
 
 contract Round32Finding1Base is BaseTest {
     bytes32 internal constant MARKET_B = keccak256("ETH-B-PERP");
@@ -199,9 +196,10 @@ contract Round32Finding1SiblingOutageTest is Round32Finding1Base {
     }
 
     /// @dev The full close of a healthy position still owing a share succeeds during a sibling's
-    ///      outage: the share stays owed to its own market (listed with it, not moved onto the
-    ///      sibling), stays backed, and is paid to that market's router once every loss can be measured.
-    function test_FullCloseDuringSiblingOutageKeepsOwedShareWithItsMarket() public {
+    ///      outage. Nothing bounds the sibling's loss, so the room pays nothing and the share is
+    ///      forgiven with the position: it is neither kept nor moved onto the sibling, nothing stays
+    ///      reserved for it, and nothing pays it once the sibling's index is back.
+    function test_FullCloseDuringSiblingOutageForgivesOwedShare() public {
         uint256 owed = _curedAOwingShare();
         uint256 owedB = clearingHouse.liquidationPenaltyOwedUnits(alice, MARKET_B);
 
@@ -224,29 +222,23 @@ contract Round32Finding1SiblingOutageTest is Round32Finding1Base {
             }
         }
         uint256 protocolBefore = _routerHeld();
+        assertGt(owed, 0, "no owed share");
         assertEq(clearingHouse.getPosition(alice, ETH_PERP).size, 0, "A not closed");
-        assertEq(clearingHouse.liquidationPenaltyOwedUnits(alice, ETH_PERP), owed, "share not kept with A");
+        assertEq(clearingHouse.liquidationPenaltyOwedUnits(alice, ETH_PERP), 0, "share kept with A");
         assertEq(clearingHouse.liquidationPenaltyOwedUnits(alice, MARKET_B), owedB, "share moved to B");
 
-        // the kept share stays backed: alice cannot withdraw the collateral that holds it
-        uint256 bal = vault.balanceOf(alice, address(usdc));
-        vm.prank(alice);
-        vm.expectRevert();
-        clearingHouse.withdraw(address(usdc), bal);
-
-        // B's index is back: anyone can settle the account's deferred shares, which pays A's share
+        // B's index is back: no settlement pays anything of A's share
         vm.clearMockedCalls();
         oracleB.setPrice(INITIAL_ETH_PRICE);
-        vm.prank(bob);
-        clearingHouse.claimKeeperShare(alice, address(usdc), address(0));
-        assertEq(clearingHouse.liquidationPenaltyOwedUnits(alice, ETH_PERP), 0, "kept share not collected");
-        assertEq(_routerHeld() - protocolBefore, owed, "kept share not routed in full");
+        clearingHouse.settleFunding(MARKET_B, alice);
+        vm.prank(alice);
+        clearingHouse.withdraw(address(usdc), 1e18);
+        assertEq(_routerHeld(), protocolBefore, "forgiven share paid later");
     }
 
     /// @dev A position still owing its protocol share cannot be closed while the quote price is
     ///      unreadable: the close values the balance at the quote price, so it reverts, and a share is
-    ///      never kept with its market for want of a quote price (only a same-quote sibling's index
-    ///      outage keeps it).
+    ///      never forgiven for want of a quote price.
     function test_FullCloseRevertsOnlyForQuoteOutage() public {
         _curedAOwingShare();
         vm.clearMockedCalls();
@@ -256,69 +248,6 @@ contract Round32Finding1SiblingOutageTest is Round32Finding1Base {
         vm.prank(alice);
         vm.expectRevert();
         clearingHouse.closePosition(ETH_PERP, size, 0);
-    }
-
-    /// @dev During a sibling's outage a liquidation defers the keeper's share instead of paying
-    ///      nothing: the keeper claims it once every loss can be measured, capped as usual.
-    function test_KeeperShareDeferredDuringSiblingOutageAndClaimedAfter() public {
-        _setup();
-        _staleB();
-        uint256 keeperBefore = vault.balanceOf(liquidator, address(usdc));
-        vm.prank(liquidator);
-        clearingHouse.liquidate(alice, ETH_PERP, 10e18, 0);
-        assertEq(vault.balanceOf(liquidator, address(usdc)), keeperBefore, "keeper paid during the outage");
-        (, uint128 units,) = clearingHouse.deferredKeeperShares(alice, address(usdc), liquidator);
-        assertGt(units, 0, "keeper share not deferred");
-
-        // the deferred share stays backed: alice cannot withdraw everything
-        uint256 bal = vault.balanceOf(alice, address(usdc));
-        vm.prank(alice);
-        vm.expectRevert();
-        clearingHouse.withdraw(address(usdc), bal);
-
-        // no claim while B's loss cannot be measured
-        vm.prank(liquidator);
-        vm.expectRevert(ClearingHouseLiquidation.LossNotMeasurable.selector);
-        clearingHouse.claimKeeperShare(alice, address(usdc), liquidator);
-        vm.clearMockedCalls();
-        oracleB.setPrice(INITIAL_ETH_PRICE);
-
-        vm.prank(liquidator);
-        clearingHouse.claimKeeperShare(alice, address(usdc), liquidator);
-        assertEq(vault.balanceOf(liquidator, address(usdc)) - keeperBefore, units, "keeper not paid its share");
-        (, units,) = clearingHouse.deferredKeeperShares(alice, address(usdc), liquidator);
-        assertEq(units, 0, "share not cleared");
-    }
-
-    /// @dev A deferred keeper share is still junior to a bankrupt sibling's loss: if B's loss needs
-    ///      the whole balance when the index is back, the claim pays nothing. Since anyone may
-    ///      trigger it, the unpaid share is not dropped then: it stays deferred until its expiry,
-    ///      when it is released to the account.
-    function test_DeferredKeeperShareNotPaidFromBankruptSiblingLoss() public {
-        _setup();
-        _staleB();
-        vm.prank(liquidator);
-        clearingHouse.liquidate(alice, ETH_PERP, 10e18, 0);
-        (, uint128 value,) = clearingHouse.deferredKeeperShares(alice, address(usdc), liquidator);
-        assertGt(value, 0, "keeper share not deferred");
-
-        vm.clearMockedCalls();
-        oracleB.setPrice(1_200e18); // B's loss now exceeds the balance
-        uint256 keeperBefore = vault.balanceOf(liquidator, address(usdc));
-        vm.prank(bob);
-        clearingHouse.claimKeeperShare(alice, address(usdc), liquidator);
-        assertEq(vault.balanceOf(liquidator, address(usdc)), keeperBefore, "keeper paid from B's loss");
-        (, uint128 left,) = clearingHouse.deferredKeeperShares(alice, address(usdc), liquidator);
-        assertEq(left, value, "unpaid share dropped by the trigger");
-
-        skip(7 days);
-        vm.expectEmit(true, true, true, true, address(clearingHouse));
-        emit IClearingHouse.KeeperShareReleased(alice, address(usdc), liquidator, value);
-        vm.prank(bob);
-        clearingHouse.claimKeeperShare(alice, address(usdc), liquidator);
-        assertEq(vault.balanceOf(liquidator, address(usdc)), keeperBefore, "keeper paid from B's loss");
-        (, value,) = clearingHouse.deferredKeeperShares(alice, address(usdc), liquidator);
-        assertEq(value, 0, "share not released at expiry");
     }
 }
 
@@ -702,125 +631,6 @@ contract Round32Finding1SweepOrderingTest is BaseTest {
 
     function carolAddr() internal pure returns (address) {
         return address(0xCA401);
-    }
-}
-
-/// @dev A deferred keeper share never locks the account: it is paid to the keeper by the account's
-///      next settlement on the token once every loss can be measured, anyone can trigger the payment,
-///      and what stays unpaid is released to the account at DEFERRED_KEEPER_SHARE_EXPIRY.
-contract Round32Finding1DeferredShareTest is Round32Finding1Base {
-    function setUp() public override {
-        super.setUp();
-        _addMarketB();
-    }
-
-    /// @dev Alice holds A (ETH_PERP) and a healthy B; A is liquidated while B's index is stale, so
-    ///      the keeper's share is deferred. Returns its units (twice: the share is held in units only).
-    function _deferShare() internal returns (uint128 value, uint128 units) {
-        fundAndDeposit(alice, 10_000e18);
-        vm.startPrank(alice);
-        clearingHouse.openPosition(ETH_PERP, true, 10e18, 0);
-        clearingHouse.openPosition(MARKET_B, true, 2e18, 0);
-        vm.stopPrank();
-        _moveMarkTo(vamm, ETH_PERP, INITIAL_ETH_PRICE);
-        _moveMarkTo(vammB, MARKET_B, INITIAL_ETH_PRICE);
-        uint256 p = INITIAL_ETH_PRICE;
-        while (!clearingHouse.isLiquidatable(alice, ETH_PERP)) {
-            p -= 10e18;
-            setOraclePrice(p);
-        }
-        _moveMarkTo(vamm, ETH_PERP, p);
-
-        vm.mockCallRevert(address(oracleB), abi.encodeWithSignature("getPrice()"), "stale");
-        vm.prank(liquidator);
-        clearingHouse.liquidate(alice, ETH_PERP, 10e18, 0);
-        (, units,) = clearingHouse.deferredKeeperShares(alice, address(usdc), liquidator);
-        value = units;
-        assertGt(units, 0, "no deferred share");
-    }
-
-    function _shareValue() internal view returns (uint128 units) {
-        (, units,) = clearingHouse.deferredKeeperShares(alice, address(usdc), liquidator);
-    }
-
-    /// @dev The adversarial scenario: the keeper is de-whitelisted and never claims. Alice's own close
-    ///      of B, once B's index is back, pays the keeper, and she can withdraw everything after.
-    function test_UnclaimedDeferredShareIsSettledByAccountsNextSettlement() public {
-        (, uint128 units) = _deferShare();
-        vm.clearMockedCalls();
-        _moveMarkTo(vammB, MARKET_B, INITIAL_ETH_PRICE);
-        vm.prank(admin);
-        clearingHouse.setWhitelistedLiquidator(liquidator, false);
-
-        uint256 keeperBefore = vault.balanceOf(liquidator, address(usdc));
-        vm.prank(alice);
-        clearingHouse.closePosition(MARKET_B, 2e18, 0);
-        assertEq(clearingHouse.getPosition(alice, MARKET_B).size, 0);
-        assertEq(_shareValue(), 0, "share not settled");
-        assertEq(vault.balanceOf(liquidator, address(usdc)) - keeperBefore, units, "keeper not paid");
-
-        uint256 bal = vault.balanceOf(alice, address(usdc));
-        vm.prank(alice);
-        clearingHouse.withdraw(address(usdc), bal);
-        assertEq(vault.balanceOf(alice, address(usdc)), 0, "collateral still locked");
-    }
-
-    /// @dev A withdrawal of the token settles the share too.
-    function test_WithdrawSettlesDeferredShare() public {
-        (, uint128 units) = _deferShare();
-        vm.clearMockedCalls();
-        uint256 keeperBefore = vault.balanceOf(liquidator, address(usdc));
-        vm.prank(alice);
-        clearingHouse.withdraw(address(usdc), 1e18);
-        assertEq(_shareValue(), 0, "share not settled");
-        assertEq(vault.balanceOf(liquidator, address(usdc)) - keeperBefore, units, "keeper not paid");
-    }
-
-    /// @dev Anyone can trigger the payment; it always goes to the keeper.
-    function test_AnyoneCanSettleDeferredShareForTheKeeper() public {
-        (, uint128 units) = _deferShare();
-        // not while B's loss cannot be measured
-        vm.prank(bob);
-        vm.expectRevert(ClearingHouseLiquidation.LossNotMeasurable.selector);
-        clearingHouse.claimKeeperShare(alice, address(usdc), liquidator);
-
-        vm.clearMockedCalls();
-        uint256 keeperBefore = vault.balanceOf(liquidator, address(usdc));
-        uint256 bobBefore = vault.balanceOf(bob, address(usdc));
-        vm.prank(bob);
-        clearingHouse.claimKeeperShare(alice, address(usdc), liquidator);
-        assertEq(vault.balanceOf(liquidator, address(usdc)) - keeperBefore, units, "keeper not paid");
-        assertEq(vault.balanceOf(bob, address(usdc)), bobBefore, "caller paid");
-        assertEq(_shareValue(), 0, "share not cleared");
-        vm.prank(bob);
-        vm.expectRevert();
-        clearingHouse.claimKeeperShare(alice, address(usdc), liquidator);
-    }
-
-    /// @dev An outage that outlasts the expiry: the share is released to the account, so its
-    ///      collateral is not reserved forever.
-    function test_ShareReleasedAtExpiryDuringOutage() public {
-        (uint128 value,) = _deferShare();
-        skip(7 days - 1);
-        vm.expectRevert(ClearingHouseLiquidation.LossNotMeasurable.selector);
-        clearingHouse.claimKeeperShare(alice, address(usdc), liquidator);
-        skip(1);
-        uint256 keeperBefore = vault.balanceOf(liquidator, address(usdc));
-        vm.expectEmit(true, true, true, true, address(clearingHouse));
-        emit IClearingHouse.KeeperShareReleased(alice, address(usdc), liquidator, value);
-        clearingHouse.claimKeeperShare(alice, address(usdc), liquidator);
-        assertEq(_shareValue(), 0, "share not released");
-        assertEq(vault.balanceOf(liquidator, address(usdc)), keeperBefore, "keeper paid during the outage");
-    }
-
-    /// @dev The account's own settlement releases an expired share as well (here a margin top-up of
-    ///      B, which stays open while B's index cannot be read).
-    function test_AccountSettlementReleasesExpiredShare() public {
-        _deferShare();
-        skip(7 days);
-        vm.prank(alice);
-        clearingHouse.addMargin(MARKET_B, 1e18);
-        assertEq(_shareValue(), 0, "expired share not released");
     }
 }
 

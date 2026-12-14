@@ -416,8 +416,8 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
     }
 
     /// @notice Free quote value the account can spend or move into margin: the value of its balance
-    ///         without the penalty share units it still owes on `quoteToken` (protocol shares and
-    ///         deferred keeper shares, ClearingHouseLogicBase._owedUnits), above the margin reserved on
+    ///         without the protocol penalty share units its open positions still owe on `quoteToken`
+    ///         (ClearingHouseLogicBase._owedUnits), above the margin reserved on
     ///         that token. Delegatecall target of ClearingHouse.addMargin.
     /// @dev `marketId`'s owed share is counted even when the position has just been closed and left
     ///      the account's active markets.

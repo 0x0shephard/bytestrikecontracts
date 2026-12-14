@@ -47,12 +47,12 @@ abstract contract ClearingHouseLogicBase {
     mapping(address => mapping(bytes32 => uint256)) internal fundingClaims; // slot 22
     mapping(address => IClearingHouse.ShortfallStats) internal shortfallStats; // slot 23
     mapping(bytes32 => uint256) internal holdingFeeIndexSecondsAt; // slot 24
-    mapping(address => mapping(address => mapping(address => IClearingHouse.KeeperShare))) internal deferredKeeperShares; // slot 25
+    mapping(address => mapping(address => mapping(address => IClearingHouse.KeeperShare))) private _deprecatedDeferredKeeperShares; // slot 25 (never read)
     mapping(address => mapping(address => uint256)) private _deprecatedDeferredKeeperTotal; // slot 26 (never read)
     mapping(address => mapping(bytes32 => uint256)) internal liquidationPenaltyOwedUnits; // slot 27
     mapping(bytes32 => uint256) internal fundingSurplusCarryX18; // slot 28
-    mapping(address => mapping(address => address[])) internal _deferredKeepers; // slot 29
-    mapping(address => mapping(address => bytes32[])) internal _closedShareMarkets; // slot 30
+    mapping(address => mapping(address => address[])) private _deprecatedDeferredKeepers; // slot 29 (never read)
+    mapping(address => mapping(address => bytes32[])) private _deprecatedClosedShareMarkets; // slot 30 (never read)
 
     uint256 internal constant BPS_DENOMINATOR = 10_000;
     /// @dev Mirrors ClearingHouse.DEFAULT_LIQUIDATION_PRICE_BAND_BPS and MIN_LIQUIDATION_BAND_BPS.
@@ -516,14 +516,12 @@ abstract contract ClearingHouseLogicBase {
     // Moved from ClearingHouseLogic for size: shared by Logic and Views.
 
     /// @dev Token units the account still owes as penalty shares on `quoteToken`: the protocol shares
-    ///      of its positions (liquidationPenaltyOwedUnits: an open episode's share, collected when the
-    ///      episode ends, or a closed position's share listed in _closedShareMarkets) and the keeper
-    ///      shares deferred while a sibling's loss could not be measured (deferredKeeperShares). All
-    ///      stay in the balance until paid, and every check that keeps them out of free collateral
-    ///      values the balance without these units (_netOfOwed), so it reserves exactly what they take
-    ///      from the balance's value when they leave, at the quote price, haircut and par cap of the
-    ///      moment. `marketId`'s share is counted even when the position has just left the active
-    ///      markets.
+    ///      of the open penalty episodes of its positions (liquidationPenaltyOwedUnits), collected or
+    ///      forgiven when each episode ends, at the latest when the position closes. They stay in the
+    ///      balance until then, and every check that keeps them out of free collateral values the
+    ///      balance without these units (_netOfOwed), so it reserves exactly what they take from the
+    ///      balance's value when they leave, at the quote price, haircut and par cap of the moment.
+    ///      `marketId`'s share is counted even when the position has just left the active markets.
     function _owedUnits(address account, address quoteToken, bytes32 marketId) internal view returns (uint256 owed) {
         owed = liquidationPenaltyOwedUnits[account][marketId];
         bytes32[] memory markets = _userActiveMarkets[account];
@@ -533,30 +531,6 @@ abstract contract ClearingHouseLogicBase {
                 if (o != 0 && _quoteOf(markets[i]) == quoteToken) owed += o;
             }
         }
-        // A listed market whose position was opened again is counted above, as an active market.
-        bytes32[] storage closed = _closedShareMarkets[account][quoteToken];
-        for (uint256 i = 0; i < closed.length; i++) {
-            bytes32 id = closed[i];
-            if (id != marketId && !_isMarketActive[account][id]) owed += liquidationPenaltyOwedUnits[account][id];
-        }
-        address[] storage keepers = _deferredKeepers[account][quoteToken];
-        for (uint256 i = 0; i < keepers.length; i++) {
-            owed += deferredKeeperShares[account][quoteToken][keepers[i]].units;
-        }
-    }
-
-    /// @dev True when the account still owes penalty shares on `quoteToken` (deferred keeper shares or
-    ///      closed positions' protocol shares) but holds no open position on it, which is when they
-    ///      are settled at once (ClearingHouseLiquidation._settleSharesIfFlat).
-    function _flatWithShares(address account, address quoteToken) internal view returns (bool) {
-        if (_deferredKeepers[account][quoteToken].length == 0 && _closedShareMarkets[account][quoteToken].length == 0) {
-            return false;
-        }
-        bytes32[] memory markets = _userActiveMarkets[account];
-        for (uint256 i = 0; i < markets.length; i++) {
-            if (_quoteOf(markets[i]) == quoteToken) return false;
-        }
-        return true;
     }
 
     /// @dev The value a debit or loss may spend of a balance of `balance` units worth `balanceValue`

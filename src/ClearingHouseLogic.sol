@@ -189,11 +189,11 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
         }
 
         // A voluntary close ends the healthy position's penalty episode before the trade
-        // (settleAccountFunding), collecting its owed share. A share still owed here was kept there
-        // because a same-quote sibling's loss could not be measured, or the quote price could not be
-        // read. The close's own episode end (`kind` 3) collects it if it now can, and otherwise keeps
-        // it owed to this market, listed for the account's later settlements on the token
-        // (ClearingHouseLiquidation._endPenaltyEpisode): the close is neither blocked nor forgives it.
+        // (settleAccountFunding), collecting its owed share. A share still owed here was left there
+        // because the position was liquidatable, a same-quote sibling's loss could not be measured, or
+        // the quote price could not be read. The close's own episode end (`kind` 3) pays what the
+        // room allows now and forgives the rest (ClearingHouseLiquidation._endPenaltyEpisode): the
+        // close is never blocked, and the share never outlives the position.
         if (s1 == 0 && !isLiquidation && liquidationPenaltyOwedUnits[account][marketId] != 0) {
             (bool ok, bytes memory ret) = address(this).call(
                 abi.encodeWithSignature("endPenaltyEpisode(address,bytes32,uint256)", account, marketId, uint256(3))
@@ -451,17 +451,6 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
                 uint256 maintenanceMargin = Calculations.mulDivRoundingUp(riskNotional, rp.mmrBps, BPS_DENOMINATOR);
                 if (!(effectiveMargin >= int256(maintenanceMargin))) revert ImmediatelyLiquidatable();
             }
-        }
-
-        // A voluntary trade that ends the account's last position on the quote token settles every
-        // penalty share it still owes on the token at once: the balance pays what it can and the
-        // rest is dropped, so a position-free account never owes one (a liquidation does the same,
-        // ClearingHouseLiquidation._settleSharesIfFlat).
-        if (s1 == 0 && !isLiquidation && _flatWithShares(account, m.quoteToken)) {
-            (bool ok, bytes memory ret) = address(this).call(
-                abi.encodeWithSignature("settleKeeperShares(address,address)", account, m.quoteToken)
-            );
-            if (!ok) assembly ("memory-safe") { revert(add(ret, 32), mload(ret)) }
         }
 
         emit TradeExecuted(
