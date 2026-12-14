@@ -549,9 +549,11 @@ Flow:
    the owed units: the value caps value the balance without them (floored at the reserved margin,
    so a margin's backing ratio is measured as before), and the units any of these may move are
    bounded, as units, by the balance less the owed units, so the floor never makes an owed unit
-   spendable. Funding the cap leaves unpaid stays on the position as funding debt; only a
-   liquidation's settlement of funding debt may still spend the owed shares, so counterparties
-   are paid before the protocol's owed share. The health check replays pending funding under
+   spendable. A liquidation's own funding settlement and the debt a partial liquidation pays
+   are held to the same cap. Funding the cap leaves unpaid stays on the position as funding
+   debt; only a liquidation that closes the position's side may pay that debt from the owed
+   shares (a partial liquidation that would need them reverts with `MustLiquidateMore`, so the
+   keeper closes the side in full), so counterparties are paid before the protocol's owed share. The health check replays pending funding under
    the same cap, so a position whose settlement would leave funding debt that only its owed shares
    could pay stays liquidatable and its episode stays open (running total and owed share kept).
 5. Realize the fill's PnL and settle the position's funding debt against the account's WHOLE
