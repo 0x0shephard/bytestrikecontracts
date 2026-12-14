@@ -29,6 +29,8 @@ contract KeyManagementCutoverTest is Test {
         vm.startPrank(owner);
         cuOracle.registerAsset(assetId);
         cuOracle.grantRole(publisher);
+        // a CuOracle hands over only with an anchor publisher other than its owner
+        cuOracle.setAnchorPublisher(multisig);
         vm.stopPrank();
     }
 

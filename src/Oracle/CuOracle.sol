@@ -20,12 +20,16 @@ interface ICuOracleFreshness {
  * A publisher first commits a hash of the price and a nonce, then reveals the price and nonce in a separate transaction.
  * Publishers can only move a price within maxPriceMoveBps of its last value and within maxPriceMoveBps of the
  * price the owner last revealed for the asset (its anchor), so chained publisher reveals cannot compound.
- * Publishers cannot set an asset's first price. Only the owner can reveal outside those bounds, which also
- * re-centres the anchor. A commitment can only be revealed by its maker or the owner, so a publisher cannot
- * consume the owner's commitment and leave the anchor behind.
- * While an ownership transfer is pending the outgoing owner has none of these rights (HandoverOwnable):
- * it cannot commit, reveal, change a parameter, grant or revoke publishers, or register or remove an
- * asset, so the new owner accepts the oracle as it was handed over.
+ * Publishers cannot set an asset's first price. Only an anchor setter (the owner, and the anchor publisher
+ * it names) can reveal outside those bounds, which also re-centres the anchor. A commitment can only be
+ * revealed by its maker or an anchor setter, so a publisher cannot consume an anchor setter's commitment and
+ * leave the anchor behind.
+ * While an ownership transfer is pending or cooling down the outgoing owner has none of these rights
+ * (HandoverOwnable): it cannot commit, reveal, change a parameter, grant or revoke publishers, name the
+ * anchor publisher, or register or remove an asset, so the new owner accepts the oracle as it was handed
+ * over. Price reporting is not frozen: the publishers keep revealing within the band, and the anchor
+ * publisher keeps re-centring the anchor, so a price move beyond the band during the window does not
+ * strand the publishers and leave the index stale. A transfer cannot start without both.
  */
 contract CuOracle is HandoverOwnable {
     // --- Custom Errors ---
@@ -121,16 +125,36 @@ contract CuOracle is HandoverOwnable {
     mapping(bytes32 => PriceUpdate[]) internal _priceUpdates;
     /// @dev Where the list of an asset's current registration starts: a removed asset's reveals are skipped.
     mapping(bytes32 => uint256) internal _priceUpdatesFrom;
+    /// @notice Besides the owner, the one address that may reveal outside the publishers' band and so
+    ///         re-centre an asset's anchor (zero: the owner alone). Its right is not an owner lever: it
+    ///         keeps it while an ownership transfer is pending or cooling down, when the owner's own
+    ///         price rights are frozen, so the anchor can follow the market through any handover. Naming
+    ///         it is an owner lever (frozen in that window). It must not be the owner when a transfer
+    ///         starts, so the outgoing owner keeps no price right through the handover.
+    address public anchorPublisher;
+
+    event AnchorPublisherSet(address indexed anchorPublisher);
+    error AnchorPublisherRequired();
 
     /// @dev A handover freezes the owner's own commit and reveal rights, so a granted publisher must
-    ///      exist first: prices keep flowing through it while the owner levers are frozen
+    ///      exist first, to keep prices flowing within the band, and an anchor publisher other than the
+    ///      outgoing owner, to re-centre the anchor when the price moves beyond the band while the owner
+    ///      levers are frozen (otherwise every publisher reveal would revert with PriceMoveTooLarge)
     function _requirePublishingSurvivesHandover() internal view override {
         if (publisherCount == 0) revert OnlyAllowedRole();
+        address anchor = anchorPublisher;
+        if (anchor == address(0) || anchor == owner()) revert AnchorPublisherRequired();
+    }
+
+    /// @dev Whether `account` may reveal outside the band and move the anchor: the owner while its levers
+    ///      are live, and the anchor publisher at any time
+    function _setsAnchor(address account) internal view returns (bool) {
+        return account != address(0) && (account == _activeOwner() || account == anchorPublisher);
     }
 
     // --- Modifiers ---
     modifier onlyAllowedRole() {
-        if (msg.sender != _activeOwner() && !allowedRoles[msg.sender]) revert OnlyAllowedRole();
+        if (!_setsAnchor(msg.sender) && !allowedRoles[msg.sender]) revert OnlyAllowedRole();
         _;
     }
 
@@ -164,20 +188,21 @@ contract CuOracle is HandoverOwnable {
             revert MinTimeIntervalNotMet();
         }
 
-        // A live commit can only be replaced by its maker or the owner, so one publisher cannot
-        // keep blocking another's (or the owner's) reveal. An expired commit, or one whose maker is no
-        // longer authorized, can be replaced by anyone.
+        // A live commit can only be replaced by its maker or an anchor setter, so one publisher cannot
+        // keep blocking another's (or an anchor setter's) reveal. An expired commit, or one whose maker
+        // is no longer authorized, can be replaced by anyone.
         address maker = commitOwners[_assetId];
+        bool senderSetsAnchor = _setsAnchor(msg.sender);
         bool live = priceCommits[_assetId] != 0 && block.timestamp <= slotTimestamps[_assetId] + maxCommitAge
-            && (maker == _activeOwner() || allowedRoles[maker]);
-        if (live && msg.sender != maker && msg.sender != _activeOwner()) {
+            && (_setsAnchor(maker) || allowedRoles[maker]);
+        if (live && msg.sender != maker && !senderSetsAnchor) {
             revert CommitPendingFromAnotherPublisher();
         }
 
         // A publisher renewing its own live commit keeps the slot's original start, so the slot still
-        // expires maxCommitAge after the first commit however often it renews; the owner's renewals
-        // restart it as before.
-        if (!(live && msg.sender == maker && maker != _activeOwner())) {
+        // expires maxCommitAge after the first commit however often it renews; an anchor setter's
+        // renewals restart it as before.
+        if (!(live && msg.sender == maker && !senderSetsAnchor)) {
             slotTimestamps[_assetId] = block.timestamp;
         }
 
@@ -203,10 +228,12 @@ contract CuOracle is HandoverOwnable {
         bytes32 commit = priceCommits[_assetId];
         if (commit == 0) revert NoPriceCommitted();
 
-        // Only the commitment's maker or the owner can reveal it, so a publisher that learns another
-        // party's nonce (for example the owner's, from a pending multisig proposal) cannot consume it
+        // Only the commitment's maker or an anchor setter can reveal it, so a publisher that learns
+        // another party's nonce (for example the owner's, from a pending multisig proposal) cannot
+        // consume it
         address maker = commitOwners[_assetId];
-        if (msg.sender != maker && msg.sender != _activeOwner()) revert NotCommitOwner();
+        bool senderSetsAnchor = _setsAnchor(msg.sender);
+        if (msg.sender != maker && !senderSetsAnchor) revert NotCommitOwner();
 
         uint256 commitTime = commitTimestamps[_assetId];
 
@@ -226,8 +253,8 @@ contract CuOracle is HandoverOwnable {
         }
 
         // A publisher can only reach this point with its own commitment, so the anchor moves only on a
-        // price the owner itself chose to publish (its own commitment, or a publisher's it reveals)
-        if (msg.sender != _activeOwner()) {
+        // price an anchor setter itself chose to publish (its own commitment, or a publisher's it reveals)
+        if (!senderSetsAnchor) {
             _checkPriceMove(latestPrices[_assetId].price, _price);
             _checkPriceMove(ownerAnchorPrices[_assetId], _price);
         } else {
@@ -265,6 +292,17 @@ contract CuOracle is HandoverOwnable {
         allowedRoles[_role] = true;
         publisherCount += 1;
         emit RoleGranted(_role);
+    }
+
+    /**
+     * @dev Names the anchor publisher: the address that, besides the owner, may reveal outside the
+     * publishers' band and re-centre the anchor, and keeps that right through an ownership handover
+     * (zero: the owner alone, which refuses any handover).
+     * @param _anchorPublisher The anchor publisher.
+     */
+    function setAnchorPublisher(address _anchorPublisher) external onlyActiveOwner {
+        anchorPublisher = _anchorPublisher;
+        emit AnchorPublisherSet(_anchorPublisher);
     }
 
     /**

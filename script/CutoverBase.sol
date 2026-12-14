@@ -214,6 +214,7 @@ interface ISnapCuOracle {
     function publisherCount() external view returns (uint256);
     function allowedRoles(address account) external view returns (bool);
     function supportedAssets(bytes32 assetId) external view returns (bool);
+    function anchorPublisher() external view returns (address);
 }
 
 interface ISnapAssetOracle {
@@ -864,6 +865,16 @@ abstract contract CutoverBase is Script {
         }
     }
 
+    /// @dev The CuOracle's anchor publisher is ORACLE_ADMIN_MULTISIG: the incoming owner keeps the right
+    ///      to re-centre the band through the handover window (pending, or cooling down after a cancel),
+    ///      when the owner's own price rights are frozen, and the retiring key holds no price right
+    function _requireAnchorPublisher(address cuOracle, address oracleAdmin) internal view {
+        require(
+            ISnapCuOracle(cuOracle).anchorPublisher() == oracleAdmin,
+            "CuOracle: anchor publisher != ORACLE_ADMIN_MULTISIG"
+        );
+    }
+
     function _roleMemberCount(ICutoverRoles ac, bytes32 role) private view returns (uint256) {
         try ac.getRoleMemberCount(role) returns (uint256 count) {
             return count;
@@ -1017,8 +1028,8 @@ abstract contract CutoverBase is Script {
     ///      grantees, and which of the routers and of the accounts the scripts name (knownAccounts)
     ///      may push fees. CuOracles: parameters, registry, publisher count, whether ORACLE_PUBLISHER
     ///      is a publisher (the cutover leaves it the only one, so with a count of one this pins the
-    ///      publisher set) and whether each asset a market's index or funding oracle reads is
-    ///      supported. Index oracles: registry, publisher and the registration of the same
+    ///      publisher set), the anchor publisher, and whether each asset a market's index or funding
+    ///      oracle reads is supported. Index oracles: registry, publisher and the registration of the same
     ///      assets. Vault: oracle, ClearingHouse and every collateral config (pause flags excluded).
     ///      Collateral Oracle: the feed, base unit and stale period of every collateral symbol, and the
     ///      sequencer uptime feed.
@@ -1126,7 +1137,8 @@ abstract contract CutoverBase is Script {
                 _registryOf(cuOracle),
                 _publisherCount(cuOracle),
                 o.allowedRoles(publisher),
-                supported
+                supported,
+                o.anchorPublisher()
             )
         );
     }

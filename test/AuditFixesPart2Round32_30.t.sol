@@ -172,9 +172,8 @@ contract AuditFixesPart2Round32_30Test is CutoverFixture {
         marketRegistry.beginDefaultAdminTransfer(deployer);
         vault.beginDefaultAdminTransfer(deployer);
         vm.stopPrank();
-        vm.startPrank(oracleMs);
-        for (uint256 i = 0; i < oracles.length; i++) IOwnable2StepT(oracles[i]).transferOwnership(deployer);
-        vm.stopPrank();
+        _oracleMsHandsOraclesTo(deployer);
+        c.snapshot = _config().snapshot;
         _warpPastAdminDelay();
 
         new AcceptMultisigOwnership().execute(c);
@@ -553,6 +552,9 @@ contract AuditFixesPart2Round32_30cTest is BaseTest {
         vm.expectRevert(CuOracle.OnlyAllowedRole.selector);
         cu.transferOwnership(makeAddr("next"));
         cu.grantRole(pricePublisher);
+        vm.expectRevert(CuOracle.AnchorPublisherRequired.selector);
+        cu.transferOwnership(makeAddr("next"));
+        cu.setAnchorPublisher(makeAddr("next"));
         cu.transferOwnership(makeAddr("next"));
     }
 }

@@ -45,6 +45,8 @@ interface ICuOracleAdmin {
     function grantRole(address account) external;
     function revokeRole(address account) external;
     function transferOwnership(address newOwner) external;
+    function anchorPublisher() external view returns (address);
+    function setAnchorPublisher(address account) external;
 }
 
 /// @dev CuOracle deployed from the current sources; earlier deployments do not implement it.
@@ -255,6 +257,7 @@ contract MultisigKeyCutover is CutoverBase {
             _requireHandedOff(t.cuOracles[i], c.oracleAdmin, "CuOracle not handed off");
             _requireFrozenHandover(t.cuOracles[i], c.oracleAdmin, "CuOracle");
             _requirePublishersRetired(t.cuOracles[i], c.oraclePublisher, retiring);
+            _requireAnchorPublisher(t.cuOracles[i], c.oracleAdmin);
         }
         for (uint256 i = 0; i < t.oracles.length; i++) {
             _requireHandedOff(t.oracles[i], c.oracleAdmin, "Index oracle not handed off");
@@ -427,6 +430,12 @@ contract MultisigKeyCutover is CutoverBase {
                 oracle.revokeRole(retiring);
                 console.log("CuOracle old publisher revoked:", retiring);
             }
+        }
+        // The incoming owner re-centres the publishers' band while the handover freezes the owner's
+        // own price rights, so a price move beyond the band in the window cannot stall the index
+        if (oracle.anchorPublisher() != oracleAdmin) {
+            oracle.setAnchorPublisher(oracleAdmin);
+            console.log("CuOracle anchor publisher set:", oracleAdmin);
         }
         if (oracle.owner() != oracleAdmin) {
             oracle.transferOwnership(oracleAdmin);

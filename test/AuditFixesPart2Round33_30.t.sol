@@ -108,9 +108,8 @@ contract AuditFixesPart2Round33_30Test is CutoverFixture {
         marketRegistry.beginDefaultAdminTransfer(deployer);
         vault.beginDefaultAdminTransfer(deployer);
         vm.stopPrank();
-        vm.startPrank(oracleMs);
-        for (uint256 i = 0; i < oracles.length; i++) IOwnable2StepT(oracles[i]).transferOwnership(deployer);
-        vm.stopPrank();
+        _oracleMsHandsOraclesTo(deployer);
+        c.snapshot = _config().snapshot;
 
         _ordinaryActivity();
         assertEq(vamm2.quoteToken(), address(usdc), "bound in the window");

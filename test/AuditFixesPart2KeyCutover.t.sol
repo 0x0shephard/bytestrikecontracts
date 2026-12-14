@@ -5,6 +5,7 @@ import {BaseTest} from "./BaseTest.sol";
 import {CuOracle} from "../src/Oracle/CuOracle.sol";
 import {Oracle} from "../src/Oracle/Oracle.sol";
 import {CuOracleAdapter} from "../src/Oracle/CuOracleAdapter.sol";
+import {CutoverBase} from "../script/CutoverBase.sol";
 import {MultisigKeyCutover} from "../script/MultisigKeyCutover.s.sol";
 import {AcceptMultisigOwnership} from "../script/AcceptMultisigOwnership.s.sol";
 import {VerifyProtocolKeyState} from "../script/VerifyProtocolKeyState.s.sol";
@@ -40,6 +41,8 @@ contract AuditFixesPart2KeyCutoverTest is BaseTest {
         // A CuOracle hands over only with a publisher outside the owner levers; the deployer key is the
         // publisher the cutover retires
         cuOracle.grantRole(DEFAULT_SENDER);
+        // and an anchor publisher other than its owner, to re-centre the band while the owner is frozen
+        cuOracle.setAnchorPublisher(DEFAULT_SENDER);
         vm.stopPrank();
     }
 
@@ -215,9 +218,16 @@ contract AuditFixesPart2KeyCutoverTest is BaseTest {
         vault.beginDefaultAdminTransfer(deployer);
         vm.stopPrank();
         vm.startPrank(oracleMs);
+        // a CuOracle refuses a transfer while its owner is the anchor publisher
+        cuOracle.setAnchorPublisher(deployer);
         cuOracle.transferOwnership(deployer);
         collateralOracle.transferOwnership(deployer);
         vm.stopPrank();
+        // the anchor publisher is recorded in the snapshot, so it is recorded again
+        {
+            CutoverBase.Config memory cfg = cutover.loadConfig(address(0));
+            cutover.writeSnapshot(cutover.stateSnapshot(cfg, cutover.cutoverTargets(cfg)), SNAPSHOT_PATH);
+        }
         vm.setEnv("MAIN_ADMIN_MULTISIG", vm.toString(deployer));
         vm.setEnv("ORACLE_ADMIN_MULTISIG", vm.toString(deployer));
         vm.setEnv("OLD_ADMIN", vm.toString(mainMs));

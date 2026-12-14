@@ -181,6 +181,7 @@ contract AcceptMultisigOwnership is CutoverBase {
                 // The old key owned the oracle until now and could have granted publishers
                 _revokePublishers(t.cuOracles[i], c.oraclePublisher, retiring);
                 _requirePublishers(t.cuOracles[i], c.oraclePublisher, retiring);
+                _requireAnchorPublisher(t.cuOracles[i], c.oracleAdmin);
             }
             for (uint256 i = 0; i < t.oracles.length; i++) _acceptIfPending(t.oracles[i], c.oracleAdmin, "Index oracle");
             if (t.oracles.length != 0) _requireNonZero(c.oraclePublisher, "ORACLE_PUBLISHER");

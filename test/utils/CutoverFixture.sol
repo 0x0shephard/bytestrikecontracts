@@ -14,6 +14,7 @@ import {MultiAssetOracle} from "../../src/Oracle/MultiAssetOracle.sol";
 import {MultiAssetOracleAdapter} from "../../src/Oracle/MultiAssetOracleAdapter.sol";
 import {UpdatableETHOracle} from "../../src/Oracle/UpdatableETHOracle.sol";
 import {CutoverBase} from "../../script/CutoverBase.sol";
+import {VerifyProtocolKeyState} from "../../script/VerifyProtocolKeyState.s.sol";
 import {ClearingHouseLogic} from "../../src/ClearingHouseLogic.sol";
 
 /// @notice A local deployment with every kind of market the key cutover has to find: the base
@@ -225,6 +226,9 @@ abstract contract CutoverFixture is BaseTest {
         // the publisher the cutover retires
         cuOracle.grantRole(deployer);
         cuOracle2.grantRole(deployer);
+        // and an anchor publisher other than the owner, to re-centre the band while the owner is frozen
+        cuOracle.setAnchorPublisher(deployer);
+        cuOracle2.setAnchorPublisher(deployer);
         for (uint256 i = 0; i < main.length; i++) IOwnable2StepT(main[i]).transferOwnership(deployer);
         for (uint256 i = 0; i < oracles.length; i++) IOwnable2StepT(oracles[i]).transferOwnership(deployer);
         marketRegistry.grantRole(marketRegistry.MARKET_ADMIN_ROLE(), deployer);
@@ -274,6 +278,21 @@ abstract contract CutoverFixture is BaseTest {
             (c.snapshot.labels, c.snapshot.values) = abi.decode(_snapBlob, (string[], bytes32[]));
         }
         if (_pinsBlob.length != 0) c.pins = abi.decode(_pinsBlob, (CutoverBase.ImplementationPins));
+    }
+
+    /// @dev The oracle multisig hands every oracle it owns to `to`, first naming `to` the CuOracles'
+    ///      anchor publisher (a CuOracle refuses a transfer while its owner is the anchor publisher).
+    ///      The anchor publisher is recorded in the snapshot, so the kept snapshot is recorded again.
+    function _oracleMsHandsOraclesTo(address to) internal {
+        address[] memory oracles = _oracleOwnables();
+        vm.startPrank(oracleMs);
+        cuOracle.setAnchorPublisher(to);
+        cuOracle2.setAnchorPublisher(to);
+        for (uint256 i = 0; i < oracles.length; i++) IOwnable2StepT(oracles[i]).transferOwnership(to);
+        vm.stopPrank();
+        VerifyProtocolKeyState v = new VerifyProtocolKeyState();
+        CutoverBase.Config memory c = _config();
+        _keep(v.stateSnapshot(c, v.cutoverTargets(c)));
     }
 
     /// @dev Keeps the snapshot a cutover returned for later _config() calls

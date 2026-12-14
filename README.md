@@ -801,9 +801,13 @@ Liquidation Penalty
 3. The commit's maker (or the owner while its levers are live) reveals: `updatePrices(assetId, price, nonce)`
 
 **Publisher bounds**: a publisher (non-owner) reveal must be within `maxPriceMoveBps` (default 300 = 3%)
-of both the asset's last price and the owner's last revealed price (`ownerAnchorPrices`), so chained
-publisher reveals cannot compound. Only the owner can set the first price or move beyond the band; an
-owner reveal re-centres the anchor.
+of both the asset's last price and the anchor (`ownerAnchorPrices`), so chained publisher reveals
+cannot compound. Only an anchor setter can set the first price or move beyond the band, and its reveal
+re-centres the anchor: the owner while its levers are live, and the `anchorPublisher` the owner names
+(`setAnchorPublisher`). The anchor publisher's right is not an owner lever, so it keeps re-centring the
+band while an ownership transfer is pending or cooling down; a CuOracle refuses to start a transfer
+without a publisher and an anchor publisher other than its owner, so a handover never strands the
+publishers when the price moves beyond the band.
 
 **State**:
 ```solidity
@@ -1033,7 +1037,18 @@ non-privileged seed wallets (`SEED_LONG_PK`, `SEED_SHORT_PK`) from the environme
   verifier require every accepted contract and the registry/vault default admin to have no transfer
   pending and no cooldown left. Granted publishers (CuOracle publishers, and the `ORACLE_PUBLISHER`
   the cutover names on every `MultiAssetOracle` / `UpdatableETHOracle`) keep publishing through the
-  window. `MultisigKeyCutover` makes every change before it starts the transfers, and it and
+  window. Each CuOracle's `anchorPublisher` is set to `ORACLE_ADMIN_MULTISIG` before its transfer
+  starts (all three scripts require it, and the snapshot records it), so while the owner's own price
+  rights are frozen, including a cooldown after a cancelled transfer that outlasts the multisig's
+  acceptance, the multisig can still reveal outside the band and re-centre the anchor, and the
+  publishers' reveals never revert with `PriceMoveTooLarge` for want of an owner reveal. What stays
+  frozen is configuration the snapshot records: CuOracle parameters, the publisher set and the anchor
+  publisher, router and fund settings, collateral feeds, vAMM and ClearingHouse parameters, the
+  liquidator roster (the cutover's `NEW_LIQUIDATOR` keeps liquidating) and upgrades. No operational
+  duty depends on it: liquidations, funding settlement, fee sweeps, donations, index publishing
+  (`ORACLE_PUBLISHER`), treasury withdrawals (`TREASURY_MULTISIG`), allowlist management
+  (`ALLOWLIST_MANAGER`) and the registry/vault pause guardian, market, parameter and vault admin roles
+  keep working. `MultisigKeyCutover` makes every change before it starts the transfers, and it and
   `AcceptMultisigOwnership` refuse a router or oracle without the freeze. Both acceptance and
   `VerifyProtocolKeyState` print every router's splits and every CuOracle's parameters, and with
   `EXPECT_PARAMS=true` require `EXPECT_TRADE_TO_FUND_BPS`, `EXPECT_LIQ_TO_FUND_BPS`,

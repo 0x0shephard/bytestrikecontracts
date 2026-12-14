@@ -57,9 +57,7 @@ contract AuditFixesPart2Round32_86bTest is CutoverFixture {
         marketRegistry.beginDefaultAdminTransfer(deployer);
         vault.beginDefaultAdminTransfer(deployer);
         vm.stopPrank();
-        vm.startPrank(oracleMs);
-        for (uint256 i = 0; i < oracles.length; i++) IOwnable2StepT(oracles[i]).transferOwnership(deployer);
-        vm.stopPrank();
+        _oracleMsHandsOraclesTo(deployer);
         _warpPastAdminDelay();
         c = _config();
         c.oldAdmin = mainMs;
