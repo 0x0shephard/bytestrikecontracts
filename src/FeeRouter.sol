@@ -125,9 +125,11 @@ contract FeeRouter is IFeeRouter, IBudgetedSender, HandoverOwnable {
 	///      costs more than the router holds. The share is then sent as a budgeted transfer
 	///      (BudgetedTransfer.sendWithin, budget: the router's balance) whose every move, probes
 	///      included, is the fund's real pull (budgetedSend), so the fund's own checks run each time.
-	///      What does not fit stays with the treasury only when the router is shown to lack the tokens
-	///      (see BudgetedTransfer); any other failure (a paused or blocked token, a per-transfer limit,
-	///      a fund refusing this router) reverts.
+	///      What does not fit stays with the treasury only when a pull the token lets through shows
+	///      that the whole share does not fit the router's balance, or when no pull of any size goes
+	///      through for a reason consistent with a router that cannot send anything (see
+	///      BudgetedTransfer); any other failure (a paused or blocked token, a per-transfer limit on a
+	///      share the router could send, a fund refusing this router) reverts.
 	///      A share (or part) that the token delivers to the fund as nothing, e.g. dust under a fee
 	///      taken from the recipient, is refused by the fund ("IF: no tokens received"); that pull is
 	///      undone and the part stays with the treasury instead of reverting the fee's routing, so a
@@ -159,6 +161,8 @@ contract FeeRouter is IFeeRouter, IBudgetedSender, HandoverOwnable {
 		returns (uint256 loss)
 	{
 		if (msg.sender != address(this)) revert BudgetedTransfer.NotSelf();
+		// The probe to another recipient than the fund (BudgetedTransfer) is a plain transfer
+		if (to == BudgetedTransfer.PROBE_SINK) return BudgetedTransfer.sendCapped(token, to, amount, maxLoss);
 		uint256 balanceBefore = IERC20(token).balanceOf(address(this));
 		IERC20(token).forceApprove(to, amount);
 		try IInsuranceFund(to).onFeeReceived(amount) {}

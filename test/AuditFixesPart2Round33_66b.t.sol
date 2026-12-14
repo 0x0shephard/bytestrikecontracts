@@ -312,7 +312,7 @@ contract AuditFixesPart2Round33_66bTest is Test {
             assertLe(paid, draw);
             assertLe(fund.totalPaid(), c.balance, "within the tracked balance");
             assertEq(c.balance - token.balanceOf(address(fund)), fund.totalPaid(), "booked what it lost");
-            _assertNoUnrelatedFailure(token, c, c.balance, draw);
+            _assertNoUnrelatedFailure(token, c, c.balance, draw, paid);
         } catch {
             _assertRevertAllowed(token, c, c.balance, draw);
         }
@@ -330,7 +330,8 @@ contract AuditFixesPart2Round33_66bTest is Test {
             assertLe(debited, c.amount, "within the budget");
             assertLe(received, debited);
             assertEq(c.balance - token.balanceOf(address(vault)), debited, "debit is the vault's loss");
-            _assertNoUnrelatedFailure(token, c, c.balance, c.amount);
+            uint256 target = c.amount < c.balance ? c.amount : c.balance;
+            _assertNoUnrelatedFailure(token, c, target, c.amount, c.s.recipientPays ? debited : received);
         } catch {
             _assertRevertAllowed(token, c, c.balance, c.amount);
         }
@@ -350,7 +351,8 @@ contract AuditFixesPart2Round33_66bTest is Test {
         try router.onTradeFee(c.amount) {
             assertGe(token.balanceOf(address(fund)), fund.totalReceived(), "fund backed");
             assertEq(c.balance - token.balanceOf(address(router)) >= fund.totalReceived(), true);
-            if (share != 0) _assertNoUnrelatedFailure(token, c, c.balance, share);
+            uint256 sent = c.s.recipientPays ? c.balance - token.balanceOf(address(router)) : fund.totalReceived();
+            if (share != 0) _assertNoUnrelatedFailure(token, c, c.balance, share, sent);
             if (share != 0 && c.mode == 4) fail("a refusing fund must revert");
         } catch {
             if (c.mode == 4) return;
@@ -364,12 +366,18 @@ contract AuditFixesPart2Round33_66bTest is Test {
         else if (c.mode == 3) token.setBlocked(recipient);
     }
 
-    /// @dev The call went through: no failure unrelated to the balance may have been hidden.
-    function _assertNoUnrelatedFailure(Round33bShapeToken token, Case memory c, uint256 held, uint256 amount)
-        internal
-    {
+    /// @dev The call went through: no failure unrelated to the balance may have been hidden. A limit
+    ///      must revert when it refuses a whole that fits what the holder may spend (`target`, the
+    ///      smaller of its budget and balance) and the whole did not go out in parts (`sent`).
+    function _assertNoUnrelatedFailure(
+        Round33bShapeToken token,
+        Case memory c,
+        uint256 target,
+        uint256 amount,
+        uint256 sent
+    ) internal {
         if (c.mode == 2 || c.mode == 3) fail("a pause or deny list must revert");
-        if (c.mode == 1 && amount > c.maxTx && held >= token.costOf(amount)) {
+        if (c.mode == 1 && amount > c.maxTx && target >= token.costOf(amount) && sent < amount) {
             fail("a per-transfer limit on an affordable amount must revert");
         }
     }

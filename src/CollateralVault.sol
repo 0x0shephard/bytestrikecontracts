@@ -375,9 +375,10 @@ contract CollateralVault is ICollateralVault, IBudgetedSender, AdminHandoverRule
     ///      balance, which suits a trader. The protocol's own withdrawals (a fee router's booked fees,
     ///      a market's funding surplus) hold exactly the amount they send, so here the surcharge comes
     ///      out of `budget` itself: less is sent (BudgetedTransfer.sendWithin), possibly nothing, and
-    ///      the caller keeps what was not debited booked. A failure is read as "less fits" only when the
-    ///      vault is shown to lack the tokens; a pause, a deny list, a per-transfer limit or any other
-    ///      failure reverts (see BudgetedTransfer for the shortages no probe can show).
+    ///      the caller keeps what was not debited booked. A failure is read as "less fits" only when a
+    ///      transfer the token lets through shows the whole not to fit the budget and the vault's
+    ///      balance; a pause, a deny list, a per-transfer limit on an amount that fits or any other
+    ///      failure reverts (see BudgetedTransfer for what no transfer can tell apart).
     function withdrawWithin(address user, address token, uint256 budget, address to)
         external
         onlyClearingHouse

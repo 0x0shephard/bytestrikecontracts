@@ -23,42 +23,65 @@ interface IBudgetedSender {
 ///      are such moves that always revert and report what they cost.
 ///
 ///      This assumes the surcharge does not shrink as the amount grows (flat, proportional, both,
-///      rounded either way, capped), so the cost of a move, the amount plus its surcharge, grows
-///      strictly with the amount.
+///      rounded either way, stepped, capped), so the cost of a move, the amount plus its surcharge,
+///      grows strictly with the amount.
 ///
-///      A whole move can fail outright. sendWithin then sends less (possibly nothing) only when the
-///      failure is shown to come from the holder lacking the tokens for the amount and its surcharge;
-///      any other failure is bubbled. It is shown when:
-///      1. the token reports it: OpenZeppelin's ERC20InsufficientBalance naming this holder with a
-///         balance below what was needed, or the OpenZeppelin 4.x messages "ERC20: transfer amount
-///         exceeds balance" (USDC's too) and "ERC20: burn amount exceeds balance"; or
-///      2. a smaller move to the same recipient goes through and the surcharge it cost proves the
-///         whole unaffordable: the holder's balance is below the amount plus that surcharge. The
-///         probes search for the largest amount below the whole whose cost fits the balance, the one
-///         with the largest surcharge any move that fits can show (the largest amount the balance
-///         covers, then interpolation between the costs measured, at most MAX_PROBES probes), and
-///         stop once one shows the shortage. When not even one unit moves, a zero move that goes
-///         through shows a balance below the amount plus what it cost.
-///      A pause, a deny list, a per-transfer limit, a refusing recipient or any other failure that
-///      does not depend on the holder's balance is therefore bubbled, whatever the balance and the
-///      amount: when every probe fails nothing is shown, and every probe that goes through costs no
-///      more than the whole would at the measured surcharge, which the balance covers.
-///      What cannot be shown, and is bubbled: a shortage that the token reports with its own message
-///      or by returning false when (a) no smaller move goes through within the probes (not even one
-///      unit, or only amounts between a minimum the token enforces and the balance, a range the
-///      probes may miss) and a zero move costs nothing, is refused or does not fit either; or (b) the
-///      surcharge jumps exactly between the largest amount the balance covers and the whole, by more
-///      than the gap between them, and the balance lies below the whole plus its surcharge but not
-///      below the whole plus the surcharge of that largest amount. In (b) no move can tell the
-///      shortage from a per-transfer limit at that largest amount, which must revert.
+///      The whole amount is tried first. When it goes through but costs more than the budget, a
+///      smaller part is sent. When it fails outright, the failure is classified by probes, moves of
+///      smaller amounts to the same recipient. A move of `y` that goes through at a surcharge `s` shows
+///      that the whole costs at least the whole plus `s`. When that is more than the holder may spend
+///      (the smaller of the budget and its balance), the whole could not be sent within them whatever
+///      made it fail, and the parts that fit are sent instead. The probes search for the largest
+///      amount below the whole whose cost the balance covers, the one carrying the largest surcharge a
+///      move that goes through can show (the whole less one unit or the balance, then half of what
+///      failed, then interpolation between the costs measured, bisecting once two probes fail after
+///      one went through; at most MAX_PROBES), and stop once one shows it. While nothing has moved,
+///      the widest gap between two failed amounts whose reasons differ in kind (a minimum transfer
+///      below, a shortage above) is bisected first. When no smaller amount moves, a zero move that
+///      goes through shows it the same way.
+///      A message is only a hint. OpenZeppelin 5's ERC20InsufficientBalance naming this holder with a
+///      balance below what was needed counts once any smaller move goes through: the error is about
+///      this holder, and a pause or deny list would have failed that move too. No other message counts
+///      (OpenZeppelin 4.x's "ERC20: transfer amount exceeds balance" names no account, and a token can
+///      raise it about another one).
+///
+///      When the whole is not shown not to fit but some smaller move goes through (a move the
+///      recipient refuses for delivering nothing included), the whole must still go out: the parts are
+///      sent, and unless they deliver the whole amount the original failure is bubbled. A per-transfer
+///      limit therefore reverts whenever it refuses an amount the holder could send within its budget
+///      and balance, unless the whole goes out in two parts below the limit.
+///      When no move of any size goes through (not even a zero move), nothing is sent only for a
+///      failure consistent with a holder that cannot send anything the token takes. Either some
+///      smaller move failed for another kind of reason than the whole (the token refuses small
+///      amounts: a minimum transfer), the whole having failed with a reason rather than by returning
+///      false (which says nothing of why); or the whole failed with OpenZeppelin 5's error naming this
+///      holder short. And, sent to another recipient (PROBE_SINK), the smallest amount that failed
+///      with each kind of reason (the whole included) fails too, so it is not the recipient that is
+///      refused. Every other failure is bubbled: a pause, a deny list or a limit checked before
+///      anything else fails every move for the same reason, and a refused recipient lets a move to
+///      another one through.
+///
+///      What no move can tell apart, and how it resolves:
+///      - A surcharge that jumps right above the largest amount the holder may spend, by at least the
+///        gap to the whole, with every smaller move costing no more than the whole could: no move
+///        tells it from a per-transfer limit at that amount. The whole must then go out in parts or
+///        revert. It cannot arise when the whole is all the holder may spend (a draining transfer)
+///        and any smaller move costs a surcharge; with a surcharge of zero on every smaller amount the
+///        parts deliver the whole when it is at most twice the largest amount that moves.
+///      - Nothing moves. A token that reports its shortage by returning false, or every failure the
+///        same way, and enforces a minimum transfer is bubbled although the holder cannot send
+///        anything. A token that checks its pause, or a deny list on the holder, only after the
+///        balance sends nothing during the pause when the whole does not fit, instead of reverting.
 ///
 ///      The part sent instead of the whole is the largest amount any move measured to fit the budget
 ///      and the balance, its cost interpolated between the costs measured (a move of `y` costing
-///      `y + s` that went through shows every amount up to `min(y, budget - s)` to fit). A second
-///      part, no larger than the first and cut by its surcharge, sends what the budget and the
-///      balance have left. Once the whole is classified nothing else reverts the transfer: a first
-///      part that fails (below a minimum the token enforces, say) sends nothing, and a second part
-///      that fails, for any reason (a per-block limit, say), is dropped and the first is kept.
+///      `y + s` that went through shows every amount up to `min(y, budget - s)` to fit). Once the whole
+///      is shown not to fit, a per-transfer limit below that part can make the part smaller (no move
+///      tells the limit from a surcharge jump there). A second part, no larger than the first and cut
+///      by its surcharge, sends what the budget and the balance have left. Once the whole is shown not
+///      to fit nothing else reverts the transfer: a first part that fails (below a minimum the token
+///      enforces, say) sends nothing, and a second part that fails, for any reason (a per-block
+///      limit, say), is dropped and the first is kept.
 library BudgetedTransfer {
     /// @notice The move went through but made the holder lose `loss`, more than its budget; undone.
     error OverBudget(uint256 loss);
@@ -75,8 +98,11 @@ library BudgetedTransfer {
     /// @dev maxLoss marking a probe: the self-call always reverts with Probed.
     uint256 private constant PROBE = type(uint256).max;
     /// @notice Most probes one budgeted transfer runs to classify and size a whole that did not go
-    ///         through (the zero probe aside).
+    ///         through (the zero and the self probes aside).
     uint256 internal constant MAX_PROBES = 10;
+    /// @notice Recipient of the probe that checks whether only the real recipient is refused: an
+    ///         address nobody holds a key for. budgetedSend sends to it with a plain transfer.
+    address internal constant PROBE_SINK = address(uint160(uint256(keccak256("BudgetedTransfer.probe-sink"))));
 
     enum Outcome {
         Sent,
@@ -86,21 +112,32 @@ library BudgetedTransfer {
     }
 
     /// @dev What the moves measured. Move i of `y[i]` went through (`ok[i]`) costing `cost[i]`, or
-    ///      failed. `shown`: a move that went through proved the whole unaffordable.
+    ///      failed with a reason of kind `kinds[i]` (see _kind). `target`: what the
+    ///      holder may spend, the smaller of the budget and the balance. `shown`: a move proved the
+    ///      whole not to fit the target. `named`: the whole failed with OpenZeppelin 5's error naming
+    ///      this holder short. `movedNothing`: a probe went through the token but the recipient refused
+    ///      it for delivering nothing. `kind`: the kind of the whole's failure.
     struct Moves {
         uint256 amount;
         uint256 balance;
+        uint256 target;
         uint256 n;
         uint256 probes;
         bool shown;
+        bool named;
+        bool otherKind;
+        bool movedNothing;
+        bytes32 kind;
         uint256[MAX_PROBES + 1] y;
         uint256[MAX_PROBES + 1] cost;
         bool[MAX_PROBES + 1] ok;
+        bytes32[MAX_PROBES + 1] kinds;
     }
 
     /// @notice Transfers up to `amount` of `token` to `to` so that this contract's balance of the token
     ///         falls by at most `budget`, surcharge included. Sends less, possibly nothing, when the
-    ///         surcharge leaves no room or the holder is shown to lack the tokens; bubbles every other
+    ///         whole is shown not to fit the budget and the balance, or when nothing of any size moves
+    ///         for a reason consistent with a holder that cannot send anything; bubbles every other
     ///         failure of the whole (see the library notes).
     /// @return sent The amount passed to the token, in at most two moves.
     /// @return loss By how much this contract's balance fell: `sent` plus the surcharge, never above
@@ -115,13 +152,20 @@ library BudgetedTransfer {
         (Outcome o, uint256 l, bytes memory reason) = _attempt(token, to, amount, budget);
         if (o == Outcome.Sent) return (amount, l);
         if (o == Outcome.Nothing) return (0, 0);
-        uint256 first = _size(token, to, amount, budget, o == Outcome.Failed, l, reason);
-        if (first == 0) return (0, 0);
-        // The whole went through over budget or was shown unaffordable, so it is not paused, blocked
-        // or over a per-transfer limit: a smaller part that still fails (an amount below a minimum
-        // the token enforces, say) leaves nothing to send.
+        (uint256 first, bool whole) =
+            _size(token, to, amount, budget, o == Outcome.Failed, l, reason);
+        // `whole`: nothing showed the whole not to fit, so the parts must deliver all of it
+        if (first == 0) {
+            if (whole) _bubble(reason);
+            return (0, 0);
+        }
+        // A first part that fails (an amount below a minimum the token enforces, say) leaves nothing
+        // to send once the whole is shown not to fit.
         (o, loss,) = _attempt(token, to, first, budget);
-        if (o != Outcome.Sent) return (0, 0);
+        if (o != Outcome.Sent) {
+            if (whole) _bubble(reason);
+            return (0, 0);
+        }
         sent = first;
         // The second part is no larger than the first and cut by its surcharge, so it fits what is
         // left of the budget and of the balance; the self-call checks it anyway.
@@ -143,12 +187,13 @@ library BudgetedTransfer {
                 loss += secondLoss;
             }
         }
+        if (whole && sent != amount) _bubble(reason);
     }
 
     /// @dev The whole `amount` did not go through: it cost `wholeLoss`, more than the budget, or it
-    ///      failed (`failed`) with `reason`. A failure is bubbled unless the holder is shown to lack the
-    ///      tokens (see the library notes). Returns the part to send next, the largest amount measured
-    ///      to fit the budget and the balance (zero when none does).
+    ///      failed (`failed`) with `reason`. Returns the part to send next, the largest amount measured
+    ///      to fit the budget and the balance (zero when none does), and whether the parts must deliver
+    ///      the whole (no move showed the whole not to fit). Bubbles a failure no move explains.
     function _size(
         IERC20 token,
         address to,
@@ -157,23 +202,50 @@ library BudgetedTransfer {
         bool failed,
         uint256 wholeLoss,
         bytes memory reason
-    ) private returns (uint256 first) {
+    ) private returns (uint256 first, bool whole) {
         Moves memory m;
         m.amount = amount;
         m.balance = token.balanceOf(address(this));
+        m.target = budget < m.balance ? budget : m.balance;
         if (!failed) {
-            _record(m, amount, true, wholeLoss);
-        } else if (!reportsShortage(reason)) {
-            // Show the shortage: search up to what the balance covers
+            _record(m, amount, true, wholeLoss, 0);
+        } else {
+            m.named = _namesThisHolder(reason);
+            m.kind = _kind(reason);
+            // Show that the whole does not fit: search up to what the balance covers
             _search(m, token, to, m.balance, true);
-            if (!m.shown && !_anyOk(m)) {
-                (bool ok, uint256 l) = _probe(token, to, 0);
-                if (ok && m.balance < amount + l) m.shown = true;
+            bool moved = _anyOk(m) || m.movedNothing;
+            if (!m.shown && !moved) {
+                (bool ok, uint256 l, bytes32 k) = _probe(token, to, 0);
+                if (ok) {
+                    moved = true;
+                    if (m.named || amount + l > m.target) m.shown = true;
+                }
             }
-            if (!m.shown) _bubble(reason);
+            if (!m.shown) {
+                if (!moved) {
+                    // Nothing of any size moves: nothing is sent for a failure consistent with a
+                    // holder that cannot send anything (see the library notes), else it is bubbled.
+                    if ((m.otherKind && !_returnedFalse(m.kind)) || m.named) {
+                        // For each kind of failure, the smallest amount that failed so (the whole
+                        // included), sent to another recipient: one goes through when only the
+                        // recipient is refused
+                        bool elsewhere;
+                        if (_smallestOfKind(m, amount, m.kind)) (elsewhere,,) = _probe(token, PROBE_SINK, amount);
+                        for (uint256 i = 0; i < m.n && !elsewhere; i++) {
+                            if (!m.ok[i] && _smallestOfKind(m, m.y[i], m.kinds[i])) {
+                                (elsewhere,,) = _probe(token, PROBE_SINK, m.y[i]);
+                            }
+                        }
+                        if (!elsewhere) return (0, false);
+                    }
+                    _bubble(reason);
+                }
+                whole = true;
+            }
         }
         // Size the part: search up to what the budget and the balance cover
-        _search(m, token, to, budget < m.balance ? budget : m.balance, false);
+        _search(m, token, to, m.target, false);
         for (uint256 i = 0; i < m.n; i++) {
             if (!m.ok[i]) continue;
             uint256 s = m.cost[i] > m.y[i] ? m.cost[i] - m.y[i] : 0;
@@ -185,16 +257,19 @@ library BudgetedTransfer {
     }
 
     /// @dev Probes for the largest amount below the whole whose cost fits `target`, until it is found,
-    ///      MAX_PROBES ran, or (`showing`) a probe showed the shortage.
+    ///      MAX_PROBES ran, or (`showing`) a probe showed the whole not to fit.
     function _search(Moves memory m, IERC20 token, address to, uint256 target, bool showing) private {
         uint256 fails; // probes of this search that failed since one first went through
         bool found = _anyOk(m);
         while (m.probes < MAX_PROBES && !(showing && m.shown)) {
             uint256 c = _next(m, target, fails);
             if (c == 0) return;
-            (bool ok, uint256 l) = _probe(token, to, c);
+            (bool ok, uint256 l, bytes32 k) = _probe(token, to, c);
             m.probes++;
-            _record(m, c, ok, l);
+            // A move the recipient refused for delivering nothing went through the token
+            if (!ok && k == bytes32(NothingDelivered.selector)) m.movedNothing = true;
+            if (!ok && k != m.kind && k != bytes32(NothingDelivered.selector)) m.otherKind = true;
+            _record(m, c, ok, l, k);
             if (!ok) fails++;
             else if (!found) (found, fails) = (true, 0);
         }
@@ -203,10 +278,20 @@ library BudgetedTransfer {
     /// @dev The next amount to probe for the largest amount whose cost fits `target`, or zero when it
     ///      is found. `lo`: the largest amount measured to fit; `hi`: the smallest amount above it that
     ///      failed or cost more (a failed one unit does not bound the search: a token may enforce a
-    ///      minimum). Between them the cost is interpolated (secant through the nearest costs measured,
-    ///      or scaled from one), clamped below `hi`; once two probes failed after one went through, no further than halfway.
+    ///      minimum). While nothing has moved, the widest gap between two failed amounts whose failures
+    ///      differ in kind (a minimum transfer below, a shortage above; a deny list) is bisected first,
+    ///      since moves may hide there; then the search goes on below every failure. Between the bounds
+    ///      the cost is
+    ///      interpolated (secant through the nearest costs measured, or scaled from one), clamped
+    ///      below `hi`; once two probes failed after one went through, no further than halfway.
     function _next(Moves memory m, uint256 target, uint256 fails) private pure returns (uint256 c) {
         uint256 hi = target < m.amount ? target + 1 : m.amount;
+        // Before anything moved: the widest gap between two failures of different kinds (the whole
+        // above them all), which a minimum transfer or a deny list may hide moves in, bisected first
+        if (m.probes != 0 && !_anyOk(m)) {
+            (uint256 a, uint256 b) = _widestMixedGap(m, hi);
+            if (b > a + 1) return a + (b - a) / 2;
+        }
         uint256 lo;
         uint256 costLo;
         for (uint256 i = 0; i < m.n; i++) {
@@ -255,14 +340,39 @@ library BudgetedTransfer {
         if (c == 1 && lo == 0 && oneTried) return 0;
     }
 
-    /// @dev Records a move: `ok` with its cost, or failed. A move below the whole that went through
-    ///      with a surcharge putting the whole above the balance shows the shortage.
-    function _record(Moves memory m, uint256 y, bool ok, uint256 cost) private pure {
+    /// @dev The widest gap (a, b) below `top` between failed amounts adjacent in size whose failures
+    ///      are of different kinds, `top` counting as a failure of the whole's kind.
+    function _widestMixedGap(Moves memory m, uint256 top) private pure returns (uint256 a, uint256 b) {
+        for (uint256 i = 0; i < m.n; i++) {
+            uint256 y = m.y[i];
+            if (m.ok[i] || y >= top) continue;
+            (uint256 next, bytes32 nextKind) = (top, m.kind);
+            for (uint256 j = 0; j < m.n; j++) {
+                if (!m.ok[j] && m.y[j] > y && m.y[j] < next) (next, nextKind) = (m.y[j], m.kinds[j]);
+            }
+            if (nextKind != m.kinds[i] && next - y > b - a) (a, b) = (y, next);
+        }
+    }
+
+    /// @dev Records a move: `ok` with its cost, or failed (`other`: for another kind of reason than
+    ///      the whole). A move below the whole that went through shows the whole not to fit when its
+    ///      surcharge puts the whole above the target, or when the whole failed with OpenZeppelin 5's
+    ///      error naming this holder short.
+    function _record(Moves memory m, uint256 y, bool ok, uint256 cost, bytes32 kind) private pure {
         uint256 i = m.n++;
         m.y[i] = y;
         m.ok[i] = ok;
         m.cost[i] = cost;
-        if (ok && y < m.amount && m.balance < m.amount + (cost > y ? cost - y : 0)) m.shown = true;
+        m.kinds[i] = kind;
+        if (ok && y < m.amount && (m.named || m.target < m.amount + (cost > y ? cost - y : 0))) m.shown = true;
+    }
+
+    /// @dev Whether no probe smaller than `y` failed with `kind`.
+    function _smallestOfKind(Moves memory m, uint256 y, bytes32 kind) private pure returns (bool) {
+        for (uint256 i = 0; i < m.n; i++) {
+            if (!m.ok[i] && m.kinds[i] == kind && m.y[i] < y) return false;
+        }
+        return true;
     }
 
     function _anyOk(Moves memory m) private pure returns (bool) {
@@ -291,11 +401,15 @@ library BudgetedTransfer {
     }
 
     /// @dev Moves `amount` in a self-call that is always undone; returns whether it went through and
-    ///      what it cost the holder.
-    function _probe(IERC20 token, address to, uint256 amount) private returns (bool ok, uint256 loss) {
+    ///      what it cost the holder, or the kind of its failure.
+    function _probe(IERC20 token, address to, uint256 amount)
+        private
+        returns (bool ok, uint256 loss, bytes32 kind)
+    {
         try IBudgetedSender(address(this)).budgetedSend(address(token), to, amount, PROBE) {}
         catch (bytes memory reason) {
-            if (reason.length == 36 && bytes4(reason) == Probed.selector) return (true, _word(reason));
+            if (reason.length == 36 && bytes4(reason) == Probed.selector) return (true, _word(reason), 0);
+            kind = _kind(reason);
         }
     }
 
@@ -326,26 +440,37 @@ library BudgetedTransfer {
         if (loss > maxLoss) revert OverBudget(loss);
     }
 
-    /// @notice Whether `reason` is the token reporting that this holder lacks the tokens: OpenZeppelin
-    ///         5.x ERC20InsufficientBalance(sender, balance, needed) with this contract as the sender and
-    ///         balance below needed, or the OpenZeppelin 4.x transfer (and USDC) or burn message (a
-    ///         burn-on-transfer token burning from the sender). Recognising a message only spares the
-    ///         probes; a shortage reported otherwise is shown by them (see the library notes).
-    function reportsShortage(bytes memory reason) internal view returns (bool) {
-        if (reason.length == 100 && bytes4(reason) == 0xe450d38c) {
-            address sender;
-            uint256 held;
-            uint256 needed;
-            assembly ("memory-safe") {
-                sender := mload(add(reason, 36))
-                held := mload(add(reason, 68))
-                needed := mload(add(reason, 100))
-            }
-            return sender == address(this) && held < needed;
+    /// @dev Whether `reason` is OpenZeppelin 5's ERC20InsufficientBalance(sender, balance, needed) with
+    ///      this contract as the sender and balance below needed. A hint only: it counts once a smaller
+    ///      move goes through (see the library notes).
+    function _namesThisHolder(bytes memory reason) private view returns (bool) {
+        if (reason.length != 100 || bytes4(reason) != 0xe450d38c) return false;
+        address sender;
+        uint256 held;
+        uint256 needed;
+        assembly ("memory-safe") {
+            sender := mload(add(reason, 36))
+            held := mload(add(reason, 68))
+            needed := mload(add(reason, 100))
         }
-        bytes32 h = keccak256(reason);
-        return h == keccak256(abi.encodeWithSignature("Error(string)", "ERC20: transfer amount exceeds balance"))
-            || h == keccak256(abi.encodeWithSignature("Error(string)", "ERC20: burn amount exceeds balance"));
+        return sender == address(this) && held < needed;
+    }
+
+    /// @dev The kind of a failure: the selector of a custom error (whatever its arguments), else the
+    ///      whole revert data (a message, a panic, nothing).
+    function _kind(bytes memory reason) private pure returns (bytes32) {
+        if (reason.length >= 4) {
+            bytes4 sel = bytes4(reason);
+            if (sel != 0x08c379a0 && sel != 0x4e487b71) return bytes32(sel);
+        }
+        return keccak256(reason);
+    }
+
+    /// @dev Whether a failure of `kind` is a token returning false (TransferReturnedFalse here, or
+    ///      SafeERC20's error when the fund pulls).
+    function _returnedFalse(bytes32 kind) private pure returns (bool) {
+        return kind == bytes32(TransferReturnedFalse.selector)
+            || kind == bytes32(bytes4(keccak256("SafeERC20FailedOperation(address)")));
     }
 
     function _word(bytes memory reason) private pure returns (uint256 w) {
