@@ -913,7 +913,7 @@ contract InvariantHandler is Test {
                 " debt ",
                 vm.toString(p.fundingDebt),
                 " penOwed ",
-                vm.toString(p.liquidationPenaltyOwed),
+                vm.toString(ch.liquidationPenaltyOwedUnits(a, ids[j])),
                 " penCharged ",
                 vm.toString(p.liquidationPenaltyCharged)
             );

@@ -311,8 +311,8 @@ contract SettlementFinalityFuzzTest is BaseTest {
         s.marginA = clearingHouse.getPosition(alice, MARKET_A).margin;
         s.marginB = clearingHouse.getPosition(alice, MARKET_B).margin;
         s.bal = vault.balanceOf(alice, address(q));
-        s.owed = clearingHouse.getPosition(alice, MARKET_A).liquidationPenaltyOwed
-            + clearingHouse.getPosition(alice, MARKET_B).liquidationPenaltyOwed;
+        s.owed = clearingHouse.liquidationPenaltyOwedUnits(alice, MARKET_A)
+            + clearingHouse.liquidationPenaltyOwedUnits(alice, MARKET_B);
     }
 
     function _eqViews(Snap memory a, Snap memory b) internal pure {

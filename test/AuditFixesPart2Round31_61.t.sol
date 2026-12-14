@@ -127,8 +127,8 @@ contract Round31Mode0EpisodeFixpointTest is BaseTest {
         clearingHouse.liquidate(victim, MARKET_B, 10e18, 0);
         vm.stopPrank();
 
-        owedA = clearingHouse.getPosition(victim, ETH_PERP).liquidationPenaltyOwed;
-        owedB = clearingHouse.getPosition(victim, MARKET_B).liquidationPenaltyOwed;
+        owedA = clearingHouse.liquidationPenaltyOwedUnits(victim, ETH_PERP);
+        owedB = clearingHouse.liquidationPenaltyOwedUnits(victim, MARKET_B);
         assertGt(owedA, 100e18, "A has no owed penalty");
         assertGt(owedB, 100e18, "B has no owed penalty");
 
@@ -157,7 +157,8 @@ contract Round31Mode0EpisodeFixpointTest is BaseTest {
         assertGt(debtA0, TARGET_DEBT, "A fundingDebt too small");
 
         reservedB = clearingHouse._totalReservedMargin(victim);
-        keepTotal = _unitsWorthHaircut(reservedB + owedA + owedB);
+        // The owed shares are held as token units, kept out of the balance before it is valued.
+        keepTotal = owedA + owedB + _unitsWorthHaircut(reservedB);
         uint256 needBal = keepTotal + (debtA0 - TARGET_DEBT);
         fundAndDeposit(victim, needBal - getCollateralBalance(victim));
 
@@ -167,8 +168,7 @@ contract Round31Mode0EpisodeFixpointTest is BaseTest {
         assertTrue(clearingHouse.isLiquidatable(victim, ETH_PERP), "A not liquidatable");
         assertFalse(clearingHouse.isLiquidatable(victim, MARKET_B), "B not healthy");
 
-        // The owed shares are booked at the haircut value of their units (finding 4), so collecting
-        // B's share no longer frees the haircut on it for A's debt: the victim deposits what pays the
+        // Collecting B's share frees none of A's debt's backing: the victim deposits what pays the
         // debt and leaves a little free collateral, without a settlement. A's debt is cured by the
         // next settlement, whose episode ends then collect both owed shares.
         fundUser(victim, _unitsWorthHaircut(TARGET_DEBT) + 2e18);
@@ -195,8 +195,10 @@ contract Round31Mode0EpisodeFixpointTest is BaseTest {
         }
         oracleB.setPrice(lo);
 
-        uint256 withdrawAmt = keepTotal - owedB - TARGET_DEBT - _unitsWorthHaircut(reservedB);
-        assertGt(withdrawAmt, owedA, "setup: withdrawal covers owedA");
+        // A's owed units: more than the free collateral the deposit left beside the debt.
+        uint256 withdrawAmt = keepTotal - owedB - _unitsWorthHaircut(reservedB);
+        assertEq(withdrawAmt, owedA, "setup: withdrawal covers owedA");
+        assertGt(withdrawAmt, 2e18, "setup: withdrawal above the free collateral");
         vm.prank(victim);
         vm.expectRevert();
         clearingHouse.withdraw(address(usdc), withdrawAmt);
@@ -208,9 +210,9 @@ contract Round31Mode0EpisodeFixpointTest is BaseTest {
         IClearingHouse.PositionView memory a = clearingHouse.getPosition(victim, ETH_PERP);
         assertEq(a.fundingDebt, 0, "A debt not paid");
         assertFalse(clearingHouse.isLiquidatable(victim, ETH_PERP), "A not healthy");
-        assertEq(a.liquidationPenaltyOwed, 0, "A episode left open");
+        assertEq(clearingHouse.liquidationPenaltyOwedUnits(victim, ETH_PERP), 0, "A episode left open");
         assertEq(a.liquidationPenaltyCharged, 0, "A charged not reset");
-        assertEq(clearingHouse.getPosition(victim, MARKET_B).liquidationPenaltyOwed, 0, "B episode left open");
+        assertEq(clearingHouse.liquidationPenaltyOwedUnits(victim, MARKET_B), 0, "B episode left open");
         // Both owed shares were collected (one unit per 1e18 of value at a $1 quote price).
         assertGe(_protocolHeld() - protocolBefore, owedA + owedB, "owed shares not collected");
         assertFalse(clearingHouse.isLiquidatable(victim, MARKET_B), "B pushed into liquidation");
@@ -227,8 +229,8 @@ contract Round31Mode0EpisodeFixpointTest is BaseTest {
         clearingHouse.openPosition(ETH_PERP, false, uint128(sizeA), 0);
 
         assertEq(clearingHouse.getPosition(victim, ETH_PERP).size, 0, "A not closed");
-        assertEq(clearingHouse.getPosition(victim, ETH_PERP).liquidationPenaltyOwed, 0, "owedA stranded");
-        assertEq(clearingHouse.getPosition(victim, MARKET_B).liquidationPenaltyOwed, 0, "owedB not cleared");
+        assertEq(clearingHouse.liquidationPenaltyOwedUnits(victim, ETH_PERP), 0, "owedA stranded");
+        assertEq(clearingHouse.liquidationPenaltyOwedUnits(victim, MARKET_B), 0, "owedB not cleared");
         assertGe(_protocolHeld() - protocolBefore, owedA + owedB, "owed shares not collected");
     }
 }
@@ -287,7 +289,7 @@ contract Round31EpisodeEndSkipsQuoteOutageTest is BaseTest {
         clearingHouse.liquidate(alice, ETH_PERP, 20e18, 0);
         assertEq(getCollateralBalance(alice), 0, "USDC balance not emptied");
         assertGt(getPosition(alice).size, 0, "position fully closed");
-        assertGt(getPosition(alice).liquidationPenaltyOwed, 0, "no deferred penalty owed");
+        assertGt(clearingHouse.liquidationPenaltyOwedUnits(alice, ETH_PERP), 0, "no deferred penalty owed");
         assertGt(getPosition(alice).liquidationPenaltyCharged, 0, "no penalty charged");
 
         setOraclePrice(2_500e18);
@@ -296,7 +298,7 @@ contract Round31EpisodeEndSkipsQuoteOutageTest is BaseTest {
 
     function test_SettleFundingAndOtherTokenWithdrawSkipQuoteOutage() public {
         _setup();
-        uint256 owed = getPosition(alice).liquidationPenaltyOwed;
+        uint256 owed = clearingHouse.liquidationPenaltyOwedUnits(alice, ETH_PERP);
 
         vm.mockCallRevert(
             address(oracle), abi.encodeWithSignature("getPrice(string)", "USDC"), abi.encodeWithSelector(PRICE_IS_STALE)
@@ -304,23 +306,23 @@ contract Round31EpisodeEndSkipsQuoteOutageTest is BaseTest {
         clearingHouse.settleFunding(ETH_PERP, alice);
         // The running total resets, the owed share waits for the price.
         assertEq(getPosition(alice).liquidationPenaltyCharged, 0, "charged not reset");
-        assertEq(getPosition(alice).liquidationPenaltyOwed, owed, "owed share changed during outage");
+        assertEq(clearingHouse.liquidationPenaltyOwedUnits(alice, ETH_PERP), owed, "owed share changed during outage");
 
         vm.prank(alice);
         clearingHouse.withdraw(address(usdt), 500e18);
         assertEq(usdt.balanceOf(alice), 500e18, "USDT withdrawal failed during USDC outage");
-        assertEq(getPosition(alice).liquidationPenaltyOwed, owed, "owed share changed during outage");
+        assertEq(clearingHouse.liquidationPenaltyOwedUnits(alice, ETH_PERP), owed, "owed share changed during outage");
     }
 
     /// An oracle that returns 0 is skipped as well (no division by zero).
     function test_ZeroQuotePriceIsSkipped() public {
         _setup();
-        uint256 owed = getPosition(alice).liquidationPenaltyOwed;
+        uint256 owed = clearingHouse.liquidationPenaltyOwedUnits(alice, ETH_PERP);
         vm.mockCall(address(oracle), abi.encodeWithSignature("getPrice(string)", "USDC"), abi.encode(uint256(0)));
         clearingHouse.settleFunding(ETH_PERP, alice);
         vm.prank(alice);
         clearingHouse.withdraw(address(usdt), 500e18);
-        assertEq(getPosition(alice).liquidationPenaltyOwed, owed, "owed share changed during outage");
+        assertEq(clearingHouse.liquidationPenaltyOwedUnits(alice, ETH_PERP), owed, "owed share changed during outage");
     }
 
     /// Once the price is back the next action ends the episode.
@@ -334,7 +336,7 @@ contract Round31EpisodeEndSkipsQuoteOutageTest is BaseTest {
         vm.clearMockedCalls();
         vm.prank(alice);
         clearingHouse.withdraw(address(usdt), 1e18);
-        assertEq(getPosition(alice).liquidationPenaltyOwed, 0, "episode not ended after recovery");
+        assertEq(clearingHouse.liquidationPenaltyOwedUnits(alice, ETH_PERP), 0, "episode not ended after recovery");
     }
 }
 

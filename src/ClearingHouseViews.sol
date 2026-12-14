@@ -32,20 +32,24 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
     ///      position on a paused market. No keeper can liquidate a skipped position until its index or
     ///      market is back, so it does not block the call.
     ///      Mode 3 (withdraw, after the vault call) is mode 0 after a backing check: the balance left
-    ///      must stay worth the margin reserved on the token plus the protocol penalty shares its
-    ///      positions still owe (_owedPenaltyShares), else InsufficientQuoteCollateral. An episode
-    ///      whose end could not collect its share yet keeps the share backed until it does. With
-    ///      neither, the balance is not valued, so a token without positions leaves while its price
-    ///      is down.
+    ///      must still hold the penalty share units the account owes on the token (_owedUnits) and,
+    ///      without them, stay worth the margin reserved on the token, else
+    ///      InsufficientQuoteCollateral. A share not collected yet stays backed until it is paid.
+    ///      Without reserved margin the balance is not valued (the owed units are compared as units),
+    ///      so a token without positions leaves while its price is down.
     function hasLiquidatable(address account, address quoteToken, bytes32 skip, uint256 mode)
         public
         view
         returns (uint256 result)
     {
         if (mode == 3) {
-            uint256 keep = _reservedMarginForToken(account, quoteToken) + _owedPenaltyShares(account, quoteToken, skip);
-            if (keep != 0 && _quoteValueX18(quoteToken, ICollateralVault(vault).balanceOf(account, quoteToken)) < keep) {
-                revert InsufficientQuoteCollateral();
+            uint256 reserved = _reservedMarginForToken(account, quoteToken);
+            uint256 owed = _owedUnits(account, quoteToken, skip);
+            if (reserved != 0 || owed != 0) {
+                uint256 balance = ICollateralVault(vault).balanceOf(account, quoteToken);
+                if (balance < owed || (reserved != 0 && _quoteValueX18(quoteToken, balance - owed) < reserved)) {
+                    revert InsufficientQuoteCollateral();
+                }
             }
             mode = 0;
         }
@@ -160,7 +164,7 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
     ///      share first, and adds the tokens to the balance and their value to that market's margin;
     ///      a surplus share the payment does not cover, or a net debit plus the surplus share, is
     ///      paid up to the backed part of the paying market's margin plus the free collateral value
-    ///      net of the protocol penalty shares still owed on the quote token (_unowedBacking), the
+    ///      net of the penalty share units still owed on the quote token (_unowedBacking), the
     ///      rest staying as debt. Then that market's holding fee, as a separate debit under the same
     ///      rules (finding 26). Then markets left in debt are retried. Pending funding, surplus and
     ///      the holding fee are read from the vAMMs' current indices. The owed shares are held as
@@ -219,9 +223,9 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
         // (_replayVaultMove), so every debit and credit rounds as CollateralVault's does.
         r.idx = ICollateralVault(vault).lossIndex(r.quote);
         r.sh = ICollateralVault(vault).sharesOf(account, r.quote);
-        // Owed protocol penalty shares are kept out of every debit, as in ClearingHouseLogicBase._chargeFunding
+        // Owed penalty share units are kept out of every debit, as in ClearingHouseLogicBase._chargeFunding
         // (_unowedBacking): they are not free collateral that can pay funding.
-        r.owed = _owedPenaltyShares(account, r.quote, marketId);
+        r.owed = _owedUnits(account, r.quote, marketId);
         // Debt each market carries after the first pass: its unpaid funding plus its unpaid holding fee.
         uint256[] memory debt = new uint256[](n);
         // The funding rounding credit each market's position holds as the replay goes
@@ -349,6 +353,7 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
         uint256 idx;
         uint256 reserved;
         uint256 baseUnit;
+        // Penalty share units owed on the quote token (ClearingHouseLogicBase._owedUnits)
         uint256 owed;
         // What the last uncapped replayed debit paid beyond the debit (_replayDebit)
         uint256 excess;
@@ -391,8 +396,7 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
     ///      bounds the debit.
     function _replayDebit(FundingReplay memory r, uint256 i, uint256 debit) internal view returns (uint256) {
         uint256 balanceValue = r.bal == 0 ? 0 : _quoteValueX18(r.quote, r.bal);
-        uint256 value = balanceValue;
-        if (value > r.reserved) value -= r.owed < value - r.reserved ? r.owed : value - r.reserved;
+        uint256 value = _netOfOwed(r.quote, r.bal, balanceValue, r.reserved, r.owed);
         uint256 units = Calculations.mulDivRoundingUp(debit, r.baseUnit, 1e18);
         (uint256 paid,) = Calculations.fitDebit(
             r.sh, r.idx, units, _capUnits(r.quote, _capX18(r.margin[i], value, r.reserved), r.bal, balanceValue)
@@ -412,9 +416,9 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
     }
 
     /// @notice Free quote value the account can spend or move into margin: the value of its balance
-    ///         above the margin reserved on `quoteToken`, less the protocol penalty shares its positions
-    ///         on that token still owe (PositionView.liquidationPenaltyOwed, collected when their
-    ///         liquidation episode ends). Delegatecall target of ClearingHouse.addMargin.
+    ///         without the penalty share units it still owes on `quoteToken` (protocol shares and
+    ///         deferred keeper shares, ClearingHouseLogicBase._owedUnits), above the margin reserved on
+    ///         that token. Delegatecall target of ClearingHouse.addMargin.
     /// @dev `marketId`'s owed share is counted even when the position has just been closed and left
     ///      the account's active markets.
     function unowedFreeValue(address account, address quoteToken, bytes32 marketId) external view returns (uint256) {

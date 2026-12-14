@@ -99,7 +99,7 @@ contract AuditFixesPart2Review4eTest is BaseTest {
         // one capped liquidation call: the protocol's half stays owed
         vm.prank(liquidator);
         clearingHouse.liquidate(alice, ETH_PERP, ALICE_SIZE, 0);
-        uint256 owed = getPosition(alice).liquidationPenaltyOwed;
+        uint256 owed = clearingHouse.liquidationPenaltyOwedUnits(alice, ETH_PERP);
         assertGt(owed, 0, "nothing owed");
         assertGt(_free(), owed, "owed share not in free collateral");
 
@@ -119,7 +119,7 @@ contract AuditFixesPart2Review4eTest is BaseTest {
         vm.prank(alice);
         clearingHouse.closePosition(MARKET_Z, ALICE_Z_SIZE, 0);
         assertEq(clearingHouse.getPosition(alice, MARKET_Z).size, 0, "Z still open");
-        assertEq(getPosition(alice).liquidationPenaltyOwed, owed, "ETH episode ended by the Z close");
+        assertEq(clearingHouse.liquidationPenaltyOwedUnits(alice, ETH_PERP), owed, "ETH episode ended by the Z close");
 
         // a keeper settles the ETH market hourly, so alice's settlement debits three days of funding at once
         address keeper = makeAddr("funding keeper");
@@ -135,7 +135,7 @@ contract AuditFixesPart2Review4eTest is BaseTest {
         // the funding debit left the owed share alone, and the part of the funding it could not pay stays as
         // funding debt: the long is liquidatable, so the episode stays open with its owed share kept
         assertGt(getPosition(alice).fundingDebt, 0, "funding fully paid: the cap never bound");
-        assertEq(getPosition(alice).liquidationPenaltyOwed, owed, "episode ended with funding debt");
+        assertEq(clearingHouse.liquidationPenaltyOwedUnits(alice, ETH_PERP), owed, "episode ended with funding debt");
         assertGe(getCollateralBalance(alice), owed, "owed share spent by funding");
         assertTrue(isLiquidatable(alice), "long with funding debt not liquidatable");
         assertEq(clearingHouse.totalBadDebt(), badDebtBefore, "owed share recorded as bad debt");

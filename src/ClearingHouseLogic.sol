@@ -188,16 +188,14 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
         // A voluntary close ends the healthy position's penalty episode before the trade
         // (settleAccountFunding), collecting its owed share. A share still owed here was kept there
         // because a same-quote sibling's loss could not be measured, or the quote price could not be
-        // read. The position may not leave the active markets with it, where no backing check counts
-        // it any more: the close's own episode end (`kind` 3) moves it onto the unmeasured sibling,
-        // which keeps it owed and backed. Only while the quote price is unreadable does it stay, and
-        // the close waits for the price.
-        if (s1 == 0 && !isLiquidation && position.liquidationPenaltyOwed != 0) {
+        // read. The close's own episode end (`kind` 3) collects it if it now can, and otherwise keeps
+        // it owed to this market, listed for the account's later settlements on the token
+        // (ClearingHouseLiquidation._endPenaltyEpisode): the close is neither blocked nor forgives it.
+        if (s1 == 0 && !isLiquidation && liquidationPenaltyOwedUnits[account][marketId] != 0) {
             (bool ok, bytes memory ret) = address(this).call(
                 abi.encodeWithSignature("endPenaltyEpisode(address,bytes32,uint256)", account, marketId, uint256(3))
             );
             if (!ok) assembly ("memory-safe") { revert(add(ret, 32), mload(ret)) }
-            if (position.liquidationPenaltyOwed != 0) revert QuoteOracleUnavailable();
         }
         position.size = s1;
         // A voluntary trade happens only while the position is healthy: a later liquidation is a new
@@ -396,7 +394,7 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
                 }
             } else if (
                 tradeFee > 0 || !pureReduction
-                    || (m.feeBps == 0 && _owedPenaltyShares(account, m.quoteToken, marketId) != 0)
+                    || (m.feeBps == 0 && _owedUnits(account, m.quoteToken, marketId) != 0)
             ) {
                 _ensureAvailableCollateral(account, tradeFee, m.quoteToken, marketId);
             }
@@ -666,18 +664,19 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
         if (!ok) _bookPending(m.feeRouter, m.quoteToken, seized, false);
     }
 
-    /// @dev Requires quote collateral value >= reserved margin + amount. With amount 0 it still
-    /// checks that the reserved margin is fully backed.
-    /// @dev A voluntary trade's fee or margin reservation spends only free collateral net of the
-    ///      protocol penalty shares still owed on the quote token (as ClearingHouse.addMargin).
+    /// @dev Requires the quote balance, without the penalty share units still owed on the quote token
+    ///      (_owedUnits), to be worth at least the reserved margin + amount (as ClearingHouse.addMargin).
+    ///      With amount 0 it still checks that the reserved margin and the owed units are backed.
     function _ensureAvailableCollateral(address account, uint256 amount, address quoteToken, bytes32 marketId)
         internal
         view
     {
         uint256 quoteBalance = ICollateralVault(vault).balanceOf(account, quoteToken);
-        uint256 quoteValueX18 = _quoteValueX18(quoteToken, quoteBalance);
-        uint256 reservedForToken = _reservedMarginForToken(account, quoteToken);
-        if (!(quoteValueX18 >= reservedForToken + _owedPenaltyShares(account, quoteToken, marketId) + amount)) {
+        uint256 owed = _owedUnits(account, quoteToken, marketId);
+        if (
+            quoteBalance < owed
+                || _quoteValueX18(quoteToken, quoteBalance - owed) < _reservedMarginForToken(account, quoteToken) + amount
+        ) {
             revert InsufficientQuoteCollateral();
         }
     }

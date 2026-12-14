@@ -128,8 +128,8 @@ contract AuditFixesPart2Review26cTest is BaseTest {
     }
 
     function _owed() internal view returns (uint256) {
-        return getPosition(alice).liquidationPenaltyOwed
-            + clearingHouse.getPosition(alice, MARKET_Z).liquidationPenaltyOwed;
+        return clearingHouse.liquidationPenaltyOwedUnits(alice, ETH_PERP)
+            + clearingHouse.liquidationPenaltyOwedUnits(alice, MARKET_Z);
     }
 
     // alice's balance valued as margin (ClearingHouseLogicBase._quoteValueX18: haircut value capped at par)

@@ -48,10 +48,11 @@ abstract contract ClearingHouseLogicBase {
     mapping(address => IClearingHouse.ShortfallStats) internal shortfallStats; // slot 23
     mapping(bytes32 => uint256) internal holdingFeeIndexSecondsAt; // slot 24
     mapping(address => mapping(address => mapping(address => IClearingHouse.KeeperShare))) internal deferredKeeperShares; // slot 25
-    mapping(address => mapping(address => uint256)) internal _deferredKeeperTotal; // slot 26
+    mapping(address => mapping(address => uint256)) private _deprecatedDeferredKeeperTotal; // slot 26 (never read)
     mapping(address => mapping(bytes32 => uint256)) internal liquidationPenaltyOwedUnits; // slot 27
     mapping(bytes32 => uint256) internal fundingSurplusCarryX18; // slot 28
     mapping(address => mapping(address => address[])) internal _deferredKeepers; // slot 29
+    mapping(address => mapping(address => bytes32[])) internal _closedShareMarkets; // slot 30
 
     uint256 internal constant BPS_DENOMINATOR = 10_000;
     /// @dev Mirrors ClearingHouse.DEFAULT_LIQUIDATION_PRICE_BAND_BPS and MIN_LIQUIDATION_BAND_BPS.
@@ -514,47 +515,62 @@ abstract contract ClearingHouseLogicBase {
 
     // Moved from ClearingHouseLogic for size: shared by Logic and Views.
 
-    /// @dev Value of the account's quote-token balance above the margin reserved on that token.
-    function _freeQuoteValue(address account, address quoteToken) internal view returns (uint256) {
-        (uint256 value, uint256 reserved) = _quoteBacking(account, quoteToken);
-        return value > reserved ? value - reserved : 0;
-    }
-
-    /// @dev Penalty shares the account still owes on `quoteToken`: the protocol shares its positions
-    ///      owe (PositionView.liquidationPenaltyOwed, collected when their liquidation episode ends)
-    ///      and the keeper shares deferred while a sibling's loss could not be measured
-    ///      (deferredKeeperShares, paid by ClearingHouseLiquidation._settleKeeperShare). Both stay in
-    ///      free collateral until collected. `marketId`'s share is counted even when the position has
-    ///      just left the active markets.
-    function _owedPenaltyShares(address account, address quoteToken, bytes32 marketId)
-        internal
-        view
-        returns (uint256 owed)
-    {
-        owed = positions[account][marketId].liquidationPenaltyOwed + _deferredKeeperTotal[account][quoteToken];
+    /// @dev Token units the account still owes as penalty shares on `quoteToken`: the protocol shares
+    ///      of its positions (liquidationPenaltyOwedUnits: an open episode's share, collected when the
+    ///      episode ends, or a closed position's share listed in _closedShareMarkets) and the keeper
+    ///      shares deferred while a sibling's loss could not be measured (deferredKeeperShares). All
+    ///      stay in the balance until paid, and every check that keeps them out of free collateral
+    ///      values the balance without these units (_netOfOwed), so it reserves exactly what they take
+    ///      from the balance's value when they leave, at the quote price, haircut and par cap of the
+    ///      moment. `marketId`'s share is counted even when the position has just left the active
+    ///      markets.
+    function _owedUnits(address account, address quoteToken, bytes32 marketId) internal view returns (uint256 owed) {
+        owed = liquidationPenaltyOwedUnits[account][marketId];
         bytes32[] memory markets = _userActiveMarkets[account];
         for (uint256 i = 0; i < markets.length; i++) {
             if (markets[i] != marketId) {
-                uint256 o = positions[account][markets[i]].liquidationPenaltyOwed;
+                uint256 o = liquidationPenaltyOwedUnits[account][markets[i]];
                 if (o != 0 && _quoteOf(markets[i]) == quoteToken) owed += o;
             }
         }
+        // A listed market whose position was opened again is counted above, as an active market.
+        bytes32[] storage closed = _closedShareMarkets[account][quoteToken];
+        for (uint256 i = 0; i < closed.length; i++) {
+            bytes32 id = closed[i];
+            if (id != marketId && !_isMarketActive[account][id]) owed += liquidationPenaltyOwedUnits[account][id];
+        }
+        address[] storage keepers = _deferredKeepers[account][quoteToken];
+        for (uint256 i = 0; i < keepers.length; i++) {
+            owed += deferredKeeperShares[account][quoteToken][keepers[i]].units;
+        }
     }
 
-    /// @dev _quoteBacking with the balance value cut by the protocol penalty shares still owed on the
-    ///      quote token (_owedPenaltyShares), up to the value above the reserved margin: what a voluntary
-    ///      loss or a funding or holding-fee debit may spend leaves the owed shares free until their
-    ///      episode ends. Below the reserved margin nothing is cut.
+    /// @dev The value a debit or loss may spend of a balance of `balance` units worth `balanceValue`
+    ///      with `reserved` margin on it, when `owed` of its units are owed penalty shares
+    ///      (_owedUnits): the value of the balance without those units, as the balance is valued
+    ///      (_quoteValueX18), but never below the reserved margin. Below the reserved margin nothing is
+    ///      cut. Paying an owed unit therefore never changes this value.
+    function _netOfOwed(address quoteToken, uint256 balance, uint256 balanceValue, uint256 reserved, uint256 owed)
+        internal
+        view
+        returns (uint256 value)
+    {
+        value = balanceValue;
+        if (owed != 0 && value > reserved) {
+            uint256 net = balance > owed ? _quoteValueX18(quoteToken, balance - owed) : 0;
+            value = net > reserved ? net : reserved;
+        }
+    }
+
+    /// @dev _quoteBacking with the balance valued without the penalty shares still owed on the quote
+    ///      token (_owedUnits, _netOfOwed): what a voluntary loss or a funding or holding-fee debit may
+    ///      spend leaves the owed units in the balance until they are paid.
     function _unowedBacking(address account, address quoteToken, bytes32 marketId)
         internal
         view
         returns (uint256 value, uint256 reserved)
     {
-        (value, reserved) = _quoteBacking(account, quoteToken);
-        if (value > reserved) {
-            uint256 owed = _owedPenaltyShares(account, quoteToken, marketId);
-            value -= owed < value - reserved ? owed : value - reserved;
-        }
+        (, value,, reserved) = _debitBacking(account, quoteToken, marketId, true);
     }
 
     /// @dev Value of the account's quote-token balance and the margin reserved on that token.
@@ -793,9 +809,9 @@ abstract contract ClearingHouseLogicBase {
 
     /// @dev Debits up to `debitX18` of funding (converted at the fixed PnL rate, rounded up) from the
     /// account's vault balance, but never more than the backed part of the paying position's margin
-    /// plus the account's free collateral value net of the protocol penalty shares still owed on the
+    /// plus the account's free collateral value net of the penalty share units still owed on the
     /// quote token (_unowedBacking), so one position's funding never takes the collateral that backs
-    /// the account's other positions, nor an owed share that its episode's end must collect. The cap
+    /// the account's other positions, nor an owed share's units. The cap
     /// bounds what the balance keeps, measured as the vault values it (_capUnits): the balance left
     /// is worth at least its value before less the cap, so the other margins stay backed (or keep
     /// their backing ratio) to the value-wei. The paying margin is cut by the nominal margin the
@@ -855,10 +871,10 @@ abstract contract ClearingHouseLogicBase {
     }
 
     /// @dev The account's quote-token balance, its value (_quoteValueX18) and the backing a debit
-    ///      may spend (as _unowedBacking: the value, net of the owed penalty shares above the reserved
-    ///      margin when `netOwed`, and the reserved margin), read before the debit. Without `netOwed`
-    ///      `value` only tells whether the balance covers the reserved margin, which the owed shares
-    ///      never change.
+    ///      may spend (as _unowedBacking: the value of the balance without the owed penalty share units,
+    ///      not below the reserved margin, when `netOwed`, and the reserved margin), read before the
+    ///      debit. Without `netOwed` `value` only tells whether the balance covers the reserved margin,
+    ///      which the owed shares never change.
     function _debitBacking(address account, address quoteToken, bytes32 marketId, bool netOwed)
         internal
         view
@@ -867,11 +883,9 @@ abstract contract ClearingHouseLogicBase {
         available = ICollateralVault(vault).balanceOf(account, quoteToken);
         balanceValue = available == 0 ? 0 : _quoteValueX18(quoteToken, available);
         reserved = _reservedMarginForToken(account, quoteToken);
-        value = balanceValue;
-        if (netOwed && value > reserved) {
-            uint256 owed = _owedPenaltyShares(account, quoteToken, marketId);
-            value -= owed < value - reserved ? owed : value - reserved;
-        }
+        value = netOwed
+            ? _netOfOwed(quoteToken, available, balanceValue, reserved, _owedUnits(account, quoteToken, marketId))
+            : balanceValue;
     }
 
     /// @dev Value of the account's balance in `quoteToken` now (after a debit).
@@ -963,11 +977,15 @@ abstract contract ClearingHouseLogicBase {
         ledger[feeRouter][token] += amount;
     }
 
-    /// @dev Free quote value above the reserved margin, less the protocol penalty shares still owed
-    ///      on `quoteToken` (ClearingHouseViews.unowedFreeValue).
+    /// @dev Value of the account's balance in `quoteToken` without the penalty share units it still
+    ///      owes on the token (_owedUnits), above the margin reserved on it
+    ///      (ClearingHouseViews.unowedFreeValue).
     function _unowedFreeValue(address account, address quoteToken, bytes32 marketId) internal view returns (uint256) {
-        uint256 owed = _owedPenaltyShares(account, quoteToken, marketId);
-        uint256 free = _freeQuoteValue(account, quoteToken);
-        return free > owed ? free - owed : 0;
+        uint256 balance = ICollateralVault(vault).balanceOf(account, quoteToken);
+        uint256 owed = _owedUnits(account, quoteToken, marketId);
+        if (balance <= owed) return 0;
+        uint256 value = _quoteValueX18(quoteToken, balance - owed);
+        uint256 reserved = _reservedMarginForToken(account, quoteToken);
+        return value > reserved ? value - reserved : 0;
     }
 }

@@ -28,12 +28,9 @@ interface IClearingHouse {
         // liquidatable (after a liquidation, a top-up, at a settlement or before a trade). The cap
         // on penalties is set by liquidationSizeRef, not by this total.
         uint256 liquidationPenaltyCharged;
-        // Protocol share of the liquidation penalties of the current episode, in quote value (1e18), not
-        // yet collected: a liquidation call that leaves size open collects only the keeper's share, so
-        // the account's collateral still covers the loss of the later calls. Collected once the episode
-        // ends (the position closed or no longer liquidatable); what the account cannot pay then is
-        // dropped (protocol income is never insured, socialized or owed).
-        uint256 liquidationPenaltyOwed;
+        // Deprecated: the protocol's owed penalty share when it was booked at a value. Never read or
+        // written; the owed share is held in token units only (ClearingHouse.liquidationPenaltyOwedUnits).
+        uint256 deprecatedLiquidationPenaltyOwed;
         // Absolute size (base, 1e18) the position had at its first liquidation since its owner last
         // traded it, 0 if none. Each liquidation's penalty is capped at penaltyCap * filled /
         // liquidationSizeRef, so all the liquidations between two trades of the owner pay at most
@@ -89,13 +86,14 @@ interface IClearingHouse {
     }
 
     /// @notice A keeper's share of an account's liquidations on one quote token that was deferred
-    ///         because a sibling position's loss could not be measured (its index was down):
-    ///         its value as the balance checks valued it when booked (1e18), the token units it
-    ///         was booked from and when it was last added to. Paid to the keeper by the account's next
-    ///         settlement that can measure every loss on the token, or by claimKeeperShare (anyone);
-    ///         released DEFERRED_KEEPER_SHARE_EXPIRY after `deferredAt` if still unpaid.
+    ///         because a sibling position's loss could not be measured (its index was down): the
+    ///         token units owed to the keeper and when the share was last added to. Paid to the keeper
+    ///         by the account's next settlement that can measure every loss on the token, or by
+    ///         claimKeeperShare (anyone); released DEFERRED_KEEPER_SHARE_EXPIRY after `deferredAt` if
+    ///         still unpaid. `deprecatedValueX18` is never read or written (shares were once booked at
+    ///         a value as well).
     struct KeeperShare {
-        uint128 valueX18;
+        uint128 deprecatedValueX18;
         uint128 units;
         uint64 deferredAt;
     }
@@ -157,17 +155,16 @@ interface IClearingHouse {
     event LiquidationPriceBandSet(bytes32 indexed marketId, uint256 bandBps);
     event VaultUpdated(address indexed oldVault, address indexed newVault);
     event LegacyVaultWithdrawal(address indexed user, address indexed legacyVault, address indexed token, uint256 amount, uint256 received);
-    /// @notice A closing position's owed protocol penalty share moved onto a same-quote sibling whose
-    ///         loss could not be measured, to be collected when that sibling's episode ends.
-    event PenaltyShareMoved(address indexed account, bytes32 indexed fromMarket, bytes32 indexed toMarket, uint256 valueX18);
-    /// @notice A keeper's share deferred while a sibling's loss could not be measured.
-    event KeeperShareDeferred(
-        address indexed account, address indexed quoteToken, address indexed keeper, uint256 valueX18, uint256 units
-    );
+    /// @notice A position closed while its owed protocol penalty share (`units`) could not be
+    ///         collected; the share stays owed to that market's fee router and is paid by a later
+    ///         settlement of the account on the market's quote token.
+    event PenaltyShareKept(address indexed account, bytes32 indexed marketId, uint256 units);
+    /// @notice A keeper's share (`units`) deferred while a sibling's loss could not be measured.
+    event KeeperShareDeferred(address indexed account, address indexed quoteToken, address indexed keeper, uint256 units);
     /// @notice A deferred keeper share paid out (`units`; what the cap left of it).
     event KeeperShareClaimed(address indexed account, address indexed quoteToken, address indexed keeper, uint256 units);
-    /// @notice What was left unpaid of a deferred keeper share released to the account at its expiry.
-    event KeeperShareReleased(address indexed account, address indexed quoteToken, address indexed keeper, uint256 valueX18);
+    /// @notice The units left unpaid of a deferred keeper share released to the account at its expiry.
+    event KeeperShareReleased(address indexed account, address indexed quoteToken, address indexed keeper, uint256 units);
     event LiquidationExecuted(
         bytes32 indexed marketId,
         address indexed liquidator,

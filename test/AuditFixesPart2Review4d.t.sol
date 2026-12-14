@@ -131,7 +131,7 @@ contract AuditFixesPart2Review4dTest is BaseTest {
         // one capped liquidation call: the protocol's half stays owed and the long stays liquidatable
         vm.prank(liquidator);
         clearingHouse.liquidate(alice, ETH_PERP, ALICE_SIZE, 0);
-        uint256 owed = getPosition(alice).liquidationPenaltyOwed;
+        uint256 owed = clearingHouse.liquidationPenaltyOwedUnits(alice, ETH_PERP);
         assertGt(owed, 0, "nothing owed");
         assertNotEq(getPosition(alice).size, 0, "closed");
         assertTrue(isLiquidatable(alice), "healthy after one call");
@@ -144,7 +144,7 @@ contract AuditFixesPart2Review4dTest is BaseTest {
             require(price < 2_100e18, "never healthy");
             setOraclePrice(price);
         }
-        assertEq(getPosition(alice).liquidationPenaltyOwed, owed, "episode ended");
+        assertEq(clearingHouse.liquidationPenaltyOwedUnits(alice, ETH_PERP), owed, "episode ended");
         uint256 badDebtBefore = clearingHouse.totalBadDebt();
         uint256 freeBefore = _free();
 
@@ -161,12 +161,12 @@ contract AuditFixesPart2Review4dTest is BaseTest {
         // the close lost at most Z's margin plus the free collateral net of the owed share
         assertLe(loss, marginZ + freeBefore - owed, "close spent the owed share");
         assertGe(_free(), owed, "owed share no longer backed by free collateral");
-        assertEq(getPosition(alice).liquidationPenaltyOwed, owed, "episode ended by the close");
+        assertEq(clearingHouse.liquidationPenaltyOwedUnits(alice, ETH_PERP), owed, "episode ended by the close");
 
         // the episode ends at the next settlement and collects the owed share in full
         uint256 routerBefore = usdc.balanceOf(address(feeRouter)) + insuranceFund.totalReceived();
         clearingHouse.settleFunding(ETH_PERP, alice);
-        assertEq(getPosition(alice).liquidationPenaltyOwed, 0, "episode not ended");
+        assertEq(clearingHouse.liquidationPenaltyOwedUnits(alice, ETH_PERP), 0, "episode not ended");
         assertEq(clearingHouse.totalBadDebt(), badDebtBefore, "owed share recorded as bad debt");
         assertGt(usdc.balanceOf(address(feeRouter)) + insuranceFund.totalReceived(), routerBefore, "owed share not routed");
     }

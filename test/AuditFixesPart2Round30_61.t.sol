@@ -305,7 +305,7 @@ contract Round30SettlementFinalityTest is BaseTest {
 
         vm.prank(liquidator);
         clearingHouse.liquidate(victim, MARKET_B, 10e18, 0);
-        uint256 owedB = clearingHouse.getPosition(victim, MARKET_B).liquidationPenaltyOwed;
+        uint256 owedB = clearingHouse.liquidationPenaltyOwedUnits(victim, MARKET_B);
         assertGt(owedB, 0, "B has no deferred liquidationPenaltyOwed");
         assertTrue(clearingHouse.isLiquidatable(victim, MARKET_B), "B episode ended during partial liq");
 
@@ -343,7 +343,7 @@ contract Round30SettlementFinalityTest is BaseTest {
         clearingHouse.settleFunding(ETH_PERP, victim);
         uint256 debtA0 = clearingHouse.getPosition(victim, ETH_PERP).fundingDebt;
         assertEq(clearingHouse.getPosition(victim, ETH_PERP).margin, 0, "A margin not spent");
-        assertGt(clearingHouse.getPosition(victim, MARKET_B).liquidationPenaltyOwed, 0, "B owed cleared early");
+        assertGt(clearingHouse.liquidationPenaltyOwedUnits(victim, MARKET_B), 0, "B owed cleared early");
 
         // Ensure free collateral equals B's owed protocol penalty share (blocked from A by owedB)
         uint256 reservedB = clearingHouse._totalReservedMargin(victim);
@@ -396,7 +396,7 @@ contract Round30SettlementFinalityTest is BaseTest {
             } catch {}
         }
         assertTrue(toppedUp, "no top-up");
-        assertEq(clearingHouse.getPosition(victim, MARKET_B).liquidationPenaltyOwed, 0, "B episode did not end");
+        assertEq(clearingHouse.liquidationPenaltyOwedUnits(victim, MARKET_B), 0, "B episode did not end");
         uint256 debtA1 = clearingHouse.getPosition(victim, ETH_PERP).fundingDebt;
         assertEq(debtA0 - debtA1, depositAmt, "freed collateral did not pay A debt in the same call");
         uint256 bal1 = getCollateralBalance(victim);
@@ -429,7 +429,7 @@ contract Round30SettlementFinalityTest is BaseTest {
         int256 mB0
     ) internal {
         assertEq(clearingHouse.getPosition(victim, ETH_PERP).fundingDebt, debtA0, "A debt moved");
-        assertEq(clearingHouse.getPosition(victim, MARKET_B).liquidationPenaltyOwed, owedB, "B owed moved");
+        assertEq(clearingHouse.liquidationPenaltyOwedUnits(victim, MARKET_B), owedB, "B owed moved");
         assertEq(getCollateralBalance(victim), bal0, "balance moved");
         assertEq(clearingHouse.getMarginRatio(victim, ETH_PERP), ratio0, "margin ratio diverged");
         (uint256 dA, int256 mA) = _sm(ETH_PERP);

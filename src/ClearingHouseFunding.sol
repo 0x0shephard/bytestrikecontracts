@@ -119,9 +119,10 @@ contract ClearingHouseFunding is ClearingHouseLogicBase {
     ///      the same block changes nothing.
     ///      Mode 4 (withdraw) is mode 0 with the withdrawn token passed in `marketId`. In modes 0 (with
     ///      a market), 1 and 4 the keeper shares deferred on the quote token (`marketId`'s, or the
-    ///      withdrawn token) are then paid, or released once expired (ClearingHouse.settleKeeperShares),
-    ///      before any episode ends, so a share is settled at the account's next action on the token
-    ///      and never needs its keeper to claim it.
+    ///      withdrawn token) are then released once expired or paid, and the protocol shares of
+    ///      closed positions on it paid (ClearingHouse.settleKeeperShares), before any episode ends,
+    ///      so a share is settled at the account's next action on the token and never needs anyone
+    ///      to claim it.
     function settleAccountFunding(address account, bytes32 marketId, uint256 mode) external {
         address quote;
         if (mode == 4) {
@@ -146,7 +147,10 @@ contract ClearingHouseFunding is ClearingHouseLogicBase {
         }
         // Not in a public settlement (mode 2), which the health views replay, nor in a liquidation's
         // (mode 3).
-        if (mode < 2 && quote != address(0) && _deferredKeeperTotal[account][quote] != 0) {
+        if (
+            mode < 2 && quote != address(0)
+                && (_deferredKeepers[account][quote].length != 0 || _closedShareMarkets[account][quote].length != 0)
+        ) {
             IClearingHouseSelfCalls(address(this)).settleKeeperShares(account, quote);
         }
         bool debt;
@@ -183,11 +187,11 @@ contract ClearingHouseFunding is ClearingHouseLogicBase {
     ///      (anything charged or owed). True if the episode's owed share was settled.
     function _endPenaltyEpisodeIfOpen(address account, bytes32 marketId, uint256 kind) internal returns (bool) {
         IClearingHouse.PositionView storage position = positions[account][marketId];
-        uint256 owed = position.liquidationPenaltyOwed;
+        uint256 owed = liquidationPenaltyOwedUnits[account][marketId];
         if (position.liquidationPenaltyCharged != 0 || owed != 0) {
             IClearingHouseSelfCalls(address(this)).endPenaltyEpisode(account, marketId, kind);
         }
-        return owed != 0 && position.liquidationPenaltyOwed == 0;
+        return owed != 0 && liquidationPenaltyOwedUnits[account][marketId] == 0;
     }
 
     /// @dev Brings the market's holding fee index up to the vAMM's funding clock: the current rate is

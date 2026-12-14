@@ -125,7 +125,7 @@ contract AuditFixesPart2Rescan4Test is BaseTest {
         clearingHouse.liquidate(alice, ETH_PERP, 50e18, 0);
         IClearingHouse.PositionView memory a = clearingHouse.getPosition(alice, ETH_PERP);
         IClearingHouse.PositionView memory b = clearingHouse.getPosition(alice, B_PERP);
-        emit log_named_uint("owed", a.liquidationPenaltyOwed);
+        emit log_named_uint("owed", clearingHouse.liquidationPenaltyOwedUnits(alice, ETH_PERP));
         emit log_named_uint("A margin", a.margin);
         emit log_named_uint("B margin", b.margin);
         emit log_named_uint("free", freeValue());
@@ -163,7 +163,7 @@ contract AuditFixesPart2Rescan4Test is BaseTest {
         clearingHouse.depositMargin(ETH_PERP, 1);
         a = clearingHouse.getPosition(alice, ETH_PERP);
         emit log_named_uint("A margin after target settle", a.margin);
-        emit log_named_uint("A owed after target settle", a.liquidationPenaltyOwed);
+        emit log_named_uint("A owed after target settle", clearingHouse.liquidationPenaltyOwedUnits(alice, ETH_PERP));
         oracle.setSymbolPrice("USDC", 999_700_000_000_000_000);
         emit log_named_uint("free after price", vault.getTokenValueX18(address(usdc), vault.balanceOf(alice, address(usdc))) - clearingHouse._totalReservedMargin(alice));
         uint256 absSize = uint256(a.size);
@@ -174,12 +174,9 @@ contract AuditFixesPart2Rescan4Test is BaseTest {
         uint256 topup = (topupX18 + 1e12 - 1) / 1e12;
         emit log_named_uint("topup", topup);
         uint256 badBefore = clearingHouse.totalBadDebt();
-        // The owed share is booked at the haircut value of the protocol's units (finding 4), and the
-        // episode end collects the fewest units worth it after the 1% haircut, but never more than
-        // the units it was booked from. The quote price has fallen since the booking (at par), so
-        // the cap binds: the protocol gets its booked units, the inversion at par.
-        uint256 owedGross = (a.liquidationPenaltyOwed * 10_000 + 9_899) / 9_900;
-        uint256 penaltyUnits = (owedGross * U + 1e18 - 1) / 1e18;
+        // The owed share is held in token units only, and the episode end collects exactly those
+        // units, whatever the quote price has done since the booking.
+        uint256 penaltyUnits = clearingHouse.liquidationPenaltyOwedUnits(alice, ETH_PERP);
         // No settleFunding(B) first: the top-up itself settles the sibling before the episode closes,
         // so the whole owed share is collected against the updated backing.
         vm.recordLogs();
@@ -192,7 +189,7 @@ contract AuditFixesPart2Rescan4Test is BaseTest {
             vammB.currentCumulativeShortPayPerUnitX18(),
             "sibling funding not settled"
         );
-        assertEq(clearingHouse.getPosition(alice, ETH_PERP).liquidationPenaltyOwed, 0);
+        assertEq(clearingHouse.liquidationPenaltyOwedUnits(alice, ETH_PERP), 0);
     }
     function test_SetRiskParams_RejectsFullAllowance() public {
         vm.startPrank(admin);

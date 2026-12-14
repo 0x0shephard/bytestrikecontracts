@@ -118,7 +118,7 @@ contract ProtocolPenaltyRespectsOpenLossesTest is BaseTest {
         vm.prank(liquidator);
         clearingHouse.liquidate(alice, ETH_PERP, SIZE_A, 0);
         assertEq(clearingHouse.getPosition(alice, ETH_PERP).size, 0, "A not closed in one call");
-        assertEq(clearingHouse.getPosition(alice, ETH_PERP).liquidationPenaltyOwed, 0, "owed share not cleared");
+        assertEq(clearingHouse.liquidationPenaltyOwedUnits(alice, ETH_PERP), 0, "owed share not cleared");
 
         // Both penalty shares are capped by _openLossUnits: neither the keeper nor the protocol is
         // paid out of collateral B's open losses need
@@ -207,7 +207,7 @@ contract ProtocolPenaltyRespectsOpenLossesTest is BaseTest {
         vm.prank(liquidator);
         clearingHouse.liquidate(alice, ETH_PERP, SIZE_A / 4, 0);
         assertTrue(clearingHouse.isLiquidatable(alice, ETH_PERP), "A no longer liquidatable");
-        assertGt(clearingHouse.getPosition(alice, ETH_PERP).liquidationPenaltyOwed, 0, "nothing owed");
+        assertGt(clearingHouse.liquidationPenaltyOwedUnits(alice, ETH_PERP), 0, "nothing owed");
 
         // A recovers; B is still bankrupt
         setOraclePrice(INITIAL_ETH_PRICE);
@@ -220,7 +220,7 @@ contract ProtocolPenaltyRespectsOpenLossesTest is BaseTest {
         vm.prank(carol);
         clearingHouse.settleFunding(ETH_PERP, alice);
 
-        assertEq(clearingHouse.getPosition(alice, ETH_PERP).liquidationPenaltyOwed, 0, "owed share not cleared");
+        assertEq(clearingHouse.liquidationPenaltyOwedUnits(alice, ETH_PERP), 0, "owed share not cleared");
         assertEq(clearingHouse.getPosition(alice, ETH_PERP).liquidationPenaltyCharged, 0, "episode not ended");
         assertEq(usdc.balanceOf(address(feeRouter)), routerBefore, "protocol penalty taken from bankrupt sibling's collateral");
         assertEq(getCollateralBalance(alice), aliceBefore, "balance debited");

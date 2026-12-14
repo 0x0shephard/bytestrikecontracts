@@ -115,7 +115,7 @@ contract AuditFixesPart2Review4bTest is BaseTest {
         }
         assertTrue(cured, "no top-up cured the position");
         assertEq(getPosition(alice).liquidationPenaltyCharged, 0, "running total not reset on cure");
-        assertEq(getPosition(alice).liquidationPenaltyOwed, 0, "owed share not collected on cure");
+        assertEq(clearingHouse.liquidationPenaltyOwedUnits(alice, ETH_PERP), 0, "owed share not collected on cure");
     }
 
     function test_ProtocolShareOwedUntilEpisodeEnds() public {
@@ -126,7 +126,7 @@ contract AuditFixesPart2Review4bTest is BaseTest {
         assertGt(firstShare, 0);
         // only the keeper's half was collected; the protocol's half is owed
         assertEq(_routed(vm.getRecordedLogs()), 0, "protocol share collected while size stays open");
-        assertEq(getPosition(alice).liquidationPenaltyOwed, firstShare, "share not owed");
+        assertEq(clearingHouse.liquidationPenaltyOwedUnits(alice, ETH_PERP), firstShare, "share not owed");
 
         // the chain ends: the owed shares are collected in full (alice has spare collateral)
         _restoreMark();
@@ -134,7 +134,7 @@ contract AuditFixesPart2Review4bTest is BaseTest {
         liquidateFully(alice, ETH_PERP, restorer);
         Vm.Log[] memory logs = vm.getRecordedLogs();
         assertEq(getPosition(alice).size, 0, "not closed");
-        assertEq(getPosition(alice).liquidationPenaltyOwed, 0, "owed share left");
+        assertEq(clearingHouse.liquidationPenaltyOwedUnits(alice, ETH_PERP), 0, "owed share left");
         uint256 shares = firstShare;
         for (uint256 i = 0; i < logs.length; i++) {
             if (logs[i].emitter == address(clearingHouse) && logs[i].topics[0] == IClearingHouse.LiquidationExecuted.selector) {
@@ -159,6 +159,6 @@ contract AuditFixesPart2Review4bTest is BaseTest {
         // the insurance fund paid for the chain, so none of alice's collateral went to the protocol's share
         assertGt(insuranceFund.totalPaid(), fundBefore, "insurance fund paid nothing");
         assertEq(_routed(logs), 0, "protocol share collected while the fund pays");
-        assertEq(getPosition(alice).liquidationPenaltyOwed, 0, "owed share left");
+        assertEq(clearingHouse.liquidationPenaltyOwedUnits(alice, ETH_PERP), 0, "owed share left");
     }
 }

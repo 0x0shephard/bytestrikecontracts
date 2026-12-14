@@ -12,8 +12,8 @@ import {ICollateralVault} from "../src/Interfaces/ICollateralVault.sol";
 ///           the share of the cap left for its size, and no settlement timing changes a penalty;
 ///         - the keeper's share is never taken from free collateral that backs protocol shares
 ///           earlier calls left owed;
-///         - an owed share is booked at the haircut, par-capped value of its units, the value every
-///           backing check subtracts.
+///         - an owed share is held as its token units, which every backing check keeps out of the
+///           balance it values (haircut and par cap included).
 contract AuditFixesPart2Round32_4Test is BaseTest {
     uint256 internal constant CAP = 5e18;
     uint256 internal constant LOW_INDEX = 1_930e18;
@@ -126,7 +126,7 @@ contract AuditFixesPart2Round32_4Test is BaseTest {
         assertTrue(isLiquidatable(alice));
 
         _liquidate(alice, SIZE / 2);
-        uint256 owed1 = getPosition(alice).liquidationPenaltyOwed;
+        uint256 owed1 = clearingHouse.liquidationPenaltyOwedUnits(alice, ETH_PERP);
         assertGt(owed1, 0, "no owed share");
         uint256 routerBefore = _routerTotal();
         uint256 keeperBefore = vault.balanceOf(liquidator, address(usdc));
@@ -141,9 +141,10 @@ contract AuditFixesPart2Round32_4Test is BaseTest {
         assertGe(toRouter, expectedRouter, "keeper took the earlier owed share");
     }
 
-    /// @dev Under a haircut the owed share is the haircut value of its units, which the episode end
-    ///      collects in full.
-    function test_OwedShareBookedAtHaircutValue() public {
+    /// @dev Under a haircut the owed share is still exactly the protocol's units of the penalty
+    ///      (units / 2 against the keeper's units - units / 2), and the free value a top-up may use is
+    ///      the haircut value of the balance without those units above the reserved margin.
+    function test_OwedShareHeldInUnitsUnderHaircut() public {
         vm.startPrank(admin);
         ICollateralVault.CollateralConfig memory cfg = vault.getConfig(address(usdc));
         cfg.haircutBps = 100;
@@ -152,7 +153,7 @@ contract AuditFixesPart2Round32_4Test is BaseTest {
 
         fundAndDeposit(alice, 3_000e18);
         vm.prank(alice);
-        clearingHouse.openPosition(ETH_PERP, true, SIZE, 0);
+        clearingHouse.openPosition(ETH_PERP, true, SIZE, 0, block.timestamp);
         setOraclePrice(1_930e18);
         assertTrue(isLiquidatable(alice));
         uint256 keeperBefore = vault.balanceOf(liquidator, address(usdc));
@@ -160,15 +161,19 @@ contract AuditFixesPart2Round32_4Test is BaseTest {
         uint256 keeperUnits = vault.balanceOf(liquidator, address(usdc)) - keeperBefore;
         IClearingHouse.PositionView memory p = getPosition(alice);
         assertGt(p.size, 0);
-        uint256 owed = p.liquidationPenaltyOwed;
-        assertGt(owed, 0);
-        // units / 2 of the penalty's units are owed (keeperUnits = units - units / 2), at the vault's
-        // haircut value (the price is par, so the par cap does not bind)
-        uint256 atKeeper = vault.getTokenValueX18(address(usdc), keeperUnits);
-        uint256 belowKeeper = vault.getTokenValueX18(address(usdc), keeperUnits - 1);
-        assertTrue(owed == atKeeper || owed == belowKeeper, "owed not at haircut value");
-        // The raw value of those units is more than what was booked
-        assertLt(owed, belowKeeper * 10_000 / 9_900 - 1, "owed at the raw value");
+        uint256 owed = clearingHouse.liquidationPenaltyOwedUnits(alice, ETH_PERP);
+        assertTrue(owed == keeperUnits || owed + 1 == keeperUnits, "owed not the protocol's units");
+        // A top-up may use the haircut value of the balance without the owed units above the margin
+        uint256 rest = vault.balanceOf(alice, address(usdc)) - owed;
+        uint256 free = vault.getTokenValueX18(address(usdc), rest) - clearingHouse._totalReservedMargin(alice);
+        setOraclePrice(INITIAL_ETH_PRICE);
+        uint256 snap = vm.snapshotState();
+        vm.prank(alice);
+        vm.expectRevert();
+        clearingHouse.addMargin(ETH_PERP, free + 1);
+        vm.revertToState(snap);
+        vm.prank(alice);
+        clearingHouse.addMargin(ETH_PERP, free);
     }
 
     /// @dev If the quote price falls after an owed share was booked, the episode end collects at most
@@ -184,7 +189,7 @@ contract AuditFixesPart2Round32_4Test is BaseTest {
         uint256 keeperBefore = vault.balanceOf(liquidator, address(usdc));
         _liquidate(alice, SIZE / 2);
         uint256 keeperUnits = vault.balanceOf(liquidator, address(usdc)) - keeperBefore;
-        uint256 owed = getPosition(alice).liquidationPenaltyOwed;
+        uint256 owed = clearingHouse.liquidationPenaltyOwedUnits(alice, ETH_PERP);
         assertGt(owed, 0, "no owed share");
 
         // The quote token falls to 0.8 and the position recovers
@@ -193,7 +198,7 @@ contract AuditFixesPart2Round32_4Test is BaseTest {
         assertFalse(isLiquidatable(alice), "still liquidatable");
         uint256 before = vault.balanceOf(alice, address(usdc));
         clearingHouse.settleFunding(ETH_PERP, alice);
-        assertEq(getPosition(alice).liquidationPenaltyOwed, 0, "episode not ended");
+        assertEq(clearingHouse.liquidationPenaltyOwedUnits(alice, ETH_PERP), 0, "episode not ended");
         uint256 collected = before - vault.balanceOf(alice, address(usdc));
         assertGt(collected, 0, "nothing collected");
         // The protocol's units are units / 2, at most the keeper's units - units / 2

@@ -90,7 +90,7 @@ contract AuditFixesPart2Review4cTest is BaseTest {
 
     function test_LaterPenaltyDoesNotSpendOwedShare() public {
         _liquidateOnce();
-        uint256 owed = getPosition(alice).liquidationPenaltyOwed;
+        uint256 owed = clearingHouse.liquidationPenaltyOwedUnits(alice, ETH_PERP);
         assertGt(owed, 0, "nothing owed");
         assertTrue(isLiquidatable(alice), "healthy after one call");
 
@@ -100,13 +100,13 @@ contract AuditFixesPart2Review4cTest is BaseTest {
         vm.prank(liquidator);
         clearingHouse.liquidate(alice, ETH_PERP, uint128(uint256(size)), 0);
         assertNotEq(getPosition(alice).size, 0, "closed");
-        owed = getPosition(alice).liquidationPenaltyOwed;
+        owed = clearingHouse.liquidationPenaltyOwedUnits(alice, ETH_PERP);
         assertGe(_free(), owed, "owed shares spent by a later penalty");
     }
 
     function test_AddMarginCannotMoveOwedShare() public {
         _liquidateOnce();
-        uint256 owed = getPosition(alice).liquidationPenaltyOwed;
+        uint256 owed = clearingHouse.liquidationPenaltyOwedUnits(alice, ETH_PERP);
         uint256 free = _free();
         assertGt(owed, 0, "nothing owed");
         assertGt(free, owed, "owed share not in free collateral");
@@ -126,7 +126,7 @@ contract AuditFixesPart2Review4cTest is BaseTest {
 
     function test_MinimalCureCollectsOwedShareInFull() public {
         _liquidateOnce();
-        uint256 owed = getPosition(alice).liquidationPenaltyOwed;
+        uint256 owed = clearingHouse.liquidationPenaltyOwedUnits(alice, ETH_PERP);
         uint256 free = _free();
         assertGt(free, owed, "owed share not in free collateral");
 
@@ -159,7 +159,7 @@ contract AuditFixesPart2Review4cTest is BaseTest {
         assertNotEq(getPosition(alice).size, 0, "closed");
 
         // the episode ended with size open just above maintenance: the owed share was collected in full
-        assertEq(getPosition(alice).liquidationPenaltyOwed, 0, "owed share left");
+        assertEq(clearingHouse.liquidationPenaltyOwedUnits(alice, ETH_PERP), 0, "owed share left");
         assertEq(clearingHouse.totalBadDebt(), badDebtBefore, "owed share recorded as bad debt");
         assertEq(_routed(logs), owed, "owed share not routed");
     }

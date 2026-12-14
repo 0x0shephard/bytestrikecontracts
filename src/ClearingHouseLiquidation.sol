@@ -45,11 +45,12 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
 
     /// @dev What the account's open positions on a quote token need before a penalty share may be
     ///      paid from its balance (_lossRoom): `need` token units, or type(uint256).max while the
-    ///      loss of the position in `unmeasured` cannot be measured. `known` is false when not read yet.
+    ///      loss of a position cannot be measured. `open` is true when the account holds an open
+    ///      position on the token. `known` is false when not read yet.
     struct LossRoom {
         bool known;
+        bool open;
         uint256 need;
-        bytes32 unmeasured;
     }
 
     // =========================================================================
@@ -134,13 +135,11 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
         // Penalty on the filled size at the pre-trade risk price, capped at the filled share of
         // penaltyCap (PositionView.liquidationSizeRef). Free collateral pays first, then surplus margin on the account's other
         // positions; only the part neither covers is taken from the margin of the size that stays open.
-        // The keeper's share comes back in token units and the protocol's (deferred) share in value:
-        // the capped penalty is converted to units once and then divided, and the protocol's share
-        // is collected at most at the units allocated to it (_endPenaltyEpisode), so the two shares
-        // never collect more than it.
+        // Both shares come back in token units: the capped penalty is converted to units once and
+        // then divided, and each share is paid at most its units, so the two never collect more.
         (uint256 notional, uint256 penalty, uint256 liqIncentiveInQuote, uint256 routeUnits) =
             _chargeLiquidationPenalty(account, marketId, m.quoteToken, m.feeRouter, filled, riskPrice, absSizeBefore);
-        // The protocol's share in value, as booked (_quoteValueX18 of its units).
+        // The protocol's share in value, for the event only (_quoteValueX18 of its units).
         uint256 routeAmount = _quoteValueX18(m.quoteToken, routeUnits);
         // The keeper's share is paid only from what the account has left after the loss and the
         // funding; what it cannot pay is not owed and the insurance fund does not top it up.
@@ -152,17 +151,17 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
         // never paid out of collateral those losses need, which the waterfall would otherwise make
         // good. The protocol's share is capped the same way when the episode ends, from the same
         // reading (_lossRoom, read once per liquidation).
-        // The penalty shares earlier calls of the account's episodes left owed stay in free collateral
-        // for those episodes' ends: the keeper is paid only from free collateral above their units.
-        // This call's own protocol share is booked on the position only while size stays open.
+        // The penalty share units earlier calls of the account's episodes left owed stay in the
+        // balance until paid: the keeper is paid only from free collateral above them. This call's
+        // own protocol share is booked on the position only while size stays open.
         LossRoom memory room = _lossRoom(account, m.quoteToken);
         if (room.need == type(uint256).max) {
             // A sibling's loss cannot be measured (its index is down): the keeper's share is deferred
-            // instead of paid, and kept in free collateral like an owed protocol share until it is
-            // paid to the keeper once every loss on the token can be measured (by the account's next
-            // settlement on the token or claimKeeperShare, capped as above) or released at its
-            // expiry (_settleKeeperShare). The keeper keeps its incentive to liquidate during the
-            // outage, and a bankrupt sibling's loss still comes first.
+            // in token units instead of paid, and kept in the balance like an owed protocol share
+            // until it is paid to the keeper once every loss on the token can be measured (by the
+            // account's next settlement on the token or claimKeeperShare, capped as above) or
+            // released at its expiry (_settleDeferredShares). The keeper keeps its incentive to
+            // liquidate during the outage, and a bankrupt sibling's loss still comes first.
             _deferKeeperShare(account, m.quoteToken, liqIncentiveInQuote);
         } else if (liqIncentiveInQuote != 0) {
             _collectQuote(
@@ -170,7 +169,7 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
                 msg.sender,
                 m.quoteToken,
                 _capToRoom(account, m.quoteToken, room.need, liqIncentiveInQuote),
-                _owedPenaltyShares(account, m.quoteToken, marketId) - (position.size != 0 ? routeAmount : 0)
+                _owedUnits(account, m.quoteToken, marketId) - (position.size != 0 ? routeUnits : 0)
             );
         }
 
@@ -189,7 +188,8 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
 
         // The episode ends once the position is healthy again (or closed): the protocol's owed share is
         // collected and the next episode gets a full cap. A call that closes the position passes its
-        // own share's units here instead of booking them (_chargeLiquidationPenalty).
+        // own share's units here instead of booking them (_chargeLiquidationPenalty); if they cannot
+        // be collected now they stay owed to this market (_endPenaltyEpisode).
         _endPenaltyEpisode(account, marketId, 0, m, room, position.size != 0 ? 0 : routeUnits);
 
         emit IClearingHouse.LiquidationExecuted(
@@ -338,10 +338,11 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
     ///      the filled size at the pre-trade risk price, and capped at penaltyCap times the filled
     ///      share of the size the position had at its first liquidation since its owner last traded
     ///      it (PositionView.liquidationSizeRef), so liquidations split over several calls, or
-    ///      repeated after an unobserved recovery, pay no more than one done at once. Returns the keeper's share in
-    ///      token units and the protocol's share in value, which it adds to the position's owed share. Free collateral (which holds
-    ///      the closed slice's released margin) pays first, except the protocol shares earlier calls
-    ///      of the account's episodes left owed, which stay there until those episodes end. What it cannot cover is drawn from surplus
+    ///      repeated after an unobserved recovery, pay no more than one done at once. Returns the
+    ///      keeper's and the protocol's shares in token units, adding the protocol's to the position's
+    ///      owed units while size stays open. Free collateral (which holds the closed slice's released
+    ///      margin) pays first, except the penalty share units the account already owes, which stay
+    ///      in the balance until paid. What it cannot cover is drawn from surplus
     ///      margin on the account's other positions, and only the rest is cut from the margin of the
     ///      liquidated position's remaining size, so a partial liquidation's remainder keeps its margin
     ///      whenever the account holds surplus elsewhere.
@@ -385,25 +386,22 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
         uint256 units =
             _notionalToQuoteUnits(charged + penalty, quoteToken) - _notionalToQuoteUnits(charged, quoteToken);
         keeperUnits = units;
-        uint256 routeX18;
         if (feeRouter != address(0)) {
             keeperUnits = units - units / 2;
+            // Owed in token units only: every check that keeps it out of free collateral values the
+            // balance without them (_netOfOwed), and the episode end collects exactly these units.
             routeUnits = units / 2;
-            // Booked at the value the balance checks give those units (_quoteValueX18: the haircut,
-            // par-capped value), so every check that keeps the owed share out of free collateral
-            // reserves exactly what its units are worth there. The units are booked too: the episode
-            // end collects the fewest units worth the share (_unitsWorth), but never more than the
-            // units allocated here, which a quote price that fell since would otherwise exceed.
-            routeX18 = _quoteValueX18(quoteToken, routeUnits);
         }
-        // The protocol's shares earlier calls left owed stay in free collateral for the episode's end,
-        // so the penalty is covered when the balance is worth the reserved margin, those shares and
-        // the penalty. What it is short of that is released from the siblings' surplus margin.
+        // The penalty share units the account already owes stay in the balance until paid, so the
+        // penalty is covered when the balance without them is worth the reserved margin and the
+        // penalty. What it is short of that is released from the siblings' surplus margin.
         if (penalty != 0) {
             (uint256 value, uint256 reserved) = _quoteBacking(account, quoteToken);
-            uint256 shortX18 = penalty + _owedPenaltyShares(account, quoteToken, marketId) + reserved;
-            if (shortX18 > value) {
-                shortX18 -= value;
+            uint256 balance = ICollateralVault(vault).balanceOf(account, quoteToken);
+            uint256 shortX18 = penalty + reserved;
+            uint256 net = _netOfOwed(quoteToken, balance, value, 0, _owedUnits(account, quoteToken, marketId));
+            if (shortX18 > net) {
+                shortX18 -= net;
                 // _drawSurplusMargin takes token units of the live balance and releases margin for
                 // them: their haircut, par-capped value (value / balance per unit) while the balance
                 // covers the reserved margin, and reserved / balance of nominal margin per unit while
@@ -417,7 +415,6 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
                 if (!open && shortX18 > penalty) shortX18 = penalty;
                 uint256 perBalance = open && reserved > value ? reserved : value;
                 if (perBalance != 0) {
-                    uint256 balance = ICollateralVault(vault).balanceOf(account, quoteToken);
                     _drawSurplusMargin(
                         account, quoteToken, Calculations.mulDivRoundingUp(shortX18, balance, perBalance), balance, marketId
                     );
@@ -429,10 +426,7 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
         // The protocol's share stays owed until the episode ends (_endPenaltyEpisode), so
         // while size stays open the account's collateral first covers the loss of the later calls. A
         // call that closes the position ends the episode itself and passes the share there.
-        if (position.size != 0 && routeX18 != 0) {
-            position.liquidationPenaltyOwed += routeX18;
-            liquidationPenaltyOwedUnits[account][marketId] += routeUnits;
-        }
+        if (position.size != 0 && routeUnits != 0) liquidationPenaltyOwedUnits[account][marketId] += routeUnits;
     }
 
     /// @dev The position's backed margin as settling the account's funding now would leave it, net of
@@ -481,35 +475,28 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
 
     /// @dev While the position is liquidatable, or its state cannot be read (e.g. its index is down),
     ///      nothing changes. Otherwise the running penalty total is reset and the protocol's owed share
-    ///      of the episode's penalties is collected (_routeLiqPenalty). A public settlement (`kind` 1 or
-    ///      2) always resets the running total, so the next liquidation pays a full penalty, but leaves
-    ///      the owed share for the account's next action when the account still has funding debt
-    ///      (`kind` 2) or the share would draw surplus margin (more units than the free collateral).
-    ///      `kind` 3 is a voluntary close of the whole position (ClearingHouseLogic._applyTrade), run
-    ///      just before the position leaves the active markets.
-    ///      An open position whose quote price cannot be read (the oracle reverts or returns 0) keeps
-    ///      its owed share for a later call, as a funding settlement skips the outage: the share
-    ///      cannot be sized, and nothing it backs can leave meanwhile (withdraw keeps owed shares
-    ///      backed). A position about to close, or closed, has no later call to keep it for: a
-    ///      voluntary close then reverts (QuoteOracleUnavailable), and so does a liquidation's own
-    ///      close, which needs the price anyway.
-    ///      Units of the protocol's share (1e18 quote value) are capped, as the keeper's share, at
-    ///      the balance above what the account's open positions on the quote token would lose at
-    ///      their liquidation fill bound plus their funding debt (_lossRoom), so a bankrupt sibling's
-    ///      losses never pay it; 0 without a fee router. While a sibling's loss cannot be measured
-    ///      (its index is down) an open position keeps its owed share for a later episode end, and a
-    ///      position that closes (voluntarily or by liquidation) moves it onto that sibling, which is
-    ///      open on the same quote token: it stays owed and backed there, junior to that sibling's
-    ///      loss, and is collected (capped as above) when that sibling's episode ends. So the share
-    ///      neither blocks the close nor is forgiven by closing during the outage.
+    ///      (liquidationPenaltyOwedUnits, token units) is collected (_routeLiqPenalty) to the market's
+    ///      fee router. A public settlement (`kind` 1 or 2) always resets the running total, so the
+    ///      next liquidation pays a full penalty, but leaves the owed share for the account's next
+    ///      action when the account still has funding debt (`kind` 2) or the share would draw surplus
+    ///      margin (more units than the free collateral). `kind` 3 is a voluntary close of the whole
+    ///      position (ClearingHouseLogic._applyTrade), run just before the position leaves the active
+    ///      markets. `extraUnits` are the units of a share the caller's liquidation has charged but not
+    ///      booked on the position, because the call closed it; they join the owed units first.
+    ///      The units collected are capped, as the keeper's share, at the balance above what the
+    ///      account's open positions on the quote token would lose at their liquidation fill bound
+    ///      plus their funding debt (_lossRoom), so a bankrupt sibling's losses never pay it; what the
+    ///      cap or the collection leaves is forgiven with the episode. Without a fee router the share
+    ///      is forgiven.
+    ///      The share is collected only while every loss on the quote token can be measured and the
+    ///      quote price can be read. Otherwise an open position keeps it for a later episode end, and
+    ///      a position that closes (voluntarily or by liquidation) keeps it owed to its own market:
+    ///      the units stay in liquidationPenaltyOwedUnits and the market is listed in
+    ///      _closedShareMarkets (PenaltyShareKept), so the account's later settlements on the token
+    ///      pay it to this market's fee router (_payClosedShare). The share neither blocks the close
+    ///      nor is forgiven by closing during an outage, and it never moves to another market.
     ///      `m` is the market when the caller has read it already, else empty (read here when needed);
-    ///      `room` likewise (`known`). `extraUnits` are the units of a share the caller's liquidation
-    ///      has charged but not booked on the position, because the call closed it.
-    ///      The share is collected as the fewest units worth its value now (_unitsWorth), never more
-    ///      than the units it was booked from (liquidationPenaltyOwedUnits): if the quote price fell
-    ///      since, the protocol gets those units, so the two shares of a penalty never take more than
-    ///      the units the penalty was converted to. A share booked before the units were recorded
-    ///      (no units booked with it) is not capped this way.
+    ///      `room` likewise (`known`).
     function _endPenaltyEpisode(
         address account,
         bytes32 marketId,
@@ -518,162 +505,170 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
         LossRoom memory room,
         uint256 extraUnits
     ) internal {
+        uint256 booked = liquidationPenaltyOwedUnits[account][marketId];
+        uint256 left = _collectOwedShare(account, marketId, kind, m, room, booked, extraUnits);
+        if (left != 0 && (kind == 3 || positions[account][marketId].size == 0)) {
+            if (left != booked) liquidationPenaltyOwedUnits[account][marketId] = left;
+            address quoteToken = _quoteOf(marketId);
+            emit IClearingHouse.PenaltyShareKept(account, marketId, left);
+            bytes32[] storage closed = _closedShareMarkets[account][quoteToken];
+            for (uint256 i = 0; i < closed.length; i++) {
+                if (closed[i] == marketId) return;
+            }
+            closed.push(marketId);
+        }
+    }
+
+    /// @dev The collection step of _endPenaltyEpisode, for the `booked` owed units plus the
+    ///      `extraUnits` not booked. Returns the units still owed: all of them while the share cannot
+    ///      be collected, else 0 (collected, and the rest forgiven with the episode).
+    function _collectOwedShare(
+        address account,
+        bytes32 marketId,
+        uint256 kind,
+        IMarketRegistry.Market memory m,
+        LossRoom memory room,
+        uint256 booked,
+        uint256 extraUnits
+    ) private returns (uint256 owed) {
+        owed = booked + extraUnits;
         uint256 g = gasleft();
         try IClearingHouse(address(this)).isLiquidatable(account, marketId) returns (bool liquidatable) {
-            if (liquidatable) return;
+            if (liquidatable) return owed;
         } catch {
             // A check the caller starved of gas is not an unreadable state.
             if (gasleft() < g / 2) revert OracleProbeOutOfGas();
-            return;
+            return owed;
         }
         IClearingHouse.PositionView storage position = positions[account][marketId];
         if (position.liquidationPenaltyCharged != 0) position.liquidationPenaltyCharged = 0;
-        uint256 booked = position.liquidationPenaltyOwed;
-        if (kind == 2 || (booked == 0 && extraUnits == 0)) return;
+        if (kind == 2 || owed == 0) return owed;
         if (m.quoteToken == address(0)) m = IMarketRegistry(marketRegistry).getMarket(marketId);
-        uint256 bookedUnits = booked == 0 ? 0 : liquidationPenaltyOwedUnits[account][marketId];
-        // A share booked without its units (before they were recorded) is not capped by them.
-        uint256 maxUnits = booked != 0 && bookedUnits == 0 ? type(uint256).max : bookedUnits + extraUnits;
-        uint256 owed = booked;
-        if (extraUnits != 0) owed += _quoteValueX18(m.quoteToken, extraUnits);
-        bool open = position.size != 0 && kind != 3;
         uint256 units;
         if (m.feeRouter != address(0)) {
-            (bool hit,,, uint256 px) = _cachedQuote(m.quoteToken);
-            if (!hit || px == 0) {
-                ICollateralVault.CollateralConfig memory cfg = ICollateralVault(vault).getConfig(m.quoteToken);
-                g = gasleft();
-                try IOracle(ICollateralVault(vault).oracle()).getPrice(cfg.oracleSymbol) returns (uint256 p) {
-                    px = p;
-                } catch {
-                    // A probe the caller starved of gas is not an outage.
-                    if (gasleft() < g / 2) revert OracleProbeOutOfGas();
-                }
-            }
-            if (px == 0) {
-                if (open) return;
-                revert QuoteOracleUnavailable();
-            }
             if (!room.known) room = _lossRoom(account, m.quoteToken);
-            if (room.need == type(uint256).max) {
-                // A sibling's loss cannot be measured: an open position keeps its share for a later
-                // episode end; a closing one moves it onto that sibling.
-                if (open) return;
-                if (booked != 0) _clearOwed(account, marketId, position, bookedUnits);
-                IClearingHouse.PositionView storage to = positions[account][room.unmeasured];
-                // The units move with the value, unless the sibling holds a share booked without
-                // units, which stays uncapped.
-                if (to.liquidationPenaltyOwed == 0 || liquidationPenaltyOwedUnits[account][room.unmeasured] != 0) {
-                    liquidationPenaltyOwedUnits[account][room.unmeasured] +=
-                        maxUnits == type(uint256).max ? 0 : maxUnits;
-                }
-                to.liquidationPenaltyOwed += owed;
-                emit IClearingHouse.PenaltyShareMoved(account, marketId, room.unmeasured, owed);
-                return;
-            }
-            // The fewest units the balance checks value at the owed share (booked at that value), at
-            // most the units it was booked from.
-            units = _unitsWorth(m.quoteToken, owed);
-            if (units > maxUnits) units = maxUnits;
-            units = _capToRoom(account, m.quoteToken, room.need, units);
+            if (room.need == type(uint256).max || !_quoteOracleLive(m.quoteToken)) return owed;
+            units = _capToRoom(account, m.quoteToken, room.need, owed);
             if (
                 kind == 1
-                    && units > _unowedFreeUnits(account, m.quoteToken, _owedPenaltyShares(account, m.quoteToken, marketId) - booked)
-            ) return;
+                    && units > _unowedFreeUnits(account, m.quoteToken, _owedUnits(account, m.quoteToken, marketId) - booked)
+            ) return owed;
         }
-        if (booked != 0) _clearOwed(account, marketId, position, bookedUnits);
+        // Cleared before the collection, which keeps every other owed unit in the balance.
+        if (booked != 0) liquidationPenaltyOwedUnits[account][marketId] = 0;
         _routeLiqPenalty(account, marketId, units, m);
-    }
-
-    /// @dev Clears the position's owed protocol share and the units it was booked from.
-    function _clearOwed(
-        address account,
-        bytes32 marketId,
-        IClearingHouse.PositionView storage position,
-        uint256 bookedUnits
-    ) private {
-        position.liquidationPenaltyOwed = 0;
-        if (bookedUnits != 0) liquidationPenaltyOwedUnits[account][marketId] = 0;
+        return 0;
     }
 
     /// @notice Pays `keeper` its share of `account`'s liquidations on `quoteToken` that was deferred
-    ///         because a sibling's loss could not be measured (_deferKeeperShare).
+    ///         because a sibling's loss could not be measured (_deferKeeperShare), or releases it once
+    ///         expired. With `keeper` 0, settles every deferred share of the account on the token
+    ///         (_settleDeferredShares): the keepers' and the protocol shares of its closed positions.
     /// @dev Delegatecall target of ClearingHouse.claimKeeperShare (which holds the reentrancy guard).
-    ///      Callable by anyone, the payout always goes to the keeper (_settleKeeperShare). Reverts
-    ///      (LossNotMeasurable) while a position's loss on the token still cannot be measured and the
-    ///      share has not expired.
+    ///      Callable by anyone, the payout always goes to the keeper, or to the market's fee router.
+    ///      For one keeper it reverts (LossNotMeasurable) while a position's loss on the token still
+    ///      cannot be measured and the share has not expired.
     function claimKeeperShare(address account, address quoteToken, address keeper) external {
-        if (deferredKeeperShares[account][quoteToken][keeper].valueX18 == 0) revert AmountZero();
-        if (!_settleKeeperShare(account, quoteToken, keeper, _lossRoom(account, quoteToken))) {
-            revert LossNotMeasurable();
-        }
-    }
-
-    /// @notice Pays, or releases once expired, every keeper share of `account` deferred on `quoteToken`.
-    /// @dev Delegatecall target of ClearingHouse.settleKeeperShares (self-call only, checked there), run
-    ///      by the account's settlements (ClearingHouseFunding.settleAccountFunding). The open losses
-    ///      are read once: paying a share lowers the balance, not what the losses need.
-    function settleKeeperShares(address account, address quoteToken) external {
-        address[] storage keepers = _deferredKeepers[account][quoteToken];
-        uint256 n = keepers.length;
-        if (n == 0) return;
-        LossRoom memory room = _lossRoom(account, quoteToken);
-        // From the end, as a settled keeper is removed by moving the last one into its place.
-        for (uint256 i = n; i > 0; i--) {
-            _settleKeeperShare(account, quoteToken, keepers[i - 1], room);
-        }
-    }
-
-    /// @dev Settles `keeper`'s deferred share of `account` on `quoteToken`, given the open losses
-    ///      (`room`, _lossRoom). False, changing nothing, while a loss cannot be measured and the share
-    ///      has not expired. Otherwise the share is paid as a protocol share at an episode end: the
-    ///      fewest units its booked value is worth now, at most the units it was booked from, capped
-    ///      at the balance above the open losses at their fill bound, their funding debt and their
-    ///      pending funding debits (_capToRoom), from free collateral first (net of the other owed
-    ///      shares), then surplus margin. What the cap or the collection leaves unpaid stays deferred,
-    ///      at its remaining units and value, so whoever triggers the payment (anyone may) cannot make
-    ///      the keeper lose it by picking a moment when the losses leave little room. An expired share
-    ///      (DEFERRED_KEEPER_SHARE_EXPIRY after it was last added to) is paid what the room allows if
-    ///      the losses can be measured, and the rest is released to the account (KeeperShareReleased),
-    ///      so the reservation never outlives the keeper's interest in claiming it.
-    function _settleKeeperShare(address account, address quoteToken, address keeper, LossRoom memory room)
-        internal
-        returns (bool)
-    {
+        if (keeper == address(0)) return _settleDeferredShares(account, quoteToken);
         IClearingHouse.KeeperShare storage share = deferredKeeperShares[account][quoteToken][keeper];
-        uint256 value = share.valueX18;
-        if (value == 0) return true;
-        bool expired = block.timestamp >= uint256(share.deferredAt) + DEFERRED_KEEPER_SHARE_EXPIRY;
-        if (room.need == type(uint256).max && !expired) return false;
-        // The share no longer keeps itself out of the collateral it is paid from.
-        _deferredKeeperTotal[account][quoteToken] -= value;
-        uint256 units;
-        uint256 paid;
-        if (room.need != type(uint256).max) {
-            units = _unitsWorth(quoteToken, value);
-            if (units > share.units) units = share.units;
-            (paid,) = _collectQuote(
-                account,
-                keeper,
-                quoteToken,
-                _capToRoom(account, quoteToken, room.need, units),
-                _owedPenaltyShares(account, quoteToken, bytes32(0))
-            );
-            if (paid != 0) emit IClearingHouse.KeeperShareClaimed(account, quoteToken, keeper, paid);
+        if (share.units == 0) revert AmountZero();
+        // Expiry is checked before anything reads a price.
+        if (_expired(share)) return _releaseKeeperShare(account, quoteToken, keeper);
+        LossRoom memory room = _lossRoom(account, quoteToken);
+        if (room.need == type(uint256).max) revert LossNotMeasurable();
+        _payKeeperShare(account, quoteToken, keeper, room);
+    }
+
+    /// @notice Settles every share of `account` deferred on `quoteToken` (_settleDeferredShares).
+    /// @dev Delegatecall target of ClearingHouse.settleKeeperShares (self-call only, checked there), run
+    ///      by the account's settlements (ClearingHouseFunding.settleAccountFunding).
+    function settleKeeperShares(address account, address quoteToken) external {
+        _settleDeferredShares(account, quoteToken);
+    }
+
+    /// @dev Releases every expired keeper share of `account` on `quoteToken` to the account first,
+    ///      before anything reads a price, so expiry never depends on an oracle. Then, once every loss
+    ///      on the token can be measured (_lossRoom, read once: a payment lowers the balance, not what
+    ///      the losses need), pays the keeper shares left and the protocol shares of closed positions.
+    function _settleDeferredShares(address account, address quoteToken) internal {
+        address[] storage keepers = _deferredKeepers[account][quoteToken];
+        // From the end, as a settled entry is removed by moving the last one into its place.
+        for (uint256 i = keepers.length; i > 0; i--) {
+            address k = keepers[i - 1];
+            if (_expired(deferredKeeperShares[account][quoteToken][k])) _releaseKeeperShare(account, quoteToken, k);
         }
-        if (paid < units && !expired) {
-            // The rest stays deferred: its value in proportion to the units left (rounded up).
-            uint256 rest = value - Calculations.mulDiv(value, paid, units);
-            share.valueX18 = uint128(rest);
-            share.units = uint128(units - paid);
-            _deferredKeeperTotal[account][quoteToken] += rest;
-            return true;
+        bytes32[] storage closed = _closedShareMarkets[account][quoteToken];
+        if (keepers.length == 0 && closed.length == 0) return;
+        LossRoom memory room = _lossRoom(account, quoteToken);
+        if (room.need == type(uint256).max) return;
+        for (uint256 i = keepers.length; i > 0; i--) {
+            _payKeeperShare(account, quoteToken, keepers[i - 1], room);
         }
-        if (paid < units || room.need == type(uint256).max) {
-            emit IClearingHouse.KeeperShareReleased(
-                account, quoteToken, keeper, units == 0 ? value : value - Calculations.mulDiv(value, paid, units)
-            );
+        for (uint256 i = closed.length; i > 0; i--) {
+            _payClosedShare(account, quoteToken, i - 1, room);
         }
+    }
+
+    /// @dev Pays `keeper`'s deferred share as many of its units as the balance above the open losses
+    ///      (`room`, _capToRoom) and the collection allow, from free collateral first (keeping every
+    ///      other owed unit), then surplus margin. Only the units paid leave the share: the rest stays
+    ///      deferred, whatever the quote price, so whoever triggers the payment (anyone may) cannot
+    ///      make the keeper lose units by picking its moment. Paid in full, the share is removed.
+    function _payKeeperShare(address account, address quoteToken, address keeper, LossRoom memory room) internal {
+        IClearingHouse.KeeperShare storage share = deferredKeeperShares[account][quoteToken][keeper];
+        uint256 units = share.units;
+        (uint256 paid,) = _collectQuote(
+            account,
+            keeper,
+            quoteToken,
+            _capToRoom(account, quoteToken, room.need, units),
+            _owedUnits(account, quoteToken, bytes32(0)) - units
+        );
+        if (paid != 0) emit IClearingHouse.KeeperShareClaimed(account, quoteToken, keeper, paid);
+        if (paid < units) share.units = uint128(units - paid);
+        else _removeKeeper(account, quoteToken, keeper);
+    }
+
+    /// @dev Pays the protocol share a closed position of `account` still owes (the market at `index` of
+    ///      _closedShareMarkets) to that market's fee router (_routeLiqPenalty), capped as at an
+    ///      episode end. What is left stays owed while the account holds an open position on the
+    ///      token, whose losses may later leave room for it; with none, the balance has paid what it
+    ///      can and the rest is forgiven, as protocol income is never a debt. A market whose position
+    ///      was opened again is delisted: that position's episode holds the units now.
+    function _payClosedShare(address account, address quoteToken, uint256 index, LossRoom memory room) internal {
+        bytes32[] storage closed = _closedShareMarkets[account][quoteToken];
+        bytes32 id = closed[index];
+        uint256 owed = liquidationPenaltyOwedUnits[account][id];
+        if (!_isMarketActive[account][id] && owed != 0) {
+            IMarketRegistry.Market memory m = IMarketRegistry(marketRegistry).getMarket(id);
+            liquidationPenaltyOwedUnits[account][id] = 0;
+            if (m.feeRouter != address(0)) {
+                uint256 paid = _routeLiqPenalty(account, id, _capToRoom(account, quoteToken, room.need, owed), m);
+                if (paid < owed && room.open) {
+                    liquidationPenaltyOwedUnits[account][id] = owed - paid;
+                    return;
+                }
+            }
+        }
+        closed[index] = closed[closed.length - 1];
+        closed.pop();
+    }
+
+    /// @dev True once DEFERRED_KEEPER_SHARE_EXPIRY has passed since the share was last added to.
+    function _expired(IClearingHouse.KeeperShare storage share) internal view returns (bool) {
+        return block.timestamp >= uint256(share.deferredAt) + DEFERRED_KEEPER_SHARE_EXPIRY;
+    }
+
+    /// @dev Releases what is left of `keeper`'s deferred share to the account (KeeperShareReleased).
+    function _releaseKeeperShare(address account, address quoteToken, address keeper) internal {
+        emit IClearingHouse.KeeperShareReleased(
+            account, quoteToken, keeper, deferredKeeperShares[account][quoteToken][keeper].units
+        );
+        _removeKeeper(account, quoteToken, keeper);
+    }
+
+    /// @dev Deletes `keeper`'s deferred share and drops it from the account's list of keepers.
+    function _removeKeeper(address account, address quoteToken, address keeper) internal {
         delete deferredKeeperShares[account][quoteToken][keeper];
         address[] storage keepers = _deferredKeepers[account][quoteToken];
         uint256 last = keepers.length - 1;
@@ -684,24 +679,19 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
             }
         }
         keepers.pop();
-        return true;
     }
 
     /// @dev Books `units` of a keeper's share for the liquidating keeper (msg.sender) instead of paying
-    ///      it, at the value the balance checks give those units (_quoteValueX18), so every check that
-    ///      keeps owed shares out of free collateral (_owedPenaltyShares) reserves it until it is paid
-    ///      or released (_settleKeeperShare). Adding to a share restarts its expiry.
+    ///      it. The units stay in the balance, kept out of free collateral by every check that values
+    ///      the balance without the owed units (_owedUnits), until they are paid or the share is
+    ///      released (_settleDeferredShares). Adding to a share restarts its expiry.
     function _deferKeeperShare(address account, address quoteToken, uint256 units) internal {
         if (units == 0) return;
-        uint256 valueX18 = _quoteValueX18(quoteToken, units);
-        if (valueX18 == 0) return;
         IClearingHouse.KeeperShare storage share = deferredKeeperShares[account][quoteToken][msg.sender];
-        if (share.valueX18 == 0) _deferredKeepers[account][quoteToken].push(msg.sender);
-        share.valueX18 += uint128(valueX18);
+        if (share.units == 0) _deferredKeepers[account][quoteToken].push(msg.sender);
         share.units += uint128(units);
         share.deferredAt = uint64(block.timestamp);
-        _deferredKeeperTotal[account][quoteToken] += valueX18;
-        emit IClearingHouse.KeeperShareDeferred(account, quoteToken, msg.sender, valueX18, units);
+        emit IClearingHouse.KeeperShareDeferred(account, quoteToken, msg.sender, units);
     }
 
     /// @dev `amount` capped at the account's balance in `quoteToken` above `need` token units.
@@ -726,7 +716,7 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
     ///      from the balance above this, so it never comes out of collateral those losses need, which
     ///      the shortfall waterfall would otherwise make good.
     ///      A position whose index cannot be read (no oracle, a revert or a zero price) has a loss
-    ///      that cannot be measured: `need` is type(uint256).max and `unmeasured` names its market.
+    ///      that cannot be measured: `need` is type(uint256).max.
     ///      Each position's market and index are read once here (its pending funding and holding fee
     ///      reuse them); a liquidation reads this once and uses it for both the keeper's and the
     ///      protocol's share.
@@ -740,6 +730,7 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
             IClearingHouse.PositionView storage p = positions[account][id];
             lossX18 += p.fundingDebt;
             if (p.size == 0) continue;
+            r.open = true;
             IMarketRegistry.Market memory mk = IMarketRegistry(marketRegistry).getMarket(id);
             uint256 px;
             if (mk.oracle != address(0)) {
@@ -752,7 +743,6 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
             }
             if (px == 0) {
                 r.need = type(uint256).max;
-                r.unmeasured = id;
                 return r;
             }
             // A position settled at this timestamp in this transaction (as every sibling is by a
@@ -773,21 +763,21 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
     }
 
     /// @dev Attempt to seize quote collateral up to `amount` for a recipient. Returns actual received and shortfall.
-    ///      Free collateral pays first, except the units worth `keepX18` (protocol penalty shares
-    ///      other episodes still owe, which stay free until those episodes end); then surplus margin.
+    ///      Free collateral pays first, except `keepUnits` (penalty share units the account still owes
+    ///      elsewhere, which stay in the balance until paid); then surplus margin.
     function _collectQuote(
         address account,
         address recipient,
         address quoteToken,
         uint256 amount,
-        uint256 keepX18
+        uint256 keepUnits
     ) internal returns (uint256 actualReceived, uint256 shortfall) {
         if (amount == 0) {
             return (0, 0);
         }
 
         uint256 balance = ICollateralVault(vault).balanceOf(account, quoteToken);
-        uint256 available = _unowedFreeUnits(account, quoteToken, keepX18);
+        uint256 available = _unowedFreeUnits(account, quoteToken, keepUnits);
         uint256 seized = amount <= available ? amount : available;
         if (seized < amount) {
             seized += _drawSurplusMargin(account, quoteToken, amount - seized, balance - seized, bytes32(0));
@@ -823,31 +813,30 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
         return balance > keep ? balance - keep : 0;
     }
 
-    /// @dev _freeUnits less the fewest units worth `keepX18` (_unitsWorth, as an episode end collects
-    ///      an owed share), floored at zero.
-    function _unowedFreeUnits(address account, address quoteToken, uint256 keepX18) internal view returns (uint256) {
+    /// @dev _freeUnits less `keepUnits` (owed penalty share units), floored at zero.
+    function _unowedFreeUnits(address account, address quoteToken, uint256 keepUnits) internal view returns (uint256) {
         uint256 free = _freeUnits(account, quoteToken);
-        if (keepX18 == 0 || free == 0) return free;
-        uint256 keep = _unitsWorth(quoteToken, keepX18);
-        return free > keep ? free - keep : 0;
+        return free > keepUnits ? free - keepUnits : 0;
     }
 
     /// @notice Collects `penaltyInQuoteDecimals` units of a liquidation penalty's protocol share
-    ///         (sized in _endPenaltyEpisode) for the market's fee router.
+    ///         (sized in _endPenaltyEpisode or _payClosedShare) for market `m`'s fee router, and
+    ///         returns the units collected.
     /// @dev Free collateral first, then surplus margin on the account's positions (_collectQuote).
-    ///      The part the cap or the collection drops is forgiven (the caller has already cleared the
-    ///      owed total): it is protocol income, never insured, socialized or owed.
+    ///      The caller has already cleared the share's owed units, and decides what becomes of the
+    ///      part not collected: it is protocol income, never insured, socialized or owed by anyone
+    ///      else.
     function _routeLiqPenalty(
         address account,
         bytes32 marketId,
         uint256 penaltyInQuoteDecimals,
         IMarketRegistry.Market memory m
-    ) internal {
-        if (penaltyInQuoteDecimals == 0) return;
+    ) internal returns (uint256 seized) {
+        if (penaltyInQuoteDecimals == 0) return 0;
 
-        // The shares the account's other episodes still owe stay backed for their own ends.
-        (uint256 seized,) = _collectQuote(
-            account, m.feeRouter, m.quoteToken, penaltyInQuoteDecimals, _owedPenaltyShares(account, m.quoteToken, marketId)
+        // The units the account still owes as other shares stay in the balance for their own payment.
+        (seized,) = _collectQuote(
+            account, m.feeRouter, m.quoteToken, penaltyInQuoteDecimals, _owedUnits(account, m.quoteToken, marketId)
         );
 
         // Booked to the router's vault balance; pushed and split in one self-call, or left booked

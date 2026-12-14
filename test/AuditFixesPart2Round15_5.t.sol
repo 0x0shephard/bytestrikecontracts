@@ -125,6 +125,15 @@ contract AuditFixesPart2Round15_5Test is Test {
         return int256(value) - int256(ch._totalReservedMargin(alice));
     }
 
+    /// @dev Value of the protocol's owed units on `marketId`, valued as _freeValue values the balance
+    ///      (the owed share is held in token units).
+    function _owedValue(bytes32 marketId) internal view returns (uint256 value) {
+        uint256 units = ch.liquidationPenaltyOwedUnits(alice, marketId);
+        value = vault.getTokenValueX18(address(usdc), units);
+        uint256 par = units * 1e12 * (10_000 - vault.getConfig(address(usdc)).haircutBps) / 10_000;
+        if (value > par) value = par;
+    }
+
     // Alice's two longs, the collateral haircut, a withdrawal down to FREE_LEFT of free value, then the
     // TARGET index drop with the mark taken to it by a counterparty
     function _build(uint16 haircutBps) internal {
@@ -225,7 +234,7 @@ contract AuditFixesPart2Round15_5Test is Test {
         // a first call for a fifth of the long leaves the protocol's penalty share owed in free collateral
         vm.prank(keeper);
         ch.liquidate(alice, TARGET, 100e18, 0);
-        uint256 owed = ch.getPosition(alice, TARGET).liquidationPenaltyOwed;
+        uint256 owed = _owedValue(TARGET);
         assertGt(owed, 0, "no share owed");
         assertGe(_freeValue(), int256(owed), "owed share not free");
         assertTrue(ch.isLiquidatable(alice, TARGET), "first call cured the long");
@@ -236,7 +245,7 @@ contract AuditFixesPart2Round15_5Test is Test {
         ch.liquidate(alice, TARGET, 200e18, 0);
         assertEq(ch.getPosition(alice, TARGET).size, int256(uint256(200e18)), "second call not filled");
         assertEq(ch.getPosition(alice, TARGET).margin, targetMargin - targetMargin / 2, "remainder's margin cut");
-        assertGe(_freeValue(), int256(ch.getPosition(alice, TARGET).liquidationPenaltyOwed), "owed shares not free");
+        assertGe(_freeValue(), int256(_owedValue(TARGET)), "owed shares not free");
     }
 
     // Auditor follow-up: at 0.98 the balance is worth less than the reserved margin, so a draw
@@ -288,7 +297,7 @@ contract AuditFixesPart2Round15_5Test is Test {
         assertLt(drawn + free, notional * 250 / 10_000 + 2e18, "drew more than the penalty gap");
         // and the free collateral is used up to the owed share, not left beside the draw
         assertLe(
-            uint256(_freeValue()), ch.getPosition(alice, TARGET).liquidationPenaltyOwed + 1e18, "draw left free collateral"
+            uint256(_freeValue()), _owedValue(TARGET) + 1e18, "draw left free collateral"
         );
     }
 }
