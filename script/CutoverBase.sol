@@ -657,6 +657,7 @@ abstract contract CutoverBase is Script {
             require(ICutoverRouterBindings(m.feeRouter).clearinghouse() == c.clearingHouse, "market router clearinghouse mismatch");
             require(ICutoverFundBindings(m.insuranceFund).clearinghouse() == c.clearingHouse, "market fund clearinghouse mismatch");
             _requireVammBindings(m.vamm, c.registry, c.clearingHouse);
+            _requireVammQuoteToken(m.vamm, m.quoteToken);
             if (m.feeRouter == c.feeRouter) routerFound = true;
             if (m.insuranceFund == c.insuranceFund) fundFound = true;
         }
@@ -774,6 +775,18 @@ abstract contract CutoverBase is Script {
     function _requireVammBindings(address vamm, address registry, address clearingHouse) internal view {
         require(ICutoverVammBindings(vamm).registry() == registry, "vAMM registry is not MARKET_REGISTRY");
         require(ICutoverVammBindings(vamm).clearinghouse() == clearingHouse, "vAMM clearinghouse is not CLEARING_HOUSE");
+    }
+
+    /// @dev The vAMM's quote token is bound once, by the first funding settlement of its market, to the
+    ///      registry market's quote token (vAMM.bindQuoteToken). Unbound (zero) is allowed: any address
+    ///      can bind it at any time through ClearingHouse.settleFunding or a trade. Once bound it must be
+    ///      the market's quote token, which is the value the snapshot records for it either way.
+    function _requireVammQuoteToken(address vamm, address marketQuoteToken) internal view {
+        address bound = ISnapVamm(vamm).quoteToken();
+        require(
+            bound == address(0) || bound == marketQuoteToken,
+            string.concat("vAMM quote token is not the registry market's quote token: ", vm.toString(vamm))
+        );
     }
 
     /// @notice Liquidators that must not stay whitelisted, checked by mapping: OLD_LIQUIDATORS,
@@ -967,6 +980,11 @@ abstract contract CutoverBase is Script {
     // of, or a contract version without the freeze, cannot slip through.
     // Pause flags (market pause, vault deposit/withdraw pause) are not recorded: they stay usable by
     // the pause guardian and vault admin multisigs during the window for emergencies.
+    // Only configuration is recorded, never state that ordinary or permissionless activity moves during
+    // the window: no reserves, open interest, funding indices or clocks, cached or published prices and
+    // their timestamps, holding fee accumulators, balances, fund reserves or router pending ledgers.
+    // A value set lazily by ordinary activity is recorded as its effective value (the vAMM quote token
+    // is the registry market's until the first settlement binds it to that same token).
     // ------------------------------------------------------------------------------------------
 
     /// @dev ERC-1967 implementation slot
@@ -1215,7 +1233,9 @@ abstract contract CutoverBase is Script {
         string memory va = vm.toString(vamm);
         n = _put(s, n, string.concat("vAMM ", va, " implementation"), bytes32(uint256(uint160(vImpl))));
         n = _put(s, n, string.concat("vAMM ", va, " implementation code"), vImpl.codehash);
-        n = _put(s, n, string.concat("vAMM ", va, " config"), _vammHash(vamm));
+        n = _put(
+            s, n, string.concat("vAMM ", va, " config"), _vammHash(vamm, IMarketRegistry(registry).getMarket(id).quoteToken)
+        );
         return _put(s, n, string.concat("Index source ", mid), _indexSourceHash(registry, id, vamm));
     }
 
@@ -1257,14 +1277,20 @@ abstract contract CutoverBase is Script {
         return keccak256(abi.encode(pa, aa, pb, ab));
     }
 
-    function _vammHash(address vamm) private view returns (bytes32) {
+    /// @dev Configuration only. The quote token is the effective one: the registry market's while the
+    ///      vAMM has none bound, since the first ordinary funding settlement binds it to exactly that
+    ///      (requireConsistent refuses any other binding). Reserves, open interest, funding indices,
+    ///      funding clocks and the cached index move with ordinary trading and are not recorded.
+    function _vammHash(address vamm, address marketQuoteToken) private view returns (bytes32) {
         ISnapVamm v = ISnapVamm(vamm);
+        address quote = v.quoteToken();
+        if (quote == address(0)) quote = marketQuoteToken;
         return keccak256(
             abi.encode(
                 v.clearinghouse(),
                 v.registry(),
                 v.oracle(),
-                v.quoteToken(),
+                quote,
                 v.feeBps(),
                 v.frMaxBpsPerHour(),
                 v.kFundingX18(),

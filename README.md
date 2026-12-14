@@ -983,6 +983,11 @@ non-privileged seed wallets (`SEED_LONG_PK`, `SEED_SHORT_PK`) from the environme
   (`CutoverBase.requireFreshKeys`).
   The cutover records a snapshot of every owner/admin-settable value (`CUTOVER_SNAPSHOT`) that the
   acceptance and the verifier require unchanged; that only proves nothing moved after the cutover.
+  It records configuration only, so trades, funding settlements, price publishes, liquidations and
+  fee sweeps during the window do not invalidate it: reserves, open interest, funding indices and
+  clocks, prices, balances and pending fee ledgers are left out. A vAMM's quote token, which the
+  first funding settlement of its market binds, is recorded as the registry market's quote token
+  while unbound, and all three scripts require a bound one to equal it.
   What runs must also be the audited build, and all three scripts refuse to run without these pins,
   each an address plus the keccak256 of its runtime code: `EXPECT_CH_IMPL` /
   `EXPECT_CH_IMPL_CODEHASH` (the ClearingHouse proxy's implementation), `EXPECT_CH_LOGIC`,
