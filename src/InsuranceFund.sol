@@ -51,6 +51,9 @@ contract InsuranceFund is IInsuranceFund, IBudgetedSender, HandoverOwnable {
     /// @dev The tracked balance a payout left when the fund cannot send any of it (see payout); a
     ///      later payout of at most this pays 0. Every inflow clears it.
     uint256 private _dust;
+    /// @dev How the one-unit probe after the payout that left the dust failed: the hash of its revert
+    ///      data, or zero when the unit went through and cost more than what is left (a proof).
+    bytes32 private _dustFailure;
 
     /// @notice A payout left `amount` tracked units the fund cannot send (see payout).
     event DustRecorded(uint256 amount);
@@ -96,37 +99,43 @@ contract InsuranceFund is IInsuranceFund, IBudgetedSender, HandoverOwnable {
     ///      (BudgetedTransfer.sendWithin). It pays less, possibly nothing, only on proof that the
     ///      payout and its surcharge do not fit what the fund may spend (its tracked balance, capped
     ///      at what it holds), and the tracked balance never exceeds the tokens behind it. Any other
-    ///      failure reverts: a pause, a deny list, an allowlist, a minimum transfer, a per-transfer
-    ///      limit the payout cannot cross in a few parts (see BudgetedTransfer for the exact rule and
+    ///      failure reverts: a pause, a deny list, an allowlist, a minimum transfer, a cooldown or rate
+    ///      limit, a per-transfer limit the payout cannot cross in a few parts (see BudgetedTransfer for the exact rule and
     ///      what it makes revert).
     ///      Dust. A payout that paid a surcharge can leave a tracked balance too small to send anything
     ///      out of, under a token that does not name the fund short (e.g. a flat surcharge of 2 and 1
     ///      unit left, or a 1% surcharge rounded up and 1 unit left). No transfer can prove that, so
-    ///      the next payout would revert. The payout that leaves it records it instead: when what is
+    ///      the next payout would revert. The payout that leaves it records it instead, when what is
     ///      left tracked is at most the surcharge this payout paid, the fund holds all of it, and a
-    ///      one-unit transfer to the same recipient right after (a probe, undone) fails or costs more
-    ///      than what is left, every unit left is dust (`unspendableDust`). Under the surcharge model
-    ///      (a transfer of more never costs less), a unit that does not fit means nothing fits. A later
-    ///      payout of at most the dust pays 0 without a transfer; every inflow (donate, onFeeReceived,
-    ///      onSurplusReceived, sync) clears it. What this can leave unpaid is the dust itself and only
-    ///      it: a payout of more than the dust cannot exist while it is recorded (payouts are capped at
-    ///      the tracked balance), and the probe ran in the same transaction as a transfer that went
-    ///      through to the same recipient, so a pause or a deny list would have reverted that payout.
-    ///      The one case in which a payout of the dust could have paid something is a token that refuses
-    ///      the one-unit probe for another reason (a minimum transfer) while a larger amount, up to the
-    ///      dust (at most the surcharge just paid), fits.
+    ///      one-unit transfer to the same recipient right after (a probe, undone) went through costing
+    ///      more than what is left (a proof: under the surcharge model nothing fits) or failed. A
+    ///      failed probe proves nothing by itself: right after the payout's own transfer a token can
+    ///      refuse it for another reason (a cooldown, a per-block transfer count or outflow cap, a
+    ///      pause after an outflow). So the record keeps the probe's revert data, and a later payout of
+    ///      at most the dust pays 0 without a transfer only when, in its own transaction, a one-unit
+    ///      probe to its recipient fails with exactly that data again (or the record is the proof);
+    ///      any other outcome (the unit moves within the budget, or fails differently: a pause, a deny
+    ///      list, a cooldown that is over and a shortage reported instead) runs the payout as usual,
+    ///      which pays what fits or bubbles the failure. Every inflow (donate, onFeeReceived,
+    ///      onSurplusReceived, sync) clears the record. What this can leave unpaid is at most the dust
+    ///      (a payout of more cannot exist while it is recorded: payouts are capped at the tracked
+    ///      balance), and only under a token that refuses a one-unit transfer with the same revert
+    ///      data in both transactions for a reason other than a shortage: a minimum transfer above one
+    ///      unit while a larger amount up to the dust (at most the surcharge just paid) fits, or a
+    ///      cooldown or rate limit active in both, under which no amount at all could move in that
+    ///      transaction.
     function payout(address to, uint256 amount) external override returns (uint256 paid) {
         require(_authorized.contains(msg.sender), "IF: not authorized");
         require(to != address(0), "IF: to=0");
         require(amount > 0, "IF: amount=0");
         uint256 budget = _totalReceived - _totalPaid;
         require(amount <= budget, "IF: payout exceeds tracked");
-        if (amount <= _dust) {
+        uint256 held = IERC20(_quoteToken).balanceOf(address(this));
+        if (held < budget) budget = held;
+        if (amount <= _dust && _stillDust(to, budget)) {
             emit Payout(to, 0);
             return 0;
         }
-        uint256 held = IERC20(_quoteToken).balanceOf(address(this));
-        if (held < budget) budget = held;
         require(budget > 0, "IF: no balance");
         uint256 loss;
         (paid, loss) = BudgetedTransfer.sendWithin(IERC20(_quoteToken), to, amount, budget);
@@ -137,14 +146,26 @@ contract InsuranceFund is IInsuranceFund, IBudgetedSender, HandoverOwnable {
 
     /// @dev After a payout to `to` that paid `surcharge` on top of what it sent: records the tracked
     ///      balance left as dust when it is at most `surcharge`, all of it is held, and a one-unit
-    ///      transfer to `to` (probed, undone) fails or costs more than it (see payout).
+    ///      transfer to `to` (probed, undone) went through costing more than it, or failed (its revert
+    ///      data is kept and checked again before the dust pays 0; see payout).
     function _recordDust(address to, uint256 surcharge) internal {
         uint256 left = _totalReceived - _totalPaid;
         if (left == 0 || left > surcharge || IERC20(_quoteToken).balanceOf(address(this)) < left) return;
-        (bool moved, uint256 cost) = BudgetedTransfer.probe(IERC20(_quoteToken), to, 1);
+        (bool moved, uint256 cost, bytes memory reason) = BudgetedTransfer.probe(IERC20(_quoteToken), to, 1);
         if (moved && cost <= left) return;
         _dust = left;
+        _dustFailure = moved ? bytes32(0) : keccak256(reason);
         emit DustRecorded(left);
+    }
+
+    /// @dev Whether the recorded dust still cannot move in this transaction: it was proven so, or a
+    ///      one-unit transfer to `to` (probed, undone) goes through costing more than `budget` or fails
+    ///      with exactly the revert data recorded with the dust.
+    function _stillDust(address to, uint256 budget) internal returns (bool) {
+        bytes32 recorded = _dustFailure;
+        if (recorded == bytes32(0)) return true;
+        (bool moved, uint256 cost, bytes memory reason) = BudgetedTransfer.probe(IERC20(_quoteToken), to, 1);
+        return moved ? cost > budget : keccak256(reason) == recorded;
     }
 
     /// @inheritdoc IBudgetedSender

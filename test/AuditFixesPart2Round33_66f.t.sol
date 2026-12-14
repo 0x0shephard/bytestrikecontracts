@@ -105,8 +105,8 @@ contract AuditFixesPart2Round33_66fFundDustTest is Test {
     }
 
     /// A partial payout under a flat 2-unit surcharge (own message) leaves 1 unit, recorded as dust;
-    /// the next payout pays 0. Paused, the dust payout still pays 0 (no unit could move anyway), and
-    /// after a donation a paused payout reverts.
+    /// the next payout pays 0. Paused, the dust payout reverts with the pause (its one-unit probe no
+    /// longer fails as the shortage did), and after a donation a paused payout reverts too.
     function test_PartialPayoutLeavesDustThatPaysNothing() public {
         R66fOwnMessageToken token = new R66fOwnMessageToken(2, 0);
         InsuranceFund fund = _fund(token, 100);
@@ -122,8 +122,11 @@ contract AuditFixesPart2Round33_66fFundDustTest is Test {
 
         token.setPaused(true);
         vm.prank(ch);
-        assertEq(fund.payout(vaultAddr, 1), 0, "dust pays 0 even paused");
+        vm.expectRevert(bytes("OWN: paused"));
+        fund.payout(vaultAddr, 1);
         token.setPaused(false);
+        vm.prank(ch);
+        assertEq(fund.payout(vaultAddr, 1), 0, "unpaused, the dust pays 0 again");
 
         fund.donate(10);
         assertEq(fund.unspendableDust(), 0);

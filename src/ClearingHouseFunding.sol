@@ -533,8 +533,11 @@ contract ClearingHouseFunding is ClearingHouseLogicBase {
     ///      hold back the other. A ledger whose push fails stays booked in full and is reported with
     ///      FeeSweepFailed and the push's revert data. When no ledger moved anything and a push failed,
     ///      the sweep reverts with the first failure, keeping both booked: a pause, a deny list or a
-    ///      refusing fund fails both pushes, so it still reverts. The event carries what left the vault
-    ///      balance for each ledger.
+    ///      refusing fund fails both pushes when both ledgers send the fund a share, so it still
+    ///      reverts. When one ledger's fund share is 0 (too small for the split, or tradeToFundBps 0),
+    ///      that push does not touch the fund and goes through, and the ledger the fund refused stays
+    ///      booked and backed, reported by FeeSweepFailed: nothing is lost. The event carries what left
+    ///      the vault balance for each ledger.
     function sweepFees(address feeRouter, address token) external {
         (uint256 tradeFees, uint256 liqPenalties,) = _livePending(feeRouter, token, 0);
         delete pendingTradeFees[feeRouter][token];

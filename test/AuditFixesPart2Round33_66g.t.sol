@@ -1,0 +1,224 @@
+// SPDX-License-Identifier: MIT
+pragma solidity 0.8.28;
+
+import {Test} from "forge-std/Test.sol";
+import {Vm} from "forge-std/Vm.sol";
+import {stdStorage, StdStorage} from "forge-std/StdStorage.sol";
+import {ERC1967Proxy} from "@openzeppelin/contracts/proxy/ERC1967/ERC1967Proxy.sol";
+import {BaseTest} from "./BaseTest.sol";
+import {MockERC20} from "../script/MockERC20.sol";
+import {MockOracle} from "./mocks/MockOracle.sol";
+import {CollateralVault} from "../src/CollateralVault.sol";
+import {MarketRegistry} from "../src/MarketRegistry.sol";
+import {ClearingHouse} from "../src/ClearingHouse.sol";
+import {ClearingHouseLogic} from "../src/ClearingHouseLogic.sol";
+import {ClearingHouseFunding} from "../src/ClearingHouseFunding.sol";
+import {vAMM} from "../src/vAMM.sol";
+import {FeeRouter} from "../src/FeeRouter.sol";
+import {InsuranceFund} from "../src/InsuranceFund.sol";
+import {ICollateralVault} from "../src/Interfaces/ICollateralVault.sol";
+import {IMarketRegistry} from "../src/Interfaces/IMarketRegistry.sol";
+import {R66fOwnMessageToken} from "./AuditFixesPart2Round33_66f.t.sol";
+
+/// @dev Sender surcharge of `bps` rounded up (own message on shortage) plus an anti-bot cooldown:
+///      a sender may make one transfer per block.
+contract R66gCooldownSurchargeToken is MockERC20 {
+    uint256 public immutable bps;
+    mapping(address => uint256) public lastBlock;
+
+    constructor(uint256 bps_) MockERC20("Cooldown", "USDC", 6) {
+        bps = bps_;
+    }
+
+    function surcharge(uint256 value) public view returns (uint256) {
+        return (value * bps + 9_999) / 10_000;
+    }
+
+    function _update(address from, address to, uint256 value) internal override {
+        bool moves = from != address(0) && to != address(0);
+        uint256 fee = moves ? surcharge(value) : 0;
+        if (moves) {
+            require(lastBlock[from] != block.number, "CD: cooldown");
+            lastBlock[from] = block.number;
+            require(balanceOf(from) >= value + fee, "CD: exceeds balance");
+        }
+        super._update(from, to, value);
+        if (fee != 0) super._update(from, address(0), fee);
+    }
+}
+
+/// @notice Finding 66: a one-unit probe that fails right after a payout for a reason other than a
+///         shortage (a per-sender cooldown) does not make the remainder dust that pays 0 later.
+contract AuditFixesPart2Round33_66gDustTest is Test {
+    address internal ch = makeAddr("ch");
+    address internal vaultAddr = makeAddr("vault");
+
+    /// A 5% sender-surcharge token with a one-transfer-per-block cooldown. The fund tracks 1,000,000;
+    /// a payout of 940,000 (cost 987,000) leaves 13,000 tracked, and the dust probe right after fails
+    /// on the cooldown. The record keeps that failure, so in a later block, where a one-unit probe
+    /// goes through, the payout runs as usual and pays what fits instead of 0.
+    function test_CooldownProbeDoesNotStrandTheRemainder() public {
+        R66gCooldownSurchargeToken token = new R66gCooldownSurchargeToken(500);
+        InsuranceFund fund = new InsuranceFund(address(token), ch);
+        token.mint(address(this), 2_000_000);
+        token.approve(address(fund), type(uint256).max);
+        fund.donate(1_000_000);
+
+        vm.roll(100);
+        vm.prank(ch);
+        assertEq(fund.payout(vaultAddr, 940_000), 940_000);
+        assertEq(fund.totalReceived() - fund.totalPaid(), 13_000, "13,000 left tracked");
+        assertEq(fund.unspendableDust(), 13_000, "recorded with the cooldown's failure");
+
+        vm.roll(200);
+        vm.prank(ch);
+        uint256 paid = fund.payout(vaultAddr, 13_000);
+        assertGe(paid, 12_000, "the remainder is paid in the next block");
+        assertLe(paid, 12_380, "no more than fits");
+        assertEq(token.balanceOf(vaultAddr), 940_000 + paid);
+        assertEq(fund.totalReceived() - fund.totalPaid(), token.balanceOf(address(fund)), "backed");
+    }
+
+    /// The same cooldown token, a smaller draw in the next block: it pays in full.
+    function test_CooldownProbeLeavesSmallerDrawsPayable() public {
+        R66gCooldownSurchargeToken token = new R66gCooldownSurchargeToken(500);
+        InsuranceFund fund = new InsuranceFund(address(token), ch);
+        token.mint(address(this), 2_000_000);
+        token.approve(address(fund), type(uint256).max);
+        fund.donate(1_000_000);
+        vm.roll(100);
+        vm.prank(ch);
+        fund.payout(vaultAddr, 940_000);
+        vm.roll(101);
+        vm.prank(ch);
+        assertEq(fund.payout(vaultAddr, 12_000), 12_000);
+    }
+
+    /// A genuine shortage is still recorded and pays 0: a flat 2-unit surcharge (own message) after a
+    /// partial payout of 97 from 100 leaves 1 unit; later payouts of it pay 0, in later blocks too.
+    function test_GenuineShortageStillRecordsDust() public {
+        R66fOwnMessageToken token = new R66fOwnMessageToken(2, 0);
+        InsuranceFund fund = new InsuranceFund(address(token), ch);
+        token.mint(address(this), 1_000);
+        token.approve(address(fund), type(uint256).max);
+        fund.donate(100);
+        vm.prank(ch);
+        assertEq(fund.payout(vaultAddr, 97), 97);
+        assertEq(fund.unspendableDust(), 1, "recorded");
+        vm.roll(block.number + 5);
+        vm.prank(ch);
+        assertEq(fund.payout(vaultAddr, 1), 0, "pays 0");
+        // a deny list on the recipient is not the shortage: it reverts
+        token.setBlocked(vaultAddr, true);
+        vm.prank(ch);
+        vm.expectRevert(bytes("OWN: blocked"));
+        fund.payout(vaultAddr, 1);
+    }
+
+    /// A shortage proven by a unit that moves at a cost above what is left (1% rounded up, one unit
+    /// costs 2 with 1 left) is recorded and pays 0.
+    function test_ProvenShortageRecordsDust() public {
+        R66fOwnMessageToken token = new R66fOwnMessageToken(0, 100);
+        uint256 t = 101 * 9_900 + 1;
+        InsuranceFund fund = new InsuranceFund(address(token), ch);
+        token.mint(address(this), 3 * t);
+        token.approve(address(fund), type(uint256).max);
+        fund.donate(t);
+        vm.prank(ch);
+        assertEq(fund.payout(vaultAddr, t), 990_000);
+        assertEq(fund.unspendableDust(), 1);
+        vm.prank(ch);
+        assertEq(fund.payout(vaultAddr, 1), 0);
+    }
+}
+
+/// @notice Finding 66: a fund that refuses the router fails only the pushes that send it a share. With
+///         a trade ledger whose fund share rounds to 0, the sweep goes through for it, and the
+///         penalty ledger the fund refused stays booked and backed, reported by FeeSweepFailed.
+contract AuditFixesPart2Round33_66gSweepTest is BaseTest {
+    using stdStorage for StdStorage;
+
+    uint256 internal constant U = 1e6;
+
+    function setUp() public override {
+        admin = makeAddr("admin");
+        treasury = makeAddr("treasury");
+        alice = makeAddr("alice");
+        bob = makeAddr("bob");
+        liquidator = makeAddr("liquidator");
+        vm.startPrank(admin);
+        usdc = MockERC20(address(new R66fOwnMessageToken(0, 0)));
+        weth = new MockERC20("Wrapped Ether", "WETH", 18);
+        oracle = new MockOracle(INITIAL_ETH_PRICE, 18);
+        oracle.setSymbol("ETH");
+        oracle.setSymbolPrice("USDC", 1e18);
+        vault = new CollateralVault();
+        vault.setOracle(address(oracle));
+        marketRegistry = new MarketRegistry();
+        ClearingHouseLogic logic = new ClearingHouseLogic();
+        clearingHouse = ClearingHouse(address(new ERC1967Proxy(
+            address(new ClearingHouse(address(logic), address(new ClearingHouseFunding()))),
+            abi.encodeCall(ClearingHouse.initialize, (address(vault), address(marketRegistry), admin))
+        )));
+        vAMM impl = new vAMM();
+        vamm = vAMM(address(new ERC1967Proxy(
+            address(impl), abi.encodeCall(vAMM.initialize, (
+                address(clearingHouse), address(oracle), INITIAL_ETH_PRICE, INITIAL_BASE_RESERVE,
+                LIQUIDITY_INDEX, VAMM_FEE_BPS, FUNDING_MAX_BPS_PER_HOUR, FUNDING_K
+            ))
+        )));
+        insuranceFund = new InsuranceFund(address(usdc), address(clearingHouse));
+        feeRouter = new FeeRouter(
+            address(usdc), address(insuranceFund), treasury, address(clearingHouse), 5_000, 5_000
+        );
+        insuranceFund.setFeeRouter(address(feeRouter), true);
+        insuranceFund.setAuthorized(address(clearingHouse), true);
+        vault.setClearinghouse(address(clearingHouse));
+        vamm.setRegistry(address(marketRegistry));
+        marketRegistry.setClearingHouse(address(clearingHouse));
+        vault.registerCollateral(ICollateralVault.CollateralConfig(
+            address(usdc), U, 0, uint16(LIQUIDATION_PENALTY_BPS),
+            type(uint256).max, type(uint256).max, true, false, false, "USDC"
+        ));
+        marketRegistry.grantRole(marketRegistry.MARKET_ADMIN_ROLE(), admin);
+        marketRegistry.addMarket(IMarketRegistry.AddMarketConfig(
+            ETH_PERP, address(vamm), address(oracle), address(weth), address(usdc), 1e18,
+            TRADE_FEE_BPS, address(feeRouter), address(insuranceFund)
+        ));
+        clearingHouse.setRiskParams(
+            ETH_PERP, IMR_BPS, MMR_BPS, LIQUIDATION_PENALTY_BPS,
+            PENALTY_CAP, MAX_POSITION_SIZE, MIN_POSITION_SIZE
+        );
+        vm.stopPrank();
+    }
+
+    function test_DenyListedFundLeavesOnlyThePenaltyLedgerBooked() public {
+        address router = address(feeRouter);
+        usdc.mint(alice, 10_000 * U);
+        vm.startPrank(alice);
+        usdc.approve(address(vault), type(uint256).max);
+        clearingHouse.deposit(address(usdc), 10_000 * U);
+        vm.stopPrank();
+        vm.prank(address(clearingHouse));
+        vault.seize(alice, router, address(usdc), 1_001);
+        stdstore.target(address(clearingHouse)).sig("pendingTradeFees(address,address)").with_key(router)
+            .with_key(address(usdc)).checked_write(uint256(1));
+        stdstore.target(address(clearingHouse)).sig("pendingLiqPenalties(address,address)").with_key(router)
+            .with_key(address(usdc)).checked_write(uint256(1_000));
+
+        R66fOwnMessageToken(address(usdc)).setBlocked(address(insuranceFund), true);
+        uint256 routerBalance = vault.balanceOf(router, address(usdc));
+        vm.expectEmit(true, true, false, false, address(clearingHouse));
+        emit ClearingHouse.FeeSweepFailed(router, address(usdc), true, 1_000, "");
+        clearingHouse.sweepFees(router, address(usdc));
+        assertEq(clearingHouse.pendingTradeFees(router, address(usdc)), 0, "trade ledger swept");
+        assertEq(clearingHouse.pendingLiqPenalties(router, address(usdc)), 1_000, "penalty ledger stays booked");
+        assertGe(vault.balanceOf(router, address(usdc)), 1_000, "and backed");
+        assertLe(vault.balanceOf(router, address(usdc)), routerBalance, "nothing created");
+
+        // once the fund accepts again, a later sweep sends it
+        R66fOwnMessageToken(address(usdc)).setBlocked(address(insuranceFund), false);
+        clearingHouse.sweepFees(router, address(usdc));
+        assertEq(clearingHouse.pendingLiqPenalties(router, address(usdc)), 0, "swept later");
+    }
+}

@@ -35,8 +35,8 @@ interface IBudgetedSender {
 ///      - the token reverted the whole with OpenZeppelin 5's ERC20InsufficientBalance naming this
 ///        holder with a balance below what was needed (the token's own account of this holder).
 ///      Every other failure of the whole is bubbled: a pause, a deny list on either side, an
-///      allowlist, a per-transfer limit, a minimum transfer, a refusing recipient, a token that
-///      returns false, any message about anything else. No message other than that error counts.
+///      allowlist, a per-transfer limit, a minimum transfer, a cooldown or rate limit, a refusing
+///      recipient, a token that returns false, any message about anything else. No message other than that error counts.
 ///
 ///      Sizing. The same facts bound the largest amount that fits: a move of `y` at a surcharge `s`
 ///      shows every amount up to min(y, target - s) to fit, and every amount from max(y,
@@ -62,10 +62,14 @@ interface IBudgetedSender {
 ///        surcharge rounded up, reported with the token's own message: 101 costs 107, the probe of
 ///        100 at 105 does not rule it out, 100 goes out and the last unit fails as 101 did). A part
 ///        went through to the same recipient in this transfer, so a pause or a deny list cannot be
-///        what refused it; a limit that refused the whole lets one unit through, so the unit fails
-///        for another reason, and when it fails exactly as the whole did, that reason was not a
-///        limit unless the token reports a limit and a shortage alike (returning false for both,
-///        say), where at most this one unit is left unpaid.
+///        what refused it. The whole was tried before any part moved, so a refusal the parts set
+///        off themselves (a cooldown, a per-block transfer count, a pause after an outflow) did not
+///        fail the whole, and fails the unit with other data unless the token reports it and the
+///        whole's failure alike. A per-transfer limit that refused the whole lets one unit through.
+///        So the unit fails exactly as the whole did only for a shortage, or when the token reports
+///        a refusal and a shortage alike (returning false for both, say), or a cumulative limit (an
+///        outflow cap per block) refused both with the same data; the rule fires only on a rest of
+///        exactly one unit, so at most this one unit is left unpaid.
 ///      - Once it is, a part is final when the rest is shown not to fit what is left with no
 ///        refusal between the bounds, and no earlier part stopped short of a refusal with amounts
 ///        between them never probed. After a final part the rest is best effort: what more fits is
@@ -427,10 +431,13 @@ library BudgetedTransfer {
     }
 
     /// @notice One move of `amount` to `to` through the self-call, always undone: whether it went
-    ///         through, and what it cost the holder if it did.
-    function probe(IERC20 token, address to, uint256 amount) internal returns (bool moved, uint256 cost) {
+    ///         through, what it cost the holder if it did, and the revert data if it did not.
+    function probe(IERC20 token, address to, uint256 amount)
+        internal
+        returns (bool moved, uint256 cost, bytes memory reason)
+    {
         Outcome o;
-        (o, cost,) = _attempt(token, to, amount, PROBE);
+        (o, cost, reason) = _attempt(token, to, amount, PROBE);
         moved = o == Outcome.Probed;
     }
 
