@@ -515,11 +515,18 @@ Flow:
    reverts with `PenaltyShareNotCovered`, also during that sibling's index outage. So no state the
    owner can pick (a sibling deep under water, a paused or stale sibling, a quote price below par,
    a haircut raise, a socialized cut) makes a voluntary close pay less than the share. The owner
-   can always reduce the position to any size the market allows, top up any position, deposit,
-   or close the other positions first; a liquidation is never blocked by it. The owed units stay
-   out of free collateral meanwhile, so no voluntary loss, fee, withdrawal or debit spends them,
-   and the last close finds them in the balance. Only losses senior to the share (a
-   liquidation's settlement, a socialized cut of every balance) can take them first.
+   can always reduce the position to any size the market allows without this check, top up any
+   position, deposit, or close the other positions first; a liquidation is never blocked by it.
+   The owed units stay in the balance meanwhile, counted as units: no voluntary trade's realized
+   loss or fee, no withdrawal and no funding or holding-fee debit ever moves more than the units
+   of the balance beyond them (`_capUnits`, `_spendableUnits`, the withdrawal's unit check), also
+   when the balance without them is worth less than the reserved margin (a quote below par, a
+   haircut, a socialized cut). A trade whose loss or fee would need them reverts with
+   `InsufficientQuoteCollateral` (reduce in smaller steps, or deposit first); funding the bound
+   leaves unpaid becomes funding debt. So every close, at any mark a second account can push it
+   to, finds the share in the balance, and the last close pays it in full whenever the balance
+   held it before the close. Only losses senior to the share (a liquidation's settlement, a
+   socialized cut of every balance) can take them first.
    A forgiven share is protocol income, never a loss to anyone else, and is not recorded as bad
    debt.
    The owed protocol share is the only penalty state that outlives a liquidation call. It is held
@@ -539,7 +546,10 @@ Flow:
    spend: a later penalty (the keeper's share of a later call included), addMargin, a voluntary trade's realized loss, fee or margin
    reservation, a withdrawal, and a funding or holding-fee debit (including the funding debt a
    voluntary close settles) on any position on the same quote token use only the balance without
-   the owed units. Funding the cap leaves unpaid stays on the position as funding debt; only a
+   the owed units: the value caps value the balance without them (floored at the reserved margin,
+   so a margin's backing ratio is measured as before), and the units any of these may move are
+   bounded, as units, by the balance less the owed units, so the floor never makes an owed unit
+   spendable. Funding the cap leaves unpaid stays on the position as funding debt; only a
    liquidation's settlement of funding debt may still spend the owed shares, so counterparties
    are paid before the protocol's owed share. The health check replays pending funding under
    the same cap, so a position whose settlement would leave funding debt that only its owed shares

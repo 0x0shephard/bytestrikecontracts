@@ -399,7 +399,7 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
         uint256 value = _netOfOwed(r.quote, r.bal, balanceValue, r.reserved, r.owed);
         uint256 units = Calculations.mulDivRoundingUp(debit, r.baseUnit, 1e18);
         (uint256 paid,) = Calculations.fitDebit(
-            r.sh, r.idx, units, _capUnits(r.quote, _capX18(r.margin[i], value, r.reserved), r.bal, balanceValue)
+            r.sh, r.idx, units, _capUnits(r.quote, _capX18(r.margin[i], value, r.reserved), r.bal, balanceValue, r.owed)
         );
         if (paid == 0) return debit;
         _replayVaultMove(r, paid, false);
