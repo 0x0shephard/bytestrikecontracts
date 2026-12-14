@@ -98,10 +98,11 @@ contract VerifyProtocolKeyState is CutoverBase {
         console.log("treasury multisig:", c.treasury);
         console.log("");
 
-        _printOwners(c.clearingHouse, c.feeRouter, c.insuranceFund, c.cuOracle, c.collateralOracle);
+        _printOwners(c.clearingHouse, c.feeRouter, c.insuranceFund, c.collateralOracle);
         _printRegistry(c.registry, c.oldAdmin, c.mainAdmin, c.riskParamAdmin, c.pauseGuardian);
         _printVault(c.vault, c.oldAdmin, c.mainAdmin);
-        _printCuOracle(c.cuOracle, c.oraclePublisher, c.oldAdmin);
+        // Every CuOracle the markets read (CU_ORACLE may be zero when no market reads one)
+        for (uint256 i = 0; i < t.cuOracles.length; i++) _printCuOracle(t.cuOracles[i], c.oraclePublisher, c.oldAdmin);
         _printLiquidator(c.clearingHouse, c.newLiquidator);
         _printVammOwners(t, c.mainAdmin, c.oldAdmin);
 
@@ -214,14 +215,12 @@ contract VerifyProtocolKeyState is CutoverBase {
         address clearingHouse,
         address feeRouter,
         address insuranceFund,
-        address cuOracle,
         address collateralOracle
     ) internal view {
         console.log("Owners");
         console.log("ClearingHouse:", IVerifyOwnable(clearingHouse).owner());
         console.log("FeeRouter:", IVerifyOwnable(feeRouter).owner());
         console.log("InsuranceFund:", IVerifyOwnable(insuranceFund).owner());
-        console.log("CuOracle:", IVerifyCuOracle(cuOracle).owner());
         try IVerifyOwnable(collateralOracle).owner() returns (address owner) {
             console.log("Collateral Oracle:", owner);
         } catch {
@@ -259,7 +258,8 @@ contract VerifyProtocolKeyState is CutoverBase {
 
     function _printCuOracle(address cuOracle, address oraclePublisher, address oldAdmin) internal view {
         IVerifyCuOracle oracle = IVerifyCuOracle(cuOracle);
-        console.log("CuOracle publisher/timing");
+        console.log("CuOracle", cuOracle);
+        console.log("owner:", oracle.owner());
         _printRole("new publisher allowed", oracle.allowedRoles(oraclePublisher));
         _printRole("old admin publisher allowed", oracle.allowedRoles(oldAdmin));
         console.log("minTimeInterval:", oracle.minTimeInterval());

@@ -467,4 +467,30 @@ contract AuditFixesPart2Round32_30dTest is CutoverFixture {
         accept.execute(c);
         verifier.execute(_config());
     }
+
+    // ------------------------------------------------------------------------------------------
+    // Finding 87: CU_ORACLE may be the zero address, and the verifier then runs from the CuOracles
+    // the markets read
+    // ------------------------------------------------------------------------------------------
+
+    /// @notice With CU_ORACLE zero, the cutover, the acceptance checks and the verifier all run; the
+    ///         verifier reports and checks every CuOracle found behind the markets' indexes.
+    function test_Finding87_verifierRunsWithCuOracleZero() public {
+        CutoverBase.Config memory c = _config();
+        c.cuOracle = address(0);
+        _keep(cutover.execute(c));
+        _multisigsAcceptByHand();
+
+        CutoverBase.Config memory v = _config();
+        v.cuOracle = address(0);
+        verifier.execute(v);
+        CutoverBase.Targets memory t = cutover.cutoverTargets(v);
+        assertEq(t.cuOracles.length, 2, "both CuOracles the markets read are still checked");
+
+        // a CuOracle found that way is still held to the publisher check
+        vm.prank(oracleMs);
+        cuOracle2.grantRole(deployer);
+        vm.expectRevert(bytes("CuOracle: retired publisher still authorized"));
+        verifier.execute(v);
+    }
 }
