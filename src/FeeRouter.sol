@@ -26,8 +26,8 @@ interface IRouterDependencies {
 ///      ownership transfer is pending (HandoverOwnable), so the outgoing key cannot change what the
 ///      new owner accepts.
 contract FeeRouter is IFeeRouter, HandoverOwnable {
-	/// @dev Result of probeZeroTransfer, carried by its revert.
-	error ZeroTransferProbe(bool ok);
+	/// @dev Result of probeShortage, carried by its revert.
+	error ShortageProbe(bool shortage);
 
 	using SafeERC20 for IERC20;
 
@@ -124,14 +124,17 @@ contract FeeRouter is IFeeRouter, HandoverOwnable {
 	/// @dev Lets the insurance fund pull its share of a fee (pull pattern) and returns what it pulled.
 	///      A quote token that takes a surcharge from the sender on top of the amount costs the router
 	///      more than the fund pulls. The treasury's share normally absorbs it; when the fund's share
-	///      leaves too little for that (a split close to 100%), the pull of the whole share fails. It
-	///      is then pulled half first (rounded down: with a surcharge no larger than the part, the part
-	///      and its surcharge never exceed the share the router holds), which shows the surcharge, and
-	///      then what still fits, so the fee is routed instead of staying booked in the ClearingHouse.
-	///      A share of one unit has no smaller part: when its whole pull fails for want of tokens it
-	///      stays with the treasury, and any other failure of it reverts. For a larger share, any other
-	///      failure of the fund repeats on the first half and reverts as before; a second part that does
-	///      not fit is left with the treasury.
+	///      leaves too little for that (a split close to 100%), the pull of the whole share fails for
+	///      want of tokens. It is then pulled half first (rounded down: with a surcharge no larger than
+	///      the part, the part and its surcharge never exceed the share the router holds), which shows
+	///      the surcharge, and then what still fits, so the fee is routed instead of staying booked in
+	///      the ClearingHouse.
+	///      Every failed pull of the whole share or of its first half is classified the way budgeted
+	///      transfers classify theirs (BudgetedTransfer.isShortage, run in the probeShortage self-call,
+	///      whatever the ratio of the router's balance to the part): when it failed for want of tokens
+	///      the part stays with the treasury (a share of one unit has no smaller part), and any other
+	///      failure (a paused or blocked token, a refusing fund) reverts. A second part that does not
+	///      fit is left with the treasury.
 	///      A share (or its first half) that the token delivers to the fund as nothing, e.g. dust
 	///      under a fee taken from the recipient, is refused by the fund ("IF: no tokens received");
 	///      that pull is undone and the share stays with the treasury instead of reverting the fee's
@@ -148,34 +151,14 @@ contract FeeRouter is IFeeRouter, HandoverOwnable {
 				token.forceApprove(address(fund), 0);
 				return 0;
 			}
-			// A one-unit share has no half to retry with, so its failure is classified here: it stays
-			// with the treasury only when it failed for want of tokens: the router holds less than two
-			// units, and the token reverted with an insufficient-balance error
-			// (BudgetedTransfer.isShortageRevert) or a transfer of nothing to the fund goes through. A
-			// paused or blocked token or a refusing fund shows neither and reverts, as it does for a
-			// larger share.
-			if (
-				share == 1
-					&& !(
-						token.balanceOf(address(this)) < 2
-							&& (BudgetedTransfer.isShortageRevert(err) || _zeroTransferSucceeds(address(fund)))
-					)
-			) {
-				assembly ("memory-safe") {
-					revert(add(err, 32), mload(err))
-				}
-			}
+			if (!_isShortage(share, err)) _bubble(err);
 		}
 		pulled = share / 2;
 		if (pulled != 0) {
 			uint256 budget = token.balanceOf(address(this));
 			try fund.onFeeReceived(pulled) {}
 			catch (bytes memory err) {
-				if (!_nothingReceived(err)) {
-					assembly ("memory-safe") {
-						revert(add(err, 32), mload(err))
-					}
-				}
+				if (!_nothingReceived(err) && !_isShortage(pulled, err)) _bubble(err);
 				token.forceApprove(address(fund), 0);
 				return 0;
 			}
@@ -194,24 +177,33 @@ contract FeeRouter is IFeeRouter, HandoverOwnable {
 		token.forceApprove(address(fund), 0);
 	}
 
-	/// @dev Self-call of _zeroTransferSucceeds: transfers nothing from the router to `to` and always
-	///      reverts, reporting whether the transfer went through, so it leaves nothing behind.
-	function probeZeroTransfer(address to) external {
+	/// @dev Self-call of _isShortage: classifies a failed pull of `amount` by the fund with
+	///      BudgetedTransfer.isShortage (whose probes transfer from the router to the fund) and always
+	///      reverts with the result, so the probes leave nothing behind.
+	function probeShortage(uint256 amount, bytes calldata reason) external {
 		require(msg.sender == address(this), "FR: self only");
-		(bool success, bytes memory ret) = quoteToken.call(abi.encodeCall(IERC20.transfer, (to, 0)));
-		bool ok = success && (ret.length == 0 ? quoteToken.code.length != 0 : (ret.length >= 32 && abi.decode(ret, (bool))));
-		revert ZeroTransferProbe(ok);
+		address token = quoteToken;
+		bool shortage = BudgetedTransfer.isShortage(
+			token, insuranceFund, amount, IERC20(token).balanceOf(address(this)), reason
+		);
+		revert ShortageProbe(shortage);
 	}
 
-	/// @dev Whether a transfer of nothing from the router to `to` would go through (undone afterwards).
-	function _zeroTransferSucceeds(address to) internal returns (bool ok) {
-		try this.probeZeroTransfer(to) {}
+	/// @dev Whether a failed pull of `amount` by the fund failed for want of tokens (see probeShortage).
+	function _isShortage(uint256 amount, bytes memory reason) internal returns (bool shortage) {
+		try this.probeShortage(amount, reason) {}
 		catch (bytes memory r) {
-			if (r.length == 36 && bytes4(r) == ZeroTransferProbe.selector) {
+			if (r.length == 36 && bytes4(r) == ShortageProbe.selector) {
 				assembly ("memory-safe") {
-					ok := mload(add(r, 36))
+					shortage := mload(add(r, 36))
 				}
 			}
+		}
+	}
+
+	function _bubble(bytes memory err) internal pure {
+		assembly ("memory-safe") {
+			revert(add(err, 32), mload(err))
 		}
 	}
 

@@ -1029,8 +1029,16 @@ non-privileged seed wallets (`SEED_LONG_PK`, `SEED_SHORT_PK`) from the environme
   These budgeted transfers (`BudgetedTransfer.sendWithin`) never revert because of a surcharge: the
   whole amount is tried first, then half of it (rounded down) followed by what still fits, and when
   not even the first half fits nothing is sent and the amount stays booked. A zero push to the fee
-  router routes nothing, so a dust ledger cannot block the sweep of the other. A failure of the token
-  unrelated to the budget (for example a refused recipient) still reverts.
+  router routes nothing, so a dust ledger cannot block the sweep of the other. A failed transfer is
+  read as a shortage whatever the ratio of the holder's balance to the amount (a flat surcharge can
+  exceed the amount): when the holder holds less than the amount, when the token reports an
+  insufficient balance, or when a smaller transfer to the same recipient (one unit, or nothing) goes
+  through (`BudgetedTransfer.isShortage`). The fee router classifies a failed pull of the fund's
+  share, or of its first half, the same way and leaves it with the treasury. A failure of the token
+  unrelated to the budget (a pause, a blocked sender or recipient, a refused recipient) fails every
+  smaller transfer too and still reverts. The one shortage no probe can show is that of a token
+  which reports it with its own message (or by returning false) while not even a zero transfer
+  goes through; it reverts.
 - **Versions that go together.** The ClearingHouse calls `CollateralVault.withdrawWithin`,
   `InsuranceFund.onSurplusReceived` (the funding surplus is paid from the vault straight into the
   fund) and reads the amount `InsuranceFund.payout` returns. Run a ClearingHouse implementation of

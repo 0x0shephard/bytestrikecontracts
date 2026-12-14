@@ -111,22 +111,29 @@ library BudgetedTransfer {
     }
 
     /// @notice Whether a failed transfer of `amount` to `to`, made with `balance` held, failed for want of
-    ///         tokens: the balance is below twice the amount (a surcharge no larger than the amount can
-    ///         then exhaust it), and either the token's revert reason is an insufficient-balance error
-    ///         (OpenZeppelin's ERC20InsufficientBalance or its 4.x message, or an arithmetic underflow)
-    ///         or a smaller transfer to the same recipient goes through: nothing, or one unit when the
-    ///         amount is larger. A token that refuses zero transfers, or charges a flat surcharge on them,
-    ///         is still recognized by its revert reason or by the one-unit transfer. A paused token or a
-    ///         blocked sender or recipient fails every smaller transfer and reports none of those errors.
+    ///         tokens. The ratio of the balance to the amount says nothing about it, since a sender
+    ///         surcharge can be any size (a flat one larger than the amount included), so the failure
+    ///         itself is classified. It is a shortage when:
+    ///         1. the balance is below the amount; or
+    ///         2. the token's revert reason is an insufficient-balance error (OpenZeppelin's
+    ///            ERC20InsufficientBalance or its 4.x message, or an arithmetic underflow); or
+    ///         3. a smaller transfer to the same recipient goes through: one unit when the amount is
+    ///            larger, or nothing. The failure then depends on the amount, not on whether this
+    ///            holder, the recipient or the token may move at all.
+    ///         A paused token or a blocked sender or recipient fails every smaller transfer too, zero
+    ///         included, and reports none of those errors, so it is bubbled whatever the amount. What
+    ///         no probe can show: a token that reports a shortage with its own message (or by
+    ///         returning false) when not even a zero transfer goes through (it refuses zero transfers,
+    ///         or surcharges them beyond the balance); that failure is bubbled. A token whose pause or deny list lets zero transfers through would have such a
+    ///         failure read as nothing fitting: nothing is then sent and the caller keeps the amount.
     /// @dev Probes move tokens: call it only in a frame that reverts afterwards.
     function isShortage(address token, address to, uint256 amount, uint256 balance, bytes memory reason)
         internal
         returns (bool)
     {
-        if (balance / 2 >= amount) return false;
-        if (isShortageRevert(reason)) return true;
-        if (_transferSucceeds(token, to, 0)) return true;
-        return amount > 1 && _transferSucceeds(token, to, 1);
+        if (balance < amount || isShortageRevert(reason)) return true;
+        if (amount > 1 && _transferSucceeds(token, to, 1)) return true;
+        return _transferSucceeds(token, to, 0);
     }
 
     /// @notice Whether `reason` is a token's insufficient-balance revert: OpenZeppelin 5.x
