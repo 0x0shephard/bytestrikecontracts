@@ -1235,8 +1235,8 @@ non-privileged seed wallets (`SEED_LONG_PK`, `SEED_SHORT_PK`) from the environme
   A budgeted transfer of a token without a surcharge goes through whole and runs no probe, so
   `test_LiquidationGas` is unchanged; one sized by probes costs roughly 5,000 to 35,000 gas more per
   probe, depending on the token, with at most 26 probes per part and three parts. In the draining-liquidation gas test, a draw that goes through whole costs
-  271,606 gas, one whose surcharge the token reports with OpenZeppelin 5's error 433,439, and one
-  whose surcharge probes show 413,155.
+  272,821 gas, one whose surcharge the token reports with OpenZeppelin 5's error 434,706, and one
+  whose surcharge probes show 414,433.
 - **Versions that go together.** The ClearingHouse calls `CollateralVault.withdrawWithin`,
   `InsuranceFund.onSurplusReceived` (the funding surplus is paid from the vault straight into the
   fund) and reads the amount `InsuranceFund.payout` returns. Run a ClearingHouse implementation of
