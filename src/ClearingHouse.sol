@@ -230,6 +230,10 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
 
     /// @notice Emitted when booked fees and penalty shares are pushed to their fee router.
     event FeesSwept(address indexed feeRouter, address indexed token, uint256 tradeFees, uint256 liqPenalties);
+    /// @notice Emitted by sweepFees for a ledger whose push failed; it stays booked in full.
+    event FeeSweepFailed(
+        address indexed feeRouter, address indexed token, bool isLiquidationPenalty, uint256 amount, bytes reason
+    );
     error NotSelf();
 
     /// @notice Emitted when a market's funding surplus is moved to its insurance fund.
@@ -1102,8 +1106,10 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
 
     /// @notice Pushes trade fees and liquidation penalty shares that stayed booked in the vault to
     ///         their fee router, which splits them.
-    /// @dev Callable by anyone: the amounts can only go to the router. Reverts, keeping them booked,
-    ///      while the push still fails (e.g. withdrawals of the token paused). With a quote token
+    /// @dev Callable by anyone: the amounts can only go to the router. Each ledger is pushed on its
+    ///      own, so one that fails (kept booked, FeeSweepFailed) cannot hold back the other; reverts,
+    ///      keeping both booked, when nothing moved and a push failed (e.g. withdrawals of the token
+    ///      paused). With a quote token
     ///      that takes a surcharge from the sender, the part of the booked amount the surcharge did
     ///      not leave room to send stays booked (_sendFee); the event carries what left the vault
     ///      balance.

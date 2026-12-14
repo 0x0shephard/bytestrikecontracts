@@ -26,6 +26,10 @@ interface IClearingHouseSelfCalls {
 contract ClearingHouseFunding is ClearingHouseLogicBase {
     /// @dev Same signature as ClearingHouse.FeesSwept.
     event FeesSwept(address indexed feeRouter, address indexed token, uint256 tradeFees, uint256 liqPenalties);
+    /// @dev Same signature as ClearingHouse.FeeSweepFailed.
+    event FeeSweepFailed(
+        address indexed feeRouter, address indexed token, bool isLiquidationPenalty, uint256 amount, bytes reason
+    );
 
     /// @dev Highest holding fee rate: 100% of notional per year.
     uint256 private constant MAX_HOLDING_FEE_BPS_PER_YEAR = 10_000;
@@ -519,19 +523,52 @@ contract ClearingHouseFunding is ClearingHouseLogicBase {
 
     /// @notice Pushes trade fees and liquidation penalty shares that stayed booked in the vault to
     ///         their fee router, which splits them.
-    /// @dev Delegatecall target of ClearingHouse.sweepFees (which holds the reentrancy guard). Callable by anyone: the amounts can only go to the router. Reverts, keeping them booked,
-    ///      while the push still fails (e.g. withdrawals of the token paused). A socialized cut of the
-    ///      router's vault balance is shared pro rata by the ledgers it cut (_livePending, _bookPending). With a quote token
-    ///      that takes a surcharge from the sender, the part of the booked amount the surcharge did
-    ///      not leave room to send stays booked (_sendFee); the event carries what left the vault
-    ///      balance.
+    /// @dev Delegatecall target of ClearingHouse.sweepFees (which holds the reentrancy guard). Callable
+    ///      by anyone: the amounts can only go to the router. A socialized cut of the router's vault
+    ///      balance is shared pro rata by the ledgers it cut (_livePending, _bookPending). With a quote
+    ///      token that takes a surcharge from the sender, the part of the booked amount the surcharge
+    ///      did not leave room to send stays booked (_sendFee).
+    ///      Each ledger is pushed in its own self-call (ClearingHouse.pushFee), so the failure of one
+    ///      (e.g. a dust ledger whose fund share the router cannot prove too small to send) cannot
+    ///      hold back the other. A ledger whose push fails stays booked in full and is reported with
+    ///      FeeSweepFailed and the push's revert data. When no ledger moved anything and a push failed,
+    ///      the sweep reverts with the first failure, keeping both booked: a pause, a deny list or a
+    ///      refusing fund fails both pushes, so it still reverts. The event carries what left the vault
+    ///      balance for each ledger.
     function sweepFees(address feeRouter, address token) external {
         (uint256 tradeFees, uint256 liqPenalties,) = _livePending(feeRouter, token, 0);
         delete pendingTradeFees[feeRouter][token];
         delete pendingLiqPenalties[feeRouter][token];
-        if (tradeFees > 0) tradeFees = _sendFee(feeRouter, token, tradeFees, false);
-        if (liqPenalties > 0) liqPenalties = _sendFee(feeRouter, token, liqPenalties, true);
+        bool tradeFailed;
+        bool liqFailed;
+        bytes memory tradeErr;
+        bytes memory liqErr;
+        (tradeFees, tradeFailed, tradeErr) = _sweepLedger(feeRouter, token, tradeFees, false);
+        (liqPenalties, liqFailed, liqErr) = _sweepLedger(feeRouter, token, liqPenalties, true);
+        if ((tradeFailed || liqFailed) && tradeFees + liqPenalties == 0) {
+            bytes memory err = tradeFailed ? tradeErr : liqErr;
+            assembly ("memory-safe") { revert(add(err, 32), mload(err)) }
+        }
         emit FeesSwept(feeRouter, token, tradeFees, liqPenalties);
+    }
+
+    /// @dev Pushes one ledger of `amount` through the ClearingHouse.pushFee self-call and returns
+    ///      what left the router's vault balance. A failed push books `amount` again, emits
+    ///      FeeSweepFailed and returns its revert data.
+    function _sweepLedger(address feeRouter, address token, uint256 amount, bool isLiquidationPenalty)
+        internal
+        returns (uint256 debited, bool failed, bytes memory err)
+    {
+        if (amount == 0) return (0, false, err);
+        uint256 before = ICollateralVault(vault).balanceOf(feeRouter, token);
+        bool ok;
+        (ok, err) = address(this).call(
+            abi.encodeWithSignature("pushFee(address,address,uint256,bool)", feeRouter, token, amount, isLiquidationPenalty)
+        );
+        if (ok) return (before - ICollateralVault(vault).balanceOf(feeRouter, token), false, err);
+        _bookPending(feeRouter, token, amount, isLiquidationPenalty);
+        emit FeeSweepFailed(feeRouter, token, isLiquidationPenalty, amount, err);
+        return (0, true, err);
     }
 
     /// @notice Withdraws a fee booked on a fee router's vault balance to the router and runs its split.

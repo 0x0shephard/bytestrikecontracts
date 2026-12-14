@@ -48,6 +48,12 @@ contract InsuranceFund is IInsuranceFund, IBudgetedSender, HandoverOwnable {
     // ========= Accounting =========
     uint256 private _totalReceived;
     uint256 private _totalPaid;
+    /// @dev The tracked balance a payout left when the fund cannot send any of it (see payout); a
+    ///      later payout of at most this pays 0. Every inflow clears it.
+    uint256 private _dust;
+
+    /// @notice A payout left `amount` tracked units the fund cannot send (see payout).
+    event DustRecorded(uint256 amount);
 
     /// @param quoteToken_ ERC20 token used for all accounting and payouts (e.g., USDC/WETH).
     /// @param clearinghouse_ Core clearinghouse authorized to request payouts. There is no later setter and
@@ -79,6 +85,7 @@ contract InsuranceFund is IInsuranceFund, IBudgetedSender, HandoverOwnable {
         require(received > 0, "IF: no tokens received");
         
         _totalReceived += received;
+        _dust = 0;
         emit FeeReceived(msg.sender, received);
     }
 
@@ -92,19 +99,52 @@ contract InsuranceFund is IInsuranceFund, IBudgetedSender, HandoverOwnable {
     ///      failure reverts: a pause, a deny list, an allowlist, a minimum transfer, a per-transfer
     ///      limit the payout cannot cross in a few parts (see BudgetedTransfer for the exact rule and
     ///      what it makes revert).
+    ///      Dust. A payout that paid a surcharge can leave a tracked balance too small to send anything
+    ///      out of, under a token that does not name the fund short (e.g. a flat surcharge of 2 and 1
+    ///      unit left, or a 1% surcharge rounded up and 1 unit left). No transfer can prove that, so
+    ///      the next payout would revert. The payout that leaves it records it instead: when what is
+    ///      left tracked is at most the surcharge this payout paid, the fund holds all of it, and a
+    ///      one-unit transfer to the same recipient right after (a probe, undone) fails or costs more
+    ///      than what is left, every unit left is dust (`unspendableDust`). Under the surcharge model
+    ///      (a transfer of more never costs less), a unit that does not fit means nothing fits. A later
+    ///      payout of at most the dust pays 0 without a transfer; every inflow (donate, onFeeReceived,
+    ///      onSurplusReceived, sync) clears it. What this can leave unpaid is the dust itself and only
+    ///      it: a payout of more than the dust cannot exist while it is recorded (payouts are capped at
+    ///      the tracked balance), and the probe ran in the same transaction as a transfer that went
+    ///      through to the same recipient, so a pause or a deny list would have reverted that payout.
+    ///      The one case in which a payout of the dust could have paid something is a token that refuses
+    ///      the one-unit probe for another reason (a minimum transfer) while a larger amount, up to the
+    ///      dust (at most the surcharge just paid), fits.
     function payout(address to, uint256 amount) external override returns (uint256 paid) {
         require(_authorized.contains(msg.sender), "IF: not authorized");
         require(to != address(0), "IF: to=0");
         require(amount > 0, "IF: amount=0");
         uint256 budget = _totalReceived - _totalPaid;
         require(amount <= budget, "IF: payout exceeds tracked");
+        if (amount <= _dust) {
+            emit Payout(to, 0);
+            return 0;
+        }
         uint256 held = IERC20(_quoteToken).balanceOf(address(this));
         if (held < budget) budget = held;
         require(budget > 0, "IF: no balance");
         uint256 loss;
         (paid, loss) = BudgetedTransfer.sendWithin(IERC20(_quoteToken), to, amount, budget);
         _totalPaid += loss;
+        if (loss > paid) _recordDust(to, loss - paid);
         emit Payout(to, paid);
+    }
+
+    /// @dev After a payout to `to` that paid `surcharge` on top of what it sent: records the tracked
+    ///      balance left as dust when it is at most `surcharge`, all of it is held, and a one-unit
+    ///      transfer to `to` (probed, undone) fails or costs more than it (see payout).
+    function _recordDust(address to, uint256 surcharge) internal {
+        uint256 left = _totalReceived - _totalPaid;
+        if (left == 0 || left > surcharge || IERC20(_quoteToken).balanceOf(address(this)) < left) return;
+        (bool moved, uint256 cost) = BudgetedTransfer.probe(IERC20(_quoteToken), to, 1);
+        if (moved && cost <= left) return;
+        _dust = left;
+        emit DustRecorded(left);
     }
 
     /// @inheritdoc IBudgetedSender
@@ -131,6 +171,7 @@ contract InsuranceFund is IInsuranceFund, IBudgetedSender, HandoverOwnable {
         require(received > 0, "IF: no tokens received");
 
         _totalReceived += received;
+        _dust = 0;
         emit Donated(msg.sender, received);
     }
 
@@ -178,6 +219,7 @@ contract InsuranceFund is IInsuranceFund, IBudgetedSender, HandoverOwnable {
             booked = tokenBalance - tracked;
             if (booked > amount) booked = amount;
             _totalReceived += booked;
+            _dust = 0;
             emit Donated(msg.sender, booked);
         }
     }
@@ -191,6 +233,7 @@ contract InsuranceFund is IInsuranceFund, IBudgetedSender, HandoverOwnable {
         if (tokenBalance > tracked) {
             booked = tokenBalance - tracked;
             _totalReceived += booked;
+            _dust = 0;
             emit Synced(booked);
         }
     }
@@ -262,6 +305,12 @@ contract InsuranceFund is IInsuranceFund, IBudgetedSender, HandoverOwnable {
     /// @inheritdoc IInsuranceFund
     function totalReceived() external view override returns (uint256) {
         return _totalReceived; 
+    }
+
+    /// @notice Tracked units a payout left that the fund cannot send; a payout of at most this pays 0
+    ///         until an inflow clears it (see payout).
+    function unspendableDust() external view returns (uint256) {
+        return _dust;
     }
 
     /// @inheritdoc IInsuranceFund

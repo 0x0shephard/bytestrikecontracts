@@ -56,7 +56,16 @@ interface IBudgetedSender {
 ///      most the rounding of the surcharge there unpaid, which the next part tries to send.
 ///      - While the whole is not shown not to fit, the parts must deliver all of it (a limit that
 ///        refuses a whole fitting the target is crossed in up to MAX_PARTS parts); otherwise the
-///        whole's failure is bubbled.
+///        whole's failure is bubbled. One exception: once parts that paid a surcharge have gone out,
+///        a last unit of which nothing fits, whose transfer fails with exactly the whole's revert
+///        data, is their rounding and is left unsent (e.g. 101 from a balance of 106 under a 5%
+///        surcharge rounded up, reported with the token's own message: 101 costs 107, the probe of
+///        100 at 105 does not rule it out, 100 goes out and the last unit fails as 101 did). A part
+///        went through to the same recipient in this transfer, so a pause or a deny list cannot be
+///        what refused it; a limit that refused the whole lets one unit through, so the unit fails
+///        for another reason, and when it fails exactly as the whole did, that reason was not a
+///        limit unless the token reports a limit and a shortage alike (returning false for both,
+///        say), where at most this one unit is left unpaid.
 ///      - Once it is, a part is final when the rest is shown not to fit what is left with no
 ///        refusal between the bounds, and no earlier part stopped short of a refusal with amounts
 ///        between them never probed. After a final part the rest is best effort: what more fits is
@@ -71,10 +80,17 @@ interface IBudgetedSender {
 ///      probes run out with amounts between it and the smallest amount shown not to fit unprobed.
 ///
 ///      What follows from the rule (no transfer can tell these from a refusal, so they revert):
-///      - A holder that can move nothing at all (not even zero) whose token fails without naming it
-///        short: e.g. a flat surcharge reported with the token's own message and a balance below the
-///        surcharge; a minimum transfer above what the balance covers; a proportional surcharge
-///        rounded up, its own message, and a balance of one unit (zero moves free, one unit costs two).
+///      - A holder that can move no positive amount whose token fails without naming it short, when
+///        no move that goes through shows a surcharge that rules out the whole: e.g. a flat surcharge
+///        reported with the token's own message and a balance below the surcharge (a zero move costs
+///        the surcharge, so it fails too); a minimum transfer above what the balance covers; a
+///        proportional surcharge rounded up, its own message, and a balance of one unit (zero moves
+///        free and so shows nothing; one unit costs two). Where zero moves are refused outright (the
+///        fee router's pulls: InsuranceFund refuses a zero amount), the flat-surcharge window is a
+///        balance of at most the surcharge, not below it. InsuranceFund records such a balance as dust
+///        when its own payout leaves it, so it pays 0 instead (InsuranceFund.payout); ClearingHouse
+///        sweeps each fee ledger on its own, so such a ledger stays booked without holding back the
+///        other (ClearingHouseFunding.sweepFees).
 ///      - A whole that fails with no smaller move showing its surcharge pushes it past the target
 ///        (the surcharge is zero up to some amount and then jumps past the target): the parts must
 ///        deliver the whole, so it reverts above MAX_PARTS times the largest amount that moves.
@@ -163,7 +179,11 @@ library BudgetedTransfer {
             if (open) shown = false;
             bool final_ = shown && over && !refused;
             if (p == 0) {
-                if (settled || final_) return (sent, loss);
+                // A last unit that fails as the whole did, after parts that paid a surcharge, is their
+                // rounding (see the library notes), not a refusal
+                if (settled || final_ || (amount - sent == 1 && loss > sent && keccak256(r) == keccak256(reason))) {
+                    return (sent, loss);
+                }
                 break;
             }
             (o, l,) = _attempt(token, to, p, budget - loss);
@@ -404,6 +424,14 @@ library BudgetedTransfer {
             }
             return (Outcome.Failed, 0, reason);
         }
+    }
+
+    /// @notice One move of `amount` to `to` through the self-call, always undone: whether it went
+    ///         through, and what it cost the holder if it did.
+    function probe(IERC20 token, address to, uint256 amount) internal returns (bool moved, uint256 cost) {
+        Outcome o;
+        (o, cost,) = _attempt(token, to, amount, PROBE);
+        moved = o == Outcome.Probed;
     }
 
     /// @notice Body of IBudgetedSender.budgetedSend for a plain transfer: transfers `amount` and settles

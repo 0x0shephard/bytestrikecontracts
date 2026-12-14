@@ -130,8 +130,12 @@ contract FeeRouter is IFeeRouter, IBudgetedSender, HandoverOwnable {
 	///      per-transfer limit on a share the router could send, a fund refusing this router) reverts.
 	///      A share (or part) that the token delivers to the fund as nothing, e.g. dust under a fee
 	///      taken from the recipient, is refused by the fund ("IF: no tokens received"); that pull is
-	///      undone and the part stays with the treasury instead of reverting the fee's routing, so a
-	///      dust fee cannot block the sweep of the router's other ledger.
+	///      undone and the part stays with the treasury instead of reverting the fee's routing.
+	///      A share whose failure carries no proof reverts the routing even when it is dust: e.g. a flat
+	///      surcharge `s` reported with the token's own message and a router holding at most `s` (the
+	///      fund refuses zero pulls, so no move shows the surcharge). Such a fee stays booked in the
+	///      ClearingHouse, and ClearingHouse.sweepFees pushes each ledger on its own, so it cannot hold
+	///      back the sweep of the router's other ledger.
 	function _payFund(uint256 share) internal returns (uint256 pulled) {
 		if (share == 0) return 0;
 		IERC20 token = IERC20(quoteToken);
