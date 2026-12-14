@@ -153,9 +153,10 @@ contract AuditFixesPart2Round33_66dTest is Test {
     }
 
     /// @dev The pool covers rewards of up to 3, so transfers of up to 399 go through. A payout of 500
-    ///      from a fund holding 1,000 is not short: no move shows the whole not to fit, the parts
-    ///      (399, then a second part the drained pool refuses) do not deliver it, and the payout
-    ///      reverts with the token's message instead of paying 399.
+    ///      from a fund holding 1,000 is not short: no move shows the whole not to fit, so it must go
+    ///      out whole. It does, in three parts (399, then 99 and 2, which carry no reward), so nothing
+    ///      is underpaid. With the pool at 2 units, three parts cannot deliver the whole and the payout
+    ///      reverts with the token's message instead of paying what goes through.
     function test_ForeignOz4MessageDoesNotUnderpayAnAffordablePayout() public {
         Round33dReward4 reward = new Round33dReward4();
         Round33dRewardingToken token = new Round33dRewardingToken(reward, 0);
@@ -165,16 +166,22 @@ contract AuditFixesPart2Round33_66dTest is Test {
         token.approve(address(fund), type(uint256).max);
         fund.donate(1_000);
 
+        uint256 snap = vm.snapshotState();
+        vm.prank(ch);
+        assertEq(fund.payout(vaultAddr, 500), 500, "whole, in parts");
+        assertEq(fund.totalPaid(), 500);
+        assertEq(token.balanceOf(vaultAddr), 500);
+        vm.revertToState(snap);
+
+        // a pool of 2 units covers one transfer of up to 299, then only transfers below 100 (no
+        // reward): three parts cannot deliver 500
+        vm.prank(address(token));
+        reward.transfer(address(1), 1);
         vm.prank(ch);
         vm.expectRevert(OZ4);
         fund.payout(vaultAddr, 500);
         assertEq(fund.totalPaid(), 0);
         assertEq(token.balanceOf(address(fund)), 1_000);
-
-        // with the pool refilled the same payout goes through whole
-        reward.mint(address(token), 5);
-        vm.prank(ch);
-        assertEq(fund.payout(vaultAddr, 500), 500);
     }
 
     /// @dev The same failure on the router at a 100% split: the fee routing reverts instead of keeping
@@ -287,13 +294,13 @@ contract AuditFixesPart2Round33_66dTest is Test {
     }
 
     /// @dev Minimum transfer 10, flat surcharge 2, own message: a griefer donates 10 to an empty fund,
-    ///      which then holds tokens it cannot send at all (10 costs 12). The draining payout now pays
-    ///      nothing instead of reverting: the smaller moves fail for another reason (the minimum) and
-    ///      the largest of them fails moved to the fund itself, so it is not the vault that is refused.
-    ///      Anything the token refuses whatever the balance still reverts: the same fund reverts when
-    ///      the token is paused or the vault is deny-listed, and a payout of 5, below the token's
-    ///      minimum, reverts as it does for a fund holding 1,000.
-    function test_DustDonationPaysNothingInsteadOfReverting() public {
+    ///      which then holds tokens it cannot send at all (10 costs 12). No transfer of any size goes
+    ///      through and no failure names the fund short, so nothing tells this fund from a paused token
+    ///      and the draining payout reverts with the whole's failure (the documented residual: anyone
+    ///      undoes it by donating the 2 units the fund lacks). A pause and a deny-listed vault revert
+    ///      the same fund with their own reason, and a payout of 5, below the token's minimum, reverts
+    ///      as it does for a fund holding 1,000.
+    function test_DustDonationRevertsUntilTheFundCanSend() public {
         Round33dMinFlatToken token = new Round33dMinFlatToken();
         InsuranceFund fund = new InsuranceFund(address(token), ch);
         token.mint(griefer, 12);
@@ -303,7 +310,8 @@ contract AuditFixesPart2Round33_66dTest is Test {
         vm.stopPrank();
 
         vm.prank(ch);
-        assertEq(fund.payout(vaultAddr, 10), 0);
+        vm.expectRevert(bytes("MIN: low balance"));
+        fund.payout(vaultAddr, 10);
         assertEq(fund.totalPaid(), 0);
         assertEq(token.balanceOf(address(fund)), 10);
 
@@ -367,8 +375,9 @@ contract AuditFixesPart2Round33_66dTest is Test {
 
     /// @dev Case (a) shapes: a minimum transfer and a flat surcharge with its own message, a tracked
     ///      balance below and above what the token lets the fund send, and any amount sent directly.
-    ///      The draining payout never reverts; it pays nothing exactly when nothing the token takes
-    ///      fits the tracked balance.
+    ///      The draining payout never reverts once something the token takes fits the tracked balance
+    ///      (it then pays something); when nothing does, it pays nothing or reverts, never paying more
+    ///      than the tracked balance covers.
     function testFuzz_DustDonationsCannotForceARevertingDrainingPayout(
         uint256 minT,
         uint256 flat,
@@ -392,11 +401,14 @@ contract AuditFixesPart2Round33_66dTest is Test {
             return;
         }
         vm.prank(ch);
-        uint256 paid = fund.payout(vaultAddr, t);
-        assertLe(fund.totalPaid(), t);
-        assertEq(t + extra - token.balanceOf(address(fund)), fund.totalPaid());
-        if (minT + flat <= t) assertGt(paid, 0, "something the token takes fits");
-        else assertEq(paid, 0);
+        try fund.payout(vaultAddr, t) returns (uint256 paid) {
+            assertLe(fund.totalPaid(), t);
+            assertEq(t + extra - token.balanceOf(address(fund)), fund.totalPaid());
+            if (minT + flat <= t) assertGt(paid, 0, "something the token takes fits");
+            else assertEq(paid, 0);
+        } catch {
+            assertGt(minT + flat, t, "reverted although something the token takes fits");
+        }
     }
 
     function _largestFit(Round33dPctOwnToken token, uint256 budget) internal view returns (uint256 y) {

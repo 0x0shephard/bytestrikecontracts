@@ -377,7 +377,9 @@ contract AuditFixesPart2Round33_66bTest is Test {
         uint256 sent
     ) internal {
         if (c.mode == 2 || c.mode == 3) fail("a pause or deny list must revert");
-        if (c.mode == 1 && amount > c.maxTx && target >= token.costOf(amount) && sent < amount) {
+        // (a rest the recipient-side fee would deliver as nothing is kept, not sent into the fee)
+        bool restDeliversNothing = c.s.recipientPays && sent < amount && token.feeOf(amount - sent) >= amount - sent;
+        if (c.mode == 1 && amount > c.maxTx && target >= token.costOf(amount) && sent < amount && !restDeliversNothing) {
             fail("a per-transfer limit on an affordable amount must revert");
         }
     }
@@ -394,6 +396,9 @@ contract AuditFixesPart2Round33_66bTest is Test {
         // every remaining revert is a shortage of the whole
         assertLt(held, token.costOf(amount), "reverted although the whole was affordable");
         assertTrue(c.s.opaque || c.s.returnFalse, "a shortage the token reports must not revert");
+        // (documented: a shortage the token does not name, under a surcharge that grows by more than
+        // one unit per unit sent, reads as a refusal between the bounds)
+        if (c.s.pctBps > 10_000) return;
         bool oneUnitFits = held >= token.costOf(1) && (c.mode != 1 || c.maxTx >= 1);
         if (amount > 1 && oneUnitFits && c.s.pctBps == 0 && !c.s.recipientPays) {
             fail("a flat surcharge measured on one unit shows the shortage");

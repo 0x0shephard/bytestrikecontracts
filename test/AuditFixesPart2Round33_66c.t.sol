@@ -278,15 +278,20 @@ contract AuditFixesPart2Round33_66cTest is Test {
     }
 
     /// @dev Under a per-transfer limit the probes never show a shortage the holder does not have. A
-    ///      fund tracking 5,000 reverts a payout of 1,000 (costing 1,010, which fits) that a limit of
-    ///      400 refuses, with the token's own message: two parts below the limit cannot deliver it. A
-    ///      limit of 999 lets it out whole in two parts (999 and 1). A fund tracking 1,000 and holding
-    ///      20 more pays 990 at a cost of 1,000 on its draining payout of 1,000 under the limit of 999:
-    ///      the move of 999 shows the 1,000 to cost more than the fund may spend, and 990 is what it
-    ///      pays without the limit too.
+    ///      fund tracking 5,000 pays a payout of 1,000 (costing 1,010, which fits) that a limit of 400
+    ///      refuses whole, in three parts below the limit; under a limit of 200 it would need five, so
+    ///      it reverts with the token's own message instead of paying less. A limit of 999 lets it out
+    ///      whole in two parts. A fund tracking 1,000 and holding 20 more pays 990 at a cost of 1,000
+    ///      on its draining payout of 1,000 under the limit of 999: the move of 999 shows the 1,000 to
+    ///      cost more than the fund may spend, and 990 is what it pays without the limit too.
     function test_PerTransferLimitRevertsOnlyWhereItChangesThePayout() public {
         (Round33cShapeToken token, InsuranceFund fund) = _fund(_pct(100, false, 3), 5_000, 0);
+        uint256 snap0 = vm.snapshotState();
         token.setMaxTx(400);
+        vm.prank(ch);
+        assertEq(fund.payout(to, 1_000), 1_000, "three parts");
+        vm.revertToState(snap0);
+        token.setMaxTx(200);
         vm.prank(ch);
         vm.expectRevert(bytes("max tx"));
         fund.payout(to, 1_000);
@@ -390,7 +395,7 @@ contract AuditFixesPart2Round33_66cTest is Test {
             assertLe(paid, draw);
             assertLe(fund.totalPaid(), c.balance, "within the tracked balance");
             assertEq(held - token.balanceOf(address(fund)), fund.totalPaid(), "booked what it lost");
-            _assertNoUnrelatedFailure(token, c, held, draw, target, paid);
+            _assertNoUnrelatedFailure(token, c, held, draw, target, paid, false);
         } catch {
             _assertRevertAllowed(token, c, held, draw, target, false);
         }
@@ -411,7 +416,7 @@ contract AuditFixesPart2Round33_66cTest is Test {
             assertLe(received, debited);
             assertEq(held - token.balanceOf(address(vault)), debited, "debit is the vault's loss");
             uint256 sent = c.s.recipientPays ? debited : received;
-            _assertNoUnrelatedFailure(token, c, held, c.amount, target, sent);
+            _assertNoUnrelatedFailure(token, c, held, c.amount, target, sent, false);
         } catch {
             _assertRevertAllowed(token, c, held, c.amount, target, false);
         }
@@ -434,7 +439,7 @@ contract AuditFixesPart2Round33_66cTest is Test {
             assertGe(held - token.balanceOf(address(router)), fund.totalReceived(), "router lost what the fund got");
             // the router keeps the treasury's part, so what it lost is what it sent to the fund
             uint256 sent = c.s.recipientPays ? held - token.balanceOf(address(router)) : fund.totalReceived();
-            if (share != 0) _assertNoUnrelatedFailure(token, c, held, share, held, sent);
+            if (share != 0) _assertNoUnrelatedFailure(token, c, held, share, held, sent, true);
             if (share != 0 && c.mode == 4) fail("a refusing fund must revert");
         } catch {
             if (c.mode == 4) return;
@@ -458,36 +463,48 @@ contract AuditFixesPart2Round33_66cTest is Test {
         return false;
     }
 
-    /// @dev The call went through: no failure unrelated to the balance may have been hidden. `target`:
-    ///      what the holder may spend (the smaller of its budget and balance); `sent`: what went out.
+    /// @dev The call went through: no failure unrelated to the balance may have been hidden, and less
+    ///      than the whole may have been sent only when the whole does not fit what the holder may
+    ///      spend (`target`, the smaller of its budget and balance), or when the fund refused a pull
+    ///      that delivered it nothing. `sent`: what went out.
     function _assertNoUnrelatedFailure(
         Round33cShapeToken token,
         Case memory c,
         uint256 held,
         uint256 amount,
         uint256 target,
-        uint256 sent
+        uint256 sent,
+        bool fundPulls
     ) internal view {
         if (c.mode == 2 || c.mode == 3) revert("a pause or deny list must revert");
         if (c.mode == 6 && _anyMoves(token, held, amount)) {
             revert("a deny list after the move must revert unless nothing can be sent");
         }
-        // (a whole below the token's minimum is refused whatever the limit, and a limit below the
-        // minimum leaves nothing the token takes)
-        if (
-            (c.mode == 1 || c.mode == 5) && amount > c.maxTx && c.maxTx >= c.s.minTransfer
-                && token.costOf(amount) <= target && sent < amount
-        ) {
-            revert("a limit refusing an amount that fits must revert");
+        if (sent < amount && token.costOf(amount) <= target) {
+            // (a rest the recipient-side fee would deliver as nothing is kept, after parts that a
+            // limit forced)
+            bool deliversNothing = fundPulls && c.s.recipientPays
+                && (token.feeOf(amount) >= amount || token.feeOf(amount - sent) >= amount - sent);
+            if (!deliversNothing) revert("sent less although the whole fits");
+        }
+        // No silent underpay: the largest amount one transfer the token takes could send within the
+        // target goes out (less at most the one unit of surcharge rounding the library leaves); a
+        // limit below what fits is crossed in parts or reverts
+        Round33cShapeToken.Shape memory s = token.getShape();
+        if (sent < amount && s.minTransfer <= 1 && !s.cooldown && !s.recipientPays && c.mode != 6) {
+            uint256 fit = amount - 1;
+            while (fit > 0 && (token.costOf(fit) > target || !token.accepts(fit))) fit--;
+            if (sent + 1 < fit) revert("sent less than one transfer could");
         }
     }
 
     /// @dev The call reverted: allowed for a failure unrelated to the balance (a pause, a deny list, a
-    ///      limit refusing the whole, an amount the token refuses whatever the balance). For a whole the
-    ///      token takes but cannot fund, only when no move shows it not to fit and the holder is not one
-    ///      that cannot send anything for a reason consistent with a shortage (a minimum transfer, a
-    ///      shortage not reported by returning false); when some smaller amount moves the parts may
-    ///      still fail to deliver the whole.
+    ///      limit refusing the whole, an amount the token refuses whatever the balance), and for a
+    ///      shortage no move proves. Not allowed when a proof exists and a part the token takes fits:
+    ///      OpenZeppelin 5's error, a whole above the target, or a smaller move whose surcharge puts the
+    ///      whole above the target; nor for a holder the token names short for one unit. A minimum
+    ///      transfer or a per-block limit may refuse a part shown to fit (documented), so they may
+    ///      revert.
     function _assertRevertAllowed(
         Round33cShapeToken token,
         Case memory c,
@@ -499,20 +516,25 @@ contract AuditFixesPart2Round33_66cTest is Test {
         if (c.mode == 2 || c.mode == 3 || c.mode == 6) return;
         if ((c.mode == 1 || c.mode == 5) && amount > c.maxTx) return;
         if (!token.accepts(amount)) return;
-        assertLt(held, token.costOf(amount), "reverted although the whole was affordable");
+        assertLt(target, token.costOf(amount), "reverted although the whole was affordable");
         Round33cShapeToken.Shape memory s = token.getShape();
-        // the largest amount below the whole that the token takes and the balance covers
+        if (s.minTransfer > 1 || s.cooldown) return;
+        bool shown = s.report == 0 || amount > target;
+        bool partMoves;
         for (uint256 y = amount - 1; y > 0; y--) {
             if (!token.accepts(y) || token.costOf(y) > held) continue;
-            if (s.report == 0) revert("OpenZeppelin 5's error with a smaller move that goes through");
-            if (target < amount + token.costOf(y) - y) revert("a move shows the whole not to fit");
-            return;
+            partMoves = true;
+            if (target < amount + token.costOf(y) - y) shown = true;
         }
-        if (!fundPulls && token.accepts(0) && token.costOf(0) <= held) {
-            if (s.report == 0 || target < amount + token.costOf(0)) revert("a zero move shows it");
-            return;
-        }
-        if (s.report != 4 && s.minTransfer > 1) revert("a holder that can send nothing must send nothing");
+        bool zeroMoves = !fundPulls && token.accepts(0) && token.costOf(0) <= held;
+        if (zeroMoves && target < amount + token.costOf(0)) shown = true;
+        // (documented: a shortage the token does not name, under a surcharge that grows by more than
+        // one unit per unit sent, reads as a refusal between the bounds)
+        bool steep = (s.stepAbove != 0 && s.stepFee > 1) || s.pctBps > 10_000;
+        if (s.report != 0 && steep) return;
+        if (shown && partMoves) revert("a shortage shown with a part that fits must not revert");
+        if (!partMoves && s.report == 0 && token.accepts(1)) revert("a holder named short for one unit sends nothing");
+        if (!partMoves && zeroMoves && target < 1 + token.costOf(0)) revert("a zero move shows nothing fits");
     }
 
     // ----------------------------------------------------------------- helpers
