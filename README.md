@@ -64,7 +64,7 @@ A perpetual futures DEX for trading GPU compute pricing. Traders can hedge or sp
 
 **Key State**:
 ```solidity
-mapping(address user => mapping(bytes32 marketId => PositionView)) public positions;
+mapping(address user => mapping(bytes32 marketId => PositionView)) internal positions; // read with getPosition(user, marketId)
 mapping(bytes32 marketId => MarketRiskParams) public marketRiskParams;
 mapping(address user => bytes32[] marketIds) private _userActiveMarkets;
 mapping(address user => mapping(bytes32 marketId => bool)) private _isMarketActive;
@@ -80,7 +80,9 @@ struct PositionView {                // IClearingHouse.PositionView (abridged)
     uint256 lastFundingReceiveIndex;  // Receive index of the position's side at last settlement
     int256 realizedPnL;               // Accumulated realized profit/loss
     uint256 fundingDebt;              // Funding the account could not pay yet (see "Funding debt")
-    // ... surplus index and debt surplus share, see IClearingHouse.PositionView
+    // ... plus lastFundingSurplusIndex, fundingDebtSurplus, lastHoldingFeeIndexX18,
+    //     liquidationPenaltyCharged, liquidationPenaltyOwed, liquidationSizeRef,
+    //     fundingRoundCreditX18, holdingFeeRoundCreditX18 (see IClearingHouse.PositionView)
 }
 ```
 
@@ -97,11 +99,16 @@ struct MarketRiskParams {
 ```
 
 **Access Control**:
-- `owner` (Ownable2Step): Can set risk parameters, open-interest caps, liquidation price bands and
-  holding fees, whitelist liquidators, set the allowlist manager and enforcement, and upgrade the proxy.
-  Markets are paused through `MarketRegistry`, not the ClearingHouse
-- `whitelistedLiquidator`: Can execute liquidations
-- Anyone: Can deposit, trade, withdraw (opening positions needs an allowlisted wallet while the allowlist is enforced)
+- `owner` (two-step, `HandoverOwnableUpgradeable`; `renounceOwnership` is disabled): Can set risk
+  parameters, open-interest caps, liquidation price bands and holding fees, whitelist liquidators
+  (`setWhitelistedLiquidator`), set the allowlist manager and enforcement, reroute pending fees
+  (`reroutePendingFees`), and upgrade the proxy. These levers, the upgrade included, are frozen while
+  an ownership transfer is pending. Markets are paused through `MarketRegistry`, not the ClearingHouse
+- `allowlistManager`, or the owner: `setAllowedTraders`
+- Whitelisted liquidators (`whitelistedLiquidators`, set by the owner): Can call `liquidate`
+- Anyone: Can deposit, trade, withdraw. While the allowlist is enforced (`allowlistEnforced`),
+  opening a position needs an allowlisted wallet, and `deposit` refuses a wallet that is neither
+  allowlisted nor holding an open position (so a holder removed from the allowlist can still top up)
 
 ---
 
@@ -120,7 +127,7 @@ struct MarketRiskParams {
 ```solidity
 mapping(address user => mapping(address token => uint256 shares)) internal _shares; // balances are shares of totalBalances
 mapping(address token => CollateralConfig) public collateralConfigs;
-address public clearinghouse;  // Only authorized caller for withdrawFor
+address public clearinghouse;  // Only caller of deposits, withdrawals and ledger changes (set once)
 address public oracle;         // For collateral price lookup
 ```
 
@@ -134,7 +141,7 @@ struct CollateralConfig {
     uint256 cap;             // Max total deposits (credited liability, totalBalances; tokens sent outside deposit do not count)
     uint256 accountCap;      // Max per-account deposits
     bool enabled;
-    bool depositPaused;      // Only setPause changes it on a registered token
+    bool depositPaused;      // setPause on a registered token; a wipe-out (socializeLoss) also sets it
     bool withdrawPaused;     // Only setPause changes it on a registered token
     string oracleSymbol;     // For price lookup
 }
@@ -251,7 +258,7 @@ quoteReserve -= quoteOut
 
 **Key State**:
 ```solidity
-address public quoteToken;
+address public immutable quoteToken;
 address public insuranceFund;
 address public treasuryAdmin;   // may withdraw the treasury share (as may the owner)
 address public clearinghouse;   // the only caller of onTradeFee / onLiquidationPenalty
@@ -320,8 +327,9 @@ and never expires; frontends and scripts should pass a deadline.
 
 Flow:
 1. Settle any pending funding for user
-2. Check user has no liquidatable positions in any market
-3. Check size >= minPositionSize and (maxPositionSize == 0 || size <= maxPositionSize)
+2. Check the user has no liquidatable position in the target market's quote token
+3. After the fill, the resulting |position size| must be >= minPositionSize (unless it is 0) and
+   <= maxPositionSize (unless maxPositionSize is 0 or the trade only reduced the position)
 4. Get market config from MarketRegistry
 5. Execute swap on vAMM:
    - Long: Buy base (size), pay quote
@@ -435,7 +443,8 @@ clearingHouse.removeMargin(marketId, amount)
 ### Liquidation Flow
 
 ```
-Liquidator calls: clearingHouse.liquidate(user, marketId)
+Liquidator calls: clearingHouse.liquidate(user, marketId, size, amountLimit)
+(amountLimit: minimum quote closing a long, maximum quote closing a short; 0 = no limit)
 
 Flow:
 1. Settle user's pending funding (updates unrealizedPnL). Liquidation stays closed for 30 minutes
@@ -648,7 +657,7 @@ bool canLiquidate = clearingHouse.isLiquidatable(user, marketId);
 
 if (canLiquidate) {
     // Execute liquidation
-    clearingHouse.liquidate(user, marketId);
+    clearingHouse.liquidate(user, marketId, size, amountLimit);
     // Receives liquidation reward (half of penalty, capped by user's equity)
 }
 ```
@@ -672,7 +681,7 @@ if (canLiquidate) {
 
 ### Trading Fees
 - Charged on every position open/close
-- Calculated: `notionalValue * feeBps / 10000` using the market's feeBps
+- Calculated: `|quote exchanged in the fill| * feeBps / 10000`, rounded up, using the market's feeBps
 - Typical: 20 bps (0.2%)
 - The vAMM swap fee is fixed at 0: a fee kept in the virtual reserves would drift the mark
   and leave USDC in the vault that no account owns
@@ -728,9 +737,10 @@ Liquidation Penalty
 **Purpose**: Commit-reveal oracle for GPU prices (prevents front-running).
 
 **Flow**:
-1. Admin commits: `commitPrice(assetId, keccak256(price, nonce))`
+1. The owner (while its levers are live) or a publisher granted with `grantRole` commits:
+   `commitPrice(assetId, keccak256(abi.encodePacked(price, nonce)))` (nonce a non-zero bytes32)
 2. Wait minimum delay
-3. Admin reveals: `updatePrices(assetId, price, nonce)`
+3. The commit's maker (or the owner) reveals: `updatePrices(assetId, price, nonce)`
 
 **Publisher bounds**: a publisher (non-owner) reveal must be within `maxPriceMoveBps` (default 300 = 3%)
 of both the asset's last price and the owner's last revealed price (`ownerAnchorPrices`), so chained
@@ -739,9 +749,15 @@ owner reveal re-centres the anchor.
 
 **State**:
 ```solidity
-mapping(bytes32 assetId => uint256 price) public prices;
-mapping(bytes32 assetId => uint256 timestamp) public lastUpdated;
-mapping(bytes32 assetId => bytes32 commitment) public commitments;
+mapping(bytes32 => bool) public supportedAssets;
+mapping(bytes32 => bytes32) public priceCommits;          // pending commit per asset
+mapping(bytes32 => uint256) public commitTimestamps;
+mapping(bytes32 => uint256) public lastCommitTimestamp;
+mapping(bytes32 => PriceData) public latestPrices;        // {price, lastUpdatedAt}, read with getLatestPrice
+mapping(address => bool) public allowedRoles;             // publishers (grantRole / revokeRole)
+mapping(bytes32 => address) public commitOwners;
+mapping(bytes32 => uint256) public ownerAnchorPrices;
+mapping(bytes32 => uint256) public slotTimestamps;
 ```
 
 ### CuOracleAdapter.sol
@@ -749,9 +765,11 @@ mapping(bytes32 assetId => bytes32 commitment) public commitments;
 
 ```solidity
 function getPrice() external view returns (uint256) {
-    (uint256 price, uint256 timestamp) = cuOracle.getPrice(assetId);
-    require(block.timestamp - timestamp <= maxAge, "stale");
-    return price;
+    CuOracle.PriceData memory data = cuOracle.getLatestPrice(assetId);
+    if (data.price == 0) revert CuOracleAdapter_PriceZero();
+    // maxAge == 0 disables the staleness bound
+    if (maxAge != 0 && block.timestamp - data.lastUpdatedAt > maxAge) revert CuOracleAdapter_PriceStale();
+    return data.price;
 }
 ```
 
@@ -940,9 +958,11 @@ non-privileged seed wallets (`SEED_LONG_PK`, `SEED_SHORT_PK`) from the environme
   `ORACLE_PUBLISHER` before its transfer starts. An index whose publisher cannot be resolved, or is
   not the one the registry binds, stops the run, as does a contract with neither an owner nor a known
   underlying oracle, or a publisher without an owner, unless it is listed in `OWNERLESS_ORACLES`.
-  `FeeRouter`, `CuOracle`, `MultiAssetOracle` and `UpdatableETHOracle` freeze their owner levers
-  while an ownership transfer is pending (`HandoverOwnable`): the outgoing owner can no longer set
-  splits, the fund or the treasury admin, withdraw treasury fees, change a CuOracle parameter, grant
+  `FeeRouter`, `InsuranceFund`, the collateral `Oracle`, `CuOracle`, `MultiAssetOracle` and
+  `UpdatableETHOracle` freeze their owner levers while an ownership transfer is pending
+  (`HandoverOwnable`; `ClearingHouse` and `vAMM` likewise through `HandoverOwnableUpgradeable`, their
+  upgrades included): the outgoing owner can no longer set splits, the fund or the treasury admin,
+  withdraw treasury fees, change a fund's grantees or routers, set a collateral feed, change a CuOracle parameter, grant
   or revoke publishers, commit or reveal as owner, publish a `MultiAssetOracle` / `UpdatableETHOracle`
   price as owner, or register or remove an asset, and it cannot redirect the transfer until
   `HANDOVER_CANCEL_DELAY` (7 days) after it started. It can take a transfer back at once (to zero or
@@ -970,7 +990,7 @@ non-privileged seed wallets (`SEED_LONG_PK`, `SEED_SHORT_PK`) from the environme
   multisigs stay). The cutover sweeps before the handover, the acceptance sweeps again once the
   multisig holds the authority, and the verifier fails on any grantee left. A ClearingHouse proxy
   upgraded in place only lists liquidators whitelisted after the upgrade, so list every liquidator
-  the retiring key ever whitelisted in `OLD_LIQUIDATORS` (from the `LiquidatorWhitelisted` events):
+  the retiring key ever whitelisted in `OLD_LIQUIDATORS` (from the `LiquidatorWhitelistUpdated(liquidator, true)` events):
   those, `OLD_LIQUIDATOR` and `OLD_ADMIN` are removed and checked by mapping in all three scripts.
   Between the cutover and the acceptance the retiring key still owns every router, fund and oracle,
   so the acceptance sets every router's `treasuryAdmin` back to `TREASURY_MULTISIG`, repeats the

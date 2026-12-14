@@ -267,7 +267,7 @@ abstract contract CutoverBase is Script {
         address[] oldOraclePublishers;
         address oldLiquidator;
         /// @dev Every other liquidator the retiring key ever whitelisted (from the ClearingHouse's
-        ///      LiquidatorWhitelisted events). The ClearingHouse roster only lists liquidators whitelisted
+        ///      LiquidatorWhitelistUpdated events). The ClearingHouse roster only lists liquidators whitelisted
         ///      after the upgrade that added it, so these are checked one by one by mapping.
         address[] oldLiquidators;
         /// @dev The only liquidator left whitelisted; every other one is removed
