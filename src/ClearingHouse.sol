@@ -132,8 +132,9 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
     ///      Never read or written.
     mapping(address account => mapping(address quoteToken => uint256 valueX18)) internal _deprecatedDeferredKeeperTotal; // slot 26
     /// @notice Token units of the protocol's liquidation penalty share each open position still owes:
-    ///         the share of its open penalty episode, collected (or forgiven) when the episode ends,
-    ///         at the latest when the position closes. The only record of an owed penalty share.
+    ///         collected as far as the loss room allows when each penalty episode ends (the rest
+    ///         stays owed while the position is open) and settled at the latest when the position
+    ///         closes. The only record of an owed penalty share.
     mapping(address account => mapping(bytes32 marketId => uint256 units)) public liquidationPenaltyOwedUnits; // slot 27
     /// @dev Fraction of a token unit of each market's funding surplus share paid but not yet booked to
     ///      fundingSurplus (it is booked in whole units); held in the pot until it adds up to a unit.
@@ -204,6 +205,7 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
     error MarketNotActive();
     error MarketNotFound();
     error OracleProbeOutOfGas();
+    error PenaltyShareNotCovered();
     error MinExceedsMax();
     error MustLiquidateMore();
     error NoPosition();

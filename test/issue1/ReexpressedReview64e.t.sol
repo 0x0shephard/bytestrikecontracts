@@ -140,13 +140,16 @@ contract ReexpressedReview64eTest is BaseTest {
         _wipeToDust();
         assertEq(clearingHouse.liquidationPenaltyOwedUnits(alice, MARKET_B), owed, "episode ended");
 
-        // B recovers on profit alone; the settlement ends its episode, and the owed share, which the dust
-        // balance cannot pay, is dropped (issue 1 redesign: an uncollected protocol share is not bad debt)
+        // B recovers on profit alone; the settlement ends its episode (the running total resets), and
+        // the owed share, which the dust balance cannot pay, stays owed on the open position instead
+        // of being dropped: an episode end that leaves the position open never forgives. It is not
+        // bad debt either.
         _recoverB();
         uint256 badDebtBefore = clearingHouse.totalBadDebt();
         clearingHouse.settleFunding(MARKET_B, alice);
-        assertEq(clearingHouse.liquidationPenaltyOwedUnits(alice, MARKET_B), 0, "episode not ended");
-        assertEq(clearingHouse.totalBadDebt(), badDebtBefore, "dropped owed share recorded as bad debt");
+        assertEq(clearingHouse.getPosition(alice, MARKET_B).liquidationPenaltyCharged, 0, "episode not ended");
+        assertEq(clearingHouse.liquidationPenaltyOwedUnits(alice, MARKET_B), owed, "owed share dropped");
+        assertEq(clearingHouse.totalBadDebt(), badDebtBefore, "owed share recorded as bad debt");
         assertEq(getCollateralBalance(alice), 1, "dust balance moved");
     }
 

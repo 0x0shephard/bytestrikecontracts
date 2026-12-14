@@ -188,18 +188,6 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
             (reduceValue, reduceReserved) = _reductionBacking(account, m.quoteToken, marketId);
         }
 
-        // A voluntary close ends the healthy position's penalty episode before the trade
-        // (settleAccountFunding), collecting its owed share. A share still owed here was left there
-        // because the position was liquidatable, a same-quote sibling's loss could not be measured, or
-        // the quote price could not be read. The close's own episode end (`kind` 3) pays what the
-        // room allows now and forgives the rest (ClearingHouseLiquidation._endPenaltyEpisode): the
-        // close is never blocked, and the share never outlives the position.
-        if (s1 == 0 && !isLiquidation && liquidationPenaltyOwedUnits[account][marketId] != 0) {
-            (bool ok, bytes memory ret) = address(this).call(
-                abi.encodeWithSignature("endPenaltyEpisode(address,bytes32,uint256)", account, marketId, uint256(3))
-            );
-            if (!ok) assembly ("memory-safe") { revert(add(ret, 32), mload(ret)) }
-        }
         position.size = s1;
         // A voluntary trade happens only while the position is healthy: a later liquidation is a new
         // episode, and the penalty cap is shared out again over the size the position then has.
@@ -451,6 +439,20 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
                 uint256 maintenanceMargin = Calculations.mulDivRoundingUp(riskNotional, rp.mmrBps, BPS_DENOMINATOR);
                 if (!(effectiveMargin >= int256(maintenanceMargin))) revert ImmediatelyLiquidatable();
             }
+        }
+
+        // A voluntary close ends the healthy position's penalty episode before the trade
+        // (settleAccountFunding), collecting its owed share; what the room left there stays owed.
+        // The close's own episode end (`kind` 3) runs once the trade has realized the position's PnL
+        // and released its margin, so only the account's other positions count against the share:
+        // the close reverts while their losses need the balance it would be paid from, and otherwise
+        // pays what the account can (ClearingHouseLiquidation._endPenaltyEpisode). The share never
+        // outlives the position.
+        if (s1 == 0 && !isLiquidation && liquidationPenaltyOwedUnits[account][marketId] != 0) {
+            (bool ok, bytes memory ret) = address(this).call(
+                abi.encodeWithSignature("endPenaltyEpisode(address,bytes32,uint256)", account, marketId, uint256(3))
+            );
+            if (!ok) assembly ("memory-safe") { revert(add(ret, 32), mload(ret)) }
         }
 
         emit TradeExecuted(

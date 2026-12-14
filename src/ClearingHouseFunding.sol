@@ -102,20 +102,22 @@ contract ClearingHouseFunding is ClearingHouseLogicBase {
     ///      left carrying funding debt are
     ///      settled again afterwards with the free collateral left at the end. A credit in another
     ///      market is reserved as that market's margin and does not pay the debt (finding 61).
-    ///      Ending an episode collects or forgives the protocol's owed share, which funding debits
-    ///      leave free until then. In modes 0 and 1 the two steps feed each other: collateral a
-    ///      collected or forgiven share frees can pay a debt, and a paid debt can make a position
-    ///      healthy, whose episode must then end. They are repeated until a round ends no episode and
+    ///      Ending an episode collects the protocol's owed share as far as the loss room allows
+    ///      (an open position keeps the rest owed), which funding debits leave alone until then. In
+    ///      modes 0 and 1 the two steps feed each other: margin a collection draws or a share it
+    ///      clears can change what a debt can use, and a paid debt can make a position healthy, whose
+    ///      episode must then end. They are repeated until a round ends no episode and
     ///      pays no debt (a further round needs an episode ended or a debt paid in the round before,
     ///      bounded by the active markets), so no healthy position the mode covers is left with its
     ///      episode open. A public settlement (mode 2) must change nothing
     ///      ClearingHouseViews.settledMargin does not replay: one retry, no episode ended before it.
     ///      It always resets a healthy `marketId`'s running penalty total (the view never reads it),
-    ///      but settles the owed share only once no market on the quote token carries funding debt,
-    ///      and only from free collateral alone (ClearingHouseLiquidation._endPenaltyEpisode, `kind` 1 or 2):
-    ///      forgiving a share then frees nothing a debt could use, and no margin is drawn. Otherwise
-    ///      the share waits for the account's next action. One settlement is final: a second one in
-    ///      the same block changes nothing.
+    ///      but collects the owed share only once no market on the quote token carries funding debt,
+    ///      and only from free collateral, up to what the loss room allows
+    ///      (ClearingHouseLiquidation._endPenaltyEpisode, `kind` 1 or 2): paying owed units from free
+    ///      collateral leaves the balance net of them unchanged, no margin is drawn, and nothing is
+    ///      forgiven. What it does not collect stays owed for the position's next episode end. One
+    ///      settlement is final: a second one in the same block changes nothing.
     ///      Mode 4 (withdraw) is mode 0; `marketId` then carries the withdrawn token and is ignored.
     function settleAccountFunding(address account, bytes32 marketId, uint256 mode) external {
         address quote;

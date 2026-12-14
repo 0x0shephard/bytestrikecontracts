@@ -516,8 +516,9 @@ abstract contract ClearingHouseLogicBase {
     // Moved from ClearingHouseLogic for size: shared by Logic and Views.
 
     /// @dev Token units the account still owes as penalty shares on `quoteToken`: the protocol shares
-    ///      of the open penalty episodes of its positions (liquidationPenaltyOwedUnits), collected or
-    ///      forgiven when each episode ends, at the latest when the position closes. They stay in the
+    ///      its open positions still owe (liquidationPenaltyOwedUnits), collected as far as the loss
+    ///      room allows when an episode ends and settled at the latest when the position closes
+    ///      (ClearingHouseLiquidation._endPenaltyEpisode). They stay in the
     ///      balance until then, and every check that keeps them out of free collateral values the
     ///      balance without these units (_netOfOwed), so it reserves exactly what they take from the
     ///      balance's value when they leave, at the quote price, haircut and par cap of the moment.

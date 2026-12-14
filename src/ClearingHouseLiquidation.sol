@@ -33,6 +33,7 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
     error MustLiquidateMore();
     error NotLiquidatable();
     error RemainingBelowMinLiquidateFull();
+    error PenaltyShareNotCovered();
 
     constructor(address logic, address funding) {
         _logic = logic;
@@ -178,9 +179,10 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
         }
 
         // The episode ends once the position is healthy again (or closed): the protocol's owed share is
-        // collected and the next episode gets a full cap. A call that closes the position passes its
-        // own share's units here instead of booking them (_chargeLiquidationPenalty); what cannot be
-        // collected now is forgiven with the position (_endPenaltyEpisode).
+        // collected as far as the room allows (the rest stays owed while size stays open) and the
+        // next episode gets a full cap. A call that closes the position passes its own share's units
+        // here instead of booking them (_chargeLiquidationPenalty); what cannot be collected now is
+        // forgiven with the position (_endPenaltyEpisode).
         _endPenaltyEpisode(account, marketId, 0, m, room, position.size != 0 ? 0 : routeUnits);
 
         emit IClearingHouse.LiquidationExecuted(
@@ -466,26 +468,36 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
     }
 
     /// @dev While an open position that is not closing is liquidatable, or its state cannot be read
-    ///      (e.g. its index is down), nothing changes. Otherwise the running penalty total is reset and the protocol's owed share
+    ///      (e.g. its index is down), nothing changes. Otherwise the running penalty total is reset, so
+    ///      the next liquidation pays a full penalty, and the protocol's owed share
     ///      (liquidationPenaltyOwedUnits, token units) is collected (_routeLiqPenalty) to the market's
-    ///      fee router. A public settlement (`kind` 1 or 2) always resets the running total, so the
-    ///      next liquidation pays a full penalty, but leaves the owed share for the account's next
-    ///      action when the account still has funding debt (`kind` 2) or the share would draw surplus
-    ///      margin (more units than the free collateral). `kind` 3 is a voluntary close of the whole
-    ///      position (ClearingHouseLogic._applyTrade), run just before the position leaves the active
-    ///      markets. `extraUnits` are the units of a share the caller's liquidation has charged but not
-    ///      booked on the position, because the call closed it; they join the owed units first.
-    ///      The units collected are capped, as the keeper's share, at the balance above what the
-    ///      account's open positions on the quote token would lose at their liquidation fill bound
-    ///      plus their funding debt (_lossRoom), so a bankrupt sibling's losses never pay it; what the
-    ///      cap or the collection leaves is forgiven with the episode. Without a fee router the share
-    ///      is forgiven.
-    ///      While a same-quote sibling's loss cannot be measured or the quote price cannot be read,
-    ///      an open position keeps its share for a later episode end. A position that closes
-    ///      (voluntarily, `kind` 3, or by liquidation) ends its episode whatever its state: it pays
-    ///      what the room allows now, which is nothing while a sibling's loss cannot be measured, and
-    ///      the rest is forgiven. A share therefore never outlives its position, never blocks the
-    ///      close and never waits for a later deposit.
+    ///      fee router. The units collected are capped, as the keeper's share, at the balance above
+    ///      what the account's open positions on the quote token would lose at their liquidation fill
+    ///      bound plus their funding debt (_lossRoom), so a bankrupt sibling's losses never pay it.
+    ///      A position that stays open never has its share forgiven: what the room or the collection
+    ///      leaves stays owed on the position, out of free collateral, for its next episode end. The
+    ///      room counts the siblings' losses at their fill bound, which may never be realized, so
+    ///      forgiving what it cannot pay at one moment would let whoever chooses that moment (the
+    ///      owner's top-up, anyone's settlement) decide what the protocol receives; keeping it owed
+    ///      makes the total the protocol receives independent of the order of cures, rescues and
+    ///      settlements. A public settlement (`kind` 1) collects only from free collateral, never
+    ///      from margin, and `kind` 2 (funding debt left) collects nothing.
+    ///      A position that closes ends its episode with the close and never keeps a share:
+    ///      - a voluntary close of the whole position (`kind` 3, ClearingHouseLogic._applyTrade, run
+    ///        after the trade has realized its PnL, released its margin and left the active markets)
+    ///        reverts with PenaltyShareNotCovered while the account's other open positions on the
+    ///        quote token need the balance the share would be paid from, so the owner cannot pick a
+    ///        moment (a sibling deep under water) to have it forgiven. A close is already refused
+    ///        beside a liquidatable sibling, so this is reached beside one on a paused market; the
+    ///        owner can reduce the position, top up the sibling or deposit, and then close. A
+    ///        liquidation is never blocked by it. Without such a sibling the close pays what the account can and the
+    ///        rest is forgiven (the account cannot pay it);
+    ///      - a liquidation that closes the position pays what the room allows and forgives the rest;
+    ///      - during a same-quote sibling's index outage the room is zero: the close pays nothing and
+    ///        the share is forgiven (the outage trade-off). An open position keeps its share.
+    ///      `extraUnits` are the units of a share the caller's liquidation has charged but not booked on
+    ///      the position, because the call closed it; they join the owed units first. Without a fee
+    ///      router the share is forgiven.
     ///      `m` is the market when the caller has read it already, else empty (read here when needed);
     ///      `room` likewise (`known`).
     function _endPenaltyEpisode(
@@ -518,18 +530,28 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
             if (!room.known) room = _lossRoom(account, m.quoteToken);
             if (room.need != type(uint256).max && _quoteOracleLive(m.quoteToken)) {
                 units = owed;
+                // A voluntary close never has a share forgiven for a sibling's unrealized loss.
+                if (kind == 3 && room.need != 0 && _capToRoom(account, m.quoteToken, room.need, owed) < owed) {
+                    revert PenaltyShareNotCovered();
+                }
+                // A public settlement pays only from free collateral (net of the other owed shares).
+                if (kind == 1) {
+                    uint256 free = _unowedFreeUnits(
+                        account, m.quoteToken, _owedUnits(account, m.quoteToken, marketId) - booked
+                    );
+                    if (units > free) units = free;
+                }
             } else if (!closing) {
                 return;
             }
-            if (
-                kind == 1
-                    && _capToRoom(account, m.quoteToken, room.need, owed)
-                        > _unowedFreeUnits(account, m.quoteToken, _owedUnits(account, m.quoteToken, marketId) - booked)
-            ) return;
         }
+        // An open position keeps what is not collected (only the absence of a fee router forgives).
+        bool keep = !closing && m.feeRouter != address(0);
+        if (keep && units == 0) return;
         // Cleared before the collection, which keeps every other owed unit in the balance.
         if (booked != 0) liquidationPenaltyOwedUnits[account][marketId] = 0;
-        _routeLiqPenalty(account, marketId, units, room.need, m);
+        uint256 paid = _routeLiqPenalty(account, marketId, units, room.need, m);
+        if (keep && paid < owed) liquidationPenaltyOwedUnits[account][marketId] = owed - paid;
     }
 
     /// @dev `amount` capped at the account's balance in `quoteToken` above `need` token units.

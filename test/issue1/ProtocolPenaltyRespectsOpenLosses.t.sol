@@ -200,8 +200,10 @@ contract ProtocolPenaltyRespectsOpenLossesTest is BaseTest {
 
     /// @dev Another path that ends a penalty episode: a funding settlement anyone can call. A partial
     ///      liquidation of A leaves the protocol's share owed; A then recovers while B stays bankrupt,
-    ///      and settleFunding ends A's episode. The owed share is cleared and the cap drops it.
-    function test_ProtocolPenaltyAtSettlementEpisodeEndBesideBankruptSiblingIsForgiven() public {
+    ///      and settleFunding ends A's episode. The cap pays nothing of it from B's collateral, and A,
+    ///      still open, keeps the share owed: an episode end that leaves the position open never
+    ///      forgives, so the moment a caller picks cannot drop it.
+    function test_ProtocolPenaltyAtSettlementEpisodeEndBesideBankruptSiblingIsKeptOwed() public {
         _preparePositions();
 
         vm.prank(liquidator);
@@ -217,18 +219,20 @@ contract ProtocolPenaltyRespectsOpenLossesTest is BaseTest {
 
         uint256 routerBefore = usdc.balanceOf(address(feeRouter));
         uint256 aliceBefore = getCollateralBalance(alice);
+        uint256 owed = clearingHouse.liquidationPenaltyOwedUnits(alice, ETH_PERP);
         vm.prank(carol);
         clearingHouse.settleFunding(ETH_PERP, alice);
 
-        assertEq(clearingHouse.liquidationPenaltyOwedUnits(alice, ETH_PERP), 0, "owed share not cleared");
+        assertEq(clearingHouse.liquidationPenaltyOwedUnits(alice, ETH_PERP), owed, "owed share forgiven");
         assertEq(clearingHouse.getPosition(alice, ETH_PERP).liquidationPenaltyCharged, 0, "episode not ended");
         assertEq(usdc.balanceOf(address(feeRouter)), routerBefore, "protocol penalty taken from bankrupt sibling's collateral");
         assertEq(getCollateralBalance(alice), aliceBefore, "balance debited");
 
-        // The forgiven share is not charged again later
+        // A second settlement takes nothing from B's collateral either
         vm.prank(carol);
         clearingHouse.settleFunding(ETH_PERP, alice);
-        assertEq(usdc.balanceOf(address(feeRouter)), routerBefore, "forgiven share charged later");
+        assertEq(usdc.balanceOf(address(feeRouter)), routerBefore, "share charged against B's need");
+        assertEq(clearingHouse.liquidationPenaltyOwedUnits(alice, ETH_PERP), owed, "owed share forgiven");
     }
 
     /// @dev Control: with a healthy sibling the protocol's share is still collected in full when

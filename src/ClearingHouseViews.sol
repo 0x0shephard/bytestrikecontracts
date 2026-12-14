@@ -168,9 +168,9 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
     ///      rest staying as debt. Then that market's holding fee, as a separate debit under the same
     ///      rules (finding 26). Then markets left in debt are retried. Pending funding, surplus and
     ///      the holding fee are read from the vAMMs' current indices. The owed shares are held as
-    ///      they are: a public settlement ends a penalty episode only when no funding debt is left
-    ///      and the share is paid from free collateral, which changes nothing replayed here
-    ///      (ClearingHouseFunding.settleAccountFunding, mode 2).
+    ///      they are: a public settlement collects an owed share only when no funding debt is left,
+    ///      and only from free collateral, never forgiving any of it, which changes nothing replayed
+    ///      here (ClearingHouseFunding.settleAccountFunding, mode 2).
     function settledMargin(address account, bytes32 marketId) public view returns (uint256 debtLeft, int256 margin) {
         FundingReplay memory r;
         // Every position of the account on the quote token was settled earlier in this transaction,

@@ -325,7 +325,9 @@ contract Round31EpisodeEndSkipsQuoteOutageTest is BaseTest {
         assertEq(clearingHouse.liquidationPenaltyOwedUnits(alice, ETH_PERP), owed, "owed share changed during outage");
     }
 
-    /// Once the price is back the next action ends the episode.
+    /// Once the price is back the next action ends the episode (its running total resets). The empty
+    /// USDC balance pays nothing of the share, which the open position keeps owed: an episode end that
+    /// leaves the position open never forgives.
     function test_EpisodeEndsAfterRecovery() public {
         _setup();
         vm.mockCallRevert(
@@ -334,9 +336,11 @@ contract Round31EpisodeEndSkipsQuoteOutageTest is BaseTest {
         vm.prank(alice);
         clearingHouse.withdraw(address(usdt), 500e18);
         vm.clearMockedCalls();
+        uint256 owed = clearingHouse.liquidationPenaltyOwedUnits(alice, ETH_PERP);
         vm.prank(alice);
         clearingHouse.withdraw(address(usdt), 1e18);
-        assertEq(clearingHouse.liquidationPenaltyOwedUnits(alice, ETH_PERP), 0, "episode not ended after recovery");
+        assertEq(getPosition(alice).liquidationPenaltyCharged, 0, "episode not ended after recovery");
+        assertEq(clearingHouse.liquidationPenaltyOwedUnits(alice, ETH_PERP), owed, "owed share forgiven");
     }
 }
 

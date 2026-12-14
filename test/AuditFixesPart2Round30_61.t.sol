@@ -352,7 +352,6 @@ contract Round30SettlementFinalityTest is BaseTest {
         if (curBal < targetBal) {
             fundAndDeposit(victim, targetBal - curBal);
         }
-        uint256 depositAmt = owedB;
         uint256 balBefore = getCollateralBalance(victim);
         assertEq(balBefore, targetBal, "free collateral does not equal owedB");
         assertGt(debtA0, balBefore, "A fundingDebt must exceed balance so _capToLossRoom returns 0");
@@ -379,8 +378,10 @@ contract Round30SettlementFinalityTest is BaseTest {
         clearingHouse.settleFunding(ETH_PERP, victim);
         _assertUnchanged(debtA0, owedB, balBefore, ratioBefore, dA0, mA0, dB0, mB0);
 
-        // An action that ends B's episode (a top-up) forgives the share and, in the same call, the
-        // freed collateral pays A's debt; a settlement afterwards changes nothing.
+        // An action that ends B's episode (a top-up) resets its running total but forgives nothing:
+        // A's funding debt is in the loss room, so B's share stays owed (A's counterparties are paid
+        // ahead of it by A's liquidation), and A's debt is unchanged; a settlement afterwards changes
+        // nothing.
         // B's index is lowered (same block, no funding) until B is below its initial margin, so a
         // top-up is allowed, while it stays healthy.
         fundUser(victim, 1e18);
@@ -396,9 +397,10 @@ contract Round30SettlementFinalityTest is BaseTest {
             } catch {}
         }
         assertTrue(toppedUp, "no top-up");
-        assertEq(clearingHouse.liquidationPenaltyOwedUnits(victim, MARKET_B), 0, "B episode did not end");
+        assertEq(clearingHouse.getPosition(victim, MARKET_B).liquidationPenaltyCharged, 0, "B episode did not end");
+        assertEq(clearingHouse.liquidationPenaltyOwedUnits(victim, MARKET_B), owedB, "B share forgiven");
         uint256 debtA1 = clearingHouse.getPosition(victim, ETH_PERP).fundingDebt;
-        assertEq(debtA0 - debtA1, depositAmt, "freed collateral did not pay A debt in the same call");
+        assertEq(debtA1, debtA0, "A debt paid from the owed share");
         uint256 bal1 = getCollateralBalance(victim);
         (uint256 dA1, int256 mA1) = _sm(ETH_PERP);
         assertEq(dA1, debtA1, "view debt A after top-up");
