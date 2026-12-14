@@ -262,6 +262,10 @@ contract Round33Finding1KeeperUnitsTest is Round33Finding1Base {
 }
 
 /// @dev Review problem 2: an expired keeper share is released before anything reads a price.
+///      Since the follow-up fix, a liquidation or trade that ends the account's last position on the
+///      token settles its shares at once, so a position-free account never holds one: the expired
+///      share is tested beside an open sibling, and the position-free withdrawal after the last
+///      liquidation needs no quote price.
 contract Round33Finding1ExpiryTest is Round33Finding1Base {
     address internal quietDepositor;
 
@@ -271,15 +275,37 @@ contract Round33Finding1ExpiryTest is Round33Finding1Base {
         _addMarketB(false);
     }
 
-    /// @dev Alice's keeper share is deferred during B's outage, then B (her last position) is
-    ///      liquidated without settling the share; it expires and the quote oracle goes down.
-    function _positionFreeWithExpiredShare() internal returns (uint256 balance) {
+    /// @dev Alice's keeper share is deferred during B's outage and expires while B stays open; then
+    ///      the quote oracle goes down.
+    function _expiredShareBesideOpenSibling() internal returns (uint256 units) {
+        _setup(2e18, INITIAL_ETH_PRICE);
+        vm.mockCallRevert(address(oracleB), abi.encodeWithSignature("getPrice()"), "stale");
+        vm.prank(liquidator);
+        clearingHouse.liquidate(alice, ETH_PERP, 10e18, 0);
+        units = _keeperUnits();
+        assertGt(units, 0, "no deferred share");
+        vm.clearMockedCalls();
+        assertTrue(clearingHouse.getPosition(alice, MARKET_B).size != 0, "B closed");
+        skip(7 days);
+        vm.mockCallRevert(
+            address(oracle), abi.encodeWithSignature("getPrice(string)", "USDC"), abi.encodeWithSelector(QUOTE_STALE)
+        );
+    }
+
+    /// @dev Alice's last position (B) is liquidated after A's keeper share was deferred: the
+    ///      liquidation settles the deferred keeper share and A's kept protocol share in the same
+    ///      transaction, so the position-free account owes nothing and later withdraws everything
+    ///      while the quote price is down, like a depositor that never traded.
+    function test_PositionFreeAccountWithdrawsDuringQuoteOutage() public {
         fundAndDeposit(quietDepositor, 1_000e18);
         _setup(2e18, INITIAL_ETH_PRICE);
         vm.mockCallRevert(address(oracleB), abi.encodeWithSignature("getPrice()"), "stale");
         vm.prank(liquidator);
         clearingHouse.liquidate(alice, ETH_PERP, 10e18, 0);
-        assertGt(_keeperUnits(), 0, "no deferred share");
+        uint256 units = _keeperUnits();
+        uint256 protocolUnits = clearingHouse.liquidationPenaltyOwedUnits(alice, ETH_PERP);
+        assertGt(units, 0, "no deferred share");
+        assertGt(protocolUnits, 0, "no kept protocol share");
 
         vm.clearMockedCalls();
         uint256 pB = INITIAL_ETH_PRICE;
@@ -288,81 +314,43 @@ contract Round33Finding1ExpiryTest is Round33Finding1Base {
             oracleB.setPrice(pB);
         }
         _moveMarkTo(vammB, MARKET_B, pB);
+        uint256 keeperBefore = _keeperBalance();
+        uint256 heldABefore = _heldA();
         liquidateFully(alice, MARKET_B, arb);
         assertEq(clearingHouse.getPosition(alice, MARKET_B).size, 0, "B not closed");
-        assertGt(_keeperUnits(), 0, "share settled by the liquidation");
-        balance = vault.balanceOf(alice, address(usdc));
-        assertGt(balance, 1e18, "nothing left to withdraw");
+        // both shares were paid in full by B's liquidation (the balance could pay them)
+        assertEq(_keeperUnits(), 0, "keeper share left");
+        assertEq(clearingHouse.liquidationPenaltyOwedUnits(alice, ETH_PERP), 0, "protocol share left");
+        assertGe(_keeperBalance() - keeperBefore, units, "keeper not paid its deferred units");
+        assertGe(_heldA() - heldABefore, protocolUnits, "protocol share not paid");
 
         skip(7 days);
         vm.mockCallRevert(
             address(oracle), abi.encodeWithSignature("getPrice(string)", "USDC"), abi.encodeWithSelector(QUOTE_STALE)
         );
-        // a position-free depositor without a share withdraws while the quote price is down
         vm.prank(quietDepositor);
         clearingHouse.withdraw(address(usdc), 1e18);
+        uint256 balance = vault.balanceOf(alice, address(usdc));
+        assertGt(balance, 1e18, "nothing left to withdraw");
+        vm.prank(alice);
+        clearingHouse.withdraw(address(usdc), balance);
+        assertEq(vault.balanceOf(alice, address(usdc)), 0, "alice could not withdraw");
     }
 
-    function test_ExpiredShareDoesNotBlockWithdrawDuringQuoteOutage() public {
-        uint256 balance = _positionFreeWithExpiredShare();
-        uint256 units = _keeperUnits();
-        // A's own protocol share, kept with A when its liquidation closed it during B's outage, is
-        // still owed (it does not expire) and is paid to A's router by the same settlement
-        uint256 protocolUnits = clearingHouse.liquidationPenaltyOwedUnits(alice, ETH_PERP);
-        assertGt(protocolUnits, 0, "no kept protocol share");
+    /// @dev Anyone releases the expired share while the quote price is down (B open), and a second
+    ///      claim reverts.
+    function test_AnyoneReleasesExpiredShareDuringQuoteOutage() public {
+        uint256 units = _expiredShareBesideOpenSibling();
         uint256 keeperBefore = _keeperBalance();
-        uint256 heldABefore = _heldA();
         vm.expectEmit(true, true, true, true, address(clearingHouse));
         emit IClearingHouse.KeeperShareReleased(alice, address(usdc), liquidator, units);
-        vm.prank(alice);
-        clearingHouse.withdraw(address(usdc), balance - protocolUnits);
-        assertEq(vault.balanceOf(alice, address(usdc)), 0, "alice could not withdraw");
-        assertEq(_keeperUnits(), 0, "expired share not released");
-        assertEq(_keeperBalance(), keeperBefore, "keeper paid after expiry");
-        assertEq(_heldA() - heldABefore, protocolUnits, "protocol share not paid");
-        assertEq(clearingHouse.liquidationPenaltyOwedUnits(alice, ETH_PERP), 0, "protocol share left");
-    }
-
-    function test_AnyoneReleasesExpiredShareDuringQuoteOutage() public {
-        _positionFreeWithExpiredShare();
         vm.prank(bob);
         clearingHouse.claimKeeperShare(alice, address(usdc), liquidator);
         assertEq(_keeperUnits(), 0, "expired share not released");
+        assertEq(_keeperBalance(), keeperBefore, "keeper paid after expiry");
         vm.prank(bob);
         vm.expectRevert(ClearingHouse.AmountZero.selector);
         clearingHouse.claimKeeperShare(alice, address(usdc), liquidator);
-    }
-
-    /// @dev A share not expired is still owed: a position-free account cannot withdraw its units,
-    ///      and the check compares units, so it needs no quote price either.
-    function test_UnexpiredShareStaysBackedWithoutReadingThePrice() public {
-        fundAndDeposit(quietDepositor, 1_000e18);
-        _setup(2e18, INITIAL_ETH_PRICE);
-        vm.mockCallRevert(address(oracleB), abi.encodeWithSignature("getPrice()"), "stale");
-        vm.prank(liquidator);
-        clearingHouse.liquidate(alice, ETH_PERP, 10e18, 0);
-        vm.clearMockedCalls();
-        uint256 pB = INITIAL_ETH_PRICE;
-        while (!clearingHouse.isLiquidatable(alice, MARKET_B)) {
-            pB -= 10e18;
-            oracleB.setPrice(pB);
-        }
-        _moveMarkTo(vammB, MARKET_B, pB);
-        // the share is paid at the account's next settlement on the token once nothing is unmeasured;
-        // here the keeper is paid by the withdrawal itself
-        liquidateFully(alice, MARKET_B, arb);
-        uint256 units = _keeperUnits();
-        assertGt(units, 0, "no share left");
-        uint256 keeperBefore = _keeperBalance();
-        vm.mockCallRevert(
-            address(oracle), abi.encodeWithSignature("getPrice(string)", "USDC"), abi.encodeWithSelector(QUOTE_STALE)
-        );
-        uint256 protocolUnits = clearingHouse.liquidationPenaltyOwedUnits(alice, ETH_PERP);
-        uint256 balance = vault.balanceOf(alice, address(usdc));
-        vm.prank(alice);
-        clearingHouse.withdraw(address(usdc), balance - units - protocolUnits);
-        assertEq(_keeperBalance() - keeperBefore, units, "keeper not paid by the withdrawal");
-        assertEq(vault.balanceOf(alice, address(usdc)), 0, "balance left");
     }
 }
 

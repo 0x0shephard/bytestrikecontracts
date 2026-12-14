@@ -177,12 +177,15 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
                 );
             }
         }
-        // Pre-trade backing of a voluntary pure reduction, for its fee check below.
+        // Pre-trade backing of a voluntary pure reduction, for its fee check below: the value of the
+        // balance without the owed penalty share units, not floored at the reserved margin
+        // (_reductionBacking), so a reduction whose owed units already leave the margins short is
+        // checked on its ratio and is never refused for that shortfall.
         bool pureReduction = (s0 > 0 && s1 >= 0 && s1 < s0) || (s0 < 0 && s1 <= 0 && s1 > s0);
         uint256 reduceValue = backingValue;
         uint256 reduceReserved = backingReserved;
-        if (pureReduction && !isLiquidation && realized >= 0) {
-            (reduceValue, reduceReserved) = _unowedBacking(account, m.quoteToken, marketId);
+        if (pureReduction && !isLiquidation) {
+            (reduceValue, reduceReserved) = _reductionBacking(account, m.quoteToken, marketId);
         }
 
         // A voluntary close ends the healthy position's penalty episode before the trade
@@ -383,12 +386,13 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
             // reduction checks only its fee, so de-risking is not blocked; on a zero-fee market it
             // must still leave the protocol penalty shares the account owes on the token covered,
             // as the fee check does elsewhere, so a fill cannot give their backing away.
-            // An account whose quote value was already below its reserved margin (after a socialized
-            // loss or a quote depeg) cannot meet that check, so its reduction instead may not lower
-            // value / reserved margin once the fee is paid: de-risking stays open exactly when it
-            // matters, and it never strips the backing of the account's other positions.
+            // An account whose quote value without its owed penalty share units was already below
+            // its reserved margin (after a socialized loss or a quote dip) cannot meet that check, so
+            // its reduction instead may not lower that value / reserved margin once the fee is paid:
+            // de-risking stays open exactly when it matters, it never strips the backing of the
+            // account's other positions, and the fee never comes out of the owed units.
             if (pureReduction && reduceValue < reduceReserved) {
-                (uint256 valueAfter, uint256 reservedAfter) = _quoteBacking(account, m.quoteToken);
+                (uint256 valueAfter, uint256 reservedAfter) = _reductionBacking(account, m.quoteToken, marketId);
                 if (valueAfter < tradeFee || (valueAfter - tradeFee) * reduceReserved < reduceValue * reservedAfter) {
                     revert InsufficientQuoteCollateral();
                 }
@@ -404,7 +408,7 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
                 // Checked again on the balance the seize left, which share rounding can make a unit
                 // smaller than the fee alone.
                 if (fromBalance) {
-                    (uint256 valueAfter, uint256 reservedAfter) = _quoteBacking(account, m.quoteToken);
+                    (uint256 valueAfter, uint256 reservedAfter) = _reductionBacking(account, m.quoteToken, marketId);
                     if (valueAfter * reduceReserved < reduceValue * reservedAfter) revert InsufficientQuoteCollateral();
                 }
             }
@@ -447,6 +451,17 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
                 uint256 maintenanceMargin = Calculations.mulDivRoundingUp(riskNotional, rp.mmrBps, BPS_DENOMINATOR);
                 if (!(effectiveMargin >= int256(maintenanceMargin))) revert ImmediatelyLiquidatable();
             }
+        }
+
+        // A voluntary trade that ends the account's last position on the quote token settles every
+        // penalty share it still owes on the token at once: the balance pays what it can and the
+        // rest is dropped, so a position-free account never owes one (a liquidation does the same,
+        // ClearingHouseLiquidation._settleSharesIfFlat).
+        if (s1 == 0 && !isLiquidation && _flatWithShares(account, m.quoteToken)) {
+            (bool ok, bytes memory ret) = address(this).call(
+                abi.encodeWithSignature("settleKeeperShares(address,address)", account, m.quoteToken)
+            );
+            if (!ok) assembly ("memory-safe") { revert(add(ret, 32), mload(ret)) }
         }
 
         emit TradeExecuted(
@@ -662,6 +677,19 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
             abi.encodeWithSignature("pushFee(address,address,uint256,bool)", m.feeRouter, m.quoteToken, seized, false)
         );
         if (!ok) _bookPending(m.feeRouter, m.quoteToken, seized, false);
+    }
+
+    /// @dev Value of the account's quote balance without the penalty share units it owes on the token
+    ///      (_owedUnits), not floored at the reserved margin, and the reserved margin.
+    function _reductionBacking(address account, address quoteToken, bytes32 marketId)
+        internal
+        view
+        returns (uint256 value, uint256 reserved)
+    {
+        uint256 balance = ICollateralVault(vault).balanceOf(account, quoteToken);
+        uint256 owed = _owedUnits(account, quoteToken, marketId);
+        value = balance > owed ? _quoteValueX18(quoteToken, balance - owed) : 0;
+        reserved = _reservedMarginForToken(account, quoteToken);
     }
 
     /// @dev Requires the quote balance, without the penalty share units still owed on the quote token

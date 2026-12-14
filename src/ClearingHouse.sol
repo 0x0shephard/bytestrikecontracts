@@ -832,8 +832,11 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
     ///      positions on the token still need (ClearingHouseLiquidation._lossRoom): the insurance fund
     ///      never pays a penalty, so a bankrupt account's liquidation pays the keeper and the protocol
     ///      nothing. While another position's loss on the token cannot be measured (its index is
-    ///      down), the keeper's share is deferred in token units, not paid, and paid to the keeper
-    ///      once every loss can be measured (claimKeeperShare), unless it expires first. `insurancePayout` in
+    ///      down), the keeper's share is deferred in token units, not paid, but only up to what the
+    ///      balance can pay now (nothing for a bankrupt account), and paid to the keeper once every
+    ///      loss can be measured (claimKeeperShare), unless it expires first. Once the account's last
+    ///      position on the token ends, every share it still owes there is settled at once: paid from
+    ///      the balance, the rest dropped, never from a later deposit. `insurancePayout` in
     ///      LiquidationExecuted is what the waterfall drew from the fund in this call.
     ///      Runs in ClearingHouseLiquidation.liquidate.
     /// @param account The address of the user whose position is being liquidated.

@@ -545,6 +545,20 @@ abstract contract ClearingHouseLogicBase {
         }
     }
 
+    /// @dev True when the account still owes penalty shares on `quoteToken` (deferred keeper shares or
+    ///      closed positions' protocol shares) but holds no open position on it, which is when they
+    ///      are settled at once (ClearingHouseLiquidation._settleSharesIfFlat).
+    function _flatWithShares(address account, address quoteToken) internal view returns (bool) {
+        if (_deferredKeepers[account][quoteToken].length == 0 && _closedShareMarkets[account][quoteToken].length == 0) {
+            return false;
+        }
+        bytes32[] memory markets = _userActiveMarkets[account];
+        for (uint256 i = 0; i < markets.length; i++) {
+            if (_quoteOf(markets[i]) == quoteToken) return false;
+        }
+        return true;
+    }
+
     /// @dev The value a debit or loss may spend of a balance of `balance` units worth `balanceValue`
     ///      with `reserved` margin on it, when `owed` of its units are owed penalty shares
     ///      (_owedUnits): the value of the balance without those units, as the balance is valued

@@ -243,12 +243,14 @@ contract Round32Finding1SiblingOutageTest is Round32Finding1Base {
         assertEq(_routerHeld() - protocolBefore, owed, "kept share not routed in full");
     }
 
-    /// @dev While the quote price is unreadable the share cannot be sized or moved, and the full close
-    ///      says so.
+    /// @dev A position still owing its protocol share cannot be closed while the quote price is
+    ///      unreadable: the close values the balance at the quote price, so it reverts, and a share is
+    ///      never kept with its market for want of a quote price (only a same-quote sibling's index
+    ///      outage keeps it).
     function test_FullCloseRevertsOnlyForQuoteOutage() public {
         _curedAOwingShare();
         vm.clearMockedCalls();
-        // the quote price goes down after the settlement before the trade could size the share
+        // the quote price is unreadable for the whole close
         vm.mockCallRevert(address(oracle), abi.encodeWithSignature("getPrice(string)", "USDC"), "");
         uint128 size = uint128(uint256(clearingHouse.getPosition(alice, ETH_PERP).size));
         vm.prank(alice);
@@ -835,7 +837,7 @@ contract Round32Finding1ColdGasTest is Round32Finding1Base {
     bytes32[SIBLINGS] internal sibId;
     address[SIBLINGS] internal sibVamm;
 
-    function setUp() public override {
+    function setUp() public virtual override {
         super.setUp();
         vm.startPrank(admin);
         for (uint256 i; i < SIBLINGS; i++) {
