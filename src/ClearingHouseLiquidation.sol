@@ -485,16 +485,22 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
     ///      A position that closes ends its episode with the close and never keeps a share:
     ///      - a voluntary close of the whole position (`kind` 3, ClearingHouseLogic._applyTrade, run
     ///        after the trade has realized its PnL, released its margin and left the active markets)
-    ///        reverts with PenaltyShareNotCovered while the account's other open positions on the
-    ///        quote token need the balance the share would be paid from, so the owner cannot pick a
-    ///        moment (a sibling deep under water) to have it forgiven. A close is already refused
-    ///        beside a liquidatable sibling, so this is reached beside one on a paused market; the
-    ///        owner can reduce the position, top up the sibling or deposit, and then close. A
-    ///        liquidation is never blocked by it. Without such a sibling the close pays what the account can and the
-    ///        rest is forgiven (the account cannot pay it);
-    ///      - a liquidation that closes the position pays what the room allows and forgives the rest;
-    ///      - during a same-quote sibling's index outage the room is zero: the close pays nothing and
-    ///        the share is forgiven (the outage trade-off). An open position keeps its share.
+    ///        while the account still holds another open position on the quote token must collect the
+    ///        share in full, or it reverts with PenaltyShareNotCovered; this holds during that
+    ///        sibling's index outage too (nothing can be collected past an unmeasurable loss, so the
+    ///        close reverts). The test is on the units actually collected, not on an estimate, so
+    ///        no quote price, haircut, socialization or sibling state the owner picks can make the
+    ///        close collect less. Reductions to any size the market allows, top-ups, deposits and
+    ///        liquidations are never blocked by it; the close goes through once the balance pays
+    ///        the share (or once the account's other positions on the quote token are closed);
+    ///      - a voluntary close of the account's last open position on the quote token collects
+    ///        what the whole remaining balance pays (no margin is reserved on it and no other share
+    ///        is owed in it, so every unit counts at its face, without a quote price) and forgives
+    ///        only what the balance does not hold: no other position's state enters the amount;
+    ///      - a liquidation that closes the position pays what the room allows and forgives the
+    ///        rest, also during a same-quote sibling's index outage (no room: nothing is paid). The
+    ///        moment is a whitelisted keeper's, never the owner's; this is the outage trade-off.
+    ///      An open position keeps its share.
     ///      `extraUnits` are the units of a share the caller's liquidation has charged but not booked on
     ///      the position, because the call closed it; they join the owed units first. Without a fee
     ///      router the share is forgiven.
@@ -526,14 +532,14 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
         if (kind == 2 || owed == 0) return;
         if (m.quoteToken == address(0)) m = IMarketRegistry(marketRegistry).getMarket(marketId);
         uint256 units;
+        // A voluntary close beside another open position on the quote token must pay the share in
+        // full (checked on what is collected, below); only the account's last such position may
+        // have what its whole balance cannot pay forgiven.
+        bool mustPay = kind == 3 && m.feeRouter != address(0) && _hasOpenOnQuote(account, m.quoteToken);
         if (m.feeRouter != address(0)) {
             if (!room.known) room = _lossRoom(account, m.quoteToken);
-            if (room.need != type(uint256).max && _quoteOracleLive(m.quoteToken)) {
+            if (room.need != type(uint256).max && (_quoteOracleLive(m.quoteToken) || (kind == 3 && !mustPay))) {
                 units = owed;
-                // A voluntary close never has a share forgiven for a sibling's unrealized loss.
-                if (kind == 3 && room.need != 0 && _capToRoom(account, m.quoteToken, room.need, owed) < owed) {
-                    revert PenaltyShareNotCovered();
-                }
                 // A public settlement pays only from free collateral (net of the other owed shares).
                 if (kind == 1) {
                     uint256 free = _unowedFreeUnits(
@@ -541,6 +547,8 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
                     );
                     if (units > free) units = free;
                 }
+            } else if (mustPay) {
+                revert PenaltyShareNotCovered();
             } else if (!closing) {
                 return;
             }
@@ -552,18 +560,21 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
         if (booked != 0) liquidationPenaltyOwedUnits[account][marketId] = 0;
         uint256 paid = _routeLiqPenalty(account, marketId, units, room.need, m);
         if (keep && paid < owed) liquidationPenaltyOwedUnits[account][marketId] = owed - paid;
+        // After a socialization a seize may be cut by the one unit its share burn rounds up
+        // (_collectQuote); that unit is the only shortfall a close beside an open position may leave.
+        if (
+            mustPay && paid < owed
+                && (owed - paid > 1 || ICollateralVault(vault).lossIndex(m.quoteToken) >= 1e27)
+        ) revert PenaltyShareNotCovered();
     }
 
-    /// @dev `amount` capped at the account's balance in `quoteToken` above `need` token units.
-    function _capToRoom(address account, address quoteToken, uint256 need, uint256 amount)
-        internal
-        view
-        returns (uint256)
-    {
-        if (amount == 0) return 0;
-        uint256 bal = ICollateralVault(vault).balanceOf(account, quoteToken);
-        uint256 room = bal > need ? bal - need : 0;
-        return amount < room ? amount : room;
+    /// @dev Whether the account holds an open position (nonzero size) on `quoteToken`.
+    function _hasOpenOnQuote(address account, address quoteToken) internal view returns (bool) {
+        bytes32[] memory markets = _userActiveMarkets[account];
+        for (uint256 i = 0; i < markets.length; i++) {
+            if (positions[account][markets[i]].size != 0 && _quoteOf(markets[i]) == quoteToken) return true;
+        }
+        return false;
     }
 
     /// @dev Token units (at par, rounded up) the account's open positions on `quoteToken` would lose
@@ -624,7 +635,7 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
     }
 
     /// @dev Attempt to seize quote collateral up to `amount` for a recipient, capped at the balance
-    ///      above `need` token units (as _capToRoom, from the same balance read). Returns what was
+    ///      above `need` token units (read from the same balance). Returns what was
     ///      received and what is left of `amount`. Free collateral pays first, except `keepUnits`
     ///      (penalty share units the account still owes elsewhere, which stay in the balance until
     ///      paid); then surplus margin.

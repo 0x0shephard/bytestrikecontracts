@@ -195,11 +195,12 @@ contract Round32Finding1SiblingOutageTest is Round32Finding1Base {
         assertEq(clearingHouse.liquidationPenaltyOwedUnits(alice, ETH_PERP), owed, "owed share dropped");
     }
 
-    /// @dev The full close of a healthy position still owing a share succeeds during a sibling's
-    ///      outage. Nothing bounds the sibling's loss, so the room pays nothing and the share is
-    ///      forgiven with the position: it is neither kept nor moved onto the sibling, nothing stays
-    ///      reserved for it, and nothing pays it once the sibling's index is back.
-    function test_FullCloseDuringSiblingOutageForgivesOwedShare() public {
+    /// @dev The full close of a healthy position still owing a share, beside a sibling whose index is
+    ///      unreadable, reverts (PenaltyShareNotCovered): nothing can be collected past the sibling's
+    ///      unmeasurable loss, and a close beside an open sibling never forgives. Nothing is routed,
+    ///      kept elsewhere or moved onto the sibling; once the sibling's index is back the close pays
+    ///      the share in full to A's own router.
+    function test_FullCloseDuringSiblingOutageRevertsAndPaysAfter() public {
         uint256 owed = _curedAOwingShare();
         uint256 owedB = clearingHouse.liquidationPenaltyOwedUnits(alice, MARKET_B);
 
@@ -209,31 +210,22 @@ contract Round32Finding1SiblingOutageTest is Round32Finding1Base {
         _moveMarkTo(vamm, ETH_PERP, oracle.getPrice());
         _staleB();
         uint128 size = uint128(uint256(clearingHouse.getPosition(alice, ETH_PERP).size));
-        // the close routes its trade fee but no penalty share
-        vm.recordLogs();
-        vm.prank(alice);
-        clearingHouse.closePosition(ETH_PERP, size, 0, block.timestamp);
-        Vm.Log[] memory logs = vm.getRecordedLogs();
-        for (uint256 i = 0; i < logs.length; i++) {
-            if (logs[i].emitter == address(feeRouter) && logs[i].topics.length != 0) {
-                assertTrue(
-                    logs[i].topics[0] != IFeeRouter.LiquidationPenaltyRouted.selector, "share collected during the outage"
-                );
-            }
-        }
         uint256 protocolBefore = _routerHeld();
-        assertGt(owed, 0, "no owed share");
-        assertEq(clearingHouse.getPosition(alice, ETH_PERP).size, 0, "A not closed");
-        assertEq(clearingHouse.liquidationPenaltyOwedUnits(alice, ETH_PERP), 0, "share kept with A");
+        vm.prank(alice);
+        vm.expectRevert(bytes4(keccak256("PenaltyShareNotCovered()")));
+        clearingHouse.closePosition(ETH_PERP, size, 0, block.timestamp);
+        assertEq(_routerHeld(), protocolBefore, "share collected during the outage");
+        assertEq(clearingHouse.liquidationPenaltyOwedUnits(alice, ETH_PERP), owed, "share dropped");
         assertEq(clearingHouse.liquidationPenaltyOwedUnits(alice, MARKET_B), owedB, "share moved to B");
 
-        // B's index is back: no settlement pays anything of A's share
+        // B's index is back (and B healthy again): the close pays the share in full
         vm.clearMockedCalls();
         oracleB.setPrice(INITIAL_ETH_PRICE);
-        clearingHouse.settleFunding(MARKET_B, alice);
         vm.prank(alice);
-        clearingHouse.withdraw(address(usdc), 1e18);
-        assertEq(_routerHeld(), protocolBefore, "forgiven share paid later");
+        clearingHouse.closePosition(ETH_PERP, size, 0, block.timestamp);
+        assertEq(clearingHouse.getPosition(alice, ETH_PERP).size, 0, "A not closed");
+        assertEq(clearingHouse.liquidationPenaltyOwedUnits(alice, ETH_PERP), 0, "share kept with A");
+        assertGe(_routerHeld() - protocolBefore, owed, "share not paid in full");
     }
 
     /// @dev A position still owing its protocol share cannot be closed while the quote price is

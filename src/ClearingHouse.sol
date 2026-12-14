@@ -721,6 +721,11 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
     ///      (LiquidationPriceOutOfBand otherwise), so a pushed mark cannot move collateral out.
     ///      A realized loss beyond the position's margin plus the account's free collateral reverts
     ///      (InsufficientQuoteCollateral): only a liquidation can realize a shortfall.
+    ///      A full close of a position that owes a protocol penalty share collects it in full while
+    ///      the account holds another open position on the quote token (PenaltyShareNotCovered
+    ///      otherwise, also during that position's index outage); the account's last such position
+    ///      pays what its balance holds and only the rest is forgiven. Partial reductions are never
+    ///      held back by the share.
     /// @param marketId The ID of the perpetual market.
     /// @param size The amount of base asset to trade for closing the position.
     /// @param amountLimit For closing longs (selling base): min quote to receive, net of the trade fee.

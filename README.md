@@ -495,22 +495,30 @@ Flow:
    trade or withdrawal, a liquidation that leaves it healthy). The room counts the open
    positions' losses at their fill bound, which may never be realized, so forgiving what it cannot pay at one moment would let
    whoever picks that moment (the owner's top-up, anyone's `settleFunding`) decide what the
-   protocol receives; kept owed, the protocol receives the same total whatever the order of cures,
-   rescues and settlements. A public `settleFunding(marketId, account)` collects only from free
+   protocol receives. A public `settleFunding(marketId, account)` collects only from free
    collateral (never from margin), and only once no position on the quote token carries funding
-   debt; the rest waits. Only a close can forgive what the account cannot pay:
-     - a voluntary close of the whole position settles its share after the trade has realized the
-       position's PnL and released its margin, so only the account's other positions count against
-       it. While their losses at the fill bound need the balance the share would be paid from, the
-       close reverts (`PenaltyShareNotCovered`) instead of forgiving the share: the owner cannot pick
-       a moment (a sibling deep under water but solvent) to have it dropped. A close is already
-       refused while a same-quote sibling is liquidatable, so in practice this is reached beside a
-       liquidatable sibling on a paused market. The owner can still reduce the position, top up
-       the sibling (allowed while paused) or deposit, and then close; a liquidation is never
-       blocked by it. With no such sibling the close pays what the balance
-       can and the rest is forgiven (the account cannot pay it);
-     - a liquidation that closes the position pays what the room allows and forgives the rest;
-     - during a same-quote sibling's index outage the room is zero (step 6).
+   debt; the rest waits. A share can be forgiven in exactly two cases, both when its position
+   closes:
+     - a voluntary close of the account's last open position on the quote token. Its share is
+       settled after the trade has realized the position's PnL and released its margin, so no
+       margin is reserved on the balance and no other share is owed in it: every unit of the
+       balance counts at its face (no quote price, haircut or sibling enters the amount), the
+       share is collected from the whole balance, and only what the balance does not hold is
+       forgiven;
+     - a liquidation that closes the position: its share is paid what the room above the other
+       positions' losses allows (nothing during a same-quote sibling's index outage, step 6) and
+       the rest is forgiven. The moment is a whitelisted keeper's, never the owner's.
+   A voluntary close of the whole position while the account holds any other open position on
+   the quote token never forgives: it must collect the share in full (the units actually
+   collected, free collateral then the other positions' surplus margin, above the room) or it
+   reverts with `PenaltyShareNotCovered`, also during that sibling's index outage. So no state the
+   owner can pick (a sibling deep under water, a paused or stale sibling, a quote price below par,
+   a haircut raise, a socialized cut) makes a voluntary close pay less than the share. The owner
+   can always reduce the position to any size the market allows, top up any position, deposit,
+   or close the other positions first; a liquidation is never blocked by it. The owed units stay
+   out of free collateral meanwhile, so no voluntary loss, fee, withdrawal or debit spends them,
+   and the last close finds them in the balance. Only losses senior to the share (a
+   liquidation's settlement, a socialized cut of every balance) can take them first.
    A forgiven share is protocol income, never a loss to anyone else, and is not recorded as bad
    debt.
    The owed protocol share is the only penalty state that outlives a liquidation call. It is held
@@ -558,8 +566,8 @@ Flow:
    position beside a bankrupt sibling, pays neither the keeper nor the protocol out of collateral
    those losses need. The keeper's share the cap drops is forgiven: the keeper is paid in the
    liquidation call or never, and nothing is booked for a keeper to collect later. The protocol's
-   share the cap holds back stays owed while the position is open (step 4), and only a close
-   forgives what the account cannot pay.
+   share the cap holds back stays owed while the position is open (step 4); only the two closes
+   step 4 names can forgive it.
    A same-quote position whose index cannot be read (a reverting or zero index) has a loss that
    cannot be measured, and nothing a readable price could be bounds it (a short's loss has no
    bound, and a long's pending funding and holding fee are priced from the index), so it counts as
@@ -567,11 +575,13 @@ Flow:
      - the keeper's share of a liquidation during such an outage is not paid, and forgiven;
      - an open position keeps its owed protocol share until an episode end that can read every
        index (it stays out of free collateral meanwhile);
-     - a position that closes during the outage (a voluntary full close, or a liquidation's own
-       close) ends its episode with the close: its protocol share is paid what the room allows,
-       which is nothing during the outage, and the rest is forgiven (the outage, not anyone's
-       choice of moment, leaves the room unmeasurable). The close is never blocked by
-       the outage, and nothing is kept for a later settlement. A voluntary close or a liquidation
+     - a liquidation that closes the position during the outage ends its episode with the close:
+       its protocol share is paid what the room allows, which is nothing during the outage, and
+       the rest is forgiven. Nothing is kept for a later settlement;
+     - a voluntary full close during the outage reverts (`PenaltyShareNotCovered`) while it owes a
+       share, since nothing can be collected past the unmeasurable loss; it never forgives for
+       the outage. Reductions, top-ups and deposits stay open, and the close pays in full once the
+       sibling's index is back (or once the sibling is closed). A voluntary close or a liquidation
        reverts while the quote price is unreadable, so a share is never forgiven for that reason.
    So a liquidation during a sibling's outage pays the keeper and the protocol nothing beyond what
    is provably payable at that moment (nothing), never more than the same liquidation pays with

@@ -153,15 +153,17 @@ contract Round33Finding1Base is BaseTest {
         assertEq(clearingHouse.liquidationPenaltyOwedUnits(alice, ETH_PERP), owed, "owed share dropped");
     }
 
-    /// @dev Closes A in full while B's index is stale, which forgives A's owed share.
+    /// @dev Tries to close A in full while B's index is stale; the close beside the unreadable
+    ///      sibling cannot collect A's owed share, so it reverts (PenaltyShareNotCovered).
     function _closeADuringOutage() internal {
         vm.clearMockedCalls();
         _moveMarkTo(vamm, ETH_PERP, oracle.getPrice());
         _staleB();
         uint128 size = uint128(uint256(clearingHouse.getPosition(alice, ETH_PERP).size));
         vm.prank(alice);
+        vm.expectRevert(bytes4(keccak256("PenaltyShareNotCovered()")));
         clearingHouse.closePosition(ETH_PERP, size, 0, block.timestamp);
-        assertEq(clearingHouse.getPosition(alice, ETH_PERP).size, 0, "A not closed");
+        assertGt(clearingHouse.getPosition(alice, ETH_PERP).size, 0, "A closed");
     }
 }
 
@@ -252,24 +254,27 @@ contract Round33Finding1ClosedShareTest is Round33Finding1Base {
         assertEq(_heldB(), heldBBefore, "B's recipients received A's share");
     }
 
-    /// @dev Closing A during B's outage forgives A's share: nothing is kept with A or moved onto B,
-    ///      and once B is back neither market's recipients receive any of it.
+    /// @dev Closing A during B's outage reverts: nothing is kept elsewhere or moved onto B. Once B is
+    ///      back the close pays A's share to A's recipients, and B's receive nothing of it.
     function test_CloseDuringOutageNeverRoutesToSibling() public {
         uint256 owed = _curedAOwingShare();
         assertGt(owed, 0, "no owed share");
         uint256 owedB = clearingHouse.liquidationPenaltyOwedUnits(alice, MARKET_B);
         _closeADuringOutage();
-        assertEq(clearingHouse.liquidationPenaltyOwedUnits(alice, ETH_PERP), 0, "share kept with A");
+        assertEq(clearingHouse.liquidationPenaltyOwedUnits(alice, ETH_PERP), owed, "share dropped");
         assertEq(clearingHouse.liquidationPenaltyOwedUnits(alice, MARKET_B), owedB, "share moved to B");
-
         uint256 heldABefore = _heldA();
         uint256 heldBBefore = _heldB();
+
         vm.clearMockedCalls();
         oracleB.setPrice(INITIAL_ETH_PRICE);
         clearingHouse.settleFunding(MARKET_B, alice);
+        assertEq(_heldB(), heldBBefore, "A's share paid to B");
+        uint128 size = uint128(uint256(clearingHouse.getPosition(alice, ETH_PERP).size));
         vm.prank(alice);
-        clearingHouse.withdraw(address(usdc), 1e18);
-        assertEq(_heldA(), heldABefore, "A's forgiven share paid later");
+        clearingHouse.closePosition(ETH_PERP, size, 0, block.timestamp);
+        assertEq(clearingHouse.liquidationPenaltyOwedUnits(alice, ETH_PERP), 0, "share kept with A");
+        assertGe(_heldA() - heldABefore, owed, "A's share not paid to A");
         assertEq(_heldB(), heldBBefore, "A's share paid to B");
     }
 }
