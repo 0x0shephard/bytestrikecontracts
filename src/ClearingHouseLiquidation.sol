@@ -154,6 +154,16 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
         // paid: the keeper is paid only from free collateral above them. This call's own protocol
         // share is booked on the position only while size stays open.
         LossRoom memory room = _lossRoom(account, m.quoteToken);
+        // A call that closes the position collects the share its earlier calls booked before the
+        // keeper is paid (both may need the same surplus margin of the siblings), so the keeper never
+        // takes what that share needed and the close then forgives.
+        // What it collects is pushed to the router with this call's own share at the end (one push).
+        bool early = position.size == 0 && liquidationPenaltyOwedUnits[account][marketId] != 0;
+        if (early) {
+            _setHeldPenalty(1, 0);
+            _endPenaltyEpisode(account, marketId, 0, m, room, 0);
+            _setHeldPenalty(0, _heldPenalty());
+        }
         if (liqIncentiveInQuote != 0) {
             _collectQuote(
                 account,
@@ -184,6 +194,8 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
         // here instead of booking them (_chargeLiquidationPenalty); what cannot be collected now is
         // forgiven with the position (_endPenaltyEpisode).
         _endPenaltyEpisode(account, marketId, 0, m, room, position.size != 0 ? 0 : routeUnits);
+        // The early collection, if the end routed nothing to push it with.
+        if (early) _pushPenalty(m, 0);
 
         emit IClearingHouse.LiquidationExecuted(
             marketId,
@@ -726,13 +738,49 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
             account, m.feeRouter, m.quoteToken, penaltyInQuoteDecimals, _owedUnits(account, m.quoteToken, marketId), need
         );
 
-        // Booked to the router's vault balance; pushed and split in one self-call, or left booked
-        // for sweepFees if that fails, so the caller never reverts on the push.
-        if (seized > 0) {
+        // While a closing liquidation collects its earlier share before the keeper, the units are
+        // held for its final push (_HELD_PENALTY_TAG).
+        bytes32 t = _HELD_PENALTY_TAG;
+        uint256 deferPush;
+        assembly ("memory-safe") {
+            deferPush := tload(t)
+        }
+        if (deferPush != 0) _setHeldPenalty(1, _heldPenalty() + seized);
+        else _pushPenalty(m, seized);
+    }
+
+    /// @dev Transient slot pair: (defer flag, units seized to the fee router but not pushed yet).
+    bytes32 private constant _HELD_PENALTY_TAG = keccak256("ClearingHouse.heldPenalty");
+
+    function _heldPenalty() internal view returns (uint256 held) {
+        bytes32 t = _HELD_PENALTY_TAG;
+        assembly ("memory-safe") {
+            held := tload(add(t, 1))
+        }
+    }
+
+    function _setHeldPenalty(uint256 deferPush, uint256 held) internal {
+        bytes32 t = _HELD_PENALTY_TAG;
+        assembly ("memory-safe") {
+            tstore(t, deferPush)
+            tstore(add(t, 1), held)
+        }
+    }
+
+    /// @dev Pushes `units` plus any held units (cleared) to market `m`'s fee router: booked to its
+    ///      vault balance already, withdrawn and split in one self-call, or left booked for sweepFees
+    ///      if that fails, so the caller never reverts on the push.
+    function _pushPenalty(IMarketRegistry.Market memory m, uint256 units) internal {
+        uint256 held = _heldPenalty();
+        if (held != 0) {
+            units += held;
+            _setHeldPenalty(0, 0);
+        }
+        if (units > 0) {
             (bool ok,) = address(this).call(
-                abi.encodeWithSignature("pushFee(address,address,uint256,bool)", m.feeRouter, m.quoteToken, seized, true)
+                abi.encodeWithSignature("pushFee(address,address,uint256,bool)", m.feeRouter, m.quoteToken, units, true)
             );
-            if (!ok) _bookPending(m.feeRouter, m.quoteToken, seized, true);
+            if (!ok) _bookPending(m.feeRouter, m.quoteToken, units, true);
         }
     }
 }
