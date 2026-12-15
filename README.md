@@ -813,10 +813,14 @@ taken back, and naming, accepting and removing are frozen while a transfer is pe
 but the anchor publisher's do not, so the index does not go stale in a handover. In that window the
 anchor publisher is bounded:
 - it commits and reveals in a slot of its own (`anchorCommitOf`), and only there: it cannot replace,
-  reveal or block a publisher's commitment, and a publisher cannot block its own;
-- each of its reveals must be within `maxPriceMoveBps` of the current anchor and of the last price,
-  and, while a publisher revealed within `HANDOVER_PUBLISHER_PRICE_TTL` (1 hour), within half of
-  `maxPriceMoveBps` of the latest publisher price;
+  reveal or block a publisher's commitment, and a publisher cannot block its own. That slot is exempt
+  from `minTimeInterval` (its reveals are limited by the step interval and the drift cap below, and its
+  commitments reach no one else); the commit-reveal delay and expiry still apply;
+- each of its reveals must be within `maxPriceMoveBps` of the current anchor and of the last price
+  (a price revealed by a publisher suspended in the window does not count: the last price revealed by
+  anyone else is used instead, and none if that revealer is suspended too), and, while a publisher
+  revealed within `HANDOVER_PUBLISHER_PRICE_TTL` (1 hour), within half of `maxPriceMoveBps` of the
+  latest non-suspended publisher price;
 - the anchor moves at most once per `HANDOVER_ANCHOR_STEP_INTERVAL` (10 minutes, `anchorMovedAt`);
 - the anchor stays within `maxHandoverDriftBps` (default 5000 = 50%, set by the active owner, frozen in
   a window and recorded in the cutover snapshot) of the anchor at the window's start
@@ -830,7 +834,9 @@ therefore call `suspendPublisher(publisher)` (suspend only; nothing can be grant
 the suspended publisher included, can lift it). The suspension lasts until the window ends
 (`suspendedInWindow`; a later window starts with none, and outside a window the owner manages the
 publisher set as usual). A suspended publisher keeps its role and stays in `publisherCount`, its price
-no longer bounds the anchor publisher, and it cannot commit or reveal an asset (not even a commitment
+bounds the anchor publisher in no way (it is neither the last price an anchor publisher reveal is
+checked against nor the half-band reference, and it does not replace an earlier non-suspended
+publisher price there), and it cannot commit or reveal an asset (not even a commitment
 made before the suspension) only while the asset's current price was revealed by the anchor publisher
 and its stamp (`lastUpdatedAt`, the commit time the adapters measure freshness from) is younger than
 `handoverPriceBound()` (`publisherSuspended`). That bound is `HANDOVER_PUBLISHER_PRICE_TTL` (1 hour) or
@@ -838,14 +844,21 @@ half of the smallest `maxAge` among the registry's markets reading the oracle (`
 whichever is shorter, and in a window the anchor publisher cannot reveal a commitment older than it
 (`CommitExpired`), so it cannot land pre-aged prices to hold the lockout while the index goes stale. As
 soon as the price is `handoverPriceBound()` old, or was revealed by a publisher, the suspended publisher
-may commit and reveal within the band again (its price still does not bound the anchor publisher).
+may commit and reveal within the band again (its price still does not bound the anchor publisher, as
+above).
 MarketRegistry keeps `2 * minCommitRevealDelay <= maxAge` for every such market, so the suspended
 publisher can land a fresh price within `handoverPriceBound() + minCommitRevealDelay <= maxAge` of the
 last stamp: no single key (the anchor publisher by suspending and stalling, or the publisher) can keep a
-market's index stale in a window. After suspending, the anchor
-publisher's reveals are the index (`latestPrices`, read by the adapters) and stay bounded by one band per
-interval and the drift cap: an honest anchor publisher follows a real move within the catch-up time below
-(a 40% fall in 17 steps, 2 h 40 min after the first) whatever the publisher does. A hostile anchor
+market's index stale in a window. `handoverPriceBound()` is read live, so a registry
+`MARKET_ADMIN_ROLE` holder (not frozen by the oracle's handover) pointing a market with a shorter
+`maxAge` at the oracle shortens it mid-window; that only lets a suspended publisher back in sooner, so
+staleness stays covered by construction, and it cannot slow the anchor publisher. After suspending, the
+anchor publisher's reveals are the index (`latestPrices`, read by the adapters) and stay bounded by one
+band per interval and the drift cap: an honest anchor publisher steps a full band every
+`HANDOVER_ANCHOR_STEP_INTERVAL` (its slot ignores `minTimeInterval`, and a suspended publisher that
+re-enters at the opposite band edge between two steps does not shrink the next one), so it follows a
+real move within the catch-up time below (a 40% fall in 17 steps, 2 h 40 min after the first) whatever
+the publisher does, irrespective of `minTimeInterval` and of the markets' `maxAge`. A hostile anchor
 publisher gains nothing new: suspending a publisher only puts it where it already was with a silent or
 colluding publisher, whose worst case is the documented one band per interval and
 `maxHandoverDriftBps` from the window-start anchor.
@@ -871,7 +884,8 @@ over an hour (or a publisher that colludes, or one it suspended) the anchor publ
 at most `maxHandoverDriftBps` in the whole window; 50% is far beyond a realistic move of GPU rental
 rates over a 7-day window. The cost, inherent to any step bound: a real move beyond the band is
 reflected in the index only in steps, one band per interval as long as the publisher reveals at the
-band edge at least once per interval (the anchor publisher then confirms the publisher's price). A move of X takes n = ceil(ln(1 - X) / ln(1 - b)) steps down
+band edge at least once per interval (the anchor publisher then confirms the publisher's price), or
+after the anchor publisher suspended it (one step per interval whatever `minTimeInterval` is). A move of X takes n = ceil(ln(1 - X) / ln(1 - b)) steps down
 (ln(1 + X) / ln(1 + b) up) and the index reaches it n - 1 intervals after the first step: with the 3%
 band a 40% fall takes 17 steps (0.97^17 = 0.596), reached 2 h 40 min after the first step, and a 40%
 rise 12 steps (1.03^12 = 1.426), 1 h 50 min. Until then the index (the ClearingHouse risk price) lags

@@ -176,7 +176,9 @@ interface IClearingHouseAdmin is IOwnableDirect {
 /// no longer bounds the anchor publisher and it cannot publish only while the asset's price is the anchor
 /// publisher's and stamped less than CuOracle.handoverPriceBound() ago (min(1 hour, half the smallest
 /// adapter maxAge); the anchor publisher cannot reveal a commitment older than that in the window), so the
-/// anchor publisher follows the move in the same steps and the publisher can always refresh the index
+/// anchor publisher follows the move in the same steps (one full band per 10 minutes whatever
+/// minTimeInterval is: its slot ignores it in the window, and a suspended publisher's price never bounds
+/// it, even when the publisher re-enters between steps) and the publisher can always refresh the index
 /// before it goes stale.
 /// Suspension grants nothing: a hostile anchor publisher gets no more than with a silent publisher (the
 /// drift cap). The window lasts until the acceptance plus any cooldown, and an owner in a cooldown can
