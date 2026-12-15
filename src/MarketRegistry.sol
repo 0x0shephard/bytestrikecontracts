@@ -30,6 +30,7 @@ interface IFeeRouterSplits {
 interface ICuOracleCadence {
     function minTimeInterval() external view returns (uint256);
     function minCommitRevealDelay() external view returns (uint256);
+    function handoverPriceBound() external view returns (uint256);
 }
 
 /// @title MarketRegistry
@@ -276,7 +277,11 @@ contract MarketRegistry is IMarketRegistry, IIndexPublishListener, AdminHandover
     ///      minCommitRevealDelay after that. An adapter with a staleness bound is therefore only
     ///      accepted when max(minTimeInterval, minCommitRevealDelay) + minCommitRevealDelay <= maxAge,
     ///      so the earliest next reveal can land before the current price goes stale; its CuOracle's
-    ///      cadence setters keep that bound afterwards (minActiveMaxAge).
+    ///      cadence setters keep that bound afterwards (minActiveMaxAge). Listing it also caps the
+    ///      CuOracle's handoverPriceBound() at maxAge / 2, and an anchor publisher reveal in a handover
+    ///      window must land within that bound of its commit, so 2 * minCommitRevealDelay must stay
+    ///      below the bound as it will be once listed (the CuOracle's setters keep it there afterwards):
+    ///      that reveal window is then longer than the delay.
     function _checkIndexOracle(address oracle) private view returns (IndexBinding memory binding) {
         (bool ok, bytes memory ret) = oracle.staticcall(abi.encodeCall(IIndexSource.indexSource, ()));
         require(ok && ret.length == 64, "Index oracle unsupported");
@@ -293,6 +298,9 @@ contract MarketRegistry is IMarketRegistry, IIndexPublishListener, AdminHandover
         uint256 interval = cu.minTimeInterval();
         uint256 delay = cu.minCommitRevealDelay();
         require((interval > delay ? interval : delay) + delay <= maxAge, "Oracle cadence exceeds maxAge");
+        uint256 bound = cu.handoverPriceBound();
+        if (maxAge / 2 < bound) bound = maxAge / 2;
+        require(2 * delay < bound, "Oracle reveal window too short");
     }
 
     /// @dev Lists `vamm` under the (publisher, asset) its index oracle reads, after removing it from

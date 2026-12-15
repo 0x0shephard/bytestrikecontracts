@@ -66,14 +66,18 @@ contract AuditFixesPart2Round15_72Test is BaseTest {
         vm.expectRevert(abi.encodeWithSelector(CuOracle.CadenceExceedsFreshness.selector, 22 hours, MAX_AGE));
         cuOracle.updateCommitRevealDelay(11 hours);
 
-        // One second past half the bound is refused, half the bound is the longest delay accepted
+        // One second past half the bound is refused by the cadence rule
         vm.expectRevert(
             abi.encodeWithSelector(CuOracle.CadenceExceedsFreshness.selector, MAX_AGE + 2, MAX_AGE)
         );
         cuOracle.updateCommitRevealDelay(MAX_AGE / 2 + 1);
+        // Half the bound meets the cadence rule but leaves no handover reveal window below
+        // handoverPriceBound() (one hour here), which twice the delay must stay under
+        vm.expectRevert(abi.encodeWithSelector(CuOracle.RevealWindowTooShort.selector, MAX_AGE / 2, 1 hours));
         cuOracle.updateCommitRevealDelay(MAX_AGE / 2);
+        cuOracle.updateCommitRevealDelay(30 minutes - 1);
         vm.stopPrank();
-        assertEq(cuOracle.minCommitRevealDelay(), MAX_AGE / 2);
+        assertEq(cuOracle.minCommitRevealDelay(), 30 minutes - 1);
     }
 
     /// @notice The interval setter enforces the same bound: with the interval above the delay it is
@@ -81,14 +85,14 @@ contract AuditFixesPart2Round15_72Test is BaseTest {
     function test_IntervalSetterUsesTheLongerOfIntervalAndDelay() public {
         _activate();
         vm.startPrank(admin);
-        cuOracle.updateCommitRevealDelay(4 hours);
-        // max(8h, 4h) + 4h == maxAge
-        cuOracle.updateMinTimeInterval(8 hours);
+        cuOracle.updateCommitRevealDelay(20 minutes);
+        // max(11h40m, 20m) + 20m == maxAge
+        cuOracle.updateMinTimeInterval(MAX_AGE - 20 minutes);
         vm.expectRevert(
             abi.encodeWithSelector(CuOracle.CadenceExceedsFreshness.selector, MAX_AGE + 1, MAX_AGE)
         );
-        cuOracle.updateMinTimeInterval(8 hours + 1);
-        // Below the delay the interval no longer matters: max(1, 4h) + 4h
+        cuOracle.updateMinTimeInterval(MAX_AGE - 20 minutes + 1);
+        // Below the delay the interval no longer matters: max(1, 20m) + 20m
         cuOracle.updateMinTimeInterval(1);
         // ... and the delay is then bounded by half the maxAge whatever the interval
         vm.expectRevert(
@@ -99,18 +103,20 @@ contract AuditFixesPart2Round15_72Test is BaseTest {
     }
 
     /// @notice The registry refuses to activate a bounded adapter (setOracle and addMarket share the
-    ///         check) for an oracle whose reveal delay already exceeds half the adapter's maxAge.
+    ///         check) for an oracle whose cadence already exceeds the adapter's maxAge.
     function test_ActivationRejectsALongRevealDelay() public {
         vm.startPrank(admin);
-        // No registry named yet, so the oracle's own setters are not bounded
+        // Without a registry the delay is still bounded by the one-hour handover reveal bound
+        vm.expectRevert(abi.encodeWithSelector(CuOracle.RevealWindowTooShort.selector, 11 hours, 1 hours));
         cuOracle.updateCommitRevealDelay(11 hours);
-        assertEq(cuOracle.minTimeInterval() + cuOracle.minCommitRevealDelay(), MAX_AGE);
+        // ... but the interval is not: max(12h, 1) + 1 exceeds the maxAge by a second
+        cuOracle.updateMinTimeInterval(MAX_AGE);
         cuOracle.setMarketRegistry(address(marketRegistry));
         vm.expectRevert(bytes("Oracle cadence exceeds maxAge"));
         marketRegistry.setOracle(ETH_PERP, address(adapter));
 
-        // At half the maxAge the adapter is accepted
-        cuOracle.updateCommitRevealDelay(MAX_AGE / 2);
+        // At max(12h - 1, 1) + 1 == maxAge the adapter is accepted
+        cuOracle.updateMinTimeInterval(MAX_AGE - 1);
         marketRegistry.setOracle(ETH_PERP, address(adapter));
         vm.stopPrank();
         assertEq(marketRegistry.getMarket(ETH_PERP).oracle, address(adapter));
@@ -124,16 +130,20 @@ contract AuditFixesPart2Round15_72Test is BaseTest {
         assertEq(cuOracle.marketRegistry(), address(marketRegistry));
     }
 
-    /// @notice At the largest accepted delay, prompt publishing through the single pending slot never
+    /// @notice At the largest accepted cadence, prompt publishing through the single pending slot never
     ///         leaves the index unreadable: each next price can be revealed in the last second the
-    ///         current one is readable.
+    ///         current one is readable. (The handover reveal window keeps twice the delay below a quarter
+    ///         of the maxAge, so the bound is reached through the interval.)
     function test_PromptPublishingStaysReadableAtTheBound() public {
-        uint256 delay = MAX_AGE / 2;
+        uint256 delay = 20 minutes;
+        uint256 interval = MAX_AGE - delay;
         _activate();
-        vm.prank(admin);
+        vm.startPrank(admin);
         cuOracle.updateCommitRevealDelay(delay);
+        cuOracle.updateMinTimeInterval(interval);
+        vm.stopPrank();
 
-        vm.warp(vm.getBlockTimestamp() + INTERVAL);
+        vm.warp(vm.getBlockTimestamp() + interval);
         uint256 commitAt = vm.getBlockTimestamp();
         bytes32 nonce = _commit(11);
 
@@ -144,7 +154,8 @@ contract AuditFixesPart2Round15_72Test is BaseTest {
             cuOracle.updatePrices(ASSET, PRICE, nonce);
             assertEq(cuOracle.getLatestPrice(ASSET).lastUpdatedAt, commitAt);
 
-            // The slot is free again: commit the next price in the same block
+            // Commit the next price as soon as the interval allows
+            vm.warp(commitAt + interval);
             uint256 nextCommitAt = vm.getBlockTimestamp();
             bytes32 nextNonce = _commit(12 + i);
 

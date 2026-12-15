@@ -93,20 +93,20 @@ contract AuditFixesPart2AdminChecksTest is BaseTest {
 
     // ---------------------------------------------------------------- 4. CuOracle windows
 
-    /// @notice The commit-reveal delay must stay below the maximum commit age, from either setter.
+    /// @notice The commit-reveal delay must stay below the maximum commit age, from either setter, with a
+    ///         reveal window longer than the delay (twice the delay below maxCommitAge).
     function test_Finding27_revealDelayBelowMaxCommitAge() public {
         address owner = makeAddr("cuOwner");
         CuOracle cu = new CuOracle(owner, 1);
-        uint256 maxAge = cu.maxCommitAge();
-
         vm.startPrank(owner);
+        cu.updateMaxCommitAge(40 minutes);
         vm.expectRevert(CuOracle.InvalidInterval.selector);
-        cu.updateCommitRevealDelay(maxAge);
-        cu.updateCommitRevealDelay(maxAge - 1);
+        cu.updateCommitRevealDelay(20 minutes);
+        cu.updateCommitRevealDelay(20 minutes - 1);
 
         vm.expectRevert(CuOracle.InvalidInterval.selector);
-        cu.updateMaxCommitAge(maxAge - 1);
-        cu.updateMaxCommitAge(maxAge);
+        cu.updateMaxCommitAge(40 minutes - 2);
+        cu.updateMaxCommitAge(40 minutes - 1);
         vm.stopPrank();
     }
 

@@ -41,7 +41,8 @@ abstract contract B200ProviderBase is Script {
     // NOTE (CuOracle cadence): on a MarketRegistry deployed from the current sources, a CuOracleAdapter
     // with a non-zero maxAge is only accepted when its CuOracle names that registry
     // (CuOracle.setMarketRegistry, oracle owner) and
-    // max(minTimeInterval, minCommitRevealDelay) + minCommitRevealDelay <= maxAge.
+    // max(minTimeInterval, minCommitRevealDelay) + minCommitRevealDelay <= maxAge, and
+    // 2 * minCommitRevealDelay < min(handoverPriceBound(), maxAge / 2) (the anchor publisher's reveal window).
     // Run that wiring before this script; the registry call below reverts otherwise.
     uint256 constant CU_ORACLE_MAX_AGE = 12 hours;
 

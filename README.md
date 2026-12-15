@@ -861,15 +861,16 @@ publisher price there), and it cannot commit or reveal an asset (not even a comm
 made before the suspension) only while the asset's current price was revealed by the anchor publisher
 and its stamp (`lastUpdatedAt`, the commit time the adapters measure freshness from) is younger than
 `handoverPriceBound()` (`publisherSuspended`). That bound is `HANDOVER_PUBLISHER_PRICE_TTL` (1 hour) or
-half of the smallest `maxAge` among the registry's markets reading the oracle (`minActiveMaxAge`),
+half of the smallest `maxAge` among the registry's markets reading the oracle (`minActiveMaxAge`, rounded down),
 whichever is shorter, and in a window the anchor publisher cannot reveal a commitment older than it
 (`CommitExpired`), so it cannot land pre-aged prices to hold the lockout while the index goes stale. As
 soon as the price is `handoverPriceBound()` old, or was revealed by a publisher, the suspended publisher
 may commit and reveal within the band again (its price still does not bound the anchor publisher, as
 above).
-MarketRegistry keeps `2 * minCommitRevealDelay <= maxAge` for every such market, so the suspended
-publisher can land a fresh price within `handoverPriceBound() + minCommitRevealDelay <= maxAge` of the
-last stamp, provided the publishers' slot is free for it by then (at least `minTimeInterval` since the
+The oracle and MarketRegistry keep `2 * minCommitRevealDelay < handoverPriceBound()` (see "CuOracle
+cadence"), so the anchor publisher always has a reveal window longer than the delay, and, since the bound
+is at most half of every such `maxAge`, the suspended publisher can land a fresh price within
+`handoverPriceBound() + minCommitRevealDelay <= maxAge` of the last stamp, provided the publishers' slot is free for it by then (at least `minTimeInterval` since the
 last commitment there, and no live commitment of another non-suspended publisher, which lapses after
 `maxCommitAge`; with the defaults, one publisher and second-scale `minTimeInterval` and
 `minCommitRevealDelay`, it is). So the anchor publisher cannot keep a market's index stale by suspending
@@ -1113,7 +1114,16 @@ non-privileged seed wallets (`SEED_LONG_PK`, `SEED_SHORT_PK`) from the environme
   smallest such `maxAge` among the registry's markets; the registry checks it on listing and the
   oracle's cadence setters keep it. A CuOracle holds one pending commitment per asset, so the next
   price can be committed only once the current commitment is revealed: with a reveal delay longer
-  than the interval, the delay counts twice.
+  than the interval, the delay counts twice. In a handover window the anchor publisher's reveal must
+  also land within `handoverPriceBound()` (1 hour, or half of the smallest such `maxAge`, rounded
+  down) of its commit, so `2 * minCommitRevealDelay` must stay strictly below that bound, and below
+  `maxCommitAge`: every reveal window is then longer than the delay. `updateCommitRevealDelay` and
+  `setMarketRegistry` check it against the bound as it stands (`RevealWindowTooShort`), the registry
+  against the bound as it will be once the adapter is listed (`Oracle reveal window too short`), and
+  a transfer of the oracle's ownership cannot start without it. Listing an adapter is the only way the
+  bound shrinks, so it cannot be broken later by a market with a shorter `maxAge`. With the 1-hour
+  cap the delay is therefore below 30 minutes on any CuOracle, and below a quarter of the shortest
+  `maxAge`.
 - **Quote oracle changes.** Changing a symbol's stale period or feed, or the sequencer uptime feed,
   on `Oracle` needs no settlement: the oracle keeps the time of each change and classifies earlier
   time under the earlier settings. Replacing the vault's oracle contract

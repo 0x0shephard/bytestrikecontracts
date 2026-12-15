@@ -80,6 +80,9 @@ contract CuOracle is HandoverOwnable {
     error PriceMoveTooLarge(uint256 previousPrice, uint256 newPrice);
     error RenounceOwnershipDisabled();
     error CadenceExceedsFreshness(uint256 cadence, uint256 smallestMaxAge);
+    /// @dev Twice the commit-reveal delay must stay below handoverPriceBound(), so an anchor publisher
+    ///      reveal in a handover window always has a window longer than the delay itself
+    error RevealWindowTooShort(uint256 delay, uint256 bound);
     error MarketRegistryInUse();
     error MarketRegistryNotSet();
     error AssetInUse();
@@ -103,7 +106,8 @@ contract CuOracle is HandoverOwnable {
     /// @notice MarketRegistry whose markets read this oracle through CuOracleAdapters. Every reveal
     ///         first calls its publish hook, so those markets accrue funding at the price being
     ///         replaced. The cadence setters keep max(minTimeInterval, minCommitRevealDelay) +
-    ///         minCommitRevealDelay within its minActiveMaxAge.
+    ///         minCommitRevealDelay within its minActiveMaxAge, and 2 * minCommitRevealDelay below
+    ///         handoverPriceBound().
     address public marketRegistry;
 
     // --- Events ---
@@ -263,12 +267,19 @@ contract CuOracle is HandoverOwnable {
     ///      A suspended publisher (suspendPublisher) still counts: suspension does not revoke the role, a new
     ///      window starts with no suspension, and within a window a suspended publisher may publish again as
     ///      soon as the asset's price is older than handoverPriceBound(), so prices keep flowing either way.
+    ///      Twice the commit-reveal delay must be below handoverPriceBound(), so the anchor publisher's
+    ///      reveals in the window have a window longer than the delay.
     function _requirePublishingSurvivesHandover() internal view override {
         address currentOwner = owner();
         if (allowedRoles[currentOwner]) revert OwnerIsPublisher();
         address anchor = anchorPublisher;
         if (publisherCount == (allowedRoles[anchor] ? 1 : 0)) revert OnlyAllowedRole();
         if (anchor == address(0) || anchor == currentOwner) revert AnchorPublisherRequired();
+        // The anchor publisher must be able to reveal within handoverPriceBound() (updatePrices), which
+        // the setters and MarketRegistry already keep above twice the delay; re-checked as the window opens
+        uint256 delay = minCommitRevealDelay;
+        uint256 bound = handoverPriceBound();
+        if (2 * delay >= bound) revert RevealWindowTooShort(delay, bound);
     }
 
     /// @notice In a handover window, the accepted anchor publisher suspends a publisher for the rest of the
@@ -315,22 +326,29 @@ contract CuOracle is HandoverOwnable {
 
     /// @notice How old a price the anchor publisher reveals in a handover window may be when it lands, and
     ///         how long such a price keeps a suspended publisher out: HANDOVER_PUBLISHER_PRICE_TTL, or half
-    ///         of the smallest maxAge among the registry's markets reading this oracle if that is shorter.
-    ///         MarketRegistry keeps 2 * minCommitRevealDelay <= every such maxAge, so once a price is this
-    ///         old a suspended publisher can commit and, minCommitRevealDelay later, reveal before any
-    ///         market's index goes stale, provided the publishers' slot is free for it by then (at least
-    ///         minTimeInterval since the last commitment there, and no live commitment of another
-    ///         non-suspended publisher, which lapses after maxCommitAge); with the defaults (one publisher,
-    ///         second-scale minTimeInterval and minCommitRevealDelay) it is. It is read live: a registry MARKET_ADMIN_ROLE holder pointing a
-    ///         market with a shorter maxAge at this oracle shortens it mid-window, which only lets a
-    ///         suspended publisher back in sooner (staleness stays covered) and does not slow the anchor
-    ///         publisher, which a suspended publisher's price never bounds.
+    ///         of the smallest maxAge among the registry's markets reading this oracle if that is shorter
+    ///         (rounded down, so a 1-second maxAge gives 0, never the hour). 2 * minCommitRevealDelay
+    ///         stays below it (_checkCadence on every delay change and registry change, MarketRegistry on
+    ///         every adapter listing), so an anchor publisher reveal always has a window longer than
+    ///         minCommitRevealDelay; and since the bound is at most half of every such maxAge, once a
+    ///         price is this old a suspended publisher can commit and, minCommitRevealDelay later, reveal
+    ///         before any market's index goes stale, provided the publishers' slot is free for it by then
+    ///         (at least minTimeInterval since the last commitment there, and no live commitment of
+    ///         another non-suspended publisher, which lapses after maxCommitAge); with the defaults (one
+    ///         publisher, second-scale minTimeInterval and minCommitRevealDelay) it is. It is read live: a
+    ///         registry MARKET_ADMIN_ROLE holder pointing a market with a shorter maxAge at this oracle
+    ///         shortens it mid-window, but the registry only lists that adapter when 2 *
+    ///         minCommitRevealDelay stays below the shortened bound, so the anchor publisher's reveal
+    ///         window survives it, and it only lets a suspended publisher back in sooner (staleness stays
+    ///         covered) and does not slow the anchor publisher, which a suspended publisher's price never
+    ///         bounds.
     function handoverPriceBound() public view returns (uint256 bound) {
         bound = HANDOVER_PUBLISHER_PRICE_TTL;
         address registry = marketRegistry;
         if (registry != address(0)) {
-            uint256 half = ICuOracleFreshness(registry).minActiveMaxAge(address(this)) / 2;
-            if (half != 0 && half < bound) bound = half;
+            uint256 minAge = ICuOracleFreshness(registry).minActiveMaxAge(address(this));
+            // Zero means no market with a staleness bound reads this oracle
+            if (minAge != 0 && minAge / 2 < bound) bound = minAge / 2;
         }
     }
 
@@ -485,7 +503,8 @@ contract CuOracle is HandoverOwnable {
         }
         // In a window the anchor publisher's price must still be at most handoverPriceBound() old when it
         // lands, so it cannot publish pre-aged prices that keep a suspended publisher out while the index
-        // goes stale
+        // goes stale; 2 * minCommitRevealDelay < handoverPriceBound() (_checkCadence, MarketRegistry), so this
+        // leaves a reveal window longer than the delay
         if (anchorSlot && block.timestamp > commitTime + handoverPriceBound()) revert CommitExpired();
 
         // Verify the commitment
@@ -636,9 +655,10 @@ contract CuOracle is HandoverOwnable {
      * @param _newDelay The new minimum delay in seconds.
      */
     function updateCommitRevealDelay(uint256 _newDelay) external onlyActiveOwner {
-        // The delay must stay below the maximum commit age, or no commit could ever be revealed
-        if (_newDelay >= maxCommitAge) revert InvalidInterval();
         _checkCadence(minTimeInterval, _newDelay);
+        // A commit is revealable from the delay until maxCommitAge: that window must be longer than the
+        // delay itself, as it must below handoverPriceBound() (_checkCadence)
+        if (2 * _newDelay >= maxCommitAge) revert InvalidInterval();
         minCommitRevealDelay = _newDelay;
         emit CommitRevealDelayUpdated(_newDelay);
     }
@@ -671,7 +691,7 @@ contract CuOracle is HandoverOwnable {
      */
     function updateMaxCommitAge(uint256 _newMaxAge) external onlyActiveOwner {
         if (_newMaxAge == 0) revert InvalidInterval();
-        if (_newMaxAge <= minCommitRevealDelay) revert InvalidInterval();
+        if (_newMaxAge <= 2 * minCommitRevealDelay) revert InvalidInterval();
         if (_newMaxAge > MAX_COMMIT_AGE) revert InvalidInterval();
         maxCommitAge = _newMaxAge;
         emit MaxCommitAgeUpdated(_newMaxAge);
@@ -799,15 +819,22 @@ contract CuOracle is HandoverOwnable {
      * so the next commit follows the current one by the longer of the interval and the commit-reveal
      * delay, and its reveal follows it by the delay: the cadence is max(interval, delay) + delay from
      * the commit that stamps the current price. Adapters without a bound do not count.
+     * In a handover window an anchor publisher reveal must also land at most handoverPriceBound() after
+     * its commit (updatePrices), so twice the delay must stay below that bound, with or without a
+     * registry: the reveal window is then longer than the delay. MarketRegistry checks the same when it
+     * lists an adapter, the only way the bound can shrink, so it holds whatever is listed later.
      */
     function _checkCadence(uint256 _interval, uint256 _delay) internal view {
         address registry = marketRegistry;
-        if (registry == address(0)) return;
-        uint256 smallestMaxAge = ICuOracleFreshness(registry).minActiveMaxAge(address(this));
-        uint256 cadence = (_interval > _delay ? _interval : _delay) + _delay;
-        if (smallestMaxAge != 0 && cadence > smallestMaxAge) {
-            revert CadenceExceedsFreshness(cadence, smallestMaxAge);
+        if (registry != address(0)) {
+            uint256 smallestMaxAge = ICuOracleFreshness(registry).minActiveMaxAge(address(this));
+            uint256 cadence = (_interval > _delay ? _interval : _delay) + _delay;
+            if (smallestMaxAge != 0 && cadence > smallestMaxAge) {
+                revert CadenceExceedsFreshness(cadence, smallestMaxAge);
+            }
         }
+        uint256 bound = handoverPriceBound();
+        if (2 * _delay >= bound) revert RevealWindowTooShort(_delay, bound);
     }
 
     /**
