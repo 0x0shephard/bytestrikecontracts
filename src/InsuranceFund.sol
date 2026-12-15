@@ -102,18 +102,22 @@ contract InsuranceFund is IInsuranceFund, IBudgetedSender, HandoverOwnable {
     ///      anything out of (left by a payout, or brought in by a small inflow into an empty fund),
     ///      under a token that does not name the fund short (e.g. a flat surcharge of 2 and 1 unit
     ///      held). No transfer in that state can tell it from a refusal: a pause fails a unit and zero
-    ///      too. So each payout first sends one unit to its recipient as a probe (undone). If it goes
-    ///      through, the payout records what it cost above the unit and, when that is positive, the
-    ///      revert data with which the token refuses an amount the balance cannot cover (one more than
-    ///      the balance less that surcharge: under the surcharge model it costs more than the
-    ///      balance), a proven shortage. If it fails, the payout pays 0 without a transfer only when
-    ///      what it may spend is at most the recorded surcharge (under that surcharge nothing fits)
-    ///      and the unit failed with exactly the recorded shortage data; any other failure (a pause,
-    ///      a deny list, a cooldown, a minimum transfer) runs the payout as usual, which pays what
-    ///      fits or bubbles the failure. Nothing is cached about the balance, so no inflow or outflow
-    ///      can leave a stale record. What this can leave unpaid is at most the recorded one-unit
-    ///      surcharge, and only under a token that lowered its surcharge since and refuses the unit,
-    ///      for another reason, with the data it reports a shortage with.
+    ///      too. So a payout that does not go through whole at no surcharge (tried first with a
+    ///      budget of exactly the amount, undone if it costs more) sends one unit to its recipient
+    ///      as a probe (undone). If it goes through, the payout records what it cost above the unit
+    ///      and, when that is positive, after its transfer, the revert data with which the token
+    ///      refuses an amount what is left cannot cover (one more than it less that surcharge, or one
+    ///      unit when it is at most the surcharge: under the surcharge model that costs more than what
+    ///      is left), a proven shortage measured at the small balance a later payout faces. If the
+    ///      unit fails, the payout pays 0 without a transfer only when what it may spend is at most
+    ///      the recorded surcharge (under that surcharge nothing fits) and the unit failed with
+    ///      exactly the recorded shortage data; any other failure (a pause, a deny list, a cooldown, a
+    ///      minimum transfer) runs the payout as usual, which pays what fits or bubbles the failure,
+    ///      unless the token reports the real shortage before checking those (nothing could be paid
+    ///      then anyway). Nothing is cached about the balance, so no inflow or outflow can leave a
+    ///      stale record. What this can leave unpaid is at most the recorded one-unit surcharge, and
+    ///      only under a token that lowered its surcharge since and refuses the unit, for another
+    ///      reason, with the data it reports a shortage with.
     function payout(address to, uint256 amount) external override returns (uint256 paid) {
         require(_authorized.contains(msg.sender), "IF: not authorized");
         require(to != address(0), "IF: to=0");
@@ -123,14 +127,16 @@ contract InsuranceFund is IInsuranceFund, IBudgetedSender, HandoverOwnable {
         uint256 held = IERC20(_quoteToken).balanceOf(address(this));
         if (held < budget) budget = held;
         require(budget > 0, "IF: no balance");
+        // A token that takes nothing from the fund beyond the amount pays it whole, without probes
+        try IBudgetedSender(address(this)).budgetedSend(_quoteToken, to, amount, amount) returns (uint256 l) {
+            _totalPaid += l;
+            emit Payout(to, amount);
+            return amount;
+        } catch {}
         (bool moved, uint256 cost, bytes memory reason) = BudgetedTransfer.probe(IERC20(_quoteToken), to, 1);
+        uint256 s = moved && cost > 1 ? cost - 1 : 0;
         if (moved) {
-            uint256 s = cost > 1 ? cost - 1 : 0;
             _unitSurcharge = s;
-            if (s != 0) {
-                (moved,, reason) = BudgetedTransfer.probe(IERC20(_quoteToken), to, held - s + 1);
-                _shortage = moved ? bytes32(0) : keccak256(reason);
-            }
         } else if (budget <= _unitSurcharge && keccak256(reason) == _shortage) {
             emit Payout(to, 0);
             return 0;
@@ -138,6 +144,12 @@ contract InsuranceFund is IInsuranceFund, IBudgetedSender, HandoverOwnable {
         uint256 loss;
         (paid, loss) = BudgetedTransfer.sendWithin(IERC20(_quoteToken), to, amount, budget);
         _totalPaid += loss;
+        if (s != 0) {
+            // The shortage data, on what is left: one more than it less s costs more than it
+            held = IERC20(_quoteToken).balanceOf(address(this));
+            (moved,, reason) = BudgetedTransfer.probe(IERC20(_quoteToken), to, held > s ? held - s + 1 : 1);
+            if (!moved) _shortage = keccak256(reason);
+        }
         emit Payout(to, paid);
     }
 

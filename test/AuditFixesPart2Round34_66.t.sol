@@ -89,6 +89,35 @@ contract R34FlatOwnMessageToken is MockERC20 {
     }
 }
 
+/// @dev Flat 2-unit sender surcharge with one fixed shortage message, checked before a pause and a
+///      recipient deny list.
+contract R34BalanceFirstPausableToken is MockERC20 {
+    bool public paused;
+    address public blocked;
+
+    constructor() MockERC20("BalFirst", "USDC", 6) {}
+
+    function setPaused(bool p) external {
+        paused = p;
+    }
+
+    function setBlocked(address b) external {
+        blocked = b;
+    }
+
+    function _update(address from, address to, uint256 value) internal override {
+        if (from != address(0) && to != address(0)) {
+            require(balanceOf(from) >= value + 2, "BF: low balance");
+            require(!paused, "BF: paused");
+            require(to != blocked, "BF: blocked");
+            super._update(from, to, value);
+            super._update(from, address(0), 2);
+            return;
+        }
+        super._update(from, to, value);
+    }
+}
+
 /// @notice Finding 66: InsuranceFund keeps no record about its balance (no dust cache to go stale or
 ///         to hide spendable reserves); a tiny balance pays 0 only when it is at most the one-unit
 ///         surcharge a payout measured and a unit fails with the data the token gave for a proven
@@ -302,5 +331,71 @@ contract AuditFixesPart2Round34_66Test is Test {
         assertEq(fund.onSurplusReceived(0), 0);
         assertEq(vm.getRecordedLogs().length, 0, "no Donated(0)");
         assertEq(_tracked(fund), 0);
+    }
+
+    /// A fund above a 40,000 per-transfer limit (flat 100 surcharge) pays 80,000 of 80,250 in two
+    /// parts and keeps 50, which no unit can leave (one costs 101). The shortage data is measured on
+    /// what is left after the transfer, not on the large balance the limit refuses, so the next
+    /// payout of the 50 pays 0, as for a fund that reached the same 50 from below the limit.
+    function test_PerTransferLimitDoesNotPoisonTheShortageRecord() public {
+        for (uint256 k = 0; k < 2; k++) {
+            R34MaxTxFlatToken token = new R34MaxTxFlatToken(k == 1);
+            token.mint(address(this), 1_000_000);
+
+            InsuranceFund big = new InsuranceFund(address(token), ch);
+            token.approve(address(big), type(uint256).max);
+            big.donate(40_000);
+            big.donate(40_000);
+            big.donate(250);
+            vm.prank(ch);
+            assertEq(big.payout(vaultAddr, 80_250), 80_000);
+            assertEq(_tracked(big), 50);
+            assertEq(token.balanceOf(address(big)), 50);
+            assertEq(big.unitSurcharge(), 100);
+
+            vm.roll(block.number + 1);
+            vm.prank(ch);
+            assertEq(big.payout(vaultAddr, 50), 0, "dust pays 0");
+
+            InsuranceFund small = new InsuranceFund(address(token), ch);
+            token.approve(address(small), type(uint256).max);
+            small.donate(1_000);
+            vm.prank(ch);
+            assertEq(small.payout(vaultAddr, 850), 850); // costs 950, leaves 50
+            assertEq(_tracked(small), 50);
+            vm.prank(ch);
+            assertEq(small.payout(vaultAddr, 50), 0);
+        }
+    }
+
+    /// Documented behaviour: under a token that checks the balance before its pause and deny list,
+    /// a balance too small to send anything pays 0 while paused or with the vault blocked, as it
+    /// would unpaused (the shortage the token reports is real: nothing fits either way). With more
+    /// than the unit surcharge tracked, the pause reverts.
+    function test_BalanceFirstTokenReportsTheRealShortageInTheDustState() public {
+        R34BalanceFirstPausableToken token = new R34BalanceFirstPausableToken();
+        InsuranceFund fund = new InsuranceFund(address(token), ch);
+        token.mint(address(this), 1_000);
+        token.approve(address(fund), type(uint256).max);
+        fund.donate(100);
+        vm.prank(ch);
+        assertEq(fund.payout(vaultAddr, 97), 97); // costs 99, leaves 1
+        assertEq(_tracked(fund), 1);
+
+        token.setPaused(true);
+        vm.prank(ch);
+        assertEq(fund.payout(vaultAddr, 1), 0, "real shortage reported first");
+        token.setPaused(false);
+
+        token.setBlocked(vaultAddr);
+        vm.prank(ch);
+        assertEq(fund.payout(vaultAddr, 1), 0, "real shortage reported first");
+        token.setBlocked(address(0));
+
+        fund.donate(10);
+        token.setPaused(true);
+        vm.prank(ch);
+        vm.expectRevert(bytes("BF: paused"));
+        fund.payout(vaultAddr, 5);
     }
 }
