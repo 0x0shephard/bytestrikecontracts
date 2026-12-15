@@ -144,7 +144,7 @@ contract AuditFixesPart2Round33_30hTest is BaseTest {
         address carol = makeAddr("carol");
         uint256 target = INITIAL_ETH_PRICE * 60 / 100;
         (uint256 steps, uint256 elapsed, uint256 reentries) = _follow(target, type(uint256).max);
-        assertGt(reentries, 10, "the suspended publisher kept re-entering");
+        assertEq(reentries, 16, "the suspended publisher re-entered before every step after the first");
         assertEq(steps, 17, "17 steps for a 40% fall");
         assertEq(elapsed, 16 * cu.HANDOVER_ANCHOR_STEP_INTERVAL(), "2 h 40 min after the first step");
         assertEq(adapter.getPrice(), target);

@@ -178,8 +178,12 @@ interface IClearingHouseAdmin is IOwnableDirect {
 /// adapter maxAge); the anchor publisher cannot reveal a commitment older than that in the window), so the
 /// anchor publisher follows the move in the same steps (one full band per 10 minutes whatever
 /// minTimeInterval is: its slot ignores it in the window, and a suspended publisher's price never bounds
-/// it, even when the publisher re-enters between steps) and the publisher can always refresh the index
-/// before it goes stale.
+/// it, even when the publisher re-enters between steps) and the publisher can refresh the index before it
+/// goes stale (its slot free by then: minTimeInterval since the last commitment there, which holds with
+/// the defaults). An anchor publisher reveal at exactly the current anchor (a refresh) is not a step: it
+/// is exempt from the 10-minute interval and does not restart it, so if ORACLE_PUBLISHER falls silent the
+/// anchor publisher keeps every market fresh by refreshing at least once per maxAge - minCommitRevealDelay
+/// of the shortest adapter (suspending the publisher first if its last price is over half a band away).
 /// Suspension grants nothing: a hostile anchor publisher gets no more than with a silent publisher (the
 /// drift cap). The window lasts until the acceptance plus any cooldown, and an owner in a cooldown can
 /// extend it by starting and cancelling another transfer (same drift base, same suspensions). The CuOracle refuses the

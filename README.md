@@ -810,8 +810,9 @@ publisher takes two steps: the owner nominates it (`setAnchorPublisher`) and the
 taken back, and naming, accepting and removing are frozen while a transfer is pending or cooling down.
 
 **Handover window**: the owner's own price rights freeze while a transfer is pending or cooling down,
-but the anchor publisher's do not, so the index does not go stale in a handover. In that window the
-anchor publisher is bounded:
+but the anchor publisher's do not, so the index does not go stale in a handover as long as a publisher
+keeps revealing or the anchor publisher refreshes it at least once per `maxAge - minCommitRevealDelay`
+of the shortest adapter (below). In that window the anchor publisher is bounded:
 - it commits and reveals in a slot of its own (`anchorCommitOf`), and only there: it cannot replace,
   reveal or block a publisher's commitment, and a publisher cannot block its own. That slot is exempt
   from `minTimeInterval` (its reveals are limited by the step interval and the drift cap below, and its
@@ -821,7 +822,14 @@ anchor publisher is bounded:
   anyone else is used instead, and none if that revealer is suspended too), and, while a publisher
   revealed within `HANDOVER_PUBLISHER_PRICE_TTL` (1 hour), within half of `maxPriceMoveBps` of the
   latest non-suspended publisher price;
-- the anchor moves at most once per `HANDOVER_ANCHOR_STEP_INTERVAL` (10 minutes, `anchorMovedAt`);
+- the anchor moves at most once per `HANDOVER_ANCHOR_STEP_INTERVAL` (10 minutes, `anchorMovedAt`). A
+  reveal at exactly the current anchor (a refresh) does not move it, so it is not a step: it is exempt
+  from the interval and does not restart it (only reveals that change the anchor count), so it never
+  lets a move come sooner. Refreshes keep the index fresh between steps whatever the markets' `maxAge`
+  (with a 5-minute `maxAge` and a silent publisher, a refresh every few minutes); each is still subject
+  to the commit-reveal delay, the `handoverPriceBound()` commitment age, the band and the half-band rule
+  (a publisher that last revealed more than half a band from the anchor and then fell silent is
+  suspended first, below, after which nothing it revealed bounds a refresh);
 - the anchor stays within `maxHandoverDriftBps` (default 5000 = 50%, set by the active owner, frozen in
   a window and recorded in the cutover snapshot) of the anchor at the window's start
   (`handoverWindowAnchor`).
@@ -848,8 +856,12 @@ may commit and reveal within the band again (its price still does not bound the 
 above).
 MarketRegistry keeps `2 * minCommitRevealDelay <= maxAge` for every such market, so the suspended
 publisher can land a fresh price within `handoverPriceBound() + minCommitRevealDelay <= maxAge` of the
-last stamp: no single key (the anchor publisher by suspending and stalling, or the publisher) can keep a
-market's index stale in a window. `handoverPriceBound()` is read live, so a registry
+last stamp, provided the publishers' slot is free for it by then (at least `minTimeInterval` since the
+last commitment there, and no live commitment of another non-suspended publisher, which lapses after
+`maxCommitAge`; with the defaults, one publisher and second-scale `minTimeInterval` and
+`minCommitRevealDelay`, it is). So the anchor publisher cannot keep a market's index stale by suspending
+and stalling, and a silent or stalling publisher cannot either while the anchor publisher refreshes at
+least once per `maxAge - minCommitRevealDelay` (above). `handoverPriceBound()` is read live, so a registry
 `MARKET_ADMIN_ROLE` holder (not frozen by the oracle's handover) pointing a market with a shorter
 `maxAge` at the oracle shortens it mid-window; that only lets a suspended publisher back in sooner, so
 staleness stays covered by construction, and it cannot slow the anchor publisher. After suspending, the
@@ -858,7 +870,8 @@ band per interval and the drift cap: an honest anchor publisher steps a full ban
 `HANDOVER_ANCHOR_STEP_INTERVAL` (its slot ignores `minTimeInterval`, and a suspended publisher that
 re-enters at the opposite band edge between two steps does not shrink the next one), so it follows a
 real move within the catch-up time below (a 40% fall in 17 steps, 2 h 40 min after the first) whatever
-the publisher does, irrespective of `minTimeInterval` and of the markets' `maxAge`. A hostile anchor
+the publisher does, irrespective of `minTimeInterval` and of the markets' `maxAge`, and keeps the index
+fresh between steps by refreshing at the anchor (a refresh is not a step). A hostile anchor
 publisher gains nothing new: suspending a publisher only puts it where it already was with a silent or
 colluding publisher, whose worst case is the documented one band per interval and
 `maxHandoverDriftBps` from the window-start anchor.

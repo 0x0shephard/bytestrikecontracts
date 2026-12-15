@@ -244,7 +244,8 @@ contract AuditFixesPart2Round33_30dTest is BaseTest {
     /// @notice In a handover window no sequence of anchor publisher reveals moves the anchor more than
     ///         maxPriceMoveBps per HANDOVER_ANCHOR_STEP_INTERVAL, and every publisher reveal stays within
     ///         the band of the anchor. A step that respects both bounds (and, since the fifth commit, is
-    ///         within half a band of a publisher price revealed in the last hour) always succeeds.
+    ///         within half a band of a publisher price revealed in the last hour) always succeeds. A reveal
+    ///         at exactly the anchor (a refresh) is not a step and needs no interval (ninth commit).
     function testFuzz_Finding30d_anchorBoundedPerIntervalInWindow(uint256 seed) public {
         _nominateAndAccept(ms);
         vm.prank(admin);
@@ -273,7 +274,8 @@ contract AuditFixesPart2Round33_30dTest is BaseTest {
             vm.warp(vm.getBlockTimestamp() + 1);
             bool withinAnchor = _within(anchor, price, bps);
             bool withinLast = _within(last, price, bps);
-            bool timely = byPublisher || vm.getBlockTimestamp() >= movedAt + interval;
+            // a reveal at exactly the anchor (a refresh) is not a step: it needs no interval
+            bool timely = byPublisher || price == anchor || vm.getBlockTimestamp() >= movedAt + interval;
             if (!byPublisher && pubPrice != 0 && vm.getBlockTimestamp() <= pubAt + cu.HANDOVER_PUBLISHER_PRICE_TTL()) {
                 timely = timely && _within(pubPrice, price, bps / 2);
             }
@@ -283,7 +285,8 @@ contract AuditFixesPart2Round33_30dTest is BaseTest {
                 if (!byPublisher) {
                     assertTrue(timely, "anchor moved twice within one interval");
                     assertEq(cu.ownerAnchorPrices(ASSET), price);
-                    assertEq(cu.anchorMovedAt(ASSET), vm.getBlockTimestamp());
+                    // a refresh leaves the step clock alone, so it never brings the next move forward
+                    assertEq(cu.anchorMovedAt(ASSET), price == anchor ? movedAt : vm.getBlockTimestamp());
                 } else {
                     assertEq(cu.ownerAnchorPrices(ASSET), anchor, "a publisher never moves the anchor");
                     pubPrice = price;

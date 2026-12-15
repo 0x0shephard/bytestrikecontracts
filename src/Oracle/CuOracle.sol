@@ -38,7 +38,9 @@ interface ICuOracleFreshness {
  *   latest publisher price, so against a publisher that keeps revealing the real price the anchor stays
  *   within half a band of it and the index within one band of it;
  * - the anchor moves at most once per HANDOVER_ANCHOR_STEP_INTERVAL (its slot is exempt from
- *   minTimeInterval, so that is its only cadence limit besides the commit-reveal delay);
+ *   minTimeInterval, so that is its only cadence limit besides the commit-reveal delay); a reveal at
+ *   exactly the current anchor (a refresh) does not move it and is not limited by the interval, so the
+ *   anchor publisher keeps the index fresh between steps whatever the markets' maxAge;
  * - the anchor stays within maxHandoverDriftBps of where it stood when the window started.
  * A hostile or stuck publisher (no one can revoke it in the window) could otherwise use the half-band rule
  * to pin the anchor near a stale price for the whole window. So in a window the accepted anchor publisher
@@ -175,7 +177,12 @@ contract CuOracle is HandoverOwnable {
     ///         the real price becomes liquidatable that much later. The anchor publisher's slot is exempt
     ///         from minTimeInterval in a window and a suspended publisher's price does not bound it, so this
     ///         is one step per interval whatever minTimeInterval, the markets' maxAge or a suspended
-    ///         publisher does (it commits at least minCommitRevealDelay before each step).
+    ///         publisher does (it commits at least minCommitRevealDelay before each step). A reveal at exactly
+    ///         the current anchor (a refresh) is not a step: it is exempt from this interval and does not
+    ///         restart it, so between steps the anchor publisher keeps the index fresh by refreshing at least
+    ///         once per maxAge - minCommitRevealDelay of the shortest adapter (a refresh is still bounded by
+    ///         the half-band rule: a publisher that last revealed more than half a band from the anchor and
+    ///         then fell silent is suspended first, after which nothing it revealed bounds the refresh).
     uint256 public constant HANDOVER_ANCHOR_STEP_INTERVAL = 10 minutes;
     /// @notice Default maxHandoverDriftBps: 50% either way over one handover window, far beyond a realistic
     ///         weekly move of GPU rental rates. A window runs until the acceptance plus any cooldown (7 days
@@ -311,7 +318,10 @@ contract CuOracle is HandoverOwnable {
     ///         of the smallest maxAge among the registry's markets reading this oracle if that is shorter.
     ///         MarketRegistry keeps 2 * minCommitRevealDelay <= every such maxAge, so once a price is this
     ///         old a suspended publisher can commit and, minCommitRevealDelay later, reveal before any
-    ///         market's index goes stale. It is read live: a registry MARKET_ADMIN_ROLE holder pointing a
+    ///         market's index goes stale, provided the publishers' slot is free for it by then (at least
+    ///         minTimeInterval since the last commitment there, and no live commitment of another
+    ///         non-suspended publisher, which lapses after maxCommitAge); with the defaults (one publisher,
+    ///         second-scale minTimeInterval and minCommitRevealDelay) it is. It is read live: a registry MARKET_ADMIN_ROLE holder pointing a
     ///         market with a shorter maxAge at this oracle shortens it mid-window, which only lets a
     ///         suspended publisher back in sooner (staleness stays covered) and does not slow the anchor
     ///         publisher, which a suspended publisher's price never bounds.
@@ -813,7 +823,11 @@ contract CuOracle is HandoverOwnable {
      *   reveal again ((1 - b/2)(1 + b) >= 1), so the index stays within one band of R. Without the
      *   half-band rule each step could compound a (1 - b)(1 + b) = 1 - b^2 drift, and steps between two
      *   publisher reveals would compound fully;
-     * - at most once per HANDOVER_ANCHOR_STEP_INTERVAL;
+     * - at most once per HANDOVER_ANCHOR_STEP_INTERVAL. A reveal at exactly the current anchor (a refresh)
+     *   does not move it, so it is not a step: it is exempt from the interval and does not restart it (only
+     *   reveals that change the anchor count), so it keeps the index fresh between steps whatever the
+     *   markets' maxAge and never lets a move come sooner. A refresh is still subject to the commit-reveal
+     *   delay, the handoverPriceBound() commitment age, the last-price band and the half-band rule above;
      * - within maxHandoverDriftBps of the anchor at the start of the window, which caps what the anchor
      *   publisher can do with no publisher revealing at all.
      * A price revealed by a publisher suspended in the window (suspendPublisher) counts neither as the last
@@ -836,6 +850,9 @@ contract CuOracle is HandoverOwnable {
         ) {
             _checkPriceMove(pp.price, _price, band / 2);
         }
+        // A refresh at the current anchor does not move it: it keeps the index fresh between steps, is not
+        // a step, and leaves the step clock (anchorMovedAt) alone, so it never lets the next move come sooner
+        if (_price == anchor) return;
         uint256 nextStepAt = anchorMovedAt[_assetId] + HANDOVER_ANCHOR_STEP_INTERVAL;
         if (block.timestamp < nextStepAt) revert AnchorStepTooSoon(nextStepAt);
 
