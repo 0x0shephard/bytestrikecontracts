@@ -173,8 +173,11 @@ interface IClearingHouseAdmin is IOwnableDirect {
 /// publisher, not revocable in the window) turns hostile or gets stuck re-revealing an old price, which
 /// through the half-band rule would hold the anchor near that price for the whole window, the anchor
 /// publisher calls CuOracle.suspendPublisher(ORACLE_PUBLISHER): until the window ends that publisher's price
-/// no longer bounds the anchor publisher and it cannot publish while the anchor publisher keeps the asset
-/// current (revealed within an hour), so the anchor publisher follows the move in the same steps.
+/// no longer bounds the anchor publisher and it cannot publish only while the asset's price is the anchor
+/// publisher's and stamped less than CuOracle.handoverPriceBound() ago (min(1 hour, half the smallest
+/// adapter maxAge); the anchor publisher cannot reveal a commitment older than that in the window), so the
+/// anchor publisher follows the move in the same steps and the publisher can always refresh the index
+/// before it goes stale.
 /// Suspension grants nothing: a hostile anchor publisher gets no more than with a silent publisher (the
 /// drift cap). The window lasts until the acceptance plus any cooldown, and an owner in a cooldown can
 /// extend it by starting and cancelling another transfer (same drift base, same suspensions). The CuOracle refuses the

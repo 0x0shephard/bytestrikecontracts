@@ -42,8 +42,9 @@ interface ICuOracleFreshness {
  * A hostile or stuck publisher (no one can revoke it in the window) could otherwise use the half-band rule
  * to pin the anchor near a stale price for the whole window. So in a window the accepted anchor publisher
  * may suspend a publisher (suspendPublisher; suspend only, never grant): the suspension lasts until the
- * window ends, its price no longer pins the anchor publisher, and it cannot commit or reveal while the
- * anchor publisher keeps the asset's price current (see publisherSuspended). This gives a hostile anchor
+ * window ends, its price no longer pins the anchor publisher, and it cannot commit or reveal only while the
+ * asset's price is the anchor publisher's and younger than handoverPriceBound() (see publisherSuspended),
+ * a bound that leaves it time to publish before any market's index goes stale. This gives a hostile anchor
  * publisher nothing new: suspending a publisher only puts it where it already was with a silent or
  * colluding publisher, bounded by the band, the step interval and maxHandoverDriftBps.
  * A real move beyond the band is therefore followed in steps of maxPriceMoveBps per interval (the index
@@ -218,6 +219,8 @@ contract CuOracle is HandoverOwnable {
     ///         counts while that window is still open, so it ends with the window, and a later window starts
     ///         with no publisher suspended.
     mapping(address => uint256) public suspendedInWindow;
+    /// @dev Whether the asset's current price was revealed from the anchor publisher's handover slot
+    mapping(bytes32 => bool) internal _priceFromAnchorSlot;
 
     event PublisherSuspended(address indexed publisher, uint256 indexed window);
     error NotAnchorPublisherInWindow();
@@ -238,7 +241,7 @@ contract CuOracle is HandoverOwnable {
     ///      with PriceMoveTooLarge). The owner must not hold the publisher role, so it keeps no price right.
     ///      A suspended publisher (suspendPublisher) still counts: suspension does not revoke the role, a new
     ///      window starts with no suspension, and within a window a suspended publisher may publish again as
-    ///      soon as the anchor publisher stops keeping the asset current, so prices keep flowing either way.
+    ///      soon as the asset's price is older than handoverPriceBound(), so prices keep flowing either way.
     function _requirePublishingSurvivesHandover() internal view override {
         address currentOwner = owner();
         if (allowedRoles[currentOwner]) revert OwnerIsPublisher();
@@ -252,7 +255,8 @@ contract CuOracle is HandoverOwnable {
     ///         re-reveal a stale price within HANDOVER_PUBLISHER_PRICE_TTL and, through the half-band rule,
     ///         keep the anchor publisher from following a real move for the whole window. A suspended
     ///         publisher's price no longer bounds the anchor publisher, and it cannot commit or reveal an
-    ///         asset while the anchor publisher keeps that asset current (publisherSuspended). Suspension
+    ///         asset only while the asset's price is the anchor publisher's and younger than
+    ///         handoverPriceBound() (publisherSuspended). Suspension
     ///         grants nothing: the anchor publisher stays bounded by the band, the step interval and
     ///         maxHandoverDriftBps, its worst case with a silent or colluding publisher. It cannot be lifted
     ///         by anyone (the suspended publisher included) and ends with the window; outside a window the
@@ -274,12 +278,31 @@ contract CuOracle is HandoverOwnable {
     }
 
     /// @notice Whether `account` is kept from committing and revealing `_assetId`: suspended in the open
-    ///         window, while the anchor publisher revealed the asset within HANDOVER_PUBLISHER_PRICE_TTL.
-    ///         If the anchor publisher stops publishing the asset for longer, the suspended publisher may
-    ///         publish it again within the band (its price still does not bound the anchor publisher), so
-    ///         a suspension can never leave an asset without prices.
+    ///         window, while the asset's current price was revealed from the anchor publisher's slot and its
+    ///         stamp (lastUpdatedAt, the commit time) is younger than handoverPriceBound(). The lockout runs
+    ///         on the freshness clock the adapters read, not on when the anchor publisher last revealed:
+    ///         as soon as the price is handoverPriceBound() old (or another publisher's), the suspended
+    ///         publisher may commit and reveal within the band again (its price still does not bound the
+    ///         anchor publisher). The anchor publisher cannot land a price already older than that bound
+    ///         in a window (updatePrices), so it cannot hold the lockout with pre-aged prices.
     function publisherSuspended(address account, bytes32 _assetId) public view returns (bool) {
-        return _suspendedInWindow(account) && block.timestamp <= anchorMovedAt[_assetId] + HANDOVER_PUBLISHER_PRICE_TTL;
+        return _suspendedInWindow(account) && _priceFromAnchorSlot[_assetId]
+            && block.timestamp < latestPrices[_assetId].lastUpdatedAt + handoverPriceBound();
+    }
+
+    /// @notice How old a price the anchor publisher reveals in a handover window may be when it lands, and
+    ///         how long such a price keeps a suspended publisher out: HANDOVER_PUBLISHER_PRICE_TTL, or half
+    ///         of the smallest maxAge among the registry's markets reading this oracle if that is shorter.
+    ///         MarketRegistry keeps 2 * minCommitRevealDelay <= every such maxAge, so once a price is this
+    ///         old a suspended publisher can commit and, minCommitRevealDelay later, reveal before any
+    ///         market's index goes stale.
+    function handoverPriceBound() public view returns (uint256 bound) {
+        bound = HANDOVER_PUBLISHER_PRICE_TTL;
+        address registry = marketRegistry;
+        if (registry != address(0)) {
+            uint256 half = ICuOracleFreshness(registry).minActiveMaxAge(address(this)) / 2;
+            if (half != 0 && half < bound) bound = half;
+        }
     }
 
     /// @notice The asset's anchor at the start of the current handover window (its current anchor when no
@@ -430,6 +453,10 @@ contract CuOracle is HandoverOwnable {
         if (block.timestamp > commitTime + maxCommitAge) {
             revert CommitExpired();
         }
+        // In a window the anchor publisher's price must still be at most handoverPriceBound() old when it
+        // lands, so it cannot publish pre-aged prices that keep a suspended publisher out while the index
+        // goes stale
+        if (anchorSlot && block.timestamp > commitTime + handoverPriceBound()) revert CommitExpired();
 
         // Verify the commitment
         if (keccak256(abi.encodePacked(_price, _nonce)) != commit) {
@@ -463,6 +490,7 @@ contract CuOracle is HandoverOwnable {
         // the new one becomes visible
         _notifyPublish(_assetId);
         _recordPriceUpdate(_assetId, _price, commitTime);
+        _priceFromAnchorSlot[_assetId] = anchorSlot;
 
         // Update the price using commit time (when price was observed, not reveal time)
         latestPrices[_assetId] = PriceData({
@@ -677,6 +705,7 @@ contract CuOracle is HandoverOwnable {
         delete ownerAnchorPrices[_assetId];
         delete _lastPublisherPrices[_assetId];
         delete _anchorCommits[_assetId];
+        delete _priceFromAnchorSlot[_assetId];
         _priceUpdatesFrom[_assetId] = _priceUpdates[_assetId].length;
 
         emit AssetRemoved(_assetId);

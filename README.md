@@ -831,10 +831,18 @@ the suspended publisher included, can lift it). The suspension lasts until the w
 (`suspendedInWindow`; a later window starts with none, and outside a window the owner manages the
 publisher set as usual). A suspended publisher keeps its role and stays in `publisherCount`, its price
 no longer bounds the anchor publisher, and it cannot commit or reveal an asset (not even a commitment
-made before the suspension) while the anchor publisher keeps that asset current, that is revealed it
-within `HANDOVER_PUBLISHER_PRICE_TTL` (`publisherSuspended`). If the anchor publisher stops for longer,
-the suspended publisher may publish within the band again (its price still does not bound the anchor
-publisher), so a suspension never leaves an asset without prices. After suspending, the anchor
+made before the suspension) only while the asset's current price was revealed by the anchor publisher
+and its stamp (`lastUpdatedAt`, the commit time the adapters measure freshness from) is younger than
+`handoverPriceBound()` (`publisherSuspended`). That bound is `HANDOVER_PUBLISHER_PRICE_TTL` (1 hour) or
+half of the smallest `maxAge` among the registry's markets reading the oracle (`minActiveMaxAge`),
+whichever is shorter, and in a window the anchor publisher cannot reveal a commitment older than it
+(`CommitExpired`), so it cannot land pre-aged prices to hold the lockout while the index goes stale. As
+soon as the price is `handoverPriceBound()` old, or was revealed by a publisher, the suspended publisher
+may commit and reveal within the band again (its price still does not bound the anchor publisher).
+MarketRegistry keeps `2 * minCommitRevealDelay <= maxAge` for every such market, so the suspended
+publisher can land a fresh price within `handoverPriceBound() + minCommitRevealDelay <= maxAge` of the
+last stamp: no single key (the anchor publisher by suspending and stalling, or the publisher) can keep a
+market's index stale in a window. After suspending, the anchor
 publisher's reveals are the index (`latestPrices`, read by the adapters) and stay bounded by one band per
 interval and the drift cap: an honest anchor publisher follows a real move within the catch-up time below
 (a 40% fall in 17 steps, 2 h 40 min after the first) whatever the publisher does. A hostile anchor
@@ -1130,8 +1138,9 @@ non-privileged seed wallets (`SEED_LONG_PK`, `SEED_SHORT_PK`) from the environme
   re-revealing an old price (which would otherwise hold the anchor within half a band of that price
   for the whole cooldown), `ORACLE_ANCHOR_PUBLISHER` calls `suspendPublisher(ORACLE_PUBLISHER)` on that
   CuOracle. The suspension lasts until the window ends; the anchor publisher then publishes the index
-  itself (at least once an hour to keep the publisher out, and at least once per adapter `maxAge` to
-  keep the index fresh) and follows a real move in the same steps (a 40% fall in 17 steps, 2 h 40 min
+  itself (each reveal at most `handoverPriceBound()` old when it lands, and the publisher is kept out
+  only while the latest such price is younger than that bound, so the publisher can always refresh the
+  index before any adapter's `maxAge` runs out) and follows a real move in the same steps (a 40% fall in 17 steps, 2 h 40 min
   after the first). Suspension grants nothing, so a hostile anchor publisher gets no more than with a
   silent publisher (the drift cap), and the role and `publisherCount` are unchanged, so the acceptance
   and the verifier see the publisher roster as recorded. An owner in a cooldown can start and cancel
