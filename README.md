@@ -540,9 +540,12 @@ Flow:
    the position's episode ends (as far as the room allows), at the latest when the position
    closes. The keeper's share is never owed: it is paid in the liquidation call or not at all (step 6),
    and only from the balance above the room and every owed share on the quote token: neither the
-   free collateral nor the siblings' surplus margin drawn for it may take an owed unit. A
-   liquidation that closes the position collects the share its earlier calls booked before the
-   keeper is paid, so the keeper never uses surplus margin that share needed. The penalty is
+   free collateral nor the siblings' surplus margin drawn for it may take an owed unit, and
+   surplus margin drawn while the owed units are not all free goes to them first (they become free
+   collateral) before anything is paid. A liquidation that closes a position whose earlier calls
+   booked a share ends the episode before the keeper is paid: the booked share, then the call's
+   own protocol share, are collected in one collection, and the keeper is paid from what is left,
+   so the keeper never uses surplus margin the booked share needed. The penalty is
    converted to units once and split, and each share is paid at most its units, so the two shares
    never take more than the units the penalty was converted to, whatever the quote price does in
    between.
