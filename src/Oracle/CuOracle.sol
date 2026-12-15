@@ -39,6 +39,13 @@ interface ICuOracleFreshness {
  *   within half a band of it and the index within one band of it;
  * - the anchor moves at most once per HANDOVER_ANCHOR_STEP_INTERVAL;
  * - the anchor stays within maxHandoverDriftBps of where it stood when the window started.
+ * A hostile or stuck publisher (no one can revoke it in the window) could otherwise use the half-band rule
+ * to pin the anchor near a stale price for the whole window. So in a window the accepted anchor publisher
+ * may suspend a publisher (suspendPublisher; suspend only, never grant): the suspension lasts until the
+ * window ends, its price no longer pins the anchor publisher, and it cannot commit or reveal while the
+ * anchor publisher keeps the asset's price current (see publisherSuspended). This gives a hostile anchor
+ * publisher nothing new: suspending a publisher only puts it where it already was with a silent or
+ * colluding publisher, bounded by the band, the step interval and maxHandoverDriftBps.
  * A real move beyond the band is therefore followed in steps of maxPriceMoveBps per interval (the index
  * reaches it some intervals late; see HANDOVER_ANCHOR_STEP_INTERVAL), and a real move beyond
  * maxHandoverDriftBps within one window is followed only up to that cap. A transfer cannot start without
@@ -164,8 +171,11 @@ contract CuOracle is HandoverOwnable {
     ///         price) trails the real price by up to the remaining gap, so a position underwater only at
     ///         the real price becomes liquidatable that much later.
     uint256 public constant HANDOVER_ANCHOR_STEP_INTERVAL = 10 minutes;
-    /// @notice Default maxHandoverDriftBps: 50% either way over one handover window (at most 7 days plus
-    ///         the time to accept), far beyond a realistic weekly move of GPU rental rates.
+    /// @notice Default maxHandoverDriftBps: 50% either way over one handover window, far beyond a realistic
+    ///         weekly move of GPU rental rates. A window runs until the acceptance plus any cooldown (7 days
+    ///         from a cancelled transfer's start); an owner in a cooldown can start and cancel another
+    ///         transfer, which extends it, but the window keeps its index, so the cap still counts from the
+    ///         original window-start anchor and the extension never widens the anchor publisher's range.
     uint256 public constant DEFAULT_MAX_HANDOVER_DRIFT_BPS = 5_000;
 
     /// @notice How far the anchor publisher can move an asset's anchor, in total, within one handover
@@ -187,6 +197,7 @@ contract CuOracle is HandoverOwnable {
     struct PublisherPrice {
         uint256 price;
         uint256 revealedAt;
+        address publisher;
     }
 
     mapping(bytes32 => PublisherPrice) internal _lastPublisherPrices;
@@ -203,7 +214,14 @@ contract CuOracle is HandoverOwnable {
     }
 
     mapping(bytes32 => AnchorCommit) internal _anchorCommits;
+    /// @notice The handover window in which each publisher was suspended (0: never). A suspension only
+    ///         counts while that window is still open, so it ends with the window, and a later window starts
+    ///         with no publisher suspended.
+    mapping(address => uint256) public suspendedInWindow;
 
+    event PublisherSuspended(address indexed publisher, uint256 indexed window);
+    error NotAnchorPublisherInWindow();
+    error PublisherIsSuspended();
     event AnchorPublisherNominated(address indexed nominee);
     event AnchorPublisherSet(address indexed anchorPublisher);
     event MaxHandoverDriftBpsUpdated(uint256 indexed newMaxHandoverDriftBps);
@@ -218,12 +236,50 @@ contract CuOracle is HandoverOwnable {
     ///      anchor publisher other than the outgoing owner, to move the anchor in steps when the price moves
     ///      beyond the band while the owner levers are frozen (otherwise every publisher reveal would revert
     ///      with PriceMoveTooLarge). The owner must not hold the publisher role, so it keeps no price right.
+    ///      A suspended publisher (suspendPublisher) still counts: suspension does not revoke the role, a new
+    ///      window starts with no suspension, and within a window a suspended publisher may publish again as
+    ///      soon as the anchor publisher stops keeping the asset current, so prices keep flowing either way.
     function _requirePublishingSurvivesHandover() internal view override {
         address currentOwner = owner();
         if (allowedRoles[currentOwner]) revert OwnerIsPublisher();
         address anchor = anchorPublisher;
         if (publisherCount == (allowedRoles[anchor] ? 1 : 0)) revert OnlyAllowedRole();
         if (anchor == address(0) || anchor == currentOwner) revert AnchorPublisherRequired();
+    }
+
+    /// @notice In a handover window, the accepted anchor publisher suspends a publisher for the rest of the
+    ///         window. Without it a hostile or stuck publisher (revokeRole is frozen in the window) could
+    ///         re-reveal a stale price within HANDOVER_PUBLISHER_PRICE_TTL and, through the half-band rule,
+    ///         keep the anchor publisher from following a real move for the whole window. A suspended
+    ///         publisher's price no longer bounds the anchor publisher, and it cannot commit or reveal an
+    ///         asset while the anchor publisher keeps that asset current (publisherSuspended). Suspension
+    ///         grants nothing: the anchor publisher stays bounded by the band, the step interval and
+    ///         maxHandoverDriftBps, its worst case with a silent or colluding publisher. It cannot be lifted
+    ///         by anyone (the suspended publisher included) and ends with the window; outside a window the
+    ///         owner manages the publisher set as usual. The publisher keeps its role and stays counted in
+    ///         publisherCount.
+    function suspendPublisher(address _publisher) external {
+        address anchor = anchorPublisher;
+        if (msg.sender != anchor || anchor == address(0) || !_handoverFrozen()) revert NotAnchorPublisherInWindow();
+        if (!allowedRoles[_publisher] || _publisher == anchor) revert RoleNotGranted();
+        uint256 window = handoverWindow;
+        suspendedInWindow[_publisher] = window;
+        emit PublisherSuspended(_publisher, window);
+    }
+
+    /// @dev Whether `account` was suspended in the handover window that is open now
+    function _suspendedInWindow(address account) internal view returns (bool) {
+        uint256 w = suspendedInWindow[account];
+        return w != 0 && w == handoverWindow && _handoverFrozen();
+    }
+
+    /// @notice Whether `account` is kept from committing and revealing `_assetId`: suspended in the open
+    ///         window, while the anchor publisher revealed the asset within HANDOVER_PUBLISHER_PRICE_TTL.
+    ///         If the anchor publisher stops publishing the asset for longer, the suspended publisher may
+    ///         publish it again within the band (its price still does not bound the anchor publisher), so
+    ///         a suspension can never leave an asset without prices.
+    function publisherSuspended(address account, bytes32 _assetId) public view returns (bool) {
+        return _suspendedInWindow(account) && block.timestamp <= anchorMovedAt[_assetId] + HANDOVER_PUBLISHER_PRICE_TTL;
     }
 
     /// @notice The asset's anchor at the start of the current handover window (its current anchor when no
@@ -299,6 +355,7 @@ contract CuOracle is HandoverOwnable {
             return;
         }
 
+        if (publisherSuspended(msg.sender, _assetId)) revert PublisherIsSuspended();
         if (lastCommitTimestamp[_assetId] + minTimeInterval > block.timestamp) {
             revert MinTimeIntervalNotMet();
         }
@@ -310,8 +367,9 @@ contract CuOracle is HandoverOwnable {
         // anchor publisher left in it is not live, and no one has precedence over a publisher's.
         address maker = commitOwners[_assetId];
         bool senderSetsAnchor = _setsAnchor(msg.sender);
-        bool makerAuthorized =
-            _handoverFrozen() ? allowedRoles[maker] && maker != anchorPublisher : _setsAnchor(maker) || allowedRoles[maker];
+        bool makerAuthorized = _handoverFrozen()
+            ? allowedRoles[maker] && maker != anchorPublisher && !publisherSuspended(maker, _assetId)
+            : _setsAnchor(maker) || allowedRoles[maker];
         bool live = priceCommits[_assetId] != 0 && block.timestamp <= slotTimestamps[_assetId] + maxCommitAge
             && makerAuthorized;
         if (live && msg.sender != maker && !senderSetsAnchor) {
@@ -359,6 +417,7 @@ contract CuOracle is HandoverOwnable {
             // another party's nonce (for example the owner's, from a pending multisig proposal) cannot
             // consume it. In a handover window no one but the maker can.
             if (commit != 0 && msg.sender != commitOwners[_assetId] && !senderSetsAnchor) revert NotCommitOwner();
+            if (publisherSuspended(msg.sender, _assetId)) revert PublisherIsSuspended();
         }
         if (commit == 0) revert NoPriceCommitted();
 
@@ -392,7 +451,7 @@ contract CuOracle is HandoverOwnable {
             } else {
                 _checkPriceMove(latestPrices[_assetId].price, _price, maxPriceMoveBps);
                 _checkPriceMove(ownerAnchorPrices[_assetId], _price, maxPriceMoveBps);
-                _lastPublisherPrices[_assetId] = PublisherPrice(_price, block.timestamp);
+                _lastPublisherPrices[_assetId] = PublisherPrice(_price, block.timestamp, msg.sender);
             }
             delete priceCommits[_assetId];
             delete commitOwners[_assetId];
@@ -701,6 +760,8 @@ contract CuOracle is HandoverOwnable {
      * - at most once per HANDOVER_ANCHOR_STEP_INTERVAL;
      * - within maxHandoverDriftBps of the anchor at the start of the window, which caps what the anchor
      *   publisher can do with no publisher revealing at all.
+     * A price revealed by a publisher suspended in the window (suspendPublisher) does not count for the
+     * half-band rule: the anchor publisher is then bounded as with a silent publisher.
      */
     function _checkHandoverAnchorStep(bytes32 _assetId, uint256 _price) internal {
         uint256 band = maxPriceMoveBps;
@@ -708,7 +769,10 @@ contract CuOracle is HandoverOwnable {
         _checkPriceMove(latestPrices[_assetId].price, _price, band);
         _checkPriceMove(anchor, _price, band);
         PublisherPrice storage pp = _lastPublisherPrices[_assetId];
-        if (pp.price != 0 && block.timestamp <= pp.revealedAt + HANDOVER_PUBLISHER_PRICE_TTL) {
+        if (
+            pp.price != 0 && block.timestamp <= pp.revealedAt + HANDOVER_PUBLISHER_PRICE_TTL
+                && !_suspendedInWindow(pp.publisher)
+        ) {
             _checkPriceMove(pp.price, _price, band / 2);
         }
         uint256 nextStepAt = anchorMovedAt[_assetId] + HANDOVER_ANCHOR_STEP_INTERVAL;

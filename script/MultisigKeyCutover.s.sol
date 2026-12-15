@@ -167,8 +167,17 @@ interface IClearingHouseAdmin is IOwnableDirect {
 /// 40% fall takes 17 steps (the index reaches it 2 h 40 min after the first; positions underwater only
 /// at the real price become liquidatable that much later) and a 40% rise 12 steps (1 h 50 min). Against
 /// an honest publisher the anchor publisher cannot hold the index more than about one band from the price
-/// that publisher reveals; with no publisher revealing it cannot move the anchor beyond the drift cap, and
-/// a real move beyond that cap within one window is followed only up to it. The CuOracle refuses the
+/// that publisher reveals; with no publisher revealing (or one it suspended, below) it cannot move the
+/// anchor beyond the drift cap, and
+/// a real move beyond that cap within one window is followed only up to it. If ORACLE_PUBLISHER (the only
+/// publisher, not revocable in the window) turns hostile or gets stuck re-revealing an old price, which
+/// through the half-band rule would hold the anchor near that price for the whole window, the anchor
+/// publisher calls CuOracle.suspendPublisher(ORACLE_PUBLISHER): until the window ends that publisher's price
+/// no longer bounds the anchor publisher and it cannot publish while the anchor publisher keeps the asset
+/// current (revealed within an hour), so the anchor publisher follows the move in the same steps.
+/// Suspension grants nothing: a hostile anchor publisher gets no more than with a silent publisher (the
+/// drift cap). The window lasts until the acceptance plus any cooldown, and an owner in a cooldown can
+/// extend it by starting and cancelling another transfer (same drift base, same suspensions). The CuOracle refuses the
 /// owner as a publisher, so the retiring key keeps no price right. Emergencies stay covered: PAUSE_GUARDIAN_MULTISIG can pause
 /// markets and MAIN_ADMIN_MULTISIG (vault admin, market admin) can pause collateral and unpause markets
 /// throughout, and the multisigs can accept at any time (the registry/vault default admin after its

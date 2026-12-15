@@ -822,10 +822,44 @@ anchor publisher is bounded:
   a window and recorded in the cutover snapshot) of the anchor at the window's start
   (`handoverWindowAnchor`).
 
-What this guarantees: against a publisher that keeps revealing the real price, the anchor stays within
-half a band of it and the index within about one band of it (the half-band rule removes the
-(1 - b)(1 + b) = 1 - b^2 drift each step could otherwise compound). With no publisher revealing for
-over an hour (or a publisher that colludes) the anchor publisher can move the anchor by at most one band per interval and
+**Hostile or stuck publisher**: `revokeRole` is frozen in the window, so without a remedy a publisher
+that keeps re-revealing a stale price within `HANDOVER_PUBLISHER_PRICE_TTL` would, through the half-band
+rule, keep the anchor within half a band of that price for the whole window (a 40% real fall never
+followed, underwater positions never liquidatable). In a window the accepted anchor publisher may
+therefore call `suspendPublisher(publisher)` (suspend only; nothing can be granted this way, and no one,
+the suspended publisher included, can lift it). The suspension lasts until the window ends
+(`suspendedInWindow`; a later window starts with none, and outside a window the owner manages the
+publisher set as usual). A suspended publisher keeps its role and stays in `publisherCount`, its price
+no longer bounds the anchor publisher, and it cannot commit or reveal an asset (not even a commitment
+made before the suspension) while the anchor publisher keeps that asset current, that is revealed it
+within `HANDOVER_PUBLISHER_PRICE_TTL` (`publisherSuspended`). If the anchor publisher stops for longer,
+the suspended publisher may publish within the band again (its price still does not bound the anchor
+publisher), so a suspension never leaves an asset without prices. After suspending, the anchor
+publisher's reveals are the index (`latestPrices`, read by the adapters) and stay bounded by one band per
+interval and the drift cap: an honest anchor publisher follows a real move within the catch-up time below
+(a 40% fall in 17 steps, 2 h 40 min after the first) whatever the publisher does. A hostile anchor
+publisher gains nothing new: suspending a publisher only puts it where it already was with a silent or
+colluding publisher, whose worst case is the documented one band per interval and
+`maxHandoverDriftBps` from the window-start anchor.
+
+**How long a window lasts**: from the transfer's start until the acceptance, plus any cooldown after a
+cancel (7 days from the cancelled transfer's start). An owner in a cooldown (the incoming multisig after
+accepting, or an address a retiring key restarted the transfer to) can start and cancel another transfer,
+which extends the cooldown; the window continues with the same index, so the same drift base
+(`handoverWindowAnchor`) and the same suspensions. This is deliberate: an extension only keeps that
+owner's own levers frozen longer and never widens the anchor publisher's range (the cap still counts
+from the original window start), and refusing transfers in a cooldown would change the handover rules
+every `HandoverOwnable` contract shares for no gain. A real move beyond the cap is then followed only up
+to it until the window finally ends.
+
+What this guarantees: against a publisher that keeps revealing the real price, and while the anchor
+publisher follows it, the anchor stays within half a band of it and the index within about one band of
+it (the half-band rule removes the (1 - b)(1 + b) = 1 - b^2 drift each step could otherwise compound). A
+hostile anchor publisher that does not follow a real move beyond the band holds the honest publisher at
+the band edge of the anchor (the publisher cannot reveal beyond it); outside a window the owner removes
+such an anchor publisher at once; within one the index stays within one band of an anchor that is
+itself within `maxHandoverDriftBps` of the window-start anchor. With no publisher revealing for
+over an hour (or a publisher that colludes, or one it suspended) the anchor publisher can move the anchor by at most one band per interval and
 at most `maxHandoverDriftBps` in the whole window; 50% is far beyond a realistic move of GPU rental
 rates over a 7-day window. The cost, inherent to any step bound: a real move beyond the band is
 reflected in the index only in steps, one band per interval as long as the publisher reveals at the
@@ -1089,9 +1123,20 @@ non-privileged seed wallets (`SEED_LONG_PK`, `SEED_SHORT_PK`) from the environme
   underwater only at the real price wait that long, the pause guardian and the insurance fund cover
   it). That bound holds for any anchor publisher: a compromised retiring key that named a second key
   of its own before the handover can, through that key, hold the index at most about one band from
-  the price the honest `ORACLE_PUBLISHER` reveals, and with no publisher revealing move the anchor at
-  most `maxHandoverDriftBps` (default 50%) from where the window started, until the cooldown ends and
-  the new owner removes it. The incoming owner cannot rename the anchor publisher during a cooldown
+  the price the honest `ORACLE_PUBLISHER` reveals, and with no publisher revealing (or after
+  suspending it, see below) move the anchor at most `maxHandoverDriftBps` (default 50%) from where the window started, until the cooldown ends and
+  the new owner removes it. The reverse case is covered too: the cutover leaves `ORACLE_PUBLISHER` as
+  the only publisher and nobody can revoke it in the window, so if it turns hostile or gets stuck
+  re-revealing an old price (which would otherwise hold the anchor within half a band of that price
+  for the whole cooldown), `ORACLE_ANCHOR_PUBLISHER` calls `suspendPublisher(ORACLE_PUBLISHER)` on that
+  CuOracle. The suspension lasts until the window ends; the anchor publisher then publishes the index
+  itself (at least once an hour to keep the publisher out, and at least once per adapter `maxAge` to
+  keep the index fresh) and follows a real move in the same steps (a 40% fall in 17 steps, 2 h 40 min
+  after the first). Suspension grants nothing, so a hostile anchor publisher gets no more than with a
+  silent publisher (the drift cap), and the role and `publisherCount` are unchanged, so the acceptance
+  and the verifier see the publisher roster as recorded. An owner in a cooldown can start and cancel
+  another transfer, which extends the window (same drift base, same suspensions; see the CuOracle
+  section). The incoming owner cannot rename the anchor publisher during a cooldown
   (the address that accepted may be one the retiring key restarted the transfer to), and needs not:
   the anchor publisher it accepted before the cutover re-centres in steps while the transfer is
   pending and through the cooldown alike. What stays
