@@ -41,10 +41,11 @@ contract AuditFixesPart2KeyCutoverTest is BaseTest {
         // A CuOracle hands over only with a publisher outside the owner levers; the deployer key is the
         // publisher the cutover retires
         cuOracle.grantRole(DEFAULT_SENDER);
-        // and an accepted anchor publisher other than its owner, to move the band while the owner is frozen
-        cuOracle.setAnchorPublisher(DEFAULT_SENDER);
+        // and an accepted anchor publisher other than its owner and that publisher, to move the band
+        // while the owner is frozen
+        cuOracle.setAnchorPublisher(makeAddr("legacyAnchorPublisher"));
         vm.stopPrank();
-        vm.prank(DEFAULT_SENDER);
+        vm.prank(makeAddr("legacyAnchorPublisher"));
         cuOracle.acceptAnchorPublisher();
     }
 

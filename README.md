@@ -810,17 +810,41 @@ publisher takes two steps: the owner nominates it (`setAnchorPublisher`) and the
 taken back, and naming, accepting and removing are frozen while a transfer is pending or cooling down.
 
 **Handover window**: the owner's own price rights freeze while a transfer is pending or cooling down,
-but the anchor publisher's do not, so the index never stalls in a handover. In that window they are
-bounded: each anchor publisher reveal must be within `maxPriceMoveBps` of the current anchor and of the
-last price, and the anchor moves at most once per `HANDOVER_ANCHOR_STEP_INTERVAL` (10 minutes,
-`anchorMovedAt`). The anchor can trail a real move but no key can jump it: with the 3% band a 40% fall
-takes 17 steps (0.97^17 = 0.596), reached 16 intervals = 2 h 40 min after the first step, and a 40% rise
-12 steps (1.03^12 = 1.426), 1 h 50 min. Publishers keep the index fresh meanwhile within the band of the
-anchor, so publishers and the anchor publisher together move the index at most one band around an
-anchor that moves at most one band per interval. Outside a window the anchor publisher keeps the
-owner-equivalent unbounded right (to set first prices and follow a jump in one reveal); that is no more
-than the owner's own right, and the active owner can remove it at once. A CuOracle refuses to start a
-transfer without a publisher and an accepted anchor publisher other than its owner.
+but the anchor publisher's do not, so the index does not go stale in a handover. In that window the
+anchor publisher is bounded:
+- it commits and reveals in a slot of its own (`anchorCommitOf`), and only there: it cannot replace,
+  reveal or block a publisher's commitment, and a publisher cannot block its own;
+- each of its reveals must be within `maxPriceMoveBps` of the current anchor and of the last price,
+  and, while a publisher revealed within `HANDOVER_PUBLISHER_PRICE_TTL` (1 hour), within half of
+  `maxPriceMoveBps` of the latest publisher price;
+- the anchor moves at most once per `HANDOVER_ANCHOR_STEP_INTERVAL` (10 minutes, `anchorMovedAt`);
+- the anchor stays within `maxHandoverDriftBps` (default 5000 = 50%, set by the active owner, frozen in
+  a window and recorded in the cutover snapshot) of the anchor at the window's start
+  (`handoverWindowAnchor`).
+
+What this guarantees: against a publisher that keeps revealing the real price, the anchor stays within
+half a band of it and the index within about one band of it (the half-band rule removes the
+(1 - b)(1 + b) = 1 - b^2 drift each step could otherwise compound). With no publisher revealing for
+over an hour (or a publisher that colludes) the anchor publisher can move the anchor by at most one band per interval and
+at most `maxHandoverDriftBps` in the whole window; 50% is far beyond a realistic move of GPU rental
+rates over a 7-day window. The cost, inherent to any step bound: a real move beyond the band is
+reflected in the index only in steps, one band per interval as long as the publisher reveals at the
+band edge at least once per interval (the anchor publisher then confirms the publisher's price). A move of X takes n = ceil(ln(1 - X) / ln(1 - b)) steps down
+(ln(1 + X) / ln(1 + b) up) and the index reaches it n - 1 intervals after the first step: with the 3%
+band a 40% fall takes 17 steps (0.97^17 = 0.596), reached 2 h 40 min after the first step, and a 40%
+rise 12 steps (1.03^12 = 1.426), 1 h 50 min. Until then the index (the ClearingHouse risk price) lags
+the real price, so a position underwater only at the real price becomes liquidatable up to that much
+later; a real move beyond `maxHandoverDriftBps` within one window is followed only up to the cap, and
+the index keeps lagging by the rest until the window ends. The pause guardian (unaffected by the
+handover) can pause the markets, and the insurance fund covers bad debt from the delay. Closes,
+trades and liquidations execute at the lagging index price throughout (not at the real price).
+
+The owner can never hold the publisher role: `grantRole` refuses it, and a transfer cannot start while
+the owner holds it (`OwnerIsPublisher`), so the outgoing owner keeps no price right in the window. Outside
+a window the anchor publisher keeps the owner-equivalent unbounded right (to set first prices and follow
+a jump in one reveal); that is no more than the owner's own right, and the active owner can remove it at
+once. A CuOracle refuses to start a transfer without a publisher other than the anchor publisher and an
+accepted anchor publisher other than its owner.
 
 **State**:
 ```solidity
@@ -1058,12 +1082,16 @@ non-privileged seed wallets (`SEED_LONG_PK`, `SEED_SHORT_PK`) from the environme
   pending (a mistyped address can never accept, so no transfer starts), the acceptance and the
   verifier require the same, and the snapshot records it. Through the window (pending, or a cooldown
   after a cancelled transfer that outlasts the multisig's acceptance) the anchor publisher keeps
-  moving the anchor, so the publishers' reveals never revert with `PriceMoveTooLarge` for long, but
-  only in steps of `maxPriceMoveBps`, one per `HANDOVER_ANCHOR_STEP_INTERVAL` (a 40% move is followed
-  within about 3 hours). That bound holds for any anchor publisher: a compromised retiring key that
-  named a second key of its own before the handover can, through that key, at most trail the price
-  by `maxPriceMoveBps` per 10 minutes until the cooldown ends, when the new owner removes it; it
-  cannot jump the index. The incoming owner cannot rename the anchor publisher during a cooldown
+  moving the anchor, bounded as the CuOracle section describes: its own commit slot, one step of at
+  most `maxPriceMoveBps` per `HANDOVER_ANCHOR_STEP_INTERVAL`, within half a band of the publisher's
+  latest price, and within `maxHandoverDriftBps` of the window-start anchor. A real 40% fall is
+  reflected in the index after 17 steps (2 h 40 min after the first; liquidations of positions
+  underwater only at the real price wait that long, the pause guardian and the insurance fund cover
+  it). That bound holds for any anchor publisher: a compromised retiring key that named a second key
+  of its own before the handover can, through that key, hold the index at most about one band from
+  the price the honest `ORACLE_PUBLISHER` reveals, and with no publisher revealing move the anchor at
+  most `maxHandoverDriftBps` (default 50%) from where the window started, until the cooldown ends and
+  the new owner removes it. The incoming owner cannot rename the anchor publisher during a cooldown
   (the address that accepted may be one the retiring key restarted the transfer to), and needs not:
   the anchor publisher it accepted before the cutover re-centres in steps while the transfer is
   pending and through the cooldown alike. What stays
@@ -1078,7 +1106,7 @@ non-privileged seed wallets (`SEED_LONG_PK`, `SEED_SHORT_PK`) from the environme
   `VerifyProtocolKeyState` print every router's splits and every CuOracle's parameters, and with
   `EXPECT_PARAMS=true` require `EXPECT_TRADE_TO_FUND_BPS`, `EXPECT_LIQ_TO_FUND_BPS`,
   `EXPECT_CU_MAX_PRICE_MOVE_BPS`, `EXPECT_CU_MIN_TIME_INTERVAL`, `EXPECT_CU_MIN_COMMIT_REVEAL_DELAY`
-  and `EXPECT_CU_MAX_COMMIT_AGE`.
+  and `EXPECT_CU_MAX_COMMIT_AGE` (and `EXPECT_CU_MAX_HANDOVER_DRIFT_BPS` when set).
   The scripts also revoke what the retiring key granted to other addresses, read from each
   contract's own enumeration: payout authorizations on every insurance fund
   (`InsuranceFund.authorizedCount` / `authorizedAt`; the ClearingHouse keeps its own), whitelisted

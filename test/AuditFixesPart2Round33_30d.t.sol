@@ -82,10 +82,14 @@ contract AuditFixesPart2Round33_30dTest is BaseTest {
         return target - a > maxMove ? a + maxMove : target;
     }
 
-    /// @dev Steps the anchor to `target` as fast as the window allows; the index stays fresh throughout
+    /// @dev Steps the anchor to `target` as fast as the window allows; the index stays fresh throughout.
+    ///      The publisher reveals each step at the band edge first and the anchor publisher confirms it
+    ///      (since the fifth commit an anchor publisher reveal must stay within half a band of a publisher
+    ///      price revealed in the last hour)
     function _stepAnchorTo(address who, uint256 target) internal returns (uint256 steps) {
         while (cu.ownerAnchorPrices(ASSET) != target) {
             uint256 next = _nextStep(target);
+            if (cu.getLatestPrice(ASSET).price != next) _reveal(pub, next);
             uint256 earliest = cu.anchorMovedAt(ASSET) + cu.HANDOVER_ANCHOR_STEP_INTERVAL();
             if (vm.getBlockTimestamp() + 1 < earliest) vm.warp(earliest - 1);
             _reveal(who, next);
@@ -239,7 +243,8 @@ contract AuditFixesPart2Round33_30dTest is BaseTest {
 
     /// @notice In a handover window no sequence of anchor publisher reveals moves the anchor more than
     ///         maxPriceMoveBps per HANDOVER_ANCHOR_STEP_INTERVAL, and every publisher reveal stays within
-    ///         the band of the anchor. A step that respects both bounds always succeeds.
+    ///         the band of the anchor. A step that respects both bounds (and, since the fifth commit, is
+    ///         within half a band of a publisher price revealed in the last hour) always succeeds.
     function testFuzz_Finding30d_anchorBoundedPerIntervalInWindow(uint256 seed) public {
         _nominateAndAccept(ms);
         vm.prank(admin);
@@ -247,6 +252,8 @@ contract AuditFixesPart2Round33_30dTest is BaseTest {
         uint256 bps = cu.maxPriceMoveBps();
         uint256 interval = cu.HANDOVER_ANCHOR_STEP_INTERVAL();
 
+        uint256 pubPrice;
+        uint256 pubAt;
         for (uint256 i = 0; i < 12; i++) {
             uint256 r = uint256(keccak256(abi.encode(seed, i)));
             uint256 wait = 2 + (r % (2 * interval));
@@ -267,6 +274,9 @@ contract AuditFixesPart2Round33_30dTest is BaseTest {
             bool withinAnchor = _within(anchor, price, bps);
             bool withinLast = _within(last, price, bps);
             bool timely = byPublisher || vm.getBlockTimestamp() >= movedAt + interval;
+            if (!byPublisher && pubPrice != 0 && vm.getBlockTimestamp() <= pubAt + cu.HANDOVER_PUBLISHER_PRICE_TTL()) {
+                timely = timely && _within(pubPrice, price, bps / 2);
+            }
             vm.prank(who);
             try cu.updatePrices(ASSET, price, nonce) {
                 assertTrue(withinAnchor && withinLast, "accepted outside the band");
@@ -276,6 +286,8 @@ contract AuditFixesPart2Round33_30dTest is BaseTest {
                     assertEq(cu.anchorMovedAt(ASSET), vm.getBlockTimestamp());
                 } else {
                     assertEq(cu.ownerAnchorPrices(ASSET), anchor, "a publisher never moves the anchor");
+                    pubPrice = price;
+                    pubAt = vm.getBlockTimestamp();
                 }
             } catch {
                 assertFalse(withinAnchor && withinLast && timely, "a step within the bounds was refused");

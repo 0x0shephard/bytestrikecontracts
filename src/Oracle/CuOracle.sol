@@ -27,12 +27,22 @@ interface ICuOracleFreshness {
  * While an ownership transfer is pending or cooling down the outgoing owner has none of these rights
  * (HandoverOwnable): it cannot commit, reveal, change a parameter, grant or revoke publishers, name the
  * anchor publisher, or register or remove an asset, so the new owner accepts the oracle as it was handed
- * over. Price reporting is not frozen: the publishers keep revealing within the band, and the anchor
- * publisher keeps moving the anchor, but in that window only in steps: each of its reveals must stay
- * within maxPriceMoveBps of the current anchor and of the last price, and the anchor moves at most once
- * per HANDOVER_ANCHOR_STEP_INTERVAL. The anchor can therefore trail a real price move of any size (so the
- * index never stalls), but no key, the anchor publisher included, can jump it in the window. A transfer
- * cannot start without a publisher and an accepted anchor publisher other than the owner.
+ * over. The owner can never hold the publisher role either (grantRole refuses it, and a transfer cannot
+ * start while the owner holds it), so the outgoing owner keeps no price right at all in the window.
+ * Price reporting is not frozen: the publishers keep revealing within the band, and the anchor publisher
+ * keeps moving the anchor, but in that window it is bounded (_checkHandoverAnchorStep):
+ * - it commits and reveals in a slot of its own, and only there, so it can neither replace, reveal nor
+ *   block a publisher's commitment, and a publisher cannot block its own;
+ * - each of its reveals must stay within maxPriceMoveBps of the current anchor and of the last price, and,
+ *   while a publisher revealed within HANDOVER_PUBLISHER_PRICE_TTL, within half of maxPriceMoveBps of the
+ *   latest publisher price, so against a publisher that keeps revealing the real price the anchor stays
+ *   within half a band of it and the index within one band of it;
+ * - the anchor moves at most once per HANDOVER_ANCHOR_STEP_INTERVAL;
+ * - the anchor stays within maxHandoverDriftBps of where it stood when the window started.
+ * A real move beyond the band is therefore followed in steps of maxPriceMoveBps per interval (the index
+ * reaches it some intervals late; see HANDOVER_ANCHOR_STEP_INTERVAL), and a real move beyond
+ * maxHandoverDriftBps within one window is followed only up to that cap. A transfer cannot start without
+ * a publisher other than the anchor publisher and an accepted anchor publisher other than the owner.
  */
 contract CuOracle is HandoverOwnable {
     // --- Custom Errors ---
@@ -145,26 +155,95 @@ contract CuOracle is HandoverOwnable {
     mapping(bytes32 => uint256) public anchorMovedAt;
 
     /// @notice While an ownership transfer is pending or cooling down, the anchor moves at most once per
-    ///         this interval, and by at most maxPriceMoveBps of its current value. With the default 3%
-    ///         band, a 40% fall takes 17 steps (0.97^17 = 0.596) and a 40% rise 12 (1.03^12 = 1.426), so
-    ///         the anchor reaches the new price within 16 * 10 min = 2 h 40 min (11 * 10 min = 1 h 50 min)
-    ///         of its first step, while the publishers keep the index fresh within the band of the anchor.
+    ///         this interval, and by at most maxPriceMoveBps of its current value. A real move of X beyond
+    ///         the band therefore takes n = ceil(ln(1 - X) / ln(1 - maxPriceMoveBps)) steps down (with
+    ///         ln(1 + X) and ln(1 + maxPriceMoveBps) up), and the index reaches the new price n - 1
+    ///         intervals after the first step: with the default 3% band, a 40% fall takes 17 steps
+    ///         (0.97^17 = 0.596), reached 2 h 40 min after the first, and a 40% rise 12 steps
+    ///         (1.03^12 = 1.426), reached after 1 h 50 min. Until then the index (the ClearingHouse risk
+    ///         price) trails the real price by up to the remaining gap, so a position underwater only at
+    ///         the real price becomes liquidatable that much later.
     uint256 public constant HANDOVER_ANCHOR_STEP_INTERVAL = 10 minutes;
+    /// @notice Default maxHandoverDriftBps: 50% either way over one handover window (at most 7 days plus
+    ///         the time to accept), far beyond a realistic weekly move of GPU rental rates.
+    uint256 public constant DEFAULT_MAX_HANDOVER_DRIFT_BPS = 5_000;
+
+    /// @notice How far the anchor publisher can move an asset's anchor, in total, within one handover
+    ///         window, in bps of the anchor at the window's start. Set by the active owner, so frozen
+    ///         in a window, and recorded in the key cutover snapshot.
+    uint256 public maxHandoverDriftBps;
+    /// @notice Counts handover windows: incremented when a transfer starts while none is pending or
+    ///         cooling down
+    uint256 public handoverWindow;
+    /// @dev An asset's anchor at the start of a handover window, recorded at the window's first anchor
+    ///      move (the anchor cannot move before then within the window)
+    struct WindowAnchor {
+        uint256 price;
+        uint256 window;
+    }
+
+    mapping(bytes32 => WindowAnchor) internal _windowAnchors;
+    /// @dev The asset's latest publisher reveal (not an anchor setter's): its price and when it landed
+    struct PublisherPrice {
+        uint256 price;
+        uint256 revealedAt;
+    }
+
+    mapping(bytes32 => PublisherPrice) internal _lastPublisherPrices;
+    /// @notice In a handover window, an anchor publisher reveal must stay within half of maxPriceMoveBps
+    ///         of the latest publisher price while that price is at most this old. A publisher that
+    ///         falls silent for longer leaves the anchor publisher bounded by the band, the step interval
+    ///         and maxHandoverDriftBps alone, so the index can still follow a move.
+    uint256 public constant HANDOVER_PUBLISHER_PRICE_TTL = 1 hours;
+    /// @dev The anchor publisher's own commitment slot in a handover window, apart from the publishers'
+    struct AnchorCommit {
+        bytes32 commit;
+        uint256 committedAt;
+        uint256 lastCommitAt;
+    }
+
+    mapping(bytes32 => AnchorCommit) internal _anchorCommits;
 
     event AnchorPublisherNominated(address indexed nominee);
     event AnchorPublisherSet(address indexed anchorPublisher);
+    event MaxHandoverDriftBpsUpdated(uint256 indexed newMaxHandoverDriftBps);
     error AnchorPublisherRequired();
     error NotPendingAnchorPublisher();
     error AnchorStepTooSoon(uint256 nextStepAt);
+    error HandoverDriftTooLarge(uint256 windowStartAnchor, uint256 newPrice);
+    error OwnerIsPublisher();
 
-    /// @dev A handover freezes the owner's own commit and reveal rights, so a granted publisher must
-    ///      exist first, to keep prices flowing within the band, and an accepted anchor publisher other
-    ///      than the outgoing owner, to move the anchor in steps when the price moves beyond the band while
-    ///      the owner levers are frozen (otherwise every publisher reveal would revert with PriceMoveTooLarge)
+    /// @dev A handover freezes the owner's own commit and reveal rights, so a granted publisher other than
+    ///      the anchor publisher must exist first, to keep prices flowing within the band, and an accepted
+    ///      anchor publisher other than the outgoing owner, to move the anchor in steps when the price moves
+    ///      beyond the band while the owner levers are frozen (otherwise every publisher reveal would revert
+    ///      with PriceMoveTooLarge). The owner must not hold the publisher role, so it keeps no price right.
     function _requirePublishingSurvivesHandover() internal view override {
-        if (publisherCount == 0) revert OnlyAllowedRole();
+        address currentOwner = owner();
+        if (allowedRoles[currentOwner]) revert OwnerIsPublisher();
         address anchor = anchorPublisher;
-        if (anchor == address(0) || anchor == owner()) revert AnchorPublisherRequired();
+        if (publisherCount == (allowedRoles[anchor] ? 1 : 0)) revert OnlyAllowedRole();
+        if (anchor == address(0) || anchor == currentOwner) revert AnchorPublisherRequired();
+    }
+
+    /// @notice The asset's anchor at the start of the current handover window (its current anchor when no
+    ///         window is open or the anchor has not moved in it yet)
+    function handoverWindowAnchor(bytes32 _assetId) public view returns (uint256) {
+        WindowAnchor storage w = _windowAnchors[_assetId];
+        if (_handoverFrozen() && w.window == handoverWindow) return w.price;
+        return ownerAnchorPrices[_assetId];
+    }
+
+    /// @notice The anchor publisher's pending commitment in a handover window, and when it was made
+    function anchorCommitOf(bytes32 _assetId) external view returns (bytes32 commit, uint256 committedAt) {
+        AnchorCommit storage a = _anchorCommits[_assetId];
+        return (a.commit, a.committedAt);
+    }
+
+    /// @dev Whether `account` commits and reveals in the anchor publisher's own slot: the anchor publisher,
+    ///      only in a handover window
+    function _usesAnchorSlot(address account) internal view returns (bool) {
+        return account == anchorPublisher && account != address(0) && _handoverFrozen();
     }
 
     /// @dev Whether `account` may reveal outside the band and move the anchor: the owner while its levers
@@ -188,10 +267,12 @@ contract CuOracle is HandoverOwnable {
         if (_minTimeInterval == 0) revert InvalidInterval();
 
         maxPriceMoveBps = DEFAULT_MAX_PRICE_MOVE_BPS;
+        maxHandoverDriftBps = DEFAULT_MAX_HANDOVER_DRIFT_BPS;
         minTimeInterval = _minTimeInterval;
         minCommitRevealDelay = 1; // Default: at least 1 second between commit and reveal
         maxCommitAge = 1 hours; // Default: commits expire after 1 hour
         emit MaxPriceMoveBpsUpdated(DEFAULT_MAX_PRICE_MOVE_BPS);
+        emit MaxHandoverDriftBpsUpdated(DEFAULT_MAX_HANDOVER_DRIFT_BPS);
         emit MinTimeIntervalSet(_minTimeInterval);
         emit MaxCommitAgeSet(maxCommitAge);
         emit MinCommitRevealDelaySet(minCommitRevealDelay);
@@ -205,17 +286,34 @@ contract CuOracle is HandoverOwnable {
     function commitPrice(bytes32 _assetId, bytes32 _commit) external onlyAllowedRole {
         if (_commit == 0) revert InvalidCommit();
         if (!supportedAssets[_assetId]) revert AssetNotSupported();
+
+        // In a handover window the anchor publisher commits in its own slot, with its own interval clock:
+        // it cannot replace or block a publisher's commitment, and a publisher cannot block its own
+        if (_usesAnchorSlot(msg.sender)) {
+            AnchorCommit storage a = _anchorCommits[_assetId];
+            if (a.lastCommitAt + minTimeInterval > block.timestamp) revert MinTimeIntervalNotMet();
+            a.commit = _commit;
+            a.committedAt = block.timestamp;
+            a.lastCommitAt = block.timestamp;
+            emit PriceCommitted(_assetId, block.timestamp);
+            return;
+        }
+
         if (lastCommitTimestamp[_assetId] + minTimeInterval > block.timestamp) {
             revert MinTimeIntervalNotMet();
         }
 
         // A live commit can only be replaced by its maker or an anchor setter, so one publisher cannot
         // keep blocking another's (or an anchor setter's) reveal. An expired commit, or one whose maker
-        // is no longer authorized, can be replaced by anyone.
+        // is no longer authorized, can be replaced by anyone. In a handover window the only anchor setter
+        // (the anchor publisher) uses its own slot, so this slot is the publishers' alone: a commitment the
+        // anchor publisher left in it is not live, and no one has precedence over a publisher's.
         address maker = commitOwners[_assetId];
         bool senderSetsAnchor = _setsAnchor(msg.sender);
+        bool makerAuthorized =
+            _handoverFrozen() ? allowedRoles[maker] && maker != anchorPublisher : _setsAnchor(maker) || allowedRoles[maker];
         bool live = priceCommits[_assetId] != 0 && block.timestamp <= slotTimestamps[_assetId] + maxCommitAge
-            && (_setsAnchor(maker) || allowedRoles[maker]);
+            && makerAuthorized;
         if (live && msg.sender != maker && !senderSetsAnchor) {
             revert CommitPendingFromAnotherPublisher();
         }
@@ -246,17 +344,23 @@ contract CuOracle is HandoverOwnable {
         if (_nonce == 0) revert InvalidNonce();
         if (_price == 0) revert InvalidPrice();
 
-        bytes32 commit = priceCommits[_assetId];
-        if (commit == 0) revert NoPriceCommitted();
-
-        // Only the commitment's maker or an anchor setter can reveal it, so a publisher that learns
-        // another party's nonce (for example the owner's, from a pending multisig proposal) cannot
-        // consume it
-        address maker = commitOwners[_assetId];
+        // In a handover window the anchor publisher reveals only its own slot's commitment
+        bool anchorSlot = _usesAnchorSlot(msg.sender);
         bool senderSetsAnchor = _setsAnchor(msg.sender);
-        if (msg.sender != maker && !senderSetsAnchor) revert NotCommitOwner();
-
-        uint256 commitTime = commitTimestamps[_assetId];
+        bytes32 commit;
+        uint256 commitTime;
+        if (anchorSlot) {
+            commit = _anchorCommits[_assetId].commit;
+            commitTime = _anchorCommits[_assetId].committedAt;
+        } else {
+            commit = priceCommits[_assetId];
+            commitTime = commitTimestamps[_assetId];
+            // Only the commitment's maker or an anchor setter can reveal it, so a publisher that learns
+            // another party's nonce (for example the owner's, from a pending multisig proposal) cannot
+            // consume it. In a handover window no one but the maker can.
+            if (commit != 0 && msg.sender != commitOwners[_assetId] && !senderSetsAnchor) revert NotCommitOwner();
+        }
+        if (commit == 0) revert NoPriceCommitted();
 
         // Ensure minimum delay between commit and reveal
         if (block.timestamp < commitTime + minCommitRevealDelay) {
@@ -274,27 +378,27 @@ contract CuOracle is HandoverOwnable {
         }
 
         // A publisher can only reach this point with its own commitment, so the anchor moves only on a
-        // price an anchor setter itself chose to publish (its own commitment, or a publisher's it reveals).
-        // In a handover window the anchor setter is the anchor publisher alone, and it is held to the
-        // publishers' band and to one anchor step per HANDOVER_ANCHOR_STEP_INTERVAL.
-        if (!senderSetsAnchor || _handoverFrozen()) {
-            _checkPriceMove(latestPrices[_assetId].price, _price);
-            _checkPriceMove(ownerAnchorPrices[_assetId], _price);
-        }
-        if (senderSetsAnchor) {
-            if (_handoverFrozen()) {
-                uint256 nextStepAt = anchorMovedAt[_assetId] + HANDOVER_ANCHOR_STEP_INTERVAL;
-                if (block.timestamp < nextStepAt) revert AnchorStepTooSoon(nextStepAt);
+        // price an anchor setter itself chose to publish (its own commitment, or, outside a handover
+        // window, a publisher's it reveals). In a handover window the anchor setter is the anchor
+        // publisher alone, revealing from its own slot, and _checkHandoverAnchorStep bounds it.
+        if (anchorSlot) {
+            _checkHandoverAnchorStep(_assetId, _price);
+            delete _anchorCommits[_assetId].commit;
+            delete _anchorCommits[_assetId].committedAt;
+        } else {
+            if (senderSetsAnchor) {
+                ownerAnchorPrices[_assetId] = _price;
+                anchorMovedAt[_assetId] = block.timestamp;
+            } else {
+                _checkPriceMove(latestPrices[_assetId].price, _price, maxPriceMoveBps);
+                _checkPriceMove(ownerAnchorPrices[_assetId], _price, maxPriceMoveBps);
+                _lastPublisherPrices[_assetId] = PublisherPrice(_price, block.timestamp);
             }
-            ownerAnchorPrices[_assetId] = _price;
-            anchorMovedAt[_assetId] = block.timestamp;
+            delete priceCommits[_assetId];
+            delete commitOwners[_assetId];
+            delete commitTimestamps[_assetId];
+            delete slotTimestamps[_assetId];
         }
-
-        // Clear the commit
-        delete priceCommits[_assetId];
-        delete commitOwners[_assetId];
-        delete commitTimestamps[_assetId];
-        delete slotTimestamps[_assetId];
 
         // The markets reading the asset accrue funding up to now at the price being replaced, before
         // the new one becomes visible
@@ -316,6 +420,8 @@ contract CuOracle is HandoverOwnable {
      */
     function grantRole(address _role) external onlyActiveOwner {
         if (_role == address(0)) revert InvalidAddress();
+        // The owner's price rights end with its levers in a handover window; as a publisher it would keep some
+        if (_role == owner()) revert OwnerIsPublisher();
         if (allowedRoles[_role]) revert RoleAlreadyGranted();
 
         allowedRoles[_role] = true;
@@ -361,8 +467,22 @@ contract CuOracle is HandoverOwnable {
      * nominee of the outgoing owner can never accept after the handover.
      */
     function transferOwnership(address newOwner) public override {
+        bool wasFrozen = _handoverFrozen();
         super.transferOwnership(newOwner);
         if (pendingAnchorPublisher != address(0)) delete pendingAnchorPublisher;
+        // A new handover window starts: the anchor drift cap counts from the anchor as it stands now
+        if (!wasFrozen && _handoverFrozen()) handoverWindow += 1;
+    }
+
+    /**
+     * @dev Sets how far the anchor publisher can move an asset's anchor in total within one handover
+     * window, in bps of the anchor at the window's start (frozen in a window, like every parameter).
+     * @param _newMaxHandoverDriftBps The new cap, at most BPS_DENOMINATOR.
+     */
+    function updateMaxHandoverDriftBps(uint256 _newMaxHandoverDriftBps) external onlyActiveOwner {
+        if (_newMaxHandoverDriftBps == 0 || _newMaxHandoverDriftBps > BPS_DENOMINATOR) revert InvalidPriceMoveLimit();
+        maxHandoverDriftBps = _newMaxHandoverDriftBps;
+        emit MaxHandoverDriftBpsUpdated(_newMaxHandoverDriftBps);
     }
 
     /**
@@ -496,6 +616,8 @@ contract CuOracle is HandoverOwnable {
         delete lastCommitTimestamp[_assetId];
         delete latestPrices[_assetId];
         delete ownerAnchorPrices[_assetId];
+        delete _lastPublisherPrices[_assetId];
+        delete _anchorCommits[_assetId];
         _priceUpdatesFrom[_assetId] = _priceUpdates[_assetId].length;
 
         emit AssetRemoved(_assetId);
@@ -566,16 +688,58 @@ contract CuOracle is HandoverOwnable {
     }
 
     /**
-     * @dev Rejects a publisher price when there is no reference price and any move above maxPriceMoveBps.
+     * @dev Bounds an anchor publisher reveal in a handover window, then moves the anchor:
+     * - within maxPriceMoveBps of the last price and of the current anchor (the publishers' band);
+     * - while a publisher revealed within HANDOVER_PUBLISHER_PRICE_TTL, within half of maxPriceMoveBps of
+     *   the latest publisher price. A publisher reveals within the band of the anchor, so the anchor
+     *   publisher can still follow the publishers' price in full steps of maxPriceMoveBps (one per
+     *   publisher reveal); but against a publisher that keeps revealing the real price R it cannot drift
+     *   away: with b = maxPriceMoveBps the anchor stays within b / 2 of R, which the publisher can then
+     *   reveal again ((1 - b/2)(1 + b) >= 1), so the index stays within one band of R. Without the
+     *   half-band rule each step could compound a (1 - b)(1 + b) = 1 - b^2 drift, and steps between two
+     *   publisher reveals would compound fully;
+     * - at most once per HANDOVER_ANCHOR_STEP_INTERVAL;
+     * - within maxHandoverDriftBps of the anchor at the start of the window, which caps what the anchor
+     *   publisher can do with no publisher revealing at all.
+     */
+    function _checkHandoverAnchorStep(bytes32 _assetId, uint256 _price) internal {
+        uint256 band = maxPriceMoveBps;
+        uint256 anchor = ownerAnchorPrices[_assetId];
+        _checkPriceMove(latestPrices[_assetId].price, _price, band);
+        _checkPriceMove(anchor, _price, band);
+        PublisherPrice storage pp = _lastPublisherPrices[_assetId];
+        if (pp.price != 0 && block.timestamp <= pp.revealedAt + HANDOVER_PUBLISHER_PRICE_TTL) {
+            _checkPriceMove(pp.price, _price, band / 2);
+        }
+        uint256 nextStepAt = anchorMovedAt[_assetId] + HANDOVER_ANCHOR_STEP_INTERVAL;
+        if (block.timestamp < nextStepAt) revert AnchorStepTooSoon(nextStepAt);
+
+        WindowAnchor storage w = _windowAnchors[_assetId];
+        uint256 window = handoverWindow;
+        if (w.window != window) {
+            w.window = window;
+            w.price = anchor;
+        }
+        uint256 start = w.price;
+        uint256 drift = _price > start ? _price - start : start - _price;
+        if (drift * BPS_DENOMINATOR > start * maxHandoverDriftBps) revert HandoverDriftTooLarge(start, _price);
+
+        ownerAnchorPrices[_assetId] = _price;
+        anchorMovedAt[_assetId] = block.timestamp;
+    }
+
+    /**
+     * @dev Rejects a price when there is no reference price and any move above `_bps` of it.
      * Applied against the asset's last price and against the owner's anchor, however old that is.
      * @param _previousPrice The reference price (last price or owner anchor), or zero if there is none.
      * @param _newPrice The price being revealed.
+     * @param _bps The largest move, in bps of the reference price.
      */
-    function _checkPriceMove(uint256 _previousPrice, uint256 _newPrice) internal view {
+    function _checkPriceMove(uint256 _previousPrice, uint256 _newPrice, uint256 _bps) internal pure {
         if (_previousPrice == 0) revert PriceMoveTooLarge(_previousPrice, _newPrice);
 
         uint256 move = _newPrice > _previousPrice ? _newPrice - _previousPrice : _previousPrice - _newPrice;
-        if (move * BPS_DENOMINATOR > _previousPrice * maxPriceMoveBps) {
+        if (move * BPS_DENOMINATOR > _previousPrice * _bps) {
             revert PriceMoveTooLarge(_previousPrice, _newPrice);
         }
     }

@@ -226,11 +226,12 @@ abstract contract CutoverFixture is BaseTest {
         // the publisher the cutover retires
         cuOracle.grantRole(deployer);
         cuOracle2.grantRole(deployer);
-        // and an accepted anchor publisher other than the owner, to move the band while the owner is frozen
-        cuOracle.setAnchorPublisher(deployer);
-        cuOracle2.setAnchorPublisher(deployer);
+        // and an accepted anchor publisher other than the owner and the publisher it needs, to move the
+        // band while the owner is frozen
+        cuOracle.setAnchorPublisher(makeAddr("legacyAnchorPublisher"));
+        cuOracle2.setAnchorPublisher(makeAddr("legacyAnchorPublisher"));
         vm.stopPrank();
-        vm.startPrank(deployer);
+        vm.startPrank(makeAddr("legacyAnchorPublisher"));
         cuOracle.acceptAnchorPublisher();
         cuOracle2.acceptAnchorPublisher();
         vm.stopPrank();

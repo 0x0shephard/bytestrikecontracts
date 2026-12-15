@@ -160,9 +160,16 @@ interface IClearingHouseAdmin is IOwnableDirect {
 /// pending and no cooldown left). Prices keep flowing: CuOracle publishers and the ORACLE_PUBLISHER this run
 /// names on every MultiAssetOracle / UpdatableETHOracle are not owner levers, and the run first requires
 /// every market's index to be readable. Each CuOracle's accepted anchor publisher keeps moving the
-/// publishers' band, but only in steps: at most maxPriceMoveBps per reveal, one step per
-/// HANDOVER_ANCHOR_STEP_INTERVAL (10 minutes), so a 40% move is followed within about 3 hours with the
-/// default 3% band, and no key can jump the index in the window. Emergencies stay covered: PAUSE_GUARDIAN_MULTISIG can pause
+/// publishers' band, but bounded: it commits in its own slot (no precedence over the publisher, which
+/// cannot block it either), each reveal moves the anchor by at most maxPriceMoveBps, within half of it of
+/// the publisher's latest price, at most once per HANDOVER_ANCHOR_STEP_INTERVAL (10 minutes), and at most
+/// maxHandoverDriftBps (default 50%) from the anchor at the window's start. With the default 3% band a
+/// 40% fall takes 17 steps (the index reaches it 2 h 40 min after the first; positions underwater only
+/// at the real price become liquidatable that much later) and a 40% rise 12 steps (1 h 50 min). Against
+/// an honest publisher the anchor publisher cannot hold the index more than about one band from the price
+/// that publisher reveals; with no publisher revealing it cannot move the anchor beyond the drift cap, and
+/// a real move beyond that cap within one window is followed only up to it. The CuOracle refuses the
+/// owner as a publisher, so the retiring key keeps no price right. Emergencies stay covered: PAUSE_GUARDIAN_MULTISIG can pause
 /// markets and MAIN_ADMIN_MULTISIG (vault admin, market admin) can pause collateral and unpause markets
 /// throughout, and the multisigs can accept at any time (the registry/vault default admin after its
 /// 1-day delay), which ends the freeze.

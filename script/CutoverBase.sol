@@ -134,6 +134,7 @@ interface ICutoverCuOracleParams {
     function minTimeInterval() external view returns (uint256);
     function minCommitRevealDelay() external view returns (uint256);
     function maxCommitAge() external view returns (uint256);
+    function maxHandoverDriftBps() external view returns (uint256);
 }
 
 /// @dev MultiAssetOracle / UpdatableETHOracle: a publisher whose rights survive a handover
@@ -216,6 +217,7 @@ interface ISnapCuOracle {
     function supportedAssets(bytes32 assetId) external view returns (bool);
     function anchorPublisher() external view returns (address);
     function pendingAnchorPublisher() external view returns (address);
+    function maxHandoverDriftBps() external view returns (uint256);
 }
 
 interface ISnapAssetOracle {
@@ -351,6 +353,8 @@ abstract contract CutoverBase is Script {
         uint256 minTimeInterval;
         uint256 minCommitRevealDelay;
         uint256 maxCommitAge;
+        /// @dev EXPECT_CU_MAX_HANDOVER_DRIFT_BPS (optional; 0: only printed)
+        uint256 maxHandoverDriftBps;
     }
 
     /// @notice Every contract the cutover hands over, besides the registry, the vault, the
@@ -414,6 +418,7 @@ abstract contract CutoverBase is Script {
             c.expected.minTimeInterval = vm.envUint("EXPECT_CU_MIN_TIME_INTERVAL");
             c.expected.minCommitRevealDelay = vm.envUint("EXPECT_CU_MIN_COMMIT_REVEAL_DELAY");
             c.expected.maxCommitAge = vm.envUint("EXPECT_CU_MAX_COMMIT_AGE");
+            c.expected.maxHandoverDriftBps = vm.envOr("EXPECT_CU_MAX_HANDOVER_DRIFT_BPS", uint256(0));
         }
         c.snapshotPath = vm.envOr(
             "CUTOVER_SNAPSHOT", string.concat("deployments/cutover-snapshot-", vm.toString(block.chainid), ".json")
@@ -881,9 +886,12 @@ abstract contract CutoverBase is Script {
     /// @dev The CuOracle's accepted anchor publisher is the configured one (anchorPublisherOf), with no
     ///      other nomination pending. Its acceptance (CuOracle.acceptAnchorPublisher) proves the address
     ///      can sign, so a mistyped one stops the cutover before any transfer starts. Through the
-    ///      handover window it can move the anchor only in steps of maxPriceMoveBps, one per
-    ///      HANDOVER_ANCHOR_STEP_INTERVAL, so the index keeps following the market while the owner's
-    ///      price rights are frozen, and the retiring key holds no price right.
+    ///      handover window it commits in a slot of its own (no precedence over the publisher) and can
+    ///      move the anchor only in steps of maxPriceMoveBps, one per HANDOVER_ANCHOR_STEP_INTERVAL,
+    ///      within half a band of the publisher's latest price and within maxHandoverDriftBps (recorded
+    ///      in the snapshot) of the anchor at the window's start. The index keeps following a realistic
+    ///      move, some intervals late, while the owner's price rights are frozen; the CuOracle refuses
+    ///      the owner as a publisher, so the retiring key holds no price right.
     function _requireAnchorPublisher(address cuOracle, address anchorPublisher) internal view {
         require(
             ISnapCuOracle(cuOracle).anchorPublisher() == anchorPublisher,
@@ -999,11 +1007,15 @@ abstract contract CutoverBase is Script {
             console.log("CuOracle", t.cuOracles[i]);
             console.log("  maxPriceMoveBps / minTimeInterval:", o.maxPriceMoveBps(), o.minTimeInterval());
             console.log("  minCommitRevealDelay / maxCommitAge:", o.minCommitRevealDelay(), o.maxCommitAge());
+            console.log("  maxHandoverDriftBps:", o.maxHandoverDriftBps());
             if (e.set) {
                 require(o.maxPriceMoveBps() == e.maxPriceMoveBps, "CuOracle maxPriceMoveBps differs");
                 require(o.minTimeInterval() == e.minTimeInterval, "CuOracle minTimeInterval differs");
                 require(o.minCommitRevealDelay() == e.minCommitRevealDelay, "CuOracle minCommitRevealDelay differs");
                 require(o.maxCommitAge() == e.maxCommitAge, "CuOracle maxCommitAge differs");
+                if (e.maxHandoverDriftBps != 0) {
+                    require(o.maxHandoverDriftBps() == e.maxHandoverDriftBps, "CuOracle maxHandoverDriftBps differs");
+                }
             }
         }
     }
@@ -1158,7 +1170,8 @@ abstract contract CutoverBase is Script {
                 o.allowedRoles(publisher),
                 supported,
                 o.anchorPublisher(),
-                o.pendingAnchorPublisher()
+                o.pendingAnchorPublisher(),
+                o.maxHandoverDriftBps()
             )
         );
     }

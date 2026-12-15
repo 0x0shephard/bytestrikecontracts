@@ -69,7 +69,8 @@ interface IAcceptClearingHouse {
 /// - OWNERLESS_ORACLES: as in MultisigKeyCutover
 /// - EXPECT_PARAMS (default false): when true, every router's splits must equal EXPECT_TRADE_TO_FUND_BPS /
 ///   EXPECT_LIQ_TO_FUND_BPS and every CuOracle's parameters EXPECT_CU_MAX_PRICE_MOVE_BPS,
-///   EXPECT_CU_MIN_TIME_INTERVAL, EXPECT_CU_MIN_COMMIT_REVEAL_DELAY and EXPECT_CU_MAX_COMMIT_AGE; either way
+///   EXPECT_CU_MIN_TIME_INTERVAL, EXPECT_CU_MIN_COMMIT_REVEAL_DELAY and EXPECT_CU_MAX_COMMIT_AGE (and, when
+///   set, EXPECT_CU_MAX_HANDOVER_DRIFT_BPS); either way
 ///   they are printed before anything is accepted. Every router, CuOracle and index oracle pending to a
 ///   multisig must freeze its owner levers during the handover (HandoverOwnable): the retiring key can
 ///   then neither change its splits, parameters, publishers or prices nor cancel the transfer for a week,

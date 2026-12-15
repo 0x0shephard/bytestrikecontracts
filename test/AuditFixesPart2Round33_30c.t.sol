@@ -102,7 +102,7 @@ contract AuditFixesPart2Round33_30cTest is BaseTest {
         cu.updatePrices(ASSET, newPrice, nonce);
 
         // ...the outgoing owner has no price right, and the anchor publisher cannot jump it either
-        // (replacing the publisher's live commitment)...
+        // (from its own commit slot, beside the publisher's pending commitment)...
         vm.prank(admin);
         vm.expectRevert(CuOracle.OnlyAllowedRole.selector);
         cu.commitPrice(ASSET, keccak256("owner"));
@@ -249,25 +249,38 @@ contract AuditFixesPart2Round33_30cTest is BaseTest {
         assertEq(cu.pendingOwner(), ms);
     }
 
-    /// @notice The anchor publisher can replace a publisher's live commitment and reveal it, and a
-    ///         publisher cannot replace the anchor publisher's live commitment
+    /// @notice In the window the anchor publisher has no precedence over a publisher's commitment, and a
+    ///         publisher none over its own: it commits in a slot of its own, cannot reveal or replace the
+    ///         publisher's commitment, and each can commit and reveal while the other's is pending (since
+    ///         the fifth commit; before it the anchor publisher took over the publishers' slot).
     function test_Finding30_anchorPublisherCommitPrecedence() public {
         vm.prank(admin);
         cu.transferOwnership(ms);
         vm.warp(vm.getBlockTimestamp() + cu.HANDOVER_ANCHOR_STEP_INTERVAL());
         bytes32 pubNonce = _commit(pub, 2010 * PRICE_PRECISION);
         vm.warp(vm.getBlockTimestamp() + 1);
-        // the anchor publisher may reveal the publisher's commitment, which then sets the anchor
+        // the anchor publisher can neither reveal the publisher's commitment...
         vm.prank(ms);
+        vm.expectRevert(CuOracle.NoPriceCommitted.selector);
         cu.updatePrices(ASSET, 2010 * PRICE_PRECISION, pubNonce);
-        assertEq(cu.ownerAnchorPrices(ASSET), 2010 * PRICE_PRECISION);
+        // ...nor replace it: its commitment goes to its own slot
+        bytes32 msNonce = _commit(ms, 2005 * PRICE_PRECISION);
+        assertEq(cu.commitOwners(ASSET), pub, "publisher commitment untouched");
+        // and a publisher's commitment does not block the anchor publisher's reveal, nor the reverse
+        vm.warp(vm.getBlockTimestamp() + 1);
+        vm.prank(ms);
+        cu.updatePrices(ASSET, 2005 * PRICE_PRECISION, msNonce);
+        assertEq(cu.ownerAnchorPrices(ASSET), 2005 * PRICE_PRECISION);
+        vm.prank(pub);
+        cu.updatePrices(ASSET, 2010 * PRICE_PRECISION, pubNonce);
+        assertEq(cu.ownerAnchorPrices(ASSET), 2005 * PRICE_PRECISION, "a publisher reveal never moves the anchor");
 
         vm.warp(vm.getBlockTimestamp() + 1);
         _commit(ms, 1990 * PRICE_PRECISION);
         vm.warp(vm.getBlockTimestamp() + 1);
         vm.prank(pub);
-        vm.expectRevert(CuOracle.CommitPendingFromAnotherPublisher.selector);
         cu.commitPrice(ASSET, keccak256("publisher"));
+        assertEq(cu.commitOwners(ASSET), pub);
     }
 }
 
