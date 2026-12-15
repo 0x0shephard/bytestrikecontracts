@@ -102,6 +102,7 @@ contract AuditFixesPart2KeyCutoverTest is BaseTest {
     function _setEnv(address main, address oracleAdmin, address oldAdmin) internal {
         vm.setEnv("MAIN_ADMIN_MULTISIG", vm.toString(main));
         vm.setEnv("ORACLE_ADMIN_MULTISIG", vm.toString(oracleAdmin));
+        vm.setEnv("ORACLE_ANCHOR_PUBLISHER", vm.toString(makeAddr("oracleAnchorPublisher")));
         vm.setEnv("OLD_ADMIN", vm.toString(oldAdmin));
         vm.setEnv("OLD_ORACLE_PUBLISHER", vm.toString(oldAdmin));
         vm.setEnv("ORACLE_PUBLISHER", vm.toString(makeAddr("publisher")));
@@ -162,10 +163,12 @@ contract AuditFixesPart2KeyCutoverTest is BaseTest {
 
         // Cutover: TRANSFER_COLLATERAL_ORACLE is not set, so the collateral Oracle moves by default.
         MultisigKeyCutover cutover = new MultisigKeyCutover();
-        // First step: the anchor publisher (ORACLE_ADMIN_MULTISIG by default) is nominated and accepts
+        // First step: the anchor publisher (ORACLE_ANCHOR_PUBLISHER, apart from the oracle multisig) is
+        // nominated and accepts
         cutover.nominate();
-        assertEq(cuOracle.pendingAnchorPublisher(), oracleMs, "anchor publisher not nominated");
-        vm.prank(oracleMs);
+        address anchorPub = makeAddr("oracleAnchorPublisher");
+        assertEq(cuOracle.pendingAnchorPublisher(), anchorPub, "anchor publisher not nominated");
+        vm.prank(anchorPub);
         cuOracle.acceptAnchorPublisher();
         cutover.run();
         assertEq(clearingHouse.owner(), deployer, "CH moved in one step");
@@ -225,12 +228,7 @@ contract AuditFixesPart2KeyCutoverTest is BaseTest {
         marketRegistry.beginDefaultAdminTransfer(deployer);
         vault.beginDefaultAdminTransfer(deployer);
         vm.stopPrank();
-        vm.startPrank(oracleMs);
-        // a CuOracle refuses a transfer while its owner is the anchor publisher
-        cuOracle.setAnchorPublisher(deployer);
-        vm.stopPrank();
-        vm.prank(deployer);
-        cuOracle.acceptAnchorPublisher();
+        // the anchor publisher is not the oracle multisig, so the multisig can hand the CuOracle on as is
         vm.startPrank(oracleMs);
         cuOracle.transferOwnership(deployer);
         collateralOracle.transferOwnership(deployer);

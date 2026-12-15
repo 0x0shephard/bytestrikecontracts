@@ -1138,8 +1138,11 @@ non-privileged seed wallets (`SEED_LONG_PK`, `SEED_SHORT_PK`) from the environme
   `maxCommitAge`: every reveal window is then longer than the delay. `updateCommitRevealDelay` and
   `setMarketRegistry` check it against the bound as it stands (`RevealWindowTooShort`), the registry
   against the bound as it will be once the adapter is listed (`Oracle reveal window too short`), and
-  a transfer of the oracle's ownership cannot start without it. Listing an adapter is the only way the
-  bound shrinks, so it cannot be broken later by a market with a shorter `maxAge`. With the 1-hour
+  a transfer of the oracle's ownership cannot start without it. The bound shrinks only when the
+  registry lists an adapter (checked there) or the oracle names another registry (`setMarketRegistry`,
+  checked by the oracle), and `minActiveMaxAge` reads the CuOracle and `maxAge` the registry validated
+  at listing, never the adapter again, so neither a market with a shorter `maxAge` nor an adapter
+  whose reported `maxAge` later changes can break it. With the 1-hour
   cap the delay is therefore below 30 minutes on any CuOracle, and below a quarter of the shortest
   `maxAge`.
 - **Quote oracle changes.** Changing a symbol's stale period or feed, or the sequencer uptime feed,
@@ -1184,8 +1187,11 @@ non-privileged seed wallets (`SEED_LONG_PK`, `SEED_SHORT_PK`) from the environme
   verifier require every accepted contract and the registry/vault default admin to have no transfer
   pending and no cooldown left. Granted publishers (CuOracle publishers, and the `ORACLE_PUBLISHER`
   the cutover names on every `MultiAssetOracle` / `UpdatableETHOracle`) keep publishing through the
-  window. Each CuOracle's anchor publisher is `ORACLE_ANCHOR_PUBLISHER` (its own variable, default
-  `ORACLE_ADMIN_MULTISIG`), and it must have accepted the role before the cutover: run
+  window. Each CuOracle's anchor publisher is `ORACLE_ANCHOR_PUBLISHER`, its own required variable: all three
+  scripts stop at once unless it is set and differs from `ORACLE_ADMIN_MULTISIG` (a CuOracle cannot
+  start a transfer while its owner is the anchor publisher, so the new owner could never hand the
+  oracle on) and from `ORACLE_PUBLISHER` (nor while the anchor publisher is its only publisher). It
+  must have accepted the role before the cutover: run
   `MultisigKeyCutover --sig "nominate()"` with the retiring key, have the nominee call
   `acceptAnchorPublisher()` on every CuOracle, then run the cutover. The cutover stops before sending
   anything unless every CuOracle's accepted anchor publisher is that address with no nomination
@@ -1244,8 +1250,7 @@ non-privileged seed wallets (`SEED_LONG_PK`, `SEED_SHORT_PK`) from the environme
   so the acceptance sets every router's `treasuryAdmin` back to `TREASURY_MULTISIG`, repeats the
   liquidator, payout, allowlist and role sweeps, revokes the publisher roster again on every CuOracle
   and requires `ORACLE_PUBLISHER` to be its only publisher; the verifier checks all of these.
-  No incoming key (`MAIN_ADMIN_MULTISIG`, `ORACLE_ADMIN_MULTISIG`, `ORACLE_ANCHOR_PUBLISHER` (when
-  unset it defaults to `ORACLE_ADMIN_MULTISIG`, which is checked), `RISK_PARAM_MULTISIG`,
+  No incoming key (`MAIN_ADMIN_MULTISIG`, `ORACLE_ADMIN_MULTISIG`, `ORACLE_ANCHOR_PUBLISHER`, `RISK_PARAM_MULTISIG`,
   `PAUSE_GUARDIAN_MULTISIG`, `TREASURY_MULTISIG`, `ORACLE_PUBLISHER`, `NEW_LIQUIDATOR`,
   `ALLOWLIST_MANAGER`) may be `OLD_ADMIN`, `OLD_ORACLE_PUBLISHER`, an `OLD_ORACLE_PUBLISHERS` address,
   `OLD_LIQUIDATOR` or an `OLD_LIQUIDATORS` address: all three scripts refuse it

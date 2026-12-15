@@ -822,7 +822,8 @@ contract CuOracle is HandoverOwnable {
      * In a handover window an anchor publisher reveal must also land at most handoverPriceBound() after
      * its commit (updatePrices), so twice the delay must stay below that bound, with or without a
      * registry: the reveal window is then longer than the delay. MarketRegistry checks the same when it
-     * lists an adapter, the only way the bound can shrink, so it holds whatever is listed later.
+     * lists an adapter and minActiveMaxAge reads the maxAge it validated then; setMarketRegistry, the
+     * other way the bound can shrink, runs this check, so it holds whatever is listed later.
      */
     function _checkCadence(uint256 _interval, uint256 _delay) internal view {
         address registry = marketRegistry;

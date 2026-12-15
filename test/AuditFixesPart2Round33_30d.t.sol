@@ -307,24 +307,25 @@ contract AuditFixesPart2Round33_30dTest is BaseTest {
 }
 
 /// @notice The cutover scripts take the anchor publisher as its own checked variable
-///         (ORACLE_ANCHOR_PUBLISHER, default ORACLE_ADMIN_MULTISIG) and refuse to start unless it accepted.
+///         (ORACLE_ANCHOR_PUBLISHER, required and apart from ORACLE_ADMIN_MULTISIG) and refuse to start unless
+///         it accepted.
 contract AuditFixesPart2Round33_30dScriptTest is CutoverFixture {
     function setUp() public override {
         super.setUp();
         _handAllToDeployer();
     }
 
-    /// @notice A mistyped ORACLE_ADMIN_MULTISIG (the default anchor publisher) is nominated but can never
-    ///         accept, so the cutover stops before anything is sent: no transfer starts anywhere
+    /// @notice A mistyped ORACLE_ANCHOR_PUBLISHER is nominated but can never accept, so the cutover stops
+    ///         before anything is sent: no transfer starts anywhere
     function test_Finding30d_scriptStopsBeforeAnyTransferWithoutAcceptance() public {
-        address typo = makeAddr("typoOracleMultisig");
+        address typo = makeAddr("typoAnchorPublisher");
         CutoverBase.Config memory c = _config();
-        c.oracleAdmin = typo;
+        c.anchorPublisher = typo;
         MultisigKeyCutover cutover = new MultisigKeyCutover();
         cutover.executeNominate(c);
         assertEq(cuOracle.pendingAnchorPublisher(), typo);
         assertEq(cuOracle2.pendingAnchorPublisher(), typo);
-        assertEq(cuOracle.anchorPublisher(), oracleMs, "a nomination displaces nothing");
+        assertEq(cuOracle.anchorPublisher(), anchorMs, "a nomination displaces nothing");
 
         vm.expectRevert(bytes("CuOracle: ORACLE_ANCHOR_PUBLISHER has not accepted the anchor publisher role"));
         cutover.execute(c);
@@ -335,7 +336,7 @@ contract AuditFixesPart2Round33_30dScriptTest is CutoverFixture {
         assertEq(pendingAdmin, address(0), "no transfer started");
 
         // the right anchor publisher accepted, and a nomination still pending also stops the run
-        c.oracleAdmin = oracleMs;
+        c.anchorPublisher = anchorMs;
         vm.expectRevert(bytes("CuOracle: anchor publisher nomination pending"));
         cutover.execute(c);
     }
@@ -347,10 +348,9 @@ contract AuditFixesPart2Round33_30dScriptTest is CutoverFixture {
         address typo = makeAddr("typoOracleMultisig");
         CutoverBase.Config memory c = _config();
         c.oracleAdmin = typo;
-        c.anchorPublisher = oracleMs;
         new MultisigKeyCutover().execute(c);
         assertEq(cuOracle.pendingOwner(), typo);
-        assertEq(cuOracle.anchorPublisher(), oracleMs);
+        assertEq(cuOracle.anchorPublisher(), anchorMs);
 
         vm.startPrank(deployer);
         cuOracle.transferOwnership(address(0));
@@ -369,10 +369,10 @@ contract AuditFixesPart2Round33_30dScriptTest is CutoverFixture {
             uint256 earliest = cuOracle.anchorMovedAt(B200_ASSET) + cuOracle.HANDOVER_ANCHOR_STEP_INTERVAL();
             if (vm.getBlockTimestamp() + 1 < earliest) vm.warp(earliest - 1);
             bytes32 nonce = keccak256(abi.encode("n", ++n));
-            vm.prank(oracleMs);
+            vm.prank(anchorMs);
             cuOracle.commitPrice(B200_ASSET, keccak256(abi.encodePacked(next, nonce)));
             vm.warp(vm.getBlockTimestamp() + 1);
-            vm.prank(oracleMs);
+            vm.prank(anchorMs);
             cuOracle.updatePrices(B200_ASSET, next, nonce);
             steps++;
         }

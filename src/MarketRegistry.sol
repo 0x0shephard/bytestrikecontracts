@@ -66,12 +66,15 @@ contract MarketRegistry is IMarketRegistry, IIndexPublishListener, AdminHandover
     mapping(address publisher => mapping(bytes32 assetId => address[])) private _indexListeners;
     /// @dev Registered markets reading any asset of each publisher.
     mapping(address publisher => uint256) private _publisherMarketCount;
-    /// @dev The (publisher, asset) each registered vAMM is listed under.
+    /// @dev The (publisher, asset) each registered vAMM is listed under, and, when its index oracle is a
+    ///      CuOracleAdapter with a staleness bound, the CuOracle and maxAge validated at listing.
     mapping(address vamm => IndexBinding) private _indexBindings;
 
     struct IndexBinding {
         address publisher;
         bytes32 assetId;
+        address cuOracle;
+        uint256 maxAge;
     }
 
     /// @notice Most markets that may read one (publisher, asset): bounds what one publish costs.
@@ -294,6 +297,8 @@ contract MarketRegistry is IMarketRegistry, IIndexPublishListener, AdminHandover
 
         (address cuOracle, uint256 maxAge) = _cuOracleAdapter(oracle);
         if (maxAge == 0) return binding;
+        // Recorded as validated: minActiveMaxAge reads these, never the adapter again
+        (binding.cuOracle, binding.maxAge) = (cuOracle, maxAge);
         ICuOracleCadence cu = ICuOracleCadence(cuOracle);
         uint256 interval = cu.minTimeInterval();
         uint256 delay = cu.minCommitRevealDelay();
@@ -375,11 +380,15 @@ contract MarketRegistry is IMarketRegistry, IIndexPublishListener, AdminHandover
     }
 
     /// @inheritdoc IMarketRegistry
+    /// @dev Reads the CuOracle and maxAge recorded when each market's adapter was validated
+    ///      (_checkIndexOracle), so an adapter that later reports another maxAge or CuOracle cannot move
+    ///      the result past what the cadence and reveal-window checks were made against.
     function minActiveMaxAge(address cuOracle) external view override returns (uint256 smallest) {
         uint256 n = marketIds.length;
         for (uint256 i = 0; i < n; i++) {
-            (address cu, uint256 maxAge) = _cuOracleAdapter(markets[marketIds[i]].oracle);
-            if (cu == cuOracle && maxAge != 0 && (smallest == 0 || maxAge < smallest)) smallest = maxAge;
+            IndexBinding storage b = _indexBindings[markets[marketIds[i]].vamm];
+            uint256 maxAge = b.maxAge;
+            if (b.cuOracle == cuOracle && maxAge != 0 && (smallest == 0 || maxAge < smallest)) smallest = maxAge;
         }
     }
 

@@ -81,8 +81,9 @@ interface IClearingHouseAdmin is IOwnableDirect {
 /// - MAIN_ADMIN_MULTISIG
 /// - ORACLE_ADMIN_MULTISIG
 /// - ORACLE_PUBLISHER
-/// - ORACLE_ANCHOR_PUBLISHER (optional, defaults to ORACLE_ADMIN_MULTISIG): every CuOracle's anchor
-///   publisher, named on its own rather than taken from the transfer target. It must have ACCEPTED the
+/// - ORACLE_ANCHOR_PUBLISHER: every CuOracle's anchor publisher, named on its own rather than taken from the
+///   transfer target. Required, and it must differ from ORACLE_ADMIN_MULTISIG (a CuOracle cannot start a
+///   transfer while its owner is the anchor publisher), from ORACLE_PUBLISHER and from every retiring key. It must have ACCEPTED the
 ///   role before this run: run `--sig "nominate()"` with the retiring key first (it nominates it on every
 ///   CuOracle found), have it call CuOracle.acceptAnchorPublisher() on each, then run the cutover. A
 ///   CuOracle whose accepted anchor publisher is not this address stops the run before anything is sent,
@@ -209,7 +210,7 @@ contract MultisigKeyCutover is CutoverBase {
         execute(loadConfig(msg.sender));
     }
 
-    /// @notice First step, before run(): nominates ORACLE_ANCHOR_PUBLISHER (default ORACLE_ADMIN_MULTISIG)
+    /// @notice First step, before run(): nominates ORACLE_ANCHOR_PUBLISHER
     ///         as anchor publisher on every CuOracle the cutover hands over. The nominee then calls
     ///         acceptAnchorPublisher() on each; the cutover refuses to start until it has.
     function nominate() external {
@@ -219,7 +220,6 @@ contract MultisigKeyCutover is CutoverBase {
     /// @notice nominate() from an explicit configuration.
     function executeNominate(Config memory c) public {
         address anchor = anchorPublisherOf(c);
-        _requireNonZero(anchor, "ORACLE_ANCHOR_PUBLISHER");
         requireFreshKeys(c);
         Targets memory t = cutoverTargets(c);
         requireConsistent(c, t);
@@ -242,8 +242,8 @@ contract MultisigKeyCutover is CutoverBase {
     function execute(Config memory c) public returns (Snapshot memory snap) {
         _requireNonZero(c.mainAdmin, "MAIN_ADMIN_MULTISIG");
         _requireNonZero(c.oracleAdmin, "ORACLE_ADMIN_MULTISIG");
-        _requireNonZero(anchorPublisherOf(c), "ORACLE_ANCHOR_PUBLISHER");
         _requireNonZero(c.oraclePublisher, "ORACLE_PUBLISHER");
+        anchorPublisherOf(c);
         _requireNonZero(c.treasury, "TREASURY_MULTISIG");
         _requireNonZero(c.pauseGuardian, "PAUSE_GUARDIAN_MULTISIG");
         _requireNonZero(c.riskParamAdmin, "RISK_PARAM_MULTISIG");

@@ -5,6 +5,45 @@ import {BaseTest} from "./BaseTest.sol";
 import {CuOracle} from "../src/Oracle/CuOracle.sol";
 import {CuOracleAdapter} from "../src/Oracle/CuOracleAdapter.sol";
 import {IMarketRegistry} from "../src/Interfaces/IMarketRegistry.sol";
+import {CutoverFixture} from "./utils/CutoverFixture.sol";
+import {CutoverBase} from "../script/CutoverBase.sol";
+import {MultisigKeyCutover} from "../script/MultisigKeyCutover.s.sol";
+import {AcceptMultisigOwnership} from "../script/AcceptMultisigOwnership.s.sol";
+import {VerifyProtocolKeyState} from "../script/VerifyProtocolKeyState.s.sol";
+
+/// @dev An index oracle that answers like a CuOracleAdapter (cuOracle(), maxAge(), indexSource(),
+///      priceUpdateCount()) but whose maxAge() can change after it is listed
+contract MutableMaxAgeAdapter {
+    address public cuOracle;
+    bytes32 public assetId;
+    uint256 public maxAge;
+
+    constructor(address cu_, bytes32 asset_, uint256 maxAge_) {
+        cuOracle = cu_;
+        assetId = asset_;
+        maxAge = maxAge_;
+    }
+
+    function setMaxAge(uint256 m) external {
+        maxAge = m;
+    }
+
+    function setCuOracle(address cu_) external {
+        cuOracle = cu_;
+    }
+
+    function indexSource() external view returns (address, bytes32) {
+        return (cuOracle, assetId);
+    }
+
+    function priceUpdateCount() external view returns (uint256) {
+        return CuOracle(cuOracle).priceUpdateCount(assetId);
+    }
+
+    function getPrice() external view returns (uint256) {
+        return CuOracle(cuOracle).getLatestPrice(assetId).price;
+    }
+}
 
 /// @notice 2 * minCommitRevealDelay must stay strictly below CuOracle.handoverPriceBound() (and below
 ///         maxCommitAge), so an anchor publisher reveal in a handover window always has a reveal window
@@ -190,6 +229,40 @@ contract AuditFixesPart2Round34_30Test is BaseTest {
         cu.transferOwnership(newOwner);
     }
 
+    /// @notice The registry records the CuOracle and maxAge it validated when it listed an adapter, and
+    ///         minActiveMaxAge reads those: an adapter whose maxAge() drops after listing no longer shrinks
+    ///         handoverPriceBound(), so the anchor publisher's reveal window survives it.
+    function test_AdapterMaxAgeChangeAfterListingDoesNotShrinkBound() public {
+        vm.prank(admin);
+        cu.updateCommitRevealDelay(20 minutes);
+
+        MutableMaxAgeAdapter fake = new MutableMaxAgeAdapter(address(cu), ASSET, 6 hours);
+        vm.prank(admin);
+        marketRegistry.setOracle(ETH_PERP, address(fake));
+        assertEq(cu.handoverPriceBound(), 1 hours);
+
+        vm.prank(admin);
+        cu.transferOwnership(newOwner);
+
+        fake.setMaxAge(40 minutes - 2);
+        assertEq(marketRegistry.minActiveMaxAge(address(cu)), 6 hours, "validated maxAge is kept");
+        assertEq(cu.handoverPriceBound(), 1 hours);
+
+        uint256 t = vm.getBlockTimestamp();
+        bytes32 nonce = keccak256("step");
+        vm.prank(anchorPub);
+        cu.commitPrice(ASSET, keccak256(abi.encodePacked(uint256(98e18), nonce)));
+        vm.warp(t + 20 minutes);
+        vm.prank(anchorPub);
+        cu.updatePrices(ASSET, 98e18, nonce);
+        assertEq(cu.ownerAnchorPrices(ASSET), 98e18);
+
+        // Pointing the adapter at another CuOracle afterwards does not move the record either
+        fake.setCuOracle(address(0xdead));
+        assertEq(marketRegistry.minActiveMaxAge(address(cu)), 6 hours);
+        assertEq(marketRegistry.minActiveMaxAge(address(0xdead)), 0);
+    }
+
     /// @notice maxCommitAge, the other limit on a reveal's commit age, must also exceed twice the delay.
     function test_MaxCommitAgeKeepsRevealSlack() public {
         vm.startPrank(admin);
@@ -200,5 +273,62 @@ contract AuditFixesPart2Round34_30Test is BaseTest {
         vm.expectRevert(CuOracle.InvalidInterval.selector);
         cu.updateCommitRevealDelay(20 minutes + 1);
         vm.stopPrank();
+    }
+}
+
+/// @notice The cutover scripts require ORACLE_ANCHOR_PUBLISHER explicitly, apart from ORACLE_ADMIN_MULTISIG
+///         (which becomes the owner: a CuOracle refuses to start a transfer while its owner is the anchor
+///         publisher) and from ORACLE_PUBLISHER, and stop before sending anything otherwise.
+contract AuditFixesPart2Round34_30ScriptTest is CutoverFixture {
+    function setUp() public override {
+        super.setUp();
+        _handAllToDeployer();
+    }
+
+    function _expectAllRefuse(CutoverBase.Config memory c, string memory err) internal {
+        MultisigKeyCutover cutover = new MultisigKeyCutover();
+        vm.expectRevert(bytes(err));
+        cutover.executeNominate(c);
+        vm.expectRevert(bytes(err));
+        cutover.execute(c);
+        assertEq(cuOracle.pendingOwner(), address(0), "no transfer started");
+        assertEq(clearingHouse.pendingOwner(), address(0), "no transfer started");
+        AcceptMultisigOwnership accept = new AcceptMultisigOwnership();
+        vm.expectRevert(bytes(err));
+        accept.execute(c);
+        VerifyProtocolKeyState verifier = new VerifyProtocolKeyState();
+        vm.expectRevert(bytes(err));
+        verifier.execute(c);
+    }
+
+    function test_AnchorPublisherMustBeSet() public {
+        CutoverBase.Config memory c = _config();
+        c.anchorPublisher = address(0);
+        _expectAllRefuse(c, "ORACLE_ANCHOR_PUBLISHER not set");
+    }
+
+    function test_AnchorPublisherCannotBeTheIncomingOwner() public {
+        CutoverBase.Config memory c = _config();
+        c.anchorPublisher = oracleMs;
+        _expectAllRefuse(c, "ORACLE_ANCHOR_PUBLISHER is ORACLE_ADMIN_MULTISIG");
+    }
+
+    function test_AnchorPublisherCannotBeThePublisher() public {
+        CutoverBase.Config memory c = _config();
+        c.anchorPublisher = publisher;
+        _expectAllRefuse(c, "ORACLE_ANCHOR_PUBLISHER is ORACLE_PUBLISHER");
+    }
+
+    /// @notice With a separate anchor publisher the oracle multisig can hand the CuOracle on after the
+    ///         cutover (with ORACLE_ADMIN_MULTISIG as anchor publisher that transfer reverted)
+    function test_IncomingOwnerCanHandOnAfterCutover() public {
+        _keep(new MultisigKeyCutover().execute(_config()));
+        _multisigsAcceptByHand();
+        assertEq(cuOracle.owner(), oracleMs);
+        assertEq(cuOracle.anchorPublisher(), anchorMs);
+        vm.warp(vm.getBlockTimestamp() + 8 days);
+        vm.prank(oracleMs);
+        cuOracle.transferOwnership(makeAddr("nextOracleMultisig"));
+        assertEq(cuOracle.pendingOwner(), makeAddr("nextOracleMultisig"));
     }
 }
