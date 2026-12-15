@@ -75,6 +75,7 @@ interface IAcceptClearingHouse {
 ///   then neither change its splits, parameters, publishers or prices nor cancel the transfer for a week,
 ///   so the values printed are the values accepted. A contract without that freeze stops the run.
 /// - ORACLE_ADMIN_MULTISIG defaults to MAIN_ADMIN_MULTISIG
+/// - ORACLE_ANCHOR_PUBLISHER defaults to ORACLE_ADMIN_MULTISIG: every CuOracle's accepted anchor publisher
 /// - ACCEPT_MAIN (default true): accept ClearingHouse, every fee router, insurance fund and vAMM and the
 ///   registry/vault default admin as MAIN_ADMIN_MULTISIG, revoke OLD_ADMIN's registry/vault roles, then
 ///   undo whatever OLD_ADMIN could still change between the cutover and now: every router's
@@ -181,7 +182,7 @@ contract AcceptMultisigOwnership is CutoverBase {
                 // The old key owned the oracle until now and could have granted publishers
                 _revokePublishers(t.cuOracles[i], c.oraclePublisher, retiring);
                 _requirePublishers(t.cuOracles[i], c.oraclePublisher, retiring);
-                _requireAnchorPublisher(t.cuOracles[i], c.oracleAdmin);
+                _requireAnchorPublisher(t.cuOracles[i], anchorPublisherOf(c));
             }
             for (uint256 i = 0; i < t.oracles.length; i++) _acceptIfPending(t.oracles[i], c.oracleAdmin, "Index oracle");
             if (t.oracles.length != 0) _requireNonZero(c.oraclePublisher, "ORACLE_PUBLISHER");

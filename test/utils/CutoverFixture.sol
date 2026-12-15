@@ -226,9 +226,15 @@ abstract contract CutoverFixture is BaseTest {
         // the publisher the cutover retires
         cuOracle.grantRole(deployer);
         cuOracle2.grantRole(deployer);
-        // and an anchor publisher other than the owner, to re-centre the band while the owner is frozen
+        // and an accepted anchor publisher other than the owner, to move the band while the owner is frozen
         cuOracle.setAnchorPublisher(deployer);
         cuOracle2.setAnchorPublisher(deployer);
+        vm.stopPrank();
+        vm.startPrank(deployer);
+        cuOracle.acceptAnchorPublisher();
+        cuOracle2.acceptAnchorPublisher();
+        vm.stopPrank();
+        vm.startPrank(admin);
         for (uint256 i = 0; i < main.length; i++) IOwnable2StepT(main[i]).transferOwnership(deployer);
         for (uint256 i = 0; i < oracles.length; i++) IOwnable2StepT(oracles[i]).transferOwnership(deployer);
         marketRegistry.grantRole(marketRegistry.MARKET_ADMIN_ROLE(), deployer);
@@ -247,6 +253,21 @@ abstract contract CutoverFixture is BaseTest {
         vault.acceptDefaultAdminTransfer();
         marketRegistry.revokeRole(marketRegistry.MARKET_ADMIN_ROLE(), admin);
         vault.revokeRole(vault.VAULT_ADMIN_ROLE(), admin);
+        vm.stopPrank();
+        // The cutover's first step: the retiring key nominates the oracle multisig as anchor publisher
+        // on every CuOracle (MultisigKeyCutover.nominate) and the multisig accepts
+        _nominateAndAcceptAnchorPublisher(oracleMs);
+    }
+
+    /// @dev The deployer nominates `who` as both CuOracles' anchor publisher and `who` accepts
+    function _nominateAndAcceptAnchorPublisher(address who) internal {
+        vm.startPrank(deployer);
+        cuOracle.setAnchorPublisher(who);
+        cuOracle2.setAnchorPublisher(who);
+        vm.stopPrank();
+        vm.startPrank(who);
+        cuOracle.acceptAnchorPublisher();
+        cuOracle2.acceptAnchorPublisher();
         vm.stopPrank();
     }
 
@@ -280,14 +301,21 @@ abstract contract CutoverFixture is BaseTest {
         if (_pinsBlob.length != 0) c.pins = abi.decode(_pinsBlob, (CutoverBase.ImplementationPins));
     }
 
-    /// @dev The oracle multisig hands every oracle it owns to `to`, first naming `to` the CuOracles'
-    ///      anchor publisher (a CuOracle refuses a transfer while its owner is the anchor publisher).
+    /// @dev The oracle multisig hands every oracle it owns to `to`, first making `to` the CuOracles'
+    ///      anchor publisher (nominated and accepted: a CuOracle refuses a transfer while its owner is the
+    ///      anchor publisher).
     ///      The anchor publisher is recorded in the snapshot, so the kept snapshot is recorded again.
     function _oracleMsHandsOraclesTo(address to) internal {
         address[] memory oracles = _oracleOwnables();
         vm.startPrank(oracleMs);
         cuOracle.setAnchorPublisher(to);
         cuOracle2.setAnchorPublisher(to);
+        vm.stopPrank();
+        vm.startPrank(to);
+        cuOracle.acceptAnchorPublisher();
+        cuOracle2.acceptAnchorPublisher();
+        vm.stopPrank();
+        vm.startPrank(oracleMs);
         for (uint256 i = 0; i < oracles.length; i++) IOwnable2StepT(oracles[i]).transferOwnership(to);
         vm.stopPrank();
         VerifyProtocolKeyState v = new VerifyProtocolKeyState();

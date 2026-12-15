@@ -554,7 +554,12 @@ contract AuditFixesPart2Round32_30cTest is BaseTest {
         cu.grantRole(pricePublisher);
         vm.expectRevert(CuOracle.AnchorPublisherRequired.selector);
         cu.transferOwnership(makeAddr("next"));
+        // a nominee that has not accepted is not enough
         cu.setAnchorPublisher(makeAddr("next"));
+        vm.expectRevert(CuOracle.AnchorPublisherRequired.selector);
+        cu.transferOwnership(makeAddr("next"));
+        vm.prank(makeAddr("next"));
+        cu.acceptAnchorPublisher();
         cu.transferOwnership(makeAddr("next"));
     }
 }

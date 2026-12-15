@@ -46,7 +46,8 @@ interface ICuOracleAdmin {
     function revokeRole(address account) external;
     function transferOwnership(address newOwner) external;
     function anchorPublisher() external view returns (address);
-    function setAnchorPublisher(address account) external;
+    function pendingAnchorPublisher() external view returns (address);
+    function setAnchorPublisher(address nominee) external;
 }
 
 /// @dev CuOracle deployed from the current sources; earlier deployments do not implement it.
@@ -80,6 +81,12 @@ interface IClearingHouseAdmin is IOwnableDirect {
 /// - MAIN_ADMIN_MULTISIG
 /// - ORACLE_ADMIN_MULTISIG
 /// - ORACLE_PUBLISHER
+/// - ORACLE_ANCHOR_PUBLISHER (optional, defaults to ORACLE_ADMIN_MULTISIG): every CuOracle's anchor
+///   publisher, named on its own rather than taken from the transfer target. It must have ACCEPTED the
+///   role before this run: run `--sig "nominate()"` with the retiring key first (it nominates it on every
+///   CuOracle found), have it call CuOracle.acceptAnchorPublisher() on each, then run the cutover. A
+///   CuOracle whose accepted anchor publisher is not this address stops the run before anything is sent,
+///   so a mistyped address can never hold the role (it cannot accept) and no transfer starts.
 /// - TREASURY_MULTISIG
 /// - PAUSE_GUARDIAN_MULTISIG
 /// - NEW_LIQUIDATOR: the only liquidator left whitelisted
@@ -152,7 +159,10 @@ interface IClearingHouseAdmin is IOwnableDirect {
 /// accepts; the acceptance and the verifier require every accepted contract to have no transfer
 /// pending and no cooldown left). Prices keep flowing: CuOracle publishers and the ORACLE_PUBLISHER this run
 /// names on every MultiAssetOracle / UpdatableETHOracle are not owner levers, and the run first requires
-/// every market's index to be readable. Emergencies stay covered: PAUSE_GUARDIAN_MULTISIG can pause
+/// every market's index to be readable. Each CuOracle's accepted anchor publisher keeps moving the
+/// publishers' band, but only in steps: at most maxPriceMoveBps per reveal, one step per
+/// HANDOVER_ANCHOR_STEP_INTERVAL (10 minutes), so a 40% move is followed within about 3 hours with the
+/// default 3% band, and no key can jump the index in the window. Emergencies stay covered: PAUSE_GUARDIAN_MULTISIG can pause
 /// markets and MAIN_ADMIN_MULTISIG (vault admin, market admin) can pause collateral and unpause markets
 /// throughout, and the multisigs can accept at any time (the registry/vault default admin after its
 /// 1-day delay), which ends the freeze.
@@ -174,6 +184,32 @@ contract MultisigKeyCutover is CutoverBase {
         execute(loadConfig(msg.sender));
     }
 
+    /// @notice First step, before run(): nominates ORACLE_ANCHOR_PUBLISHER (default ORACLE_ADMIN_MULTISIG)
+    ///         as anchor publisher on every CuOracle the cutover hands over. The nominee then calls
+    ///         acceptAnchorPublisher() on each; the cutover refuses to start until it has.
+    function nominate() external {
+        executeNominate(loadConfig(msg.sender));
+    }
+
+    /// @notice nominate() from an explicit configuration.
+    function executeNominate(Config memory c) public {
+        address anchor = anchorPublisherOf(c);
+        _requireNonZero(anchor, "ORACLE_ANCHOR_PUBLISHER");
+        requireFreshKeys(c);
+        Targets memory t = cutoverTargets(c);
+        requireConsistent(c, t);
+        vm.startBroadcast();
+        for (uint256 i = 0; i < t.cuOracles.length; i++) {
+            ICuOracleAdmin oracle = ICuOracleAdmin(t.cuOracles[i]);
+            if (oracle.anchorPublisher() != anchor && oracle.pendingAnchorPublisher() != anchor) {
+                oracle.setAnchorPublisher(anchor);
+                console.log("CuOracle anchor publisher nominated:", t.cuOracles[i], anchor);
+            }
+        }
+        vm.stopBroadcast();
+        console.log("Next: the nominee calls acceptAnchorPublisher() on every CuOracle, then run the cutover.");
+    }
+
     /// @notice The whole cutover from an explicit configuration (run() reads it from the environment).
     /// @return snap The state recorded once every handover has started (also written to
     ///         c.snapshotPath when set), which AcceptMultisigOwnership and VerifyProtocolKeyState require
@@ -181,6 +217,7 @@ contract MultisigKeyCutover is CutoverBase {
     function execute(Config memory c) public returns (Snapshot memory snap) {
         _requireNonZero(c.mainAdmin, "MAIN_ADMIN_MULTISIG");
         _requireNonZero(c.oracleAdmin, "ORACLE_ADMIN_MULTISIG");
+        _requireNonZero(anchorPublisherOf(c), "ORACLE_ANCHOR_PUBLISHER");
         _requireNonZero(c.oraclePublisher, "ORACLE_PUBLISHER");
         _requireNonZero(c.treasury, "TREASURY_MULTISIG");
         _requireNonZero(c.pauseGuardian, "PAUSE_GUARDIAN_MULTISIG");
@@ -196,10 +233,15 @@ contract MultisigKeyCutover is CutoverBase {
         console.log("pause guardian multisig:", c.pauseGuardian);
         console.log("oracle admin multisig:", c.oracleAdmin);
         console.log("oracle publisher:", c.oraclePublisher);
+        console.log("oracle anchor publisher:", anchorPublisherOf(c));
         console.log("treasury multisig:", c.treasury);
 
         Targets memory t = cutoverTargets(c);
         requireConsistent(c, t);
+        // Every CuOracle's anchor publisher must already have accepted the role (nominate(), then
+        // acceptAnchorPublisher by the nominee): a CuOracle refuses to start a transfer without an
+        // accepted one, and checking here stops a mistyped address before anything is sent
+        for (uint256 i = 0; i < t.cuOracles.length; i++) _requireAnchorPublisher(t.cuOracles[i], anchorPublisherOf(c));
         _requireExpectedImplementations(c, t);
         // No market may enter the handover with a stale index: publish first
         _requireIndexesReadable(c, t);
@@ -257,7 +299,7 @@ contract MultisigKeyCutover is CutoverBase {
             _requireHandedOff(t.cuOracles[i], c.oracleAdmin, "CuOracle not handed off");
             _requireFrozenHandover(t.cuOracles[i], c.oracleAdmin, "CuOracle");
             _requirePublishersRetired(t.cuOracles[i], c.oraclePublisher, retiring);
-            _requireAnchorPublisher(t.cuOracles[i], c.oracleAdmin);
+            _requireAnchorPublisher(t.cuOracles[i], anchorPublisherOf(c));
         }
         for (uint256 i = 0; i < t.oracles.length; i++) {
             _requireHandedOff(t.oracles[i], c.oracleAdmin, "Index oracle not handed off");
@@ -430,12 +472,6 @@ contract MultisigKeyCutover is CutoverBase {
                 oracle.revokeRole(retiring);
                 console.log("CuOracle old publisher revoked:", retiring);
             }
-        }
-        // The incoming owner re-centres the publishers' band while the handover freezes the owner's
-        // own price rights, so a price move beyond the band in the window cannot stall the index
-        if (oracle.anchorPublisher() != oracleAdmin) {
-            oracle.setAnchorPublisher(oracleAdmin);
-            console.log("CuOracle anchor publisher set:", oracleAdmin);
         }
         if (oracle.owner() != oracleAdmin) {
             oracle.transferOwnership(oracleAdmin);

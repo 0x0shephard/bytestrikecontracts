@@ -215,6 +215,7 @@ interface ISnapCuOracle {
     function allowedRoles(address account) external view returns (bool);
     function supportedAssets(bytes32 assetId) external view returns (bool);
     function anchorPublisher() external view returns (address);
+    function pendingAnchorPublisher() external view returns (address);
 }
 
 interface ISnapAssetOracle {
@@ -267,6 +268,10 @@ abstract contract CutoverBase is Script {
         address oldAdmin;
         address mainAdmin;
         address oracleAdmin;
+        /// @dev Every CuOracle's anchor publisher (ORACLE_ANCHOR_PUBLISHER; zero: ORACLE_ADMIN_MULTISIG, see
+        ///      anchorPublisherOf). Named on its own, not taken from the transfer target, and it must
+        ///      have accepted the role before the cutover starts any transfer.
+        address anchorPublisher;
         address riskParamAdmin;
         address pauseGuardian;
         address treasury;
@@ -373,6 +378,7 @@ abstract contract CutoverBase is Script {
         c.oldAdmin = vm.envOr("OLD_ADMIN", broadcaster);
         c.mainAdmin = vm.envOr("MAIN_ADMIN_MULTISIG", address(0));
         c.oracleAdmin = vm.envOr("ORACLE_ADMIN_MULTISIG", address(0));
+        c.anchorPublisher = vm.envOr("ORACLE_ANCHOR_PUBLISHER", address(0));
         c.riskParamAdmin = vm.envOr("RISK_PARAM_MULTISIG", c.mainAdmin);
         c.pauseGuardian = vm.envOr("PAUSE_GUARDIAN_MULTISIG", address(0));
         c.treasury = vm.envOr("TREASURY_MULTISIG", address(0));
@@ -599,7 +605,7 @@ abstract contract CutoverBase is Script {
 
     /// @notice Refuses an incoming key that is also a retiring one.
     /// @dev Every key the cutover hands authority to (MAIN_ADMIN_MULTISIG, ORACLE_ADMIN_MULTISIG,
-    ///      RISK_PARAM_MULTISIG, PAUSE_GUARDIAN_MULTISIG, TREASURY_MULTISIG, ORACLE_PUBLISHER,
+    ///      ORACLE_ANCHOR_PUBLISHER, RISK_PARAM_MULTISIG, PAUSE_GUARDIAN_MULTISIG, TREASURY_MULTISIG, ORACLE_PUBLISHER,
     ///      NEW_LIQUIDATOR, ALLOWLIST_MANAGER) must differ from OLD_ADMIN, OLD_ORACLE_PUBLISHER, every
     ///      OLD_ORACLE_PUBLISHERS address, OLD_LIQUIDATOR and every OLD_LIQUIDATORS address. Otherwise
     ///      the retiring key would keep publishing, liquidating or administering after a cutover every
@@ -615,6 +621,7 @@ abstract contract CutoverBase is Script {
         }
         _requireNotRetired(c.mainAdmin, retired, "MAIN_ADMIN_MULTISIG");
         _requireNotRetired(c.oracleAdmin, retired, "ORACLE_ADMIN_MULTISIG");
+        _requireNotRetired(c.anchorPublisher, retired, "ORACLE_ANCHOR_PUBLISHER");
         _requireNotRetired(c.riskParamAdmin, retired, "RISK_PARAM_MULTISIG");
         _requireNotRetired(c.pauseGuardian, retired, "PAUSE_GUARDIAN_MULTISIG");
         _requireNotRetired(c.treasury, retired, "TREASURY_MULTISIG");
@@ -865,13 +872,25 @@ abstract contract CutoverBase is Script {
         }
     }
 
-    /// @dev The CuOracle's anchor publisher is ORACLE_ADMIN_MULTISIG: the incoming owner keeps the right
-    ///      to re-centre the band through the handover window (pending, or cooling down after a cancel),
-    ///      when the owner's own price rights are frozen, and the retiring key holds no price right
-    function _requireAnchorPublisher(address cuOracle, address oracleAdmin) internal view {
+    /// @notice The anchor publisher every CuOracle must have accepted: ORACLE_ANCHOR_PUBLISHER, or
+    ///         ORACLE_ADMIN_MULTISIG when it is not set.
+    function anchorPublisherOf(Config memory c) public pure returns (address) {
+        return c.anchorPublisher != address(0) ? c.anchorPublisher : c.oracleAdmin;
+    }
+
+    /// @dev The CuOracle's accepted anchor publisher is the configured one (anchorPublisherOf), with no
+    ///      other nomination pending. Its acceptance (CuOracle.acceptAnchorPublisher) proves the address
+    ///      can sign, so a mistyped one stops the cutover before any transfer starts. Through the
+    ///      handover window it can move the anchor only in steps of maxPriceMoveBps, one per
+    ///      HANDOVER_ANCHOR_STEP_INTERVAL, so the index keeps following the market while the owner's
+    ///      price rights are frozen, and the retiring key holds no price right.
+    function _requireAnchorPublisher(address cuOracle, address anchorPublisher) internal view {
         require(
-            ISnapCuOracle(cuOracle).anchorPublisher() == oracleAdmin,
-            "CuOracle: anchor publisher != ORACLE_ADMIN_MULTISIG"
+            ISnapCuOracle(cuOracle).anchorPublisher() == anchorPublisher,
+            "CuOracle: ORACLE_ANCHOR_PUBLISHER has not accepted the anchor publisher role"
+        );
+        require(
+            ISnapCuOracle(cuOracle).pendingAnchorPublisher() == address(0), "CuOracle: anchor publisher nomination pending"
         );
     }
 
@@ -1028,7 +1047,7 @@ abstract contract CutoverBase is Script {
     ///      grantees, and which of the routers and of the accounts the scripts name (knownAccounts)
     ///      may push fees. CuOracles: parameters, registry, publisher count, whether ORACLE_PUBLISHER
     ///      is a publisher (the cutover leaves it the only one, so with a count of one this pins the
-    ///      publisher set), the anchor publisher, and whether each asset a market's index or funding
+    ///      publisher set), the anchor publisher and any pending nomination, and whether each asset a market's index or funding
     ///      oracle reads is supported. Index oracles: registry, publisher and the registration of the same
     ///      assets. Vault: oracle, ClearingHouse and every collateral config (pause flags excluded).
     ///      Collateral Oracle: the feed, base unit and stale period of every collateral symbol, and the
@@ -1138,7 +1157,8 @@ abstract contract CutoverBase is Script {
                 _publisherCount(cuOracle),
                 o.allowedRoles(publisher),
                 supported,
-                o.anchorPublisher()
+                o.anchorPublisher(),
+                o.pendingAnchorPublisher()
             )
         );
     }
@@ -1160,7 +1180,7 @@ abstract contract CutoverBase is Script {
     ///         and liquidators, and the core contracts. The snapshot records which of them each fund
     ///         accepts as a fee router.
     function knownAccounts(Config memory c) public pure returns (address[] memory list) {
-        list = new address[](14 + c.oldOraclePublishers.length + c.oldLiquidators.length);
+        list = new address[](15 + c.oldOraclePublishers.length + c.oldLiquidators.length);
         list[0] = c.oldAdmin;
         list[1] = c.mainAdmin;
         list[2] = c.oracleAdmin;
@@ -1175,7 +1195,8 @@ abstract contract CutoverBase is Script {
         list[11] = c.clearingHouse;
         list[12] = c.vault;
         list[13] = c.registry;
-        uint256 k = 14;
+        list[14] = c.anchorPublisher;
+        uint256 k = 15;
         for (uint256 i = 0; i < c.oldOraclePublishers.length; i++) list[k++] = c.oldOraclePublishers[i];
         for (uint256 i = 0; i < c.oldLiquidators.length; i++) list[k++] = c.oldLiquidators[i];
     }

@@ -20,16 +20,19 @@ interface ICuOracleFreshness {
  * A publisher first commits a hash of the price and a nonce, then reveals the price and nonce in a separate transaction.
  * Publishers can only move a price within maxPriceMoveBps of its last value and within maxPriceMoveBps of the
  * price the owner last revealed for the asset (its anchor), so chained publisher reveals cannot compound.
- * Publishers cannot set an asset's first price. Only an anchor setter (the owner, and the anchor publisher
- * it names) can reveal outside those bounds, which also re-centres the anchor. A commitment can only be
- * revealed by its maker or an anchor setter, so a publisher cannot consume an anchor setter's commitment and
- * leave the anchor behind.
+ * Publishers cannot set an asset's first price. Only an anchor setter (the active owner, and the anchor
+ * publisher it names and that accepted the role) can set it or reveal outside those bounds, which also
+ * re-centres the anchor. A commitment can only be revealed by its maker or an anchor setter, so a publisher
+ * cannot consume an anchor setter's commitment and leave the anchor behind.
  * While an ownership transfer is pending or cooling down the outgoing owner has none of these rights
  * (HandoverOwnable): it cannot commit, reveal, change a parameter, grant or revoke publishers, name the
  * anchor publisher, or register or remove an asset, so the new owner accepts the oracle as it was handed
  * over. Price reporting is not frozen: the publishers keep revealing within the band, and the anchor
- * publisher keeps re-centring the anchor, so a price move beyond the band during the window does not
- * strand the publishers and leave the index stale. A transfer cannot start without both.
+ * publisher keeps moving the anchor, but in that window only in steps: each of its reveals must stay
+ * within maxPriceMoveBps of the current anchor and of the last price, and the anchor moves at most once
+ * per HANDOVER_ANCHOR_STEP_INTERVAL. The anchor can therefore trail a real price move of any size (so the
+ * index never stalls), but no key, the anchor publisher included, can jump it in the window. A transfer
+ * cannot start without a publisher and an accepted anchor publisher other than the owner.
  */
 contract CuOracle is HandoverOwnable {
     // --- Custom Errors ---
@@ -125,21 +128,39 @@ contract CuOracle is HandoverOwnable {
     mapping(bytes32 => PriceUpdate[]) internal _priceUpdates;
     /// @dev Where the list of an asset's current registration starts: a removed asset's reveals are skipped.
     mapping(bytes32 => uint256) internal _priceUpdatesFrom;
-    /// @notice Besides the owner, the one address that may reveal outside the publishers' band and so
-    ///         re-centre an asset's anchor (zero: the owner alone). Its right is not an owner lever: it
-    ///         keeps it while an ownership transfer is pending or cooling down, when the owner's own
-    ///         price rights are frozen, so the anchor can follow the market through any handover. Naming
-    ///         it is an owner lever (frozen in that window). It must not be the owner when a transfer
-    ///         starts, so the outgoing owner keeps no price right through the handover.
+    /// @notice Besides the active owner, the one address that may set an asset's first price, reveal
+    ///         outside the publishers' band and so re-centre an asset's anchor (zero: the owner alone).
+    ///         Naming it takes two steps (setAnchorPublisher, then acceptAnchorPublisher by the nominee),
+    ///         so only an address that proved it can sign ever holds the role. Its right is not an owner
+    ///         lever: it keeps it while an ownership transfer is pending or cooling down, when the owner's
+    ///         own price rights are frozen, so the anchor can follow the market through any handover; but
+    ///         in that window it is bounded (see _checkHandoverAnchorStep). Naming, accepting and removing
+    ///         it are frozen in that window. It must not be the owner when a transfer starts, so the
+    ///         outgoing owner keeps no price right through the handover.
     address public anchorPublisher;
+    /// @notice The address the owner nominated as anchor publisher, until it accepts (zero: none). Cleared
+    ///         when a transfer starts or is taken back, so a nomination never outlives the owner that made it.
+    address public pendingAnchorPublisher;
+    /// @notice When each asset's anchor last moved
+    mapping(bytes32 => uint256) public anchorMovedAt;
 
+    /// @notice While an ownership transfer is pending or cooling down, the anchor moves at most once per
+    ///         this interval, and by at most maxPriceMoveBps of its current value. With the default 3%
+    ///         band, a 40% fall takes 17 steps (0.97^17 = 0.596) and a 40% rise 12 (1.03^12 = 1.426), so
+    ///         the anchor reaches the new price within 16 * 10 min = 2 h 40 min (11 * 10 min = 1 h 50 min)
+    ///         of its first step, while the publishers keep the index fresh within the band of the anchor.
+    uint256 public constant HANDOVER_ANCHOR_STEP_INTERVAL = 10 minutes;
+
+    event AnchorPublisherNominated(address indexed nominee);
     event AnchorPublisherSet(address indexed anchorPublisher);
     error AnchorPublisherRequired();
+    error NotPendingAnchorPublisher();
+    error AnchorStepTooSoon(uint256 nextStepAt);
 
     /// @dev A handover freezes the owner's own commit and reveal rights, so a granted publisher must
-    ///      exist first, to keep prices flowing within the band, and an anchor publisher other than the
-    ///      outgoing owner, to re-centre the anchor when the price moves beyond the band while the owner
-    ///      levers are frozen (otherwise every publisher reveal would revert with PriceMoveTooLarge)
+    ///      exist first, to keep prices flowing within the band, and an accepted anchor publisher other
+    ///      than the outgoing owner, to move the anchor in steps when the price moves beyond the band while
+    ///      the owner levers are frozen (otherwise every publisher reveal would revert with PriceMoveTooLarge)
     function _requirePublishingSurvivesHandover() internal view override {
         if (publisherCount == 0) revert OnlyAllowedRole();
         address anchor = anchorPublisher;
@@ -147,7 +168,7 @@ contract CuOracle is HandoverOwnable {
     }
 
     /// @dev Whether `account` may reveal outside the band and move the anchor: the owner while its levers
-    ///      are live, and the anchor publisher at any time
+    ///      are live, and the anchor publisher at any time (bounded in a handover window)
     function _setsAnchor(address account) internal view returns (bool) {
         return account != address(0) && (account == _activeOwner() || account == anchorPublisher);
     }
@@ -253,12 +274,20 @@ contract CuOracle is HandoverOwnable {
         }
 
         // A publisher can only reach this point with its own commitment, so the anchor moves only on a
-        // price an anchor setter itself chose to publish (its own commitment, or a publisher's it reveals)
-        if (!senderSetsAnchor) {
+        // price an anchor setter itself chose to publish (its own commitment, or a publisher's it reveals).
+        // In a handover window the anchor setter is the anchor publisher alone, and it is held to the
+        // publishers' band and to one anchor step per HANDOVER_ANCHOR_STEP_INTERVAL.
+        if (!senderSetsAnchor || _handoverFrozen()) {
             _checkPriceMove(latestPrices[_assetId].price, _price);
             _checkPriceMove(ownerAnchorPrices[_assetId], _price);
-        } else {
+        }
+        if (senderSetsAnchor) {
+            if (_handoverFrozen()) {
+                uint256 nextStepAt = anchorMovedAt[_assetId] + HANDOVER_ANCHOR_STEP_INTERVAL;
+                if (block.timestamp < nextStepAt) revert AnchorStepTooSoon(nextStepAt);
+            }
             ownerAnchorPrices[_assetId] = _price;
+            anchorMovedAt[_assetId] = block.timestamp;
         }
 
         // Clear the commit
@@ -295,14 +324,45 @@ contract CuOracle is HandoverOwnable {
     }
 
     /**
-     * @dev Names the anchor publisher: the address that, besides the owner, may reveal outside the
-     * publishers' band and re-centre the anchor, and keeps that right through an ownership handover
-     * (zero: the owner alone, which refuses any handover).
-     * @param _anchorPublisher The anchor publisher.
+     * @dev Nominates the anchor publisher: the address that, besides the owner, may reveal outside the
+     * publishers' band and re-centre the anchor, and keeps that right (bounded to steps) through an
+     * ownership handover. It takes the role only once it calls acceptAnchorPublisher, so a mistyped or
+     * unusable address never holds it. Zero withdraws a nomination.
+     * @param _nominee The nominee.
      */
-    function setAnchorPublisher(address _anchorPublisher) external onlyActiveOwner {
-        anchorPublisher = _anchorPublisher;
-        emit AnchorPublisherSet(_anchorPublisher);
+    function setAnchorPublisher(address _nominee) external onlyActiveOwner {
+        pendingAnchorPublisher = _nominee;
+        emit AnchorPublisherNominated(_nominee);
+    }
+
+    /**
+     * @dev The nominee takes the anchor publisher role, replacing the current one. Refused while an
+     * ownership transfer is pending or cooling down, like every other change of the oracle's settings.
+     */
+    function acceptAnchorPublisher() external {
+        if (msg.sender != pendingAnchorPublisher) revert NotPendingAnchorPublisher();
+        if (_handoverFrozen()) revert OwnershipHandoverPending();
+        delete pendingAnchorPublisher;
+        anchorPublisher = msg.sender;
+        emit AnchorPublisherSet(msg.sender);
+    }
+
+    /**
+     * @dev Removes the anchor publisher at once (the owner alone moves the anchor afterwards, and no
+     * transfer can start until another one accepts).
+     */
+    function removeAnchorPublisher() external onlyActiveOwner {
+        delete anchorPublisher;
+        emit AnchorPublisherSet(address(0));
+    }
+
+    /**
+     * @dev Starting or taking back a transfer also withdraws any anchor publisher nomination, so a
+     * nominee of the outgoing owner can never accept after the handover.
+     */
+    function transferOwnership(address newOwner) public override {
+        super.transferOwnership(newOwner);
+        if (pendingAnchorPublisher != address(0)) delete pendingAnchorPublisher;
     }
 
     /**

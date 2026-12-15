@@ -50,7 +50,8 @@ interface IVerifyClearingHouse is IVerifyOwnable {
 ///      MARKET_IDS and OWNERLESS_ORACLES are optional as there). Asserts ClearingHouse and every
 ///      market's vAMM, fee router and insurance fund are owned by MAIN_ADMIN_MULTISIG, every CuOracle,
 ///      every owned contract controlling an index (adapter chain and bound publisher) and the collateral
-///      Oracle by ORACLE_ADMIN_MULTISIG,
+///      Oracle by ORACLE_ADMIN_MULTISIG, every CuOracle's accepted anchor publisher is
+///      ORACLE_ANCHOR_PUBLISHER (default ORACLE_ADMIN_MULTISIG) with no nomination pending,
 ///      and that MAIN_ADMIN_MULTISIG (not OLD_ADMIN) holds the MarketRegistry and CollateralVault admin
 ///      roles. Also requires PAUSE_GUARDIAN_MULTISIG, NEW_LIQUIDATOR, TREASURY_MULTISIG and (when a
 ///      market reads a CuOracle) ORACLE_PUBLISHER, and asserts that nobody else holds a registry/vault
@@ -113,7 +114,7 @@ contract VerifyProtocolKeyState is CutoverBase {
         if (t.cuOracles.length != 0) _requireNonZero(c.oraclePublisher, "ORACLE_PUBLISHER");
         for (uint256 i = 0; i < t.cuOracles.length; i++) {
             _requirePublishersRetired(t.cuOracles[i], c.oraclePublisher, c.oldAdmin, retiring);
-            _requireAnchorPublisher(t.cuOracles[i], c.oracleAdmin);
+            _requireAnchorPublisher(t.cuOracles[i], anchorPublisherOf(c));
         }
         if (t.oracles.length != 0) _requireNonZero(c.oraclePublisher, "ORACLE_PUBLISHER");
         _requireIndexPublishers(t, c.oraclePublisher);

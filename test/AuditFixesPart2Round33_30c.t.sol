@@ -13,10 +13,11 @@ import {HandoverOwnable} from "../src/Libraries/HandoverOwnable.sol";
 
 /// @notice Finding 30, round 33 (CuOracle anchor): publishers can only reveal within maxPriceMoveBps of
 ///         the anchor, and the owner's own reveal rights freeze during an ownership handover. The
-///         anchor publisher the owner names keeps re-centring the anchor through the handover window
-///         (pending, or cooling down after a cancelled transfer), so a price move beyond the band
-///         during the window no longer strands the publishers, the index stays fresh, and closes and
-///         liquidations keep working. The configuration stays frozen.
+///         anchor publisher the owner names (and that accepted) keeps moving the anchor through the
+///         handover window (pending, or cooling down after a cancelled transfer), in steps of at most
+///         maxPriceMoveBps per HANDOVER_ANCHOR_STEP_INTERVAL, so a price move beyond the band during the
+///         window no longer strands the publishers, the index stays fresh, and closes and liquidations
+///         keep working. The configuration stays frozen.
 contract AuditFixesPart2Round33_30cTest is BaseTest {
     bytes32 internal constant ASSET = keccak256("ETH_INDEX");
     uint256 internal constant MAX_AGE = 1 hours;
@@ -39,6 +40,8 @@ contract AuditFixesPart2Round33_30cTest is BaseTest {
         cu.grantRole(pub);
         cu.setAnchorPublisher(ms);
         vm.stopPrank();
+        vm.prank(ms);
+        cu.acceptAnchorPublisher();
         _reveal(admin, INITIAL_ETH_PRICE);
         adapter = new CuOracleAdapter(address(cu), ASSET, MAX_AGE);
         vm.prank(admin);
@@ -63,8 +66,25 @@ contract AuditFixesPart2Round33_30cTest is BaseTest {
         cu.updatePrices(ASSET, price, nonce);
     }
 
-    /// @dev The GPU price fell 40% while the owner was frozen: the anchor publisher re-centres the band,
-    ///      the publisher keeps the index fresh within it, and a close and a liquidation go through
+    /// @dev The anchor publisher moves the anchor to `target` in the largest steps the window allows,
+    ///      one per HANDOVER_ANCHOR_STEP_INTERVAL, each revealed at the earliest second it may land
+    function _stepAnchorTo(address who, uint256 target) internal returns (uint256 steps) {
+        while (cu.ownerAnchorPrices(ASSET) != target) {
+            uint256 a = cu.ownerAnchorPrices(ASSET);
+            uint256 maxMove = a * cu.maxPriceMoveBps() / cu.BPS_DENOMINATOR();
+            uint256 next = target < a ? (a - target > maxMove ? a - maxMove : target) : (target - a > maxMove ? a + maxMove : target);
+            uint256 earliest = cu.anchorMovedAt(ASSET) + cu.HANDOVER_ANCHOR_STEP_INTERVAL();
+            if (vm.getBlockTimestamp() + 1 < earliest) vm.warp(earliest - 1);
+            _reveal(who, next);
+            assertEq(cu.ownerAnchorPrices(ASSET), next, "anchor step");
+            // the index never goes stale while the anchor trails the price
+            assertEq(adapter.getPrice(), next, "index fresh");
+            steps++;
+        }
+    }
+
+    /// @dev The GPU price fell 40% while the owner was frozen: the anchor publisher cannot jump the band
+    ///      but trails the price in steps, the index stays fresh, and a close and a liquidation go through
     function _priceMovesAndMarketsKeepWorking() internal {
         uint256 newPrice = 1200 * PRICE_PRECISION;
         vm.warp(vm.getBlockTimestamp() + MAX_AGE + 1);
@@ -81,13 +101,22 @@ contract AuditFixesPart2Round33_30cTest is BaseTest {
         vm.expectRevert(abi.encodeWithSelector(CuOracle.PriceMoveTooLarge.selector, INITIAL_ETH_PRICE, newPrice));
         cu.updatePrices(ASSET, newPrice, nonce);
 
-        // ...and the outgoing owner has no price right, but the anchor publisher re-centres the band,
-        // replacing the publisher's live commitment
+        // ...the outgoing owner has no price right, and the anchor publisher cannot jump it either
+        // (replacing the publisher's live commitment)...
         vm.prank(admin);
         vm.expectRevert(CuOracle.OnlyAllowedRole.selector);
         cu.commitPrice(ASSET, keccak256("owner"));
-        _reveal(ms, newPrice);
-        assertEq(cu.ownerAnchorPrices(ASSET), newPrice, "anchor re-centred in the window");
+        nonce = _commit(ms, newPrice);
+        vm.warp(vm.getBlockTimestamp() + 1);
+        vm.prank(ms);
+        vm.expectRevert(abi.encodeWithSelector(CuOracle.PriceMoveTooLarge.selector, INITIAL_ETH_PRICE, newPrice));
+        cu.updatePrices(ASSET, newPrice, nonce);
+
+        // ...but it trails the price: 17 steps of 3%, 10 minutes apart, reach it within 2 h 41 min
+        uint256 start = vm.getBlockTimestamp();
+        assertEq(_stepAnchorTo(ms, newPrice), 17, "17 steps");
+        assertLe(vm.getBlockTimestamp() - start, 16 * cu.HANDOVER_ANCHOR_STEP_INTERVAL() + 60, "within 2h41m");
+        assertEq(cu.ownerAnchorPrices(ASSET), newPrice, "anchor followed the price in the window");
 
         // the publisher keeps the index fresh within the new band
         _reveal(pub, 1210 * PRICE_PRECISION);
@@ -146,15 +175,25 @@ contract AuditFixesPart2Round33_30cTest is BaseTest {
     }
 
     /// @notice What the freeze protects still cannot change: the outgoing owner cannot touch any
-    ///         configuration, name a new anchor publisher or redirect the transfer, and the anchor
-    ///         publisher has price rights only
+    ///         configuration, name or remove an anchor publisher or redirect the transfer, a nominee
+    ///         cannot accept, and the anchor publisher has price rights only
     function test_Finding30_configStaysFrozenInTheWindow() public {
-        vm.prank(admin);
+        address nominee = makeAddr("nominee");
+        vm.startPrank(admin);
+        cu.setAnchorPublisher(nominee);
         cu.transferOwnership(ms);
+        vm.stopPrank();
+        // starting the transfer withdrew the nomination
+        assertEq(cu.pendingAnchorPublisher(), address(0), "nomination withdrawn");
+        vm.prank(nominee);
+        vm.expectRevert(CuOracle.NotPendingAnchorPublisher.selector);
+        cu.acceptAnchorPublisher();
 
         vm.startPrank(admin);
         vm.expectRevert(PENDING);
         cu.setAnchorPublisher(admin);
+        vm.expectRevert(PENDING);
+        cu.removeAnchorPublisher();
         vm.expectRevert(PENDING);
         cu.grantRole(admin);
         vm.expectRevert(PENDING);
@@ -186,19 +225,27 @@ contract AuditFixesPart2Round33_30cTest is BaseTest {
         vm.stopPrank();
     }
 
-    /// @notice A transfer cannot start unless an anchor publisher other than the owner keeps the band
-    ///         movable while the owner is frozen
+    /// @notice A transfer cannot start unless an accepted anchor publisher other than the owner keeps
+    ///         the band movable while the owner is frozen
     function test_Finding30_transferRequiresAnAnchorPublisher() public {
         vm.startPrank(admin);
-        cu.setAnchorPublisher(address(0));
+        cu.removeAnchorPublisher();
+        vm.expectRevert(CuOracle.AnchorPublisherRequired.selector);
+        cu.transferOwnership(ms);
+        // a nomination is not enough
+        cu.setAnchorPublisher(ms);
         vm.expectRevert(CuOracle.AnchorPublisherRequired.selector);
         cu.transferOwnership(ms);
         cu.setAnchorPublisher(admin);
+        cu.acceptAnchorPublisher();
         vm.expectRevert(CuOracle.AnchorPublisherRequired.selector);
         cu.transferOwnership(ms);
         cu.setAnchorPublisher(ms);
-        cu.transferOwnership(ms);
         vm.stopPrank();
+        vm.prank(ms);
+        cu.acceptAnchorPublisher();
+        vm.prank(admin);
+        cu.transferOwnership(ms);
         assertEq(cu.pendingOwner(), ms);
     }
 
@@ -207,7 +254,7 @@ contract AuditFixesPart2Round33_30cTest is BaseTest {
     function test_Finding30_anchorPublisherCommitPrecedence() public {
         vm.prank(admin);
         cu.transferOwnership(ms);
-        vm.warp(vm.getBlockTimestamp() + 1);
+        vm.warp(vm.getBlockTimestamp() + cu.HANDOVER_ANCHOR_STEP_INTERVAL());
         bytes32 pubNonce = _commit(pub, 2010 * PRICE_PRECISION);
         vm.warp(vm.getBlockTimestamp() + 1);
         // the anchor publisher may reveal the publisher's commitment, which then sets the anchor
@@ -215,7 +262,8 @@ contract AuditFixesPart2Round33_30cTest is BaseTest {
         cu.updatePrices(ASSET, 2010 * PRICE_PRECISION, pubNonce);
         assertEq(cu.ownerAnchorPrices(ASSET), 2010 * PRICE_PRECISION);
 
-        _commit(ms, 1500 * PRICE_PRECISION);
+        vm.warp(vm.getBlockTimestamp() + 1);
+        _commit(ms, 1990 * PRICE_PRECISION);
         vm.warp(vm.getBlockTimestamp() + 1);
         vm.prank(pub);
         vm.expectRevert(CuOracle.CommitPendingFromAnotherPublisher.selector);
@@ -223,8 +271,9 @@ contract AuditFixesPart2Round33_30cTest is BaseTest {
     }
 }
 
-/// @notice The same through the cutover scripts: the cutover names ORACLE_ADMIN_MULTISIG as every
-///         CuOracle's anchor publisher, a price move beyond the band in the window is followed without
+/// @notice The same through the cutover scripts: every CuOracle's anchor publisher is
+///         ORACLE_ANCHOR_PUBLISHER (default ORACLE_ADMIN_MULTISIG), nominated and accepted before the
+///         cutover, a price move beyond the band in the window is followed in steps without
 ///         invalidating the snapshot, and all three scripts require the anchor publisher.
 contract AuditFixesPart2Round33_30cScriptsTest is CutoverFixture {
     MultisigKeyCutover internal cutover;
@@ -248,14 +297,29 @@ contract AuditFixesPart2Round33_30cScriptsTest is CutoverFixture {
         o.updatePrices(asset, price, nonce);
     }
 
+    /// @dev Moves `o`'s anchor for `asset` to `target` in steps, as the anchor publisher must in the window
+    function _stepTo(CuOracle o, bytes32 asset, address who, uint256 target) internal returns (uint256 steps) {
+        while (o.ownerAnchorPrices(asset) != target) {
+            uint256 a = o.ownerAnchorPrices(asset);
+            uint256 maxMove = a * o.maxPriceMoveBps() / o.BPS_DENOMINATOR();
+            uint256 next = target < a ? (a - target > maxMove ? a - maxMove : target) : (target - a > maxMove ? a + maxMove : target);
+            uint256 earliest = o.anchorMovedAt(asset) + o.HANDOVER_ANCHOR_STEP_INTERVAL();
+            if (vm.getBlockTimestamp() + 3 < earliest) vm.warp(earliest - 3);
+            _reveal(o, asset, who, next);
+            steps++;
+        }
+    }
+
     function test_Finding30_cutoverNamesTheIncomingOwnerAnchorPublisher() public {
-        assertEq(cuOracle.anchorPublisher(), deployer, "the retiring key was the anchor publisher");
+        // the retiring key nominated the oracle multisig before the cutover and it accepted
+        assertEq(cuOracle.anchorPublisher(), oracleMs);
+        assertEq(cuOracle2.anchorPublisher(), oracleMs);
         _keep(cutover.execute(_config()));
         assertEq(cuOracle.anchorPublisher(), oracleMs);
         assertEq(cuOracle2.anchorPublisher(), oracleMs);
 
         // the price moves 20% in the window: the publisher alone cannot follow it, the incoming
-        // multisig re-centres both oracles and the publisher keeps publishing
+        // multisig cannot jump it but steps both oracles there and the publisher keeps publishing
         vm.warp(vm.getBlockTimestamp() + 1);
         vm.prank(publisher);
         cuOracle.commitPrice(B200_ASSET, keccak256(abi.encodePacked(uint256(6e18), bytes32(uint256(7)))));
@@ -263,9 +327,16 @@ contract AuditFixesPart2Round33_30cScriptsTest is CutoverFixture {
         vm.prank(publisher);
         vm.expectRevert(abi.encodeWithSelector(CuOracle.PriceMoveTooLarge.selector, 5e18, 6e18));
         cuOracle.updatePrices(B200_ASSET, 6e18, bytes32(uint256(7)));
-        _reveal(cuOracle, B200_ASSET, oracleMs, 6e18);
+        vm.prank(oracleMs);
+        cuOracle.commitPrice(B200_ASSET, keccak256(abi.encodePacked(uint256(6e18), bytes32(uint256(8)))));
+        vm.warp(vm.getBlockTimestamp() + 1);
+        vm.prank(oracleMs);
+        vm.expectRevert(abi.encodeWithSelector(CuOracle.PriceMoveTooLarge.selector, 5e18, 6e18));
+        cuOracle.updatePrices(B200_ASSET, 6e18, bytes32(uint256(8)));
+        // 1.03^7 > 1.2: seven steps
+        assertEq(_stepTo(cuOracle, B200_ASSET, oracleMs, 6e18), 7);
         _reveal(cuOracle, B200_ASSET, publisher, 6.1e18);
-        _reveal(cuOracle2, A100_ASSET, oracleMs, 3.6e18);
+        assertEq(_stepTo(cuOracle2, A100_ASSET, oracleMs, 3.6e18), 7);
         _reveal(cuOracle2, A100_ASSET, publisher, 3.65e18);
 
         // prices are not configuration: the acceptance's snapshot check passes, and after the
@@ -277,14 +348,20 @@ contract AuditFixesPart2Round33_30cScriptsTest is CutoverFixture {
         verifier.execute(_config());
     }
 
-    /// @notice All three scripts require the anchor publisher to be ORACLE_ADMIN_MULTISIG
+    /// @notice All three scripts require the accepted anchor publisher to be ORACLE_ANCHOR_PUBLISHER
+    ///         (default ORACLE_ADMIN_MULTISIG) with no nomination pending
     function test_Finding30_wrongAnchorPublisherIsRefused() public {
         _keep(cutover.execute(_config()));
         _multisigsAcceptByHand();
-        // the anchor publisher is moved off the oracle multisig after the acceptance
+        // a nomination left pending fails the verifier
         vm.prank(oracleMs);
         cuOracle2.setAnchorPublisher(publisher);
-        vm.expectRevert(bytes("CuOracle: anchor publisher != ORACLE_ADMIN_MULTISIG"));
+        vm.expectRevert(bytes("CuOracle: anchor publisher nomination pending"));
+        verifier.execute(_config());
+        // the anchor publisher is moved off the oracle multisig after the acceptance
+        vm.prank(publisher);
+        cuOracle2.acceptAnchorPublisher();
+        vm.expectRevert(bytes("CuOracle: ORACLE_ANCHOR_PUBLISHER has not accepted the anchor publisher role"));
         verifier.execute(_config());
         // and the snapshot records it
         CutoverBase.Config memory c = _config();

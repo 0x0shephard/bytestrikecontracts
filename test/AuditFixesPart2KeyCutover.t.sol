@@ -41,9 +41,11 @@ contract AuditFixesPart2KeyCutoverTest is BaseTest {
         // A CuOracle hands over only with a publisher outside the owner levers; the deployer key is the
         // publisher the cutover retires
         cuOracle.grantRole(DEFAULT_SENDER);
-        // and an anchor publisher other than its owner, to re-centre the band while the owner is frozen
+        // and an accepted anchor publisher other than its owner, to move the band while the owner is frozen
         cuOracle.setAnchorPublisher(DEFAULT_SENDER);
         vm.stopPrank();
+        vm.prank(DEFAULT_SENDER);
+        cuOracle.acceptAnchorPublisher();
     }
 
     uint256 internal _now;
@@ -159,6 +161,11 @@ contract AuditFixesPart2KeyCutoverTest is BaseTest {
 
         // Cutover: TRANSFER_COLLATERAL_ORACLE is not set, so the collateral Oracle moves by default.
         MultisigKeyCutover cutover = new MultisigKeyCutover();
+        // First step: the anchor publisher (ORACLE_ADMIN_MULTISIG by default) is nominated and accepts
+        cutover.nominate();
+        assertEq(cuOracle.pendingAnchorPublisher(), oracleMs, "anchor publisher not nominated");
+        vm.prank(oracleMs);
+        cuOracle.acceptAnchorPublisher();
         cutover.run();
         assertEq(clearingHouse.owner(), deployer, "CH moved in one step");
         assertEq(clearingHouse.pendingOwner(), mainMs, "CH not pending to main admin");
@@ -220,6 +227,10 @@ contract AuditFixesPart2KeyCutoverTest is BaseTest {
         vm.startPrank(oracleMs);
         // a CuOracle refuses a transfer while its owner is the anchor publisher
         cuOracle.setAnchorPublisher(deployer);
+        vm.stopPrank();
+        vm.prank(deployer);
+        cuOracle.acceptAnchorPublisher();
+        vm.startPrank(oracleMs);
         cuOracle.transferOwnership(deployer);
         collateralOracle.transferOwnership(deployer);
         vm.stopPrank();
