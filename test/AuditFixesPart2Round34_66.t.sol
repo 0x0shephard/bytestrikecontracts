@@ -118,10 +118,34 @@ contract R34BalanceFirstPausableToken is MockERC20 {
     }
 }
 
+/// @dev Flat sender surcharge on every transfer (zero included) that the issuer can change, shortage
+///      reported with one fixed message.
+contract R34AdjustableFlatFeeToken is MockERC20 {
+    uint256 public fee;
+
+    constructor(uint256 fee_) MockERC20("AdjFlat", "USDC", 6) {
+        fee = fee_;
+    }
+
+    function setFee(uint256 f) external {
+        fee = f;
+    }
+
+    function _update(address from, address to, uint256 value) internal override {
+        if (from != address(0) && to != address(0)) {
+            uint256 f = fee;
+            require(balanceOf(from) >= value + f, "ADJ: low balance");
+            super._update(from, to, value);
+            if (f != 0) super._update(from, address(0), f);
+            return;
+        }
+        super._update(from, to, value);
+    }
+}
+
 /// @notice Finding 66: InsuranceFund keeps no record about its balance (no dust cache to go stale or
-///         to hide spendable reserves); a tiny balance pays 0 only when it is at most the one-unit
-///         surcharge a payout measured and a unit fails with the data the token gave for a proven
-///         shortage. BudgetedTransfer's search no longer treats a free zero move as a move that went
+///         to hide spendable reserves); a tiny balance pays 0 only when a unit fails with the data
+///         the token gave for a proven shortage right after a transfer out of the fund. BudgetedTransfer's search no longer treats a free zero move as a move that went
 ///         through, for the probe budget or for the surcharge carried to the next part.
 contract AuditFixesPart2Round34_66Test is Test {
     address internal ch = makeAddr("ch");
@@ -151,7 +175,6 @@ contract AuditFixesPart2Round34_66Test is Test {
         vm.prank(ch);
         assertEq(fund.payout(vaultAddr, 940_000), 940_000);
         assertEq(_tracked(fund), 13_000);
-        assertEq(fund.unitSurcharge(), 1, "one unit costs 2");
 
         vm.roll(101);
         vm.prank(ch);
@@ -249,7 +272,6 @@ contract AuditFixesPart2Round34_66Test is Test {
         vm.prank(ch);
         assertEq(fund.payout(vaultAddr, 100), 98);
         assertEq(_tracked(fund), 0);
-        assertEq(fund.unitSurcharge(), 2);
 
         token.mint(router, 10);
         vm.startPrank(router);
@@ -351,7 +373,6 @@ contract AuditFixesPart2Round34_66Test is Test {
             assertEq(big.payout(vaultAddr, 80_250), 80_000);
             assertEq(_tracked(big), 50);
             assertEq(token.balanceOf(address(big)), 50);
-            assertEq(big.unitSurcharge(), 100);
 
             vm.roll(block.number + 1);
             vm.prank(ch);
@@ -397,5 +418,62 @@ contract AuditFixesPart2Round34_66Test is Test {
         vm.prank(ch);
         vm.expectRevert(bytes("BF: paused"));
         fund.payout(vaultAddr, 5);
+    }
+
+    function _adjFund(R34AdjustableFlatFeeToken token, uint256 amount) internal returns (InsuranceFund fund) {
+        fund = new InsuranceFund(address(token), ch);
+        token.mint(address(this), 1_000_000);
+        token.approve(address(fund), type(uint256).max);
+        fund.donate(amount);
+    }
+
+    /// The issuer raises a flat surcharge from 2 to 10 after the fund paid out; 5 donated into the
+    /// empty fund cannot move (zero costs 10): the payout pays 0. Lowered back, it pays again.
+    function test_RaisedSurchargeStillPaysZeroOnDust() public {
+        R34AdjustableFlatFeeToken token = new R34AdjustableFlatFeeToken(2);
+        InsuranceFund fund = _adjFund(token, 100);
+        vm.prank(ch);
+        assertEq(fund.payout(vaultAddr, 98), 98);
+        assertEq(_tracked(fund), 0);
+
+        token.setFee(10);
+        fund.donate(5);
+        vm.prank(ch);
+        assertEq(fund.payout(vaultAddr, 5), 0, "nothing fits: pays 0");
+        assertEq(_tracked(fund), 5);
+
+        token.setFee(1);
+        vm.prank(ch);
+        assertEq(fund.payout(vaultAddr, 5), 4, "a lowered surcharge pays what fits");
+    }
+
+    /// Under a zero fee every payout goes through whole, and each still records the shortage data;
+    /// once the issuer turns on a 10-unit fee, the 5 left pay 0 instead of reverting.
+    function test_FeeEnabledAfterWholePayoutsPaysZeroOnDust() public {
+        R34AdjustableFlatFeeToken token = new R34AdjustableFlatFeeToken(0);
+        InsuranceFund fund = _adjFund(token, 100_000);
+        vm.prank(ch);
+        assertEq(fund.payout(vaultAddr, 60_000), 60_000);
+        vm.prank(ch);
+        assertEq(fund.payout(vaultAddr, 39_995), 39_995);
+        assertEq(_tracked(fund), 5);
+
+        token.setFee(10);
+        vm.prank(ch);
+        assertEq(fund.payout(vaultAddr, 5), 0);
+    }
+
+    /// A draining payout under a 10-unit fee, then the fee raised to 20 and a 15-unit inflow: one
+    /// unit costs 21, so nothing fits and the payout pays 0.
+    function test_FeeInflowAfterRaisePaysZeroOnDust() public {
+        R34AdjustableFlatFeeToken token = new R34AdjustableFlatFeeToken(10);
+        InsuranceFund fund = _adjFund(token, 50);
+        vm.prank(ch);
+        assertEq(fund.payout(vaultAddr, 50), 40);
+
+        token.setFee(20);
+        fund.donate(15);
+        vm.prank(ch);
+        assertEq(fund.payout(vaultAddr, 15), 0);
     }
 }

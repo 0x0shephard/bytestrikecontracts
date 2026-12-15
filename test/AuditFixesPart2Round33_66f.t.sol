@@ -89,7 +89,6 @@ contract AuditFixesPart2Round33_66fFundDustTest is Test {
         assertEq(fund.payout(vaultAddr, t), 990_000, "pays what fits");
         assertEq(_tracked(fund), 1, "one unit left tracked");
         assertEq(token.balanceOf(address(fund)), 1, "and held");
-        assertEq(fund.unitSurcharge(), 1, "one unit costs 2: 1 left cannot move");
 
         // what ClearingHouseLogicBase._drawInsurance would draw next: pays 0, does not revert
         vm.prank(ch);
@@ -114,7 +113,6 @@ contract AuditFixesPart2Round33_66fFundDustTest is Test {
         assertEq(fund.payout(vaultAddr, 97), 97); // costs 99
         assertEq(token.balanceOf(address(fund)), 1);
         assertEq(_tracked(fund), 1);
-        assertEq(fund.unitSurcharge(), 2);
 
         vm.prank(ch);
         assertEq(fund.payout(vaultAddr, 1), 0);
@@ -156,7 +154,6 @@ contract AuditFixesPart2Round33_66fFundDustTest is Test {
         assertEq(token.balanceOf(vaultAddr), 100);
         assertEq(_tracked(fund), 1);
         assertEq(token.balanceOf(address(fund)), 1);
-        assertEq(fund.unitSurcharge(), 1);
         vm.prank(ch);
         assertEq(fund.payout(vaultAddr, 1), 0, "the last unit pays 0");
     }
@@ -171,7 +168,6 @@ contract AuditFixesPart2Round33_66fFundDustTest is Test {
         vm.prank(ch);
         assertEq(fund.payout(vaultAddr, 980), 980);
         assertEq(_tracked(fund), 10);
-        assertGt(_tracked(fund), fund.unitSurcharge());
         vm.prank(ch);
         uint256 paid = fund.payout(vaultAddr, 10);
         assertGt(paid, 0);
@@ -206,7 +202,7 @@ contract AuditFixesPart2Round33_66fFundDustTest is Test {
         }
 
         uint256 left = _tracked(fund);
-        if (left > fund.unitSurcharge()) {
+        if (left > 0) {
             token.setPaused(true);
             vm.prank(ch);
             vm.expectRevert(bytes("OWN: paused"));

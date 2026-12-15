@@ -93,8 +93,8 @@ interface IBudgetedSender {
 ///        free and so shows nothing; one unit costs two). Where zero moves are refused outright (the
 ///        fee router's pulls: InsuranceFund refuses a zero amount), the flat-surcharge window is a
 ///        balance of at most the surcharge, not below it. InsuranceFund pays 0 instead for such a
-///        balance when it is at most the one-unit surcharge it measured and a unit fails as the
-///        token reported a proven shortage (InsuranceFund.payout); ClearingHouse
+///        balance when a unit fails exactly as the token reported a proven shortage right after a
+///        transfer out of the fund (InsuranceFund.payout); ClearingHouse
 ///        sweeps each fee ledger on its own, so such a ledger stays booked without holding back the
 ///        other (ClearingHouseFunding.sweepFees).
 ///      - A whole that fails with no smaller move showing its surcharge pushes it past the target
