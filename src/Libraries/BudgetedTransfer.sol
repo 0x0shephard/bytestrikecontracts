@@ -49,8 +49,9 @@ interface IBudgetedSender {
 ///      never probed, the gap up to the smallest failure or amount shown not to fit above it is
 ///      bisected (at most MAX_GAP_PROBES more). The largest amount shown to fit is sent as a part.
 ///      Parts go out one after the other, each sized against what is left, at most MAX_PARTS; the
-///      surcharge of the smallest amount that moved also bounds the next part (no larger amount
-///      costs less surcharge). A probe between the two bounds that failed other than by the token
+///      surcharge of the smallest amount that moved at a positive surcharge also bounds the next part
+///      (no larger amount costs less surcharge; a free move, zero say, bounds nothing). A zero that
+///      moves does not count as a move that went through for the probe budget. A probe between the two bounds that failed other than by the token
 ///      naming this holder short is a refusal: it may hide what the holder could pay (a limit). The
 ///      failure of the one amount right above a part that moved is not counted as one: it leaves at
 ///      most the rounding of the surcharge there unpaid, which the next part tries to send.
@@ -91,8 +92,9 @@ interface IBudgetedSender {
 ///        proportional surcharge rounded up, its own message, and a balance of one unit (zero moves
 ///        free and so shows nothing; one unit costs two). Where zero moves are refused outright (the
 ///        fee router's pulls: InsuranceFund refuses a zero amount), the flat-surcharge window is a
-///        balance of at most the surcharge, not below it. InsuranceFund records such a balance as dust
-///        when its own payout leaves it, so it pays 0 instead (InsuranceFund.payout); ClearingHouse
+///        balance of at most the surcharge, not below it. InsuranceFund pays 0 instead for such a
+///        balance when it is at most the one-unit surcharge it measured and a unit fails as the
+///        token reported a proven shortage (InsuranceFund.payout); ClearingHouse
 ///        sweeps each fee ledger on its own, so such a ledger stays booked without holding back the
 ///        other (ClearingHouseFunding.sweepFees).
 ///      - A whole that fails with no smaller move showing its surcharge pushes it past the target
@@ -168,8 +170,8 @@ library BudgetedTransfer {
         bytes memory reason; // the whole's failure, bubbled unless the whole is shown not to fit
         bool shown; // the whole was shown not to fit, and no part stopped short of a refusal
         bool settled; // a final part was sent: the rest is best effort
-        // The smallest amount measured to go through and its surcharge plus one (zero for none),
-        // carried to the next part: no larger amount costs less surcharge
+        // The smallest amount measured to go through at a positive surcharge, and that surcharge
+        // plus one (zero for none), carried to the next part: no larger amount costs less surcharge
         uint256[2] memory floor_;
         for (uint256 part = 0; part < MAX_PARTS; part++) {
             (Outcome o, uint256 l, bytes memory r) = _attempt(token, to, amount - sent, budget - loss);
@@ -252,11 +254,13 @@ library BudgetedTransfer {
             m.probes++;
             _record(m, c, ok, l, r);
             if (!ok) fails++;
-            else if (!found) (found, fails) = (true, 0);
+            // (a zero that moved shows nothing fits: it does not end the search)
+            else if (!found && c != 0) (found, fails) = (true, 0);
         }
+        // Only a move that paid a surcharge bounds the next part (a free move, zero say, shows none)
         for (uint256 i = 0; i < m.n; i++) {
-            if (m.ok[i] && (floor_[1] == 0 || m.y[i] < floor_[0])) {
-                (floor_[0], floor_[1]) = (m.y[i], m.cost[i] > m.y[i] ? m.cost[i] - m.y[i] + 1 : 1);
+            if (m.ok[i] && m.cost[i] > m.y[i] && (floor_[1] == 0 || m.y[i] < floor_[0])) {
+                (floor_[0], floor_[1]) = (m.y[i], m.cost[i] - m.y[i] + 1);
             }
         }
         fit = _fit(m);

@@ -68,7 +68,7 @@ contract AuditFixesPart2Round33_66gDustTest is Test {
         vm.prank(ch);
         assertEq(fund.payout(vaultAddr, 940_000), 940_000);
         assertEq(fund.totalReceived() - fund.totalPaid(), 13_000, "13,000 left tracked");
-        assertEq(fund.unspendableDust(), 13_000, "recorded with the cooldown's failure");
+        assertEq(fund.unitSurcharge(), 1, "nothing about the balance is recorded");
 
         vm.roll(200);
         vm.prank(ch);
@@ -104,7 +104,7 @@ contract AuditFixesPart2Round33_66gDustTest is Test {
         fund.donate(100);
         vm.prank(ch);
         assertEq(fund.payout(vaultAddr, 97), 97);
-        assertEq(fund.unspendableDust(), 1, "recorded");
+        assertEq(fund.unitSurcharge(), 2, "one unit costs 3");
         vm.roll(block.number + 5);
         vm.prank(ch);
         assertEq(fund.payout(vaultAddr, 1), 0, "pays 0");
@@ -126,7 +126,7 @@ contract AuditFixesPart2Round33_66gDustTest is Test {
         fund.donate(t);
         vm.prank(ch);
         assertEq(fund.payout(vaultAddr, t), 990_000);
-        assertEq(fund.unspendableDust(), 1);
+        assertEq(fund.unitSurcharge(), 1);
         vm.prank(ch);
         assertEq(fund.payout(vaultAddr, 1), 0);
     }

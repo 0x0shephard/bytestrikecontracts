@@ -1,0 +1,306 @@
+// SPDX-License-Identifier: MIT
+pragma solidity 0.8.28;
+
+import {Test} from "forge-std/Test.sol";
+import {Vm} from "forge-std/Vm.sol";
+import {MockERC20} from "../script/MockERC20.sol";
+import {InsuranceFund} from "../src/InsuranceFund.sol";
+import {R66fOwnMessageToken} from "./AuditFixesPart2Round33_66f.t.sol";
+import {R66gCooldownSurchargeToken} from "./AuditFixesPart2Round33_66g.t.sol";
+
+/// @dev 6-decimal token with a 1-token (1e6) minimum transfer and a 5% sender surcharge rounded up.
+contract R34MinTransferSurchargeToken is MockERC20 {
+    constructor() MockERC20("MinPct", "USDC", 6) {}
+
+    function _update(address from, address to, uint256 value) internal override {
+        if (from != address(0) && to != address(0)) {
+            require(value >= 1e6, "MIN: below min");
+            uint256 fee = (value * 500 + 9_999) / 10_000;
+            require(balanceOf(from) >= value + fee, "MIN: low balance");
+            super._update(from, to, value);
+            if (fee != 0) super._update(from, address(0), fee);
+            return;
+        }
+        super._update(from, to, value);
+    }
+}
+
+/// @dev 1% sender surcharge rounded down with a 1,000-unit minimum positive transfer; zero
+///      transfers allowed (`allowZero`) or refused. Shortage reported with OpenZeppelin 5's error.
+contract R34MinTransferZeroToken is MockERC20 {
+    bool public immutable allowZero;
+
+    constructor(bool allowZero_) MockERC20("MinZero", "USDC", 6) {
+        allowZero = allowZero_;
+    }
+
+    function _update(address from, address to, uint256 value) internal override {
+        if (from != address(0) && to != address(0)) {
+            if (allowZero) {
+                if (value > 0) require(value >= 1_000, "MIN: below min");
+            } else {
+                require(value >= 1_000, "MIN: below min");
+            }
+            uint256 fee = value / 100;
+            super._update(from, to, value);
+            if (fee != 0) super._update(from, address(0), fee);
+            return;
+        }
+        super._update(from, to, value);
+    }
+}
+
+/// @dev Per-transfer limit of 40,000 and a flat 100-unit sender surcharge on positive transfers;
+///      zero transfers free (or refused with `rejectZero`).
+contract R34MaxTxFlatToken is MockERC20 {
+    bool public immutable rejectZero;
+
+    constructor(bool rejectZero_) MockERC20("MaxTxFlat", "USDC", 6) {
+        rejectZero = rejectZero_;
+    }
+
+    function _update(address from, address to, uint256 value) internal override {
+        if (from != address(0) && to != address(0)) {
+            if (rejectZero) require(value > 0, "MTF: zero");
+            require(value <= 40_000, "MTF: max tx");
+            uint256 fee = value > 0 ? 100 : 0;
+            require(balanceOf(from) >= value + fee, "MTF: low balance");
+            super._update(from, to, value);
+            if (fee != 0) super._update(from, address(0), fee);
+            return;
+        }
+        super._update(from, to, value);
+    }
+}
+
+/// @dev Flat 2-unit sender surcharge on every transfer, zero included, shortage reported with the
+///      token's own message.
+contract R34FlatOwnMessageToken is MockERC20 {
+    constructor() MockERC20("FlatOwn", "USDC", 6) {}
+
+    function _update(address from, address to, uint256 value) internal override {
+        if (from != address(0) && to != address(0)) {
+            require(balanceOf(from) >= value + 2, "FLT: low balance");
+            super._update(from, to, value);
+            super._update(from, address(0), 2);
+            return;
+        }
+        super._update(from, to, value);
+    }
+}
+
+/// @notice Finding 66: InsuranceFund keeps no record about its balance (no dust cache to go stale or
+///         to hide spendable reserves); a tiny balance pays 0 only when it is at most the one-unit
+///         surcharge a payout measured and a unit fails with the data the token gave for a proven
+///         shortage. BudgetedTransfer's search no longer treats a free zero move as a move that went
+///         through, for the probe budget or for the surcharge carried to the next part.
+contract AuditFixesPart2Round34_66Test is Test {
+    address internal ch = makeAddr("ch");
+    address internal router = makeAddr("router");
+    address internal vaultAddr = makeAddr("vault");
+
+    function _tracked(InsuranceFund fund) internal view returns (uint256) {
+        return fund.totalReceived() - fund.totalPaid();
+    }
+
+    /// A payout under a 5% surcharge with a one-transfer-per-block cooldown leaves 13,000 tracked; a
+    /// smaller payout in a later block succeeds, and a second payout in that block reverts on the
+    /// cooldown (it does not pay 0 and socialize the draw). A fund drained to zero is simply empty.
+    function test_CooldownInLaterBlockStillReverts() public {
+        R66gCooldownSurchargeToken token = new R66gCooldownSurchargeToken(500);
+        InsuranceFund fund = new InsuranceFund(address(token), ch);
+        InsuranceFund drainFund = new InsuranceFund(address(token), ch);
+        token.mint(address(this), 5_000_000);
+        token.approve(address(fund), type(uint256).max);
+        token.approve(address(drainFund), type(uint256).max);
+        vm.roll(10);
+        fund.donate(1_000_000);
+        vm.roll(12);
+        drainFund.donate(1_000_020);
+
+        vm.roll(100);
+        vm.prank(ch);
+        assertEq(fund.payout(vaultAddr, 940_000), 940_000);
+        assertEq(_tracked(fund), 13_000);
+        assertEq(fund.unitSurcharge(), 1, "one unit costs 2");
+
+        vm.roll(101);
+        vm.prank(ch);
+        assertEq(fund.payout(vaultAddr, 1_000), 1_000);
+        assertEq(_tracked(fund), 11_950);
+
+        vm.prank(ch);
+        vm.expectRevert(bytes("CD: cooldown"));
+        fund.payout(vaultAddr, 11_950);
+
+        // next block: the remainder pays what fits
+        vm.roll(102);
+        vm.prank(ch);
+        uint256 paid = fund.payout(vaultAddr, 11_950);
+        assertGt(paid, 11_000);
+        assertEq(_tracked(fund), token.balanceOf(address(fund)), "backed");
+
+        vm.roll(300);
+        vm.prank(ch);
+        assertEq(drainFund.payout(vaultAddr, 940_000), 940_000);
+        vm.roll(301);
+        vm.prank(ch);
+        assertEq(drainFund.payout(vaultAddr, 12_400), 12_400);
+        assertEq(_tracked(drainFund), 0, "fund is empty");
+    }
+
+    /// Under a 1e6 minimum transfer and a 5% surcharge, the 10 tokens a 200-token payout leaves stay
+    /// payable: the next 10-token draw pays what fits, exactly as a fund holding only those 10.
+    function test_MinTransferReservesStayPayable() public {
+        R34MinTransferSurchargeToken token = new R34MinTransferSurchargeToken();
+        InsuranceFund fund = new InsuranceFund(address(token), ch);
+        InsuranceFund controlFund = new InsuranceFund(address(token), ch);
+        token.mint(address(this), 1_000e6);
+        token.approve(address(fund), type(uint256).max);
+        token.approve(address(controlFund), type(uint256).max);
+        fund.donate(220e6);
+        controlFund.donate(10e6);
+
+        vm.prank(ch);
+        assertEq(fund.payout(vaultAddr, 200e6), 200e6);
+        assertEq(_tracked(fund), 10e6);
+
+        vm.prank(ch);
+        uint256 paid = fund.payout(vaultAddr, 10e6);
+        vm.prank(ch);
+        uint256 controlPaid = controlFund.payout(vaultAddr, 10e6);
+        assertGt(paid, 9e6, "spendable reserves are paid");
+        assertEq(paid, controlPaid, "same as a fund without history");
+    }
+
+    /// A 1% surcharge with a 1,000-unit minimum that allows zero transfers: a fund holding 1,015
+    /// pays 1,005 (cost 1,015), the same as the token refusing zero transfers.
+    function test_ZeroProbeDoesNotCutTheSearchShort() public {
+        for (uint256 k = 0; k < 2; k++) {
+            R34MinTransferZeroToken token = new R34MinTransferZeroToken(k == 0);
+            InsuranceFund fund = new InsuranceFund(address(token), ch);
+            token.mint(address(this), 10_000);
+            token.approve(address(fund), type(uint256).max);
+            fund.donate(1_015);
+            vm.prank(ch);
+            assertEq(fund.payout(vaultAddr, 1_015), 1_005);
+            assertEq(token.balanceOf(vaultAddr), 1_005);
+            assertEq(_tracked(fund), 0);
+        }
+    }
+
+    /// A 40,000 per-transfer limit and a flat 100 surcharge on positive transfers, zero free: a
+    /// payout of 80,250 pays 80,000 in two parts, the same as the token refusing zero transfers.
+    function test_FreeZeroProbeDoesNotClobberTheSurchargeFloor() public {
+        for (uint256 k = 0; k < 2; k++) {
+            R34MaxTxFlatToken token = new R34MaxTxFlatToken(k == 1);
+            InsuranceFund fund = new InsuranceFund(address(token), ch);
+            token.mint(address(this), 200_000);
+            token.approve(address(fund), type(uint256).max);
+            fund.donate(40_000);
+            fund.donate(40_000);
+            fund.donate(250);
+            vm.prank(ch);
+            assertEq(fund.payout(vaultAddr, 80_250), 80_000);
+            assertEq(token.balanceOf(vaultAddr), 80_000);
+            assertEq(_tracked(fund), 50);
+        }
+    }
+
+    /// The flat 2-unit own-message token: after a draining payout, a 1-unit fee inflow leaves a
+    /// tracked balance of 1 the fund cannot send. The next payout of it pays 0 instead of reverting.
+    function test_SmallFeeInflowIntoEmptyFundPaysZero() public {
+        R34FlatOwnMessageToken token = new R34FlatOwnMessageToken();
+        InsuranceFund fund = new InsuranceFund(address(token), ch);
+        fund.setFeeRouter(router, true);
+        token.mint(address(this), 1_000);
+        token.approve(address(fund), type(uint256).max);
+        fund.donate(100);
+
+        vm.prank(ch);
+        assertEq(fund.payout(vaultAddr, 100), 98);
+        assertEq(_tracked(fund), 0);
+        assertEq(fund.unitSurcharge(), 2);
+
+        token.mint(router, 10);
+        vm.startPrank(router);
+        token.approve(address(fund), 1);
+        fund.onFeeReceived(1);
+        vm.stopPrank();
+        assertEq(_tracked(fund), 1);
+
+        vm.roll(block.number + 10);
+        vm.prank(ch);
+        assertEq(fund.payout(vaultAddr, 1), 0, "pays 0, does not revert");
+        assertEq(_tracked(fund), 1);
+
+        // a donation that makes a unit affordable lets the fund pay again
+        fund.donate(3);
+        vm.prank(ch);
+        assertEq(fund.payout(vaultAddr, 2), 2);
+    }
+
+    /// The same state reached through a funding-surplus inflow, under a pausable token with a deny
+    /// list: the tiny balance pays 0, while a pause or a blocked recipient still reverts the payout.
+    function test_SmallSurplusInflowPaysZeroButPauseAndDenyListRevert() public {
+        R66fOwnMessageToken token = new R66fOwnMessageToken(2, 0);
+        InsuranceFund fund = new InsuranceFund(address(token), ch);
+        token.mint(address(this), 1_000);
+        token.approve(address(fund), type(uint256).max);
+        fund.donate(100);
+        vm.prank(ch);
+        assertEq(fund.payout(vaultAddr, 100), 98);
+        assertEq(_tracked(fund), 0);
+
+        token.mint(address(fund), 1);
+        vm.prank(ch);
+        assertEq(fund.onSurplusReceived(1), 1);
+        assertEq(_tracked(fund), 1);
+
+        vm.prank(ch);
+        assertEq(fund.payout(vaultAddr, 1), 0);
+
+        token.setPaused(true);
+        vm.prank(ch);
+        vm.expectRevert(bytes("OWN: paused"));
+        fund.payout(vaultAddr, 1);
+        token.setPaused(false);
+
+        token.setBlocked(vaultAddr, true);
+        vm.prank(ch);
+        vm.expectRevert(bytes("OWN: blocked"));
+        fund.payout(vaultAddr, 1);
+        token.setBlocked(vaultAddr, false);
+
+        token.setBlocked(address(fund), true);
+        vm.prank(ch);
+        vm.expectRevert(bytes("OWN: blocked"));
+        fund.payout(vaultAddr, 1);
+    }
+
+    /// A pause before any payout measured the token reverts even the smallest payout (no record
+    /// stands in for proof).
+    function test_PausedTokenWithoutMeasurementReverts() public {
+        R66fOwnMessageToken token = new R66fOwnMessageToken(2, 0);
+        InsuranceFund fund = new InsuranceFund(address(token), ch);
+        token.mint(address(this), 1_000);
+        token.approve(address(fund), type(uint256).max);
+        fund.donate(1);
+        token.setPaused(true);
+        vm.prank(ch);
+        vm.expectRevert(bytes("OWN: paused"));
+        fund.payout(vaultAddr, 1);
+    }
+
+    /// onSurplusReceived(0) books nothing and emits nothing, even with untracked tokens in the fund.
+    function test_ZeroSurplusBooksNothing() public {
+        R66fOwnMessageToken token = new R66fOwnMessageToken(0, 0);
+        InsuranceFund fund = new InsuranceFund(address(token), ch);
+        token.mint(address(fund), 500);
+        vm.recordLogs();
+        vm.prank(ch);
+        assertEq(fund.onSurplusReceived(0), 0);
+        assertEq(vm.getRecordedLogs().length, 0, "no Donated(0)");
+        assertEq(_tracked(fund), 0);
+    }
+}
