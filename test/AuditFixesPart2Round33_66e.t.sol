@@ -295,10 +295,9 @@ contract AuditFixesPart2Round33_66eTest is Test {
     }
 
     /// A fund that can move nothing at all under a flat surcharge reported with the token's own
-    /// message pays 0: no transfer, not even of zero, goes through, but the fund recorded how the
-    /// token reports a shortage when the first donation came in, and the unit fails exactly so.
-    /// Two more units also pay nothing (a zero transfer goes through at the 2-unit surcharge, which
-    /// shows one unit does not fit), and two more again let it pay.
+    /// message reverts: no transfer, not even of zero, goes through, so nothing shows a shortage
+    /// rather than a pause. Two more units make it pay nothing (a zero transfer then goes through at
+    /// the 2-unit surcharge, which shows one unit does not fit), and two more again let it pay.
     function test_FlatOwnMessageDustFundRevertsUntilAZeroTransferGoesThrough() public {
         Round33eFlatOwnMessage token = new Round33eFlatOwnMessage(2);
         InsuranceFund fund = new InsuranceFund(address(token), ch);
@@ -306,7 +305,9 @@ contract AuditFixesPart2Round33_66eTest is Test {
         token.approve(address(fund), type(uint256).max);
         fund.donate(1);
 
-        assertEq(_pay(fund, 1), 0);
+        vm.prank(ch);
+        vm.expectRevert(bytes("FLT: low balance"));
+        fund.payout(vaultAddr, 1);
 
         fund.donate(1);
         assertEq(_pay(fund, 2), 0);

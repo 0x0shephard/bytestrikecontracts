@@ -1399,9 +1399,10 @@ non-privileged seed wallets (`SEED_LONG_PK`, `SEED_SHORT_PK`) from the environme
     how the token reports a shortage. Right after a transfer out of the fund went through (every
     payout that sends something, one that fits whole included), it probes one more than it holds
     (always undone; that amount costs more than it holds) and records the revert data, unless a zero
-    move fails with exactly the same data (a refusal the transfer itself set off, such as a cooldown,
-    can fail every amount; then the earlier record stays). Before sizing a payout, once a unit has
-    moved in it, the same probe on the balance then refreshes the record. A payout that does not go
+    move fails with exactly the same data (a refusal of every amount, such as a pause, a freeze of
+    the fund or a cooldown the transfer set off, is not a shortage; then the earlier record stays).
+    Before sizing a payout, once a unit has moved in it, the same probe and check on the balance then
+    refresh the record. A payout that does not go
     through whole at no surcharge (tried first, undone if it costs more than the amount) sends one
     unit to its recipient as a probe (always undone); if the unit fails with exactly the recorded
     shortage data, no amount fits (none costs less than a unit) and the payout pays 0 without a
@@ -1416,16 +1417,20 @@ non-privileged seed wallets (`SEED_LONG_PK`, `SEED_SHORT_PK`) from the environme
     either way. This relies on the token reporting a shortage with data it gives no refusal (see
     "Supported quote tokens"); a token that reports a refusal exactly as a shortage (returning false
     for both, say) would have the refusal read as a shortage here. Before any payout has sent
-    something, the record comes from the fund's first booked donation, fee or surplus: the same probe,
-    once, with the fund itself as recipient (tokens just came in, so the fund is not paused or
-    blocked out, a deny list on the vault cannot be what is recorded, and one more than the balance
-    is more than the inflow that just moved, so a minimum transfer cannot be either). `sync` records
-    nothing, since tokens it books may have been minted rather than transferred. Revert data that
-    tells nothing apart (none, or a false return) is never recorded, so a token reporting every
-    failure by returning false keeps such a balance reverting rather than paying 0. A
-    token that refuses a self-transfer ahead of its balance check records that refusal instead; no
-    payout probe to the vault matches it, so such a fund's tiny balance reverts (never pays 0 wrongly)
-    until its first payout that sends something records the real shortage. Under a token that names the holder short with
+    something, the record comes from the fund's first booked donation, fee or surplus: the same probe
+    and zero-move check, once recorded, with the fund itself as recipient. A deny list on the vault
+    cannot be what is recorded, and a pause or a freeze of the fund that still let the inflow land (a
+    sender-only blacklist, a pause exempting the donor) fails the zero move alike and is not recorded.
+    One more than the balance is more than the inflow that just moved, so a minimum transfer cannot
+    be what refuses it. `sync` records nothing, since tokens it books may have been minted rather than
+    transferred. Revert data that tells nothing apart (none, or a false return) is never recorded,
+    so a token reporting every failure by returning false keeps such a balance reverting rather than
+    paying 0. What still reverts rather than paying 0 (never the reverse): a fund that has never paid
+    out and has never held more than a zero move costs under a surcharge on zero moves (the zero move
+    fails like the shortage, so nothing tells it from a freeze), a fund whose only inflows came
+    through `sync`, and, until its first payout that sends something, a fund under a token that
+    refuses a self-transfer ahead of its balance check. Anyone can undo the first two by donating
+    what the fund lacks. Under a token that names the holder short with
     OpenZeppelin 5's error, the fund pays nothing instead in every case.
   - A surcharge that is zero up to some amount `X` and then jumps past the target: no probe shows it,
     so the parts must deliver the whole, which needs it to be at most three times `X`. A donation can
@@ -1445,8 +1450,8 @@ non-privileged seed wallets (`SEED_LONG_PK`, `SEED_SHORT_PK`) from the environme
   and the same two record probes after sending (see the dust rule above); a transfer sized by probes
   costs roughly 5,000 to 35,000 gas more per probe, depending on the token, with at most 26 probes
   per part and three parts. In the draining-liquidation gas test (a surcharge token throughout), a
-  draw that fits whole costs 312,774 gas, one whose surcharge the token reports with OpenZeppelin 5's
-  error 471,911, and one whose surcharge probes show 449,836.
+  draw that fits whole costs 324,156 gas, one whose surcharge the token reports with OpenZeppelin 5's
+  error 483,298, and one whose surcharge probes show 461,501.
 - **Supported quote tokens.** A market's quote token must be one of: a plain ERC20 that moves exactly
   the amount asked (USDC, WETH and the like), or one that also takes a sender surcharge that does not
   shrink as the amount grows (flat, proportional, both, rounded either way) and reports a shortage

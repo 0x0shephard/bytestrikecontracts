@@ -160,6 +160,50 @@ contract R34NoSelfTransferToken is MockERC20 {
     }
 }
 
+/// @dev Plain token with a sender-only freeze list (a frozen account can still receive); own
+///      shortage message.
+contract R34SenderFreezeToken is MockERC20 {
+    mapping(address => bool) public frozen;
+
+    constructor() MockERC20("Freeze", "USDC", 6) {}
+
+    function setFrozen(address a, bool f) external {
+        frozen[a] = f;
+    }
+
+    function _update(address from, address to, uint256 value) internal override {
+        if (from != address(0) && to != address(0)) {
+            require(!frozen[from], "SF: frozen");
+            require(balanceOf(from) >= value, "SF: low balance");
+        }
+        super._update(from, to, value);
+    }
+}
+
+/// @dev Plain pausable token whose pause exempts an operator; own shortage message.
+contract R34ExemptPauseToken is MockERC20 {
+    bool public paused;
+    mapping(address => bool) public exempt;
+
+    constructor() MockERC20("ExPause", "USDC", 6) {}
+
+    function setPaused(bool p) external {
+        paused = p;
+    }
+
+    function setExempt(address a, bool e) external {
+        exempt[a] = e;
+    }
+
+    function _update(address from, address to, uint256 value) internal override {
+        if (from != address(0) && to != address(0)) {
+            require(!paused || exempt[from], "EP: paused");
+            require(balanceOf(from) >= value, "EP: low balance");
+        }
+        super._update(from, to, value);
+    }
+}
+
 /// @notice Finding 66: InsuranceFund keeps no record about its balance (no dust cache to go stale or
 ///         to hide spendable reserves); a tiny balance pays 0 only when a unit fails with the data
 ///         the token gave for a proven shortage right after a transfer out of the fund. BudgetedTransfer's search no longer treats a free zero move as a move that went
@@ -168,6 +212,7 @@ contract AuditFixesPart2Round34_66Test is Test {
     address internal ch = makeAddr("ch");
     address internal router = makeAddr("router");
     address internal vaultAddr = makeAddr("vault");
+    address internal operator = makeAddr("operator");
 
     function _tracked(InsuranceFund fund) internal view returns (uint256) {
         return fund.totalReceived() - fund.totalPaid();
@@ -495,10 +540,11 @@ contract AuditFixesPart2Round34_66Test is Test {
     }
 
     /// A fund that never paid out records how the token reports a shortage on its first inflow: a
-    /// 1-unit donation, or a 1-unit fee, under a flat 2-unit surcharge pays 0 instead of reverting.
-    /// A pause or a blocked vault (checked before the balance) still reverts.
+    /// 1-unit donation, or a 1-unit fee, under a 1% surcharge rounded up (a unit costs 2, zero moves
+    /// free) pays 0 instead of reverting. A pause or a blocked vault (checked before the balance)
+    /// still reverts.
     function test_NeverPaidFundTinyInflowPaysZero() public {
-        R66fOwnMessageToken token = new R66fOwnMessageToken(2, 0);
+        R66fOwnMessageToken token = new R66fOwnMessageToken(0, 100);
         token.mint(address(this), 1_000);
 
         InsuranceFund fund = new InsuranceFund(address(token), ch);
@@ -549,9 +595,10 @@ contract AuditFixesPart2Round34_66Test is Test {
         assertLt(second, first);
     }
 
-    /// A token refusing a self-transfer ahead of its balance check records that refusal on the first
-    /// inflow: the never-paid fund's tiny balance reverts (it never pays 0 wrongly) until its first
-    /// payout that sends something records the real shortage, after which dust pays 0.
+    /// A token refusing a self-transfer ahead of its balance check (zero included) gives the first
+    /// inflow nothing to record: the never-paid fund's tiny balance reverts (it never pays 0
+    /// wrongly) until its first payout that sends something records the real shortage, after which
+    /// dust pays 0.
     function test_SelfTransferRefusingTokenRevertsUntilAPayout() public {
         R34NoSelfTransferToken token = new R34NoSelfTransferToken();
         InsuranceFund fund = new InsuranceFund(address(token), ch);
@@ -567,5 +614,47 @@ contract AuditFixesPart2Round34_66Test is Test {
         assertEq(fund.payout(vaultAddr, 97), 97); // costs 99, leaves 2
         vm.prank(ch);
         assertEq(fund.payout(vaultAddr, 2), 0);
+    }
+
+    /// A fund frozen as a sender before its first inflow still receives a donation; the first-inflow
+    /// probe fails with the freeze, and so does a zero move, so the freeze is not recorded: payouts
+    /// revert with it instead of paying 0. Once unfrozen, the fund pays in full.
+    function test_SenderFreezeIsNotRecordedAsShortage() public {
+        R34SenderFreezeToken token = new R34SenderFreezeToken();
+        InsuranceFund fund = new InsuranceFund(address(token), ch);
+        token.mint(address(this), 10_000_000);
+        token.approve(address(fund), type(uint256).max);
+
+        token.setFrozen(address(fund), true);
+        fund.donate(1_000_000);
+        vm.prank(ch);
+        vm.expectRevert(bytes("SF: frozen"));
+        fund.payout(vaultAddr, 500_000);
+
+        token.setFrozen(address(fund), false);
+        vm.prank(ch);
+        assertEq(fund.payout(vaultAddr, 500_000), 500_000);
+    }
+
+    /// A pause that exempts the donor lets a donation land during the pause; the pause fails the
+    /// zero move too, so it is not recorded: payouts during the pause revert.
+    function test_PauseWithExemptDonorIsNotRecordedAsShortage() public {
+        R34ExemptPauseToken token = new R34ExemptPauseToken();
+        InsuranceFund fund = new InsuranceFund(address(token), ch);
+        token.mint(operator, 10_000_000);
+        token.setExempt(operator, true);
+        token.setPaused(true);
+        vm.startPrank(operator);
+        token.approve(address(fund), type(uint256).max);
+        fund.donate(1_000_000);
+        vm.stopPrank();
+
+        vm.prank(ch);
+        vm.expectRevert(bytes("EP: paused"));
+        fund.payout(vaultAddr, 1_000_000);
+
+        token.setPaused(false);
+        vm.prank(ch);
+        assertEq(fund.payout(vaultAddr, 1_000_000), 1_000_000);
     }
 }
