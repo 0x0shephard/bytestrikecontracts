@@ -758,11 +758,14 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
         if (!(uint256(size) <= absSize)) revert ReduceExceedsPosition();
 
         // Enforce minPositionSize on the requested remainder to prevent dust. A fill the vAMM reserve
-        // floor clamps may leave less; the trader closes it in full once there is room.
+        // floor clamps may leave less; the trader closes it in full once there is room. A position
+        // that still owes a protocol penalty share may be reduced below it (to 1 base unit), keeping
+        // the share: a full close beside another open position must pay it in full and cannot while a
+        // sibling's index is down, so the remainder is never trapped at the minimum size.
         {
             uint256 remainingSize = absSize - uint256(size);
             uint256 minSize = marketRiskParams[marketId].minPositionSize;
-            if (minSize > 0 && remainingSize > 0) {
+            if (minSize > 0 && remainingSize > 0 && liquidationPenaltyOwedUnits[msg.sender][marketId] == 0) {
                 if (!(remainingSize >= minSize)) revert RemainingBelowMinCloseFull();
             }
         }

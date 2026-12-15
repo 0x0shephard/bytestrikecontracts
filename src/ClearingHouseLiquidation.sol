@@ -635,10 +635,10 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
     }
 
     /// @dev Attempt to seize quote collateral up to `amount` for a recipient, capped at the balance
-    ///      above `need` token units (read from the same balance). Returns what was
-    ///      received and what is left of `amount`. Free collateral pays first, except `keepUnits`
-    ///      (penalty share units the account still owes elsewhere, which stay in the balance until
-    ///      paid); then surplus margin.
+    ///      above `need` + `keepUnits` token units (read from the same balance; `keepUnits` are the
+    ///      penalty share units the account still owes elsewhere, which stay in the balance until
+    ///      paid). Returns what was received and what is left of `amount`. Free collateral beyond
+    ///      `keepUnits` pays first, then surplus margin, within the same cap.
     function _collectQuote(
         address account,
         address recipient,
@@ -648,7 +648,10 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
         uint256 need
     ) internal returns (uint256 actualReceived, uint256 shortfall) {
         uint256 balance = ICollateralVault(vault).balanceOf(account, quoteToken);
+        // Capped above both the open losses (`need`) and the owed units (`keepUnits`), so neither the
+        // free collateral nor the surplus margin drawn below can pay out units another share is owed.
         uint256 cap = balance > need ? balance - need : 0;
+        cap = cap > keepUnits ? cap - keepUnits : 0;
         uint256 want = amount < cap ? amount : cap;
         if (want == 0) return (0, amount);
         uint256 available = _freeUnitsAbove(balance, quoteToken, _reservedMarginForToken(account, quoteToken));

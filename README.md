@@ -361,7 +361,11 @@ Flow:
    or a liquidatable one on a paused market, does not block the close (no keeper can liquidate
    it either), but while one is skipped the close's average fill must stay inside the
    liquidation price band around the index
-3. Verify size <= |position.size|
+3. Verify size <= |position.size|, and that the requested remainder is 0 or at least
+   minPositionSize. A position that still owes a protocol penalty share
+   (`liquidationPenaltyOwedUnits`) is exempt from the minimum: it may be reduced to any size down
+   to 1 base unit, keeping the share, so a full close that must pay the share (step 4 of the
+   Liquidation Flow) never traps it at the minimum size
 4. Execute reverse swap on vAMM:
    - Long closing: Sell base, receive quote
    - Short closing: Buy base, pay quote
@@ -515,8 +519,9 @@ Flow:
    reverts with `PenaltyShareNotCovered`, also during that sibling's index outage. So no state the
    owner can pick (a sibling deep under water, a paused or stale sibling, a quote price below par,
    a haircut raise, a socialized cut) makes a voluntary close pay less than the share. The owner
-   can always reduce the position to any size the market allows without this check, top up any
-   position, deposit, or close the other positions first; a liquidation is never blocked by it.
+   can always reduce the position without this check, down to 1 base unit (a position owing a
+   share is exempt from minPositionSize on closePosition, and keeps the share on the remainder),
+   top up any position, deposit, or close the other positions first; a liquidation is never blocked by it.
    The owed units stay in the balance meanwhile, counted as units: no voluntary trade's realized
    loss or fee, no withdrawal and no funding or holding-fee debit ever moves more than the units
    of the balance beyond them (`_capUnits`, `_spendableUnits`, the withdrawal's unit check), also
@@ -533,7 +538,9 @@ Flow:
    as token units only (`liquidationPenaltyOwedUnits(account, marketId)`), on an open position
    only: no value is stored with it, it never moves to another market, and it is collected when
    the position's episode ends (as far as the room allows), at the latest when the position
-   closes. The keeper's share is never owed: it is paid in the liquidation call or not at all (step 6). The penalty is
+   closes. The keeper's share is never owed: it is paid in the liquidation call or not at all (step 6),
+   and only from the balance above the room and every owed share on the quote token: neither the
+   free collateral nor the siblings' surplus margin drawn for it may take an owed unit. The penalty is
    converted to units once and split, and each share is paid at most its units, so the two shares
    never take more than the units the penalty was converted to, whatever the quote price does in
    between.
@@ -593,8 +600,9 @@ Flow:
        the rest is forgiven. Nothing is kept for a later settlement;
      - a voluntary full close during the outage reverts (`PenaltyShareNotCovered`) while it owes a
        share, since nothing can be collected past the unmeasurable loss; it never forgives for
-       the outage. Reductions, top-ups and deposits stay open, and the close pays in full once the
-       sibling's index is back (or once the sibling is closed). A voluntary close or a liquidation
+       the outage. Reductions (closePosition down to 1 base unit, below minPositionSize,
+       with the share kept on the remainder), top-ups and deposits stay open, and the close pays
+       in full once the sibling's index is back (or once the sibling is closed). A voluntary close or a liquidation
        reverts while the quote price is unreadable, so a share is never forgiven for that reason.
    So a liquidation during a sibling's outage pays the keeper and the protocol nothing beyond what
    is provably payable at that moment (nothing), never more than the same liquidation pays with
