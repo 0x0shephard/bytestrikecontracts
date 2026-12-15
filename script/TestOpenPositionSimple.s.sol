@@ -8,6 +8,7 @@ import {IClearingHouse} from "../src/Interfaces/IClearingHouse.sol";
 import {ICollateralVault} from "../src/Interfaces/ICollateralVault.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {ChainGuard} from "./ChainGuard.sol";
+import {SeedLimits} from "./SeedLimits.sol";
 
 contract TestOpenPositionSimple is Script {
     address constant CLEARING_HOUSE = 0x0BE85ed0948779a01efFB6b017ae87A4E9EB7FD6;
@@ -50,7 +51,7 @@ contract TestOpenPositionSimple is Script {
         uint128 size = 0.0001 ether; // 0.0001 ETH
         console.log("Opening position - Size: 0.0001 ETH");
 
-        try ch.openPosition(MARKET_ID, true, size, 0) {
+        try ch.openPosition(MARKET_ID, true, size, 0, SeedLimits.deadline()) {
             console.log("SUCCESS!");
 
             IClearingHouse.PositionView memory pos = ch.getPosition(trader, MARKET_ID);

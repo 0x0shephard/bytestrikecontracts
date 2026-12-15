@@ -49,7 +49,7 @@ contract VAMMEdgeCaseTest is BaseTest {
         fundAndDeposit(alice, 10000 * USDC_UNIT);
 
         vm.startPrank(alice);
-        clearingHouse.openPosition(ETH_PERP, true, tinySize, 0);
+        clearingHouse.openPosition(ETH_PERP, true, tinySize, 0, block.timestamp);
         clearingHouse.addMargin(ETH_PERP, 100 * USDC_UNIT);
         vm.stopPrank();
 
@@ -65,7 +65,7 @@ contract VAMMEdgeCaseTest is BaseTest {
         vm.startPrank(alice);
 
         // This might revert due to IMR or run out of liquidity
-        try clearingHouse.openPosition(ETH_PERP, true, largeSize, 0) {
+        try clearingHouse.openPosition(ETH_PERP, true, largeSize, 0, block.timestamp) {
             // If it succeeds, verify the position exists
             assertTrue(true);
         } catch {
@@ -86,7 +86,7 @@ contract VAMMEdgeCaseTest is BaseTest {
         // Set amount limit: max quote willing to pay = price * 1.01 * size / 1e18
         uint256 maxQuoteIn = (currentPrice + currentPrice / 100) * uint256(size) / 1e18;
 
-        clearingHouse.openPosition(ETH_PERP, true, size, maxQuoteIn);
+        clearingHouse.openPosition(ETH_PERP, true, size, maxQuoteIn, block.timestamp);
         vm.stopPrank();
     }
 
@@ -96,13 +96,13 @@ contract VAMMEdgeCaseTest is BaseTest {
         fundAndDeposit(alice, 20000 * USDC_UNIT);
 
         vm.startPrank(alice);
-        clearingHouse.openPosition(ETH_PERP, true, size, 0);
+        clearingHouse.openPosition(ETH_PERP, true, size, 0, block.timestamp);
         clearingHouse.addMargin(ETH_PERP, 250 * USDC_UNIT);
 
-        clearingHouse.openPosition(ETH_PERP, true, size, 0);
+        clearingHouse.openPosition(ETH_PERP, true, size, 0, block.timestamp);
         clearingHouse.addMargin(ETH_PERP, 250 * USDC_UNIT);
 
-        clearingHouse.openPosition(ETH_PERP, true, size, 0);
+        clearingHouse.openPosition(ETH_PERP, true, size, 0, block.timestamp);
         clearingHouse.addMargin(ETH_PERP, 250 * USDC_UNIT);
         vm.stopPrank();
 
@@ -175,7 +175,7 @@ contract VAMMEdgeCaseTest is BaseTest {
         // A single prank, so the ClearingHouse prank below for pokeFunding does not collide with it
         // now that the open (which reserves its own loss at the index) goes through.
         vm.prank(alice);
-        try clearingHouse.openPosition(ETH_PERP, true, ethQty(150), 0) {
+        try clearingHouse.openPosition(ETH_PERP, true, ethQty(150), 0, block.timestamp) {
             skipTime(1 hours);
 
             uint256 fundingBefore = vamm.cumulativeLongPayPerUnitX18();
@@ -246,7 +246,7 @@ contract VAMMEdgeCaseTest is BaseTest {
         vm.startPrank(alice);
 
         // Try to buy almost all base
-        try clearingHouse.openPosition(ETH_PERP, true, ethQty(900), 0) {
+        try clearingHouse.openPosition(ETH_PERP, true, ethQty(900), 0, block.timestamp) {
             (uint256 baseReserve, uint256 quoteReserve) = vamm.getReserves();
             assertTrue(baseReserve > 0, "Base reserve should never be 0");
             assertTrue(quoteReserve > 0, "Quote reserve should never be 0");

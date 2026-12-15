@@ -49,9 +49,9 @@ contract AuditFixesPart2LiquidationImpactTest is BaseTest {
     function _openLongAtMaintenanceEdge(uint128 size) internal returns (uint256 netDeposit) {
         fundAndDeposit(longAcct, 100_000 * USDC_UNIT);
         vm.startPrank(longAcct);
-        clearingHouse.openPosition(ETH_PERP, true, 1 ether, 0);
+        clearingHouse.openPosition(ETH_PERP, true, 1 ether, 0, block.timestamp);
         clearingHouse.addMargin(ETH_PERP, 8_000 * USDC_UNIT);
-        clearingHouse.openPosition(ETH_PERP, true, size - 1 ether, 0);
+        clearingHouse.openPosition(ETH_PERP, true, size - 1 ether, 0, block.timestamp);
         uint256 free = getCollateralBalance(longAcct) - clearingHouse._totalReservedMargin(longAcct);
         clearingHouse.withdraw(address(usdc), free);
         vm.stopPrank();
@@ -87,7 +87,7 @@ contract AuditFixesPart2LiquidationImpactTest is BaseTest {
         fundAndDeposit(shortAcct, shortIn);
         (uint256 xs, uint256 ys) = getReserves();
         vm.prank(shortAcct);
-        clearingHouse.openPosition(ETH_PERP, false, uint128(_sqrtBase((xs * ys / index) * 1e18) - xs), 0);
+        clearingHouse.openPosition(ETH_PERP, false, uint128(_sqrtBase((xs * ys / index) * 1e18) - xs), 0, block.timestamp);
         // What the long's equity is short of the maintenance margin: the only loss beyond its
         // balance that bounded fills can produce.
         uint256 mm = (_absSize(longAcct) * index / 1e18) * H_MMR / 10_000;
@@ -108,13 +108,13 @@ contract AuditFixesPart2LiquidationImpactTest is BaseTest {
             if (fill < worstFill) worstFill = fill;
             // the short account buys back the filled size, which restores the mark for the next call
             vm.prank(shortAcct);
-            clearingHouse.closePosition(ETH_PERP, uint128(filled), 0);
+            clearingHouse.closePosition(ETH_PERP, uint128(filled), 0, block.timestamp);
         }
         assertEq(getPosition(longAcct).size, 0, "long fully liquidated");
         uint256 rest = _absSize(shortAcct);
         if (rest > 0) {
             vm.prank(shortAcct);
-            clearingHouse.closePosition(ETH_PERP, uint128(rest), 0);
+            clearingHouse.closePosition(ETH_PERP, uint128(rest), 0, block.timestamp);
         }
 
         uint256 fundAfter = _fundTracked();
@@ -136,11 +136,11 @@ contract AuditFixesPart2LiquidationImpactTest is BaseTest {
         // The open reserves the initial margin plus its own loss at the index.
         fundAndDeposit(alice, 40_000 * USDC_UNIT);
         vm.prank(alice);
-        clearingHouse.openPosition(ETH_PERP, false, size, 0);
+        clearingHouse.openPosition(ETH_PERP, false, size, 0, block.timestamp);
         // a buyer returns the mark to the index; the index then rises past alice's maintenance edge
         fundAndDeposit(bob, 100_000 * USDC_UNIT);
         vm.prank(bob);
-        clearingHouse.openPosition(ETH_PERP, true, size, 0);
+        clearingHouse.openPosition(ETH_PERP, true, size, 0, block.timestamp);
         uint256 index = 2_100 ether;
         setOraclePrice(index);
         assertTrue(isLiquidatable(alice));
@@ -168,7 +168,7 @@ contract AuditFixesPart2LiquidationImpactTest is BaseTest {
         fundAndDeposit(shortAcct, 100_000 * USDC_UNIT);
         (uint256 x, uint256 y) = getReserves();
         vm.prank(shortAcct);
-        clearingHouse.openPosition(ETH_PERP, false, uint128(_sqrtBase((x * y / index) * 1e18) - x), 0);
+        clearingHouse.openPosition(ETH_PERP, false, uint128(_sqrtBase((x * y / index) * 1e18) - x), 0, block.timestamp);
 
         uint256 liqBefore = getCollateralBalance(liquidator);
         vm.prank(liquidator);
@@ -182,7 +182,7 @@ contract AuditFixesPart2LiquidationImpactTest is BaseTest {
         // After the mark is restored, a keeper that sizes the call to exactly the bound (as an
         // off-chain bot would) is treated as capped: the remainder check does not revert it.
         vm.prank(shortAcct);
-        clearingHouse.closePosition(ETH_PERP, uint128(filled), 0);
+        clearingHouse.closePosition(ETH_PERP, uint128(filled), 0, block.timestamp);
         uint256 sizeBefore = _absSize(longAcct);
         uint256 maxBase = _boundSizeClosingLong(index);
         assertLt(maxBase, sizeBefore);

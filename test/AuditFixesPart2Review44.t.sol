@@ -54,7 +54,7 @@ contract AuditFixesPart2Review44Test is BaseTest {
         assertFalse(vamm.swapsPaused(), "registry unpause did not reach the vAMM");
 
         vm.prank(alice);
-        clearingHouse.closePosition(ETH_PERP, LONG_SIZE, 0);
+        clearingHouse.closePosition(ETH_PERP, LONG_SIZE, 0, block.timestamp);
         assertEq(clearingHouse.getPosition(alice, ETH_PERP).size, 0, "close failed");
     }
 

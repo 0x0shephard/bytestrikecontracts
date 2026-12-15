@@ -70,7 +70,7 @@ contract AuditFixesPart2Rescan8Test is BaseTest {
 
         fundAndDeposit(alice, 10_000 * USDC_UNIT);
         vm.prank(alice);
-        clearingHouse.openPosition(ETH_PERP, true, 1e18, 0);
+        clearingHouse.openPosition(ETH_PERP, true, 1e18, 0, block.timestamp);
         uint256 stranded = clearingHouse.pendingTradeFees(address(wrongRouter), address(usdc));
         assertGt(stranded, 0, "fee was not recorded as pending");
         vm.expectRevert(bytes("FR: not CH"));

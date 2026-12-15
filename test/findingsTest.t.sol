@@ -61,7 +61,7 @@ contract AuditFindingsTest is BaseTest {
 
         // Try to open position - capture if it reverts or succeeds
         bool success;
-        try clearingHouse.openPosition(ETH_PERP, true, positionSize, 0) {
+        try clearingHouse.openPosition(ETH_PERP, true, positionSize, 0, block.timestamp) {
             success = true;
         } catch {
             success = false;
@@ -104,7 +104,7 @@ contract AuditFindingsTest is BaseTest {
         vm.startPrank(attacker);
 
         bool success;
-        try clearingHouse.openPosition(ETH_PERP, true, positionSize, 0) {
+        try clearingHouse.openPosition(ETH_PERP, true, positionSize, 0, block.timestamp) {
             success = true;
         } catch {
             success = false;
@@ -150,7 +150,7 @@ contract AuditFindingsTest is BaseTest {
         vm.startPrank(alice);
 
         // This should work - alice has enough
-        clearingHouse.openPosition(ETH_PERP, true, 1 ether, 0);
+        clearingHouse.openPosition(ETH_PERP, true, 1 ether, 0, block.timestamp);
 
         vm.stopPrank();
 
@@ -168,7 +168,7 @@ contract AuditFindingsTest is BaseTest {
         vm.startPrank(attacker);
 
         bool attackerSuccess;
-        try clearingHouse.openPosition(ETH_PERP, true, 1 ether, 0) {
+        try clearingHouse.openPosition(ETH_PERP, true, 1 ether, 0, block.timestamp) {
             attackerSuccess = true;
         } catch {
             attackerSuccess = false;
@@ -209,7 +209,7 @@ contract AuditFindingsTest is BaseTest {
 
         vm.startPrank(alice);
         uint256 minMargin = 100 * USDC_UNIT;
-        clearingHouse.openPosition(ETH_PERP, true, positionSize, 0);
+        clearingHouse.openPosition(ETH_PERP, true, positionSize, 0, block.timestamp);
         clearingHouse.addMargin(ETH_PERP, minMargin);
         vm.stopPrank();
 
@@ -230,7 +230,7 @@ contract AuditFindingsTest is BaseTest {
         // Bob trades to move mark price down
         fundAndDeposit(bob, 100000 * USDC_UNIT);
         vm.startPrank(bob);
-        clearingHouse.openPosition(ETH_PERP, false, 100 ether, 0);
+        clearingHouse.openPosition(ETH_PERP, false, 100 ether, 0, block.timestamp);
         clearingHouse.addMargin(ETH_PERP, 50000 * USDC_UNIT);
         vm.stopPrank();
 
@@ -238,7 +238,7 @@ contract AuditFindingsTest is BaseTest {
         // Loss = 1 ETH * ($2000 - $1000) = ~$1000 loss
         // But her margin is only ~$100-200
         vm.prank(alice);
-        clearingHouse.closePosition(ETH_PERP, positionSize, 0);
+        clearingHouse.closePosition(ETH_PERP, positionSize, 0, block.timestamp);
 
         IClearingHouse.PositionView memory posAfter = clearingHouse.getPosition(alice, ETH_PERP);
         uint256 totalCollateralAfter = vault.getAccountCollateralValueX18(alice);
@@ -301,7 +301,7 @@ contract AuditFindingsTest is BaseTest {
         vm.startPrank(attacker);
 
         bool success;
-        try clearingHouse.openPosition(ETH_PERP, true, positionSize, 0) {
+        try clearingHouse.openPosition(ETH_PERP, true, positionSize, 0, block.timestamp) {
             success = true;
         } catch {
             success = false;
@@ -342,7 +342,7 @@ contract AuditFindingsTest is BaseTest {
         fundAndDeposit(alice, 2000 * USDC_UNIT);
 
         vm.startPrank(alice);
-        clearingHouse.openPosition(ETH_PERP, true, 5 ether, 0);
+        clearingHouse.openPosition(ETH_PERP, true, 5 ether, 0, block.timestamp);
         clearingHouse.addMargin(ETH_PERP, 500 * USDC_UNIT);
         vm.stopPrank();
 
@@ -361,7 +361,7 @@ contract AuditFindingsTest is BaseTest {
         fundAndDeposit(liquidator, 1000000 * USDC_UNIT);
 
         vm.startPrank(liquidator);
-        clearingHouse.openPosition(ETH_PERP, false, 200 ether, 0);
+        clearingHouse.openPosition(ETH_PERP, false, 200 ether, 0, block.timestamp);
         clearingHouse.addMargin(ETH_PERP, 500000 * USDC_UNIT);
         vm.stopPrank();
 
@@ -627,7 +627,7 @@ contract AuditFindingsTest is BaseTest {
         vm.startPrank(alice);
         // Reverts: the reserve, which includes the self-inflicted loss, exceeds her collateral
         vm.expectRevert(ClearingHouse.InsufficientQuoteCollateral.selector);
-        clearingHouse.openPosition(ETH_PERP, false, size, 0);
+        clearingHouse.openPosition(ETH_PERP, false, size, 0, block.timestamp);
         vm.stopPrank();
     }
 
@@ -663,7 +663,7 @@ contract AuditFindingsTest is BaseTest {
         uint128 seed = ethQty(1);
         (, uint256 quoteReserveBefore) = getReserves();
         vm.prank(alice);
-        clearingHouse.openPosition(ETH_PERP, true, seed, 0);
+        clearingHouse.openPosition(ETH_PERP, true, seed, 0, block.timestamp);
         (, uint256 quoteReserveAfter) = getReserves();
         uint256 seedMargin = clearingHouse.getPosition(alice, ETH_PERP).margin;
         // Each slice reserves its risk-priced IMR plus its own loss at the index (finding 40, part 2).
@@ -681,7 +681,7 @@ contract AuditFindingsTest is BaseTest {
         // covers the IMR check. The user's explicit addMargin plus the allocations should
         // determine total margin; no silent extra is pulled.
         (, quoteReserveBefore) = getReserves();
-        clearingHouse.openPosition(ETH_PERP, true, size - seed, 0);
+        clearingHouse.openPosition(ETH_PERP, true, size - seed, 0, block.timestamp);
         (, quoteReserveAfter) = getReserves();
         vm.stopPrank();
 
@@ -827,12 +827,12 @@ contract AuditFindingsTest is BaseTest {
         uint128 bobSize = ethQty(5);
 
         vm.startPrank(alice);
-        clearingHouse.openPosition(ETH_PERP, true, aliceSize, 0);
+        clearingHouse.openPosition(ETH_PERP, true, aliceSize, 0, block.timestamp);
         clearingHouse.addMargin(ETH_PERP, 50_000 * USDC_UNIT);
         vm.stopPrank();
 
         vm.startPrank(bob);
-        clearingHouse.openPosition(ETH_PERP, false, bobSize, 0);
+        clearingHouse.openPosition(ETH_PERP, false, bobSize, 0, block.timestamp);
         clearingHouse.addMargin(ETH_PERP, 50_000 * USDC_UNIT);
         vm.stopPrank();
 

@@ -62,7 +62,7 @@ contract AuditFixesPart2Review49Test is BaseTest {
         openLongPosition(alice, LONG_SIZE, 0);
 
         vm.prank(alice);
-        clearingHouse.openPosition(MARKET_B, true, 1, 0);
+        clearingHouse.openPosition(MARKET_B, true, 1, 0, block.timestamp);
         openWithMargin(dave, MARKET_B, false, DAVE_SHORT, 0, 2_000e18);
 
         uint256 lastIdx = clearingHouse.getPosition(alice, MARKET_B).lastFundingReceiveIndex;
@@ -71,7 +71,7 @@ contract AuditFixesPart2Review49Test is BaseTest {
         uint256 per100s = vammB.currentCumulativeLongReceivePerUnitX18() - lastIdx;
         vm.warp(t0 + (15e17 * 100) / per100s);
         vm.prank(dave);
-        clearingHouse.closePosition(MARKET_B, DAVE_SHORT, 0);
+        clearingHouse.closePosition(MARKET_B, DAVE_SHORT, 0, block.timestamp);
 
         assertEq(vammB.totalShortOI(), 0, "B still has shorts");
         uint256 perUnit = vammB.cumulativeLongReceivePerUnitX18() - lastIdx;
@@ -105,7 +105,7 @@ contract AuditFixesPart2Review49Test is BaseTest {
         fundAndDeposit(dave, 50_000e18);
         openLongPosition(alice, LONG_SIZE, 0);
         vm.prank(alice);
-        clearingHouse.openPosition(MARKET_B, true, 1, 0);
+        clearingHouse.openPosition(MARKET_B, true, 1, 0, block.timestamp);
         openWithMargin(dave, MARKET_B, false, DAVE_SHORT, 0, 2_000e18);
 
         uint256 lastIdx = clearingHouse.getPosition(alice, MARKET_B).lastFundingReceiveIndex;
@@ -114,7 +114,7 @@ contract AuditFixesPart2Review49Test is BaseTest {
         uint256 per100s = vammB.currentCumulativeLongReceivePerUnitX18() - lastIdx;
         vm.warp(t0 + (15e17 * 100) / per100s);
         vm.prank(dave);
-        clearingHouse.closePosition(MARKET_B, DAVE_SHORT, 0);
+        clearingHouse.closePosition(MARKET_B, DAVE_SHORT, 0, block.timestamp);
 
         _setQuoteHaircut(100);
         setOraclePrice(1_700e18);

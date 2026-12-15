@@ -68,12 +68,12 @@ contract AuditFixesPart2Review12Test is BaseTest {
     function test_PausedSiblingPendingFundingNotDrawnForPenalty() public {
         fundAndDeposit(alice, 10_000e18);
         vm.startPrank(alice);
-        clearingHouse.openPosition(MARKET_B, false, SIZE_B, 0);
+        clearingHouse.openPosition(MARKET_B, false, SIZE_B, 0, block.timestamp);
         clearingHouse.addMargin(MARKET_B, SPARE_B);
         vm.stopPrank();
         fundAndDeposit(carol, 10_000e18);
         vm.prank(carol);
-        clearingHouse.openPosition(MARKET_B, true, 5e18, 0);
+        clearingHouse.openPosition(MARKET_B, true, 5e18, 0, block.timestamp);
         assertLt(vammB.getMarkPrice(), oracleB.getPrice());
 
         for (uint256 i = 0; i < FUNDING_HOURS; i++) {
@@ -97,13 +97,13 @@ contract AuditFixesPart2Review12Test is BaseTest {
         assertFalse(clearingHouse.isLiquidatable(alice, MARKET_B), "B liquidatable before");
 
         vm.startPrank(alice);
-        clearingHouse.openPosition(ETH_PERP, true, 10e18, 0);
+        clearingHouse.openPosition(ETH_PERP, true, 10e18, 0, block.timestamp);
         clearingHouse.withdraw(address(usdc), _freeCollateral(alice));
         vm.stopPrank();
 
         fundAndDeposit(bob, 100_000e18);
         vm.prank(bob);
-        clearingHouse.openPosition(ETH_PERP, false, 30e18, 0);
+        clearingHouse.openPosition(ETH_PERP, false, 30e18, 0, block.timestamp);
         setOraclePrice(INDEX_A);
         assertTrue(clearingHouse.isLiquidatable(alice, ETH_PERP), "A not liquidatable");
         assertFalse(clearingHouse.isLiquidatable(alice, MARKET_B), "B liquidatable");

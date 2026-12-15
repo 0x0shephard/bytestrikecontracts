@@ -46,7 +46,7 @@ contract AuditFixesPart2SequencerWindowTest is BaseTest {
 
         fundAndDeposit(alice, 2_000e18);
         vm.prank(alice);
-        clearingHouse.openPosition(ETH_PERP, true, 10e18, 0);
+        clearingHouse.openPosition(ETH_PERP, true, 10e18, 0, block.timestamp);
 
         // The sequencer restarts; during its grace period the index falls and Alice cannot top up.
         restartAt = block.timestamp;

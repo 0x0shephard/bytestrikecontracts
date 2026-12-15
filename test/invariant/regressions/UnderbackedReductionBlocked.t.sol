@@ -55,7 +55,7 @@ contract UnderbackedReductionBlockedTest is RegressionBase {
         uint256 size;
         for (size = 140e18; size > 0; size -= 2e18) {
             vm.prank(a);
-            try sys.ch.openPosition(sys.ids[0], false, uint128(size), 0) {
+            try sys.ch.openPosition(sys.ids[0], false, uint128(size), 0, block.timestamp) {
                 break;
             } catch {}
         }
@@ -70,7 +70,7 @@ contract UnderbackedReductionBlockedTest is RegressionBase {
         //    restored; the fund is empty, so their losses are socialized over every USDC balance.
         for (uint256 i = 1; i <= 3; i++) {
             vm.prank(sys.traders[i]);
-            sys.ch.openPosition(sys.ids[1], true, 5e18, 0);
+            sys.ch.openPosition(sys.ids[1], true, 5e18, 0, block.timestamp);
             _restore(1);
         }
         _setIndex(1, 18_000e18);
@@ -108,7 +108,7 @@ contract UnderbackedReductionBlockedTest is RegressionBase {
         uint256 balBefore = sys.vault.balanceOf(a, usdc);
         uint256 part = _size(a, 0) / 20;
         vm.prank(a);
-        sys.ch.closePosition(sys.ids[0], uint128(part), 0);
+        sys.ch.closePosition(sys.ids[0], uint128(part), 0, block.timestamp);
         assertGt(sys.vault.balanceOf(a, usdc), balBefore, "reduction realized its profit");
     }
 

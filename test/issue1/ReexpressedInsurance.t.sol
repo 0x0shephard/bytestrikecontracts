@@ -82,15 +82,15 @@ contract ReexpressedInsuranceTest is BaseTest {
         _deploySecondMarket();
         fundAndDeposit(alice, 2_000 * USDC_UNIT);
         vm.startPrank(alice);
-        clearingHouse.openPosition(ETH_PERP, true, 4e18, 0);
-        clearingHouse.openPosition(ETH2_PERP, true, 10e18, 0);
+        clearingHouse.openPosition(ETH_PERP, true, 4e18, 0, block.timestamp);
+        clearingHouse.openPosition(ETH2_PERP, true, 10e18, 0, block.timestamp);
         clearingHouse.addMargin(ETH2_PERP, getCollateralBalance(alice) - clearingHouse._totalReservedMargin(alice));
         vm.stopPrank();
 
         fundAndDeposit(bob, 100_000 * USDC_UNIT);
         setOraclePrice(1_800e18);
         vm.prank(bob);
-        clearingHouse.openPosition(ETH_PERP, false, 35e18, 0);
+        clearingHouse.openPosition(ETH_PERP, false, 35e18, 0, block.timestamp);
         setOraclePrice(getMarkPrice());
         assertTrue(isLiquidatable(alice), "alice should be liquidatable");
         MockOracle(marketRegistry.getMarket(ETH2_PERP).oracle).setPrice(1_900e18);
@@ -161,7 +161,7 @@ contract ReexpressedInsuranceTest is BaseTest {
         (uint256 x, uint256 y) = getReserves();
         bobSize = uint128(_sqrtBase((x * y / 1_800e18) * 1e18) - x);
         vm.prank(bob);
-        clearingHouse.openPosition(ETH_PERP, false, bobSize, 0);
+        clearingHouse.openPosition(ETH_PERP, false, bobSize, 0, block.timestamp);
         assertTrue(isLiquidatable(alice), "alice should be liquidatable");
     }
 
@@ -192,7 +192,7 @@ contract ReexpressedInsuranceTest is BaseTest {
         assertEq(fromInsurance, drawn, "insurance statistic differs from the draw");
 
         vm.prank(bob);
-        clearingHouse.closePosition(ETH_PERP, bobSize, 0);
+        clearingHouse.closePosition(ETH_PERP, bobSize, 0, block.timestamp);
         // Execution and entry prices round per trade, which can leave a few wei of PnL unbacked. The
         // vAMM fee used to leave a surplus in the vault that hid this; it is now 0 (finding 16).
         assertGe(usdc.balanceOf(address(vault)) + 1e6, _sumBalances(), "balances backed by vault tokens");
@@ -230,9 +230,9 @@ contract ReexpressedInsuranceTest is BaseTest {
         fundAndDeposit(alice, 1_250e18);
         fundAndDeposit(carol, 100_000e18);
         vm.prank(alice);
-        clearingHouse.openPosition(ETH_PERP, true, 10e18, 0);
+        clearingHouse.openPosition(ETH_PERP, true, 10e18, 0, block.timestamp);
         vm.prank(carol);
-        clearingHouse.openPosition(ETH_PERP, false, 1e18, 0);
+        clearingHouse.openPosition(ETH_PERP, false, 1e18, 0, block.timestamp);
 
         uint256 t = block.timestamp;
         for (uint256 i; i < 40; i++) {

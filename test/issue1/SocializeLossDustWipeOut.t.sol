@@ -114,12 +114,12 @@ contract SocializeLossDustWipeOutTest is BaseTest {
         _deposit6(alice, 12_000e6);
         _deposit6(bob, 400_000e6);
         vm.startPrank(alice);
-        clearingHouse.openPosition(MARKET_A, true, 20e18, 0);
-        clearingHouse.openPosition(MARKET_B, true, 20e18, 0);
+        clearingHouse.openPosition(MARKET_A, true, 20e18, 0, block.timestamp);
+        clearingHouse.openPosition(MARKET_B, true, 20e18, 0, block.timestamp);
         vm.stopPrank();
         vm.startPrank(bob);
-        clearingHouse.openPosition(MARKET_A, false, 20e18, 0);
-        clearingHouse.openPosition(MARKET_B, false, 20e18, 0);
+        clearingHouse.openPosition(MARKET_A, false, 20e18, 0, block.timestamp);
+        clearingHouse.openPosition(MARKET_B, false, 20e18, 0, block.timestamp);
         vm.stopPrank();
 
         // Longs pay funding to shorts, exceeding Alice's balance on both markets
@@ -134,8 +134,8 @@ contract SocializeLossDustWipeOutTest is BaseTest {
         }
 
         vm.startPrank(bob);
-        clearingHouse.closePosition(MARKET_A, 20e18, 0);
-        clearingHouse.closePosition(MARKET_B, 20e18, 0);
+        clearingHouse.closePosition(MARKET_A, 20e18, 0, block.timestamp);
+        clearingHouse.closePosition(MARKET_B, 20e18, 0, block.timestamp);
         uint256 bobBal = vault.balanceOf(bob, address(usdc6));
         clearingHouse.withdraw(address(usdc6), bobBal);
         vm.stopPrank();

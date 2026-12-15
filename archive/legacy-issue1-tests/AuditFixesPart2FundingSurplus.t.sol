@@ -39,11 +39,11 @@ contract AuditFixesPart2FundingSurplusTest is BaseTest {
         fundAndDeposit(carol, 1_000e18);
         fundAndDeposit(dave, 1_000e18);
         vm.prank(alice);
-        clearingHouse.openPosition(ETH_PERP, true, 10e18, 0);
+        clearingHouse.openPosition(ETH_PERP, true, 10e18, 0, block.timestamp);
         vm.prank(carol);
-        clearingHouse.openPosition(ETH_PERP, false, 0.01e18, 0);
+        clearingHouse.openPosition(ETH_PERP, false, 0.01e18, 0, block.timestamp);
         vm.prank(dave);
-        clearingHouse.openPosition(ETH_PERP, true, 0.01e18, 0);
+        clearingHouse.openPosition(ETH_PERP, true, 0.01e18, 0, block.timestamp);
         setOraclePrice(1_960e18);
     }
 

@@ -238,9 +238,9 @@ contract AuditFixesPart2Round32_45QuoteOutageTest is BaseTest {
         fundAndDeposit(alice, 100_000 * USDC_UNIT);
         fundAndDeposit(carol, 100_000 * USDC_UNIT);
         vm.prank(alice);
-        clearingHouse.openPosition(ETH_PERP, true, 10 ether, 0);
+        clearingHouse.openPosition(ETH_PERP, true, 10 ether, 0, block.timestamp);
         vm.prank(carol);
-        clearingHouse.openPosition(ETH_PERP, false, 10 ether, 0);
+        clearingHouse.openPosition(ETH_PERP, false, 10 ether, 0, block.timestamp);
 
         underlying = new MultiAssetOracle();
         underlying.setMarketRegistry(address(marketRegistry));
@@ -624,9 +624,9 @@ contract AuditFixesPart2Round32_45PublisherGasTest is BaseTest {
         );
         vm.stopPrank();
         vm.prank(alice);
-        clearingHouse.openPosition(marketId, true, 2 ether, 0);
+        clearingHouse.openPosition(marketId, true, 2 ether, 0, block.timestamp);
         vm.prank(bob);
-        clearingHouse.openPosition(marketId, false, 1 ether, 0);
+        clearingHouse.openPosition(marketId, false, 1 ether, 0, block.timestamp);
     }
 
     function _publishGas() internal returns (uint256 used) {

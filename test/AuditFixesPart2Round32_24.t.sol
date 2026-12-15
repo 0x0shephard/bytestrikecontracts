@@ -16,10 +16,10 @@ contract Round32Finding24Test is BaseTest {
     function _openFullyAllocated() internal {
         fundAndDeposit(alice, 2_000e18);
         vm.prank(alice);
-        clearingHouse.openPosition(ETH_PERP, true, SIZE, 0);
+        clearingHouse.openPosition(ETH_PERP, true, SIZE, 0, block.timestamp);
         fundAndDeposit(bob, 5_000e18);
         vm.prank(bob);
-        clearingHouse.openPosition(ETH_PERP, false, 1e18, 0);
+        clearingHouse.openPosition(ETH_PERP, false, 1e18, 0, block.timestamp);
         uint256 free = getCollateralBalance(alice) - clearingHouse._totalReservedMargin(alice);
         vm.prank(alice);
         clearingHouse.withdraw(address(usdc), free);

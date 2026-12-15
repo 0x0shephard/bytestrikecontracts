@@ -36,8 +36,8 @@ contract AuditFixesPart2VammFeeTest is BaseTest {
         uint256 markBefore = getMarkPrice();
         fundAndDeposit(alice, 50_000 * USDC_UNIT);
         vm.startPrank(alice);
-        clearingHouse.openPosition(ETH_PERP, true, 10 ether, 0);
-        clearingHouse.closePosition(ETH_PERP, 10 ether, 0);
+        clearingHouse.openPosition(ETH_PERP, true, 10 ether, 0, block.timestamp);
+        clearingHouse.closePosition(ETH_PERP, 10 ether, 0, block.timestamp);
         vm.stopPrank();
 
         assertEq(vamm.totalLongOI(), 0);

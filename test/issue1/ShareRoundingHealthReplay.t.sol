@@ -104,24 +104,24 @@ contract ShareRoundingHealthReplayTest is BaseTest {
         _deposit6(bob, 100_000e6);
         _deposit6(carol, 20_000e6);
         vm.prank(alice);
-        clearingHouse.openPosition(MARKET_6, true, 20e18, 0);
+        clearingHouse.openPosition(MARKET_6, true, 20e18, 0, block.timestamp);
         oracle6.setPrice(1_500e18);
         vm.prank(bob);
-        clearingHouse.openPosition(MARKET_6, false, 150e18, 0);
+        clearingHouse.openPosition(MARKET_6, false, 150e18, 0, block.timestamp);
         liquidateFully(alice, MARKET_6, bob);
         assertLt(vault.lossIndex(address(usdc6)), 1e27, "lossIndex did not drop below RAY");
 
         vm.prank(bob);
-        clearingHouse.closePosition(MARKET_6, 150e18, 0);
+        clearingHouse.closePosition(MARKET_6, 150e18, 0, block.timestamp);
         oracle6.setPrice(2_000e18);
 
         _deposit6(victim, 2_500e6);
         vm.prank(victim);
-        clearingHouse.openPosition(MARKET_6, true, 10e18, 0);
+        clearingHouse.openPosition(MARKET_6, true, 10e18, 0, block.timestamp);
         vm.prank(bob);
-        clearingHouse.openPosition(MARKET_6, true, 80e18, 0);
+        clearingHouse.openPosition(MARKET_6, true, 80e18, 0, block.timestamp);
         vm.prank(carol);
-        clearingHouse.openPosition(MARKET_6, false, 10e18, 0);
+        clearingHouse.openPosition(MARKET_6, false, 10e18, 0, block.timestamp);
         oracle6.setPrice(2_150e18);
         clearingHouse.settleFunding(MARKET_6, carol);
 

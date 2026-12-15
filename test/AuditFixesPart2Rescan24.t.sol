@@ -19,7 +19,7 @@ contract AuditFixesPart2Rescan24Test is BaseTest {
         vm.prank(alice);
         usdc.approve(address(vault), type(uint256).max);
         vm.prank(alice);
-        clearingHouse.openPosition(ETH_PERP, true, ALICE_SIZE, 0);
+        clearingHouse.openPosition(ETH_PERP, true, ALICE_SIZE, 0, block.timestamp);
         uint256 initialFree = vault.balanceOf(alice, address(usdc)) - clearingHouse._totalReservedMargin(alice);
         vm.prank(alice);
         clearingHouse.withdraw(address(usdc), initialFree);
@@ -42,7 +42,7 @@ contract AuditFixesPart2Rescan24Test is BaseTest {
 
         // A second account pushes the mark up; the index and Alice's equity are unchanged.
         vm.prank(bob);
-        clearingHouse.openPosition(ETH_PERP, true, BOB_SIZE, 0);
+        clearingHouse.openPosition(ETH_PERP, true, BOB_SIZE, 0, block.timestamp);
         assertGt(vamm.getMarkPrice(), oldMark, "mark did not rise");
 
         vm.prank(alice);
@@ -76,7 +76,7 @@ contract AuditFixesPart2Rescan24Test is BaseTest {
 
         // Closing the position ends the lock and releases its margin.
         vm.prank(alice);
-        clearingHouse.closePosition(ETH_PERP, ALICE_SIZE, 0);
+        clearingHouse.closePosition(ETH_PERP, ALICE_SIZE, 0, block.timestamp);
         (locked, lockedSize) = clearingHouse.marginLocks(alice, ETH_PERP);
         assertEq(locked, 0, "lock outlived the position");
         assertEq(lockedSize, 0);

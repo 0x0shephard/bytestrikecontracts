@@ -8,6 +8,7 @@ import {ClearingHouse} from "../src/ClearingHouse.sol";
 import {vAMM} from "../src/vAMM.sol";
 import {IClearingHouse} from "../src/Interfaces/IClearingHouse.sol";
 import {ChainGuard} from "./ChainGuard.sol";
+import {SeedLimits} from "./SeedLimits.sol";
 
 interface IPriceOracleView {
     function getPrice() external view returns (uint256);
@@ -71,7 +72,7 @@ contract DiagnoseB200Liquidatable is Script {
         console.log("  minPositionSize:", minPositionSize);
 
         vm.prank(trader);
-        try IClearingHouse(CH).openPosition(spec.marketId, true, uint128(TEST_SIZE), 0) {
+        try IClearingHouse(CH).openPosition(spec.marketId, true, uint128(TEST_SIZE), 0, SeedLimits.deadline()) {
             console.log("  long 1e18 simulation: OK");
         } catch (bytes memory reason) {
             console.log("  long 1e18 simulation: REVERT");
@@ -79,7 +80,7 @@ contract DiagnoseB200Liquidatable is Script {
         }
 
         vm.prank(trader);
-        try IClearingHouse(CH).openPosition(spec.marketId, false, uint128(TEST_SIZE), 0) {
+        try IClearingHouse(CH).openPosition(spec.marketId, false, uint128(TEST_SIZE), 0, SeedLimits.deadline()) {
             console.log("  short 1e18 simulation: OK");
         } catch (bytes memory reason) {
             console.log("  short 1e18 simulation: REVERT");

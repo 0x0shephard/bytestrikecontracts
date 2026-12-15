@@ -76,16 +76,16 @@ contract AuditFixesPart2Review59dTest is BaseTest {
         // alice opens a 10 ETH long and a 1 unit long on Z and keeps the rest of her deposit free
         fundAndDeposit(alice, 20_000e18);
         vm.startPrank(alice);
-        clearingHouse.openPosition(ETH_PERP, true, ALICE_SIZE, 0);
-        clearingHouse.openPosition(MARKET_Z, true, ALICE_Z_SIZE, 0);
+        clearingHouse.openPosition(ETH_PERP, true, ALICE_SIZE, 0, block.timestamp);
+        clearingHouse.openPosition(MARKET_Z, true, ALICE_Z_SIZE, 0, block.timestamp);
         vm.stopPrank();
 
         // bob buys ETH and carol sells a little, so the mark sits above the index and longs pay funding
         vm.prank(bob);
-        clearingHouse.openPosition(ETH_PERP, true, 100e18, 0);
+        clearingHouse.openPosition(ETH_PERP, true, 100e18, 0, block.timestamp);
         _topUpMargin(bob, ETH_PERP, 100_000e18);
         vm.prank(carol);
-        clearingHouse.openPosition(ETH_PERP, false, 1e18, 0);
+        clearingHouse.openPosition(ETH_PERP, false, 1e18, 0, block.timestamp);
         setOraclePrice(INDEX);
         clearingHouse.settleFunding(ETH_PERP, keeper);
 

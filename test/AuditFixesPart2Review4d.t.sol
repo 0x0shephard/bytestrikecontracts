@@ -70,8 +70,8 @@ contract AuditFixesPart2Review4dTest is BaseTest {
         // alice opens a 50 ETH long and a 10 unit long on Z, and keeps SPARE of free collateral
         fundAndDeposit(alice, 20_000e18);
         vm.startPrank(alice);
-        clearingHouse.openPosition(ETH_PERP, true, ALICE_SIZE, 0);
-        clearingHouse.openPosition(MARKET_Z, true, ALICE_Z_SIZE, 0);
+        clearingHouse.openPosition(ETH_PERP, true, ALICE_SIZE, 0, block.timestamp);
+        clearingHouse.openPosition(MARKET_Z, true, ALICE_Z_SIZE, 0, block.timestamp);
         vm.stopPrank();
         uint256 excess = _free() - SPARE;
         vm.prank(alice);
@@ -83,7 +83,7 @@ contract AuditFixesPart2Review4dTest is BaseTest {
         (uint256 x, uint256 y) = getReserves();
         uint256 xTarget = _sqrtBase((x * y / INDEX) * 1e18);
         vm.prank(bob);
-        clearingHouse.openPosition(ETH_PERP, false, uint128(xTarget - x), 0);
+        clearingHouse.openPosition(ETH_PERP, false, uint128(xTarget - x), 0, block.timestamp);
         assertTrue(isLiquidatable(alice), "ETH long not liquidatable");
     }
 
@@ -100,14 +100,14 @@ contract AuditFixesPart2Review4dTest is BaseTest {
         ok = true;
         if (push > 0) {
             vm.prank(bob);
-            try clearingHouse.openPosition(MARKET_Z, false, uint128(push), 0) {}
+            try clearingHouse.openPosition(MARKET_Z, false, uint128(push), 0, block.timestamp) {}
             catch {
                 ok = false;
             }
         }
         if (ok) {
             vm.prank(alice);
-            try clearingHouse.closePosition(MARKET_Z, ALICE_Z_SIZE, 0) {}
+            try clearingHouse.closePosition(MARKET_Z, ALICE_Z_SIZE, 0, block.timestamp) {}
             catch {
                 ok = false;
             }
@@ -131,7 +131,7 @@ contract AuditFixesPart2Review4dTest is BaseTest {
         // one capped liquidation call: the protocol's half stays owed and the long stays liquidatable
         vm.prank(liquidator);
         clearingHouse.liquidate(alice, ETH_PERP, ALICE_SIZE, 0);
-        uint256 owed = getPosition(alice).liquidationPenaltyOwed;
+        uint256 owed = clearingHouse.liquidationPenaltyOwedUnits(alice, ETH_PERP);
         assertGt(owed, 0, "nothing owed");
         assertNotEq(getPosition(alice).size, 0, "closed");
         assertTrue(isLiquidatable(alice), "healthy after one call");
@@ -144,7 +144,7 @@ contract AuditFixesPart2Review4dTest is BaseTest {
             require(price < 2_100e18, "never healthy");
             setOraclePrice(price);
         }
-        assertEq(getPosition(alice).liquidationPenaltyOwed, owed, "episode ended");
+        assertEq(clearingHouse.liquidationPenaltyOwedUnits(alice, ETH_PERP), owed, "episode ended");
         uint256 badDebtBefore = clearingHouse.totalBadDebt();
         uint256 freeBefore = _free();
 
@@ -153,20 +153,20 @@ contract AuditFixesPart2Review4dTest is BaseTest {
         uint256 push = _largestPassingPush();
         uint256 aliceBefore = getCollateralBalance(alice);
         vm.prank(bob);
-        clearingHouse.openPosition(MARKET_Z, false, uint128(push), 0);
+        clearingHouse.openPosition(MARKET_Z, false, uint128(push), 0, block.timestamp);
         vm.prank(alice);
-        clearingHouse.closePosition(MARKET_Z, ALICE_Z_SIZE, 0);
+        clearingHouse.closePosition(MARKET_Z, ALICE_Z_SIZE, 0, block.timestamp);
         uint256 loss = aliceBefore - getCollateralBalance(alice);
 
         // the close lost at most Z's margin plus the free collateral net of the owed share
         assertLe(loss, marginZ + freeBefore - owed, "close spent the owed share");
         assertGe(_free(), owed, "owed share no longer backed by free collateral");
-        assertEq(getPosition(alice).liquidationPenaltyOwed, owed, "episode ended by the close");
+        assertEq(clearingHouse.liquidationPenaltyOwedUnits(alice, ETH_PERP), owed, "episode ended by the close");
 
         // the episode ends at the next settlement and collects the owed share in full
         uint256 routerBefore = usdc.balanceOf(address(feeRouter)) + insuranceFund.totalReceived();
         clearingHouse.settleFunding(ETH_PERP, alice);
-        assertEq(getPosition(alice).liquidationPenaltyOwed, 0, "episode not ended");
+        assertEq(clearingHouse.liquidationPenaltyOwedUnits(alice, ETH_PERP), 0, "episode not ended");
         assertEq(clearingHouse.totalBadDebt(), badDebtBefore, "owed share recorded as bad debt");
         assertGt(usdc.balanceOf(address(feeRouter)) + insuranceFund.totalReceived(), routerBefore, "owed share not routed");
     }

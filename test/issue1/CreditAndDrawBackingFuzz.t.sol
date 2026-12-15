@@ -97,10 +97,10 @@ contract SubRayCreditBackingFuzzTest is BaseTest {
         _dep(alice, 1_000e6);
         for (uint256 i; i < dust % 4; ++i) _dep(alice, 1);
         vm.prank(whale);
-        clearingHouse.openPosition(MARKET_A, false, 10e18, 0);
+        clearingHouse.openPosition(MARKET_A, false, 10e18, 0, block.timestamp);
         vm.startPrank(alice);
-        clearingHouse.openPosition(MARKET_A, true, 1e18, 0);
-        clearingHouse.openPosition(MARKET_B, true, 1e18, 0);
+        clearingHouse.openPosition(MARKET_A, true, 1e18, 0, block.timestamp);
+        clearingHouse.openPosition(MARKET_B, true, 1e18, 0, block.timestamp);
         uint256 res = clearingHouse._totalReservedMargin(alice);
         clearingHouse.addMargin(sink, _value() - res);
         vm.stopPrank();
@@ -200,9 +200,9 @@ contract SurplusDrawKeepsDonorsHealthyFuzzTest is BaseTest {
     ) public {
         fundAndDeposit(alice, 2_000e18);
         vm.startPrank(alice);
-        clearingHouse.openPosition(ETH_PERP, true, 1e18, 0);
-        clearingHouse.openPosition(MARKET_B, true, 1e18, 0);
-        clearingHouse.openPosition(MARKET_C, true, uint128(bound(sizeC, 1e18, 5e18)), 0);
+        clearingHouse.openPosition(ETH_PERP, true, 1e18, 0, block.timestamp);
+        clearingHouse.openPosition(MARKET_B, true, 1e18, 0, block.timestamp);
+        clearingHouse.openPosition(MARKET_C, true, uint128(bound(sizeC, 1e18, 5e18)), 0, block.timestamp);
         uint256 free0 = getCollateralBalance(alice) - clearingHouse._totalReservedMargin(alice);
         clearingHouse.withdraw(address(usdc), free0);
         vm.stopPrank();

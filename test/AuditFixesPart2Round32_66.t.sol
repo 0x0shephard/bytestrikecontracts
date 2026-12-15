@@ -144,10 +144,10 @@ contract AuditFixesPart2Round32_66VaultTest is Test {
         assertEq(vault.balanceOf(router, address(token)), 2, "the amount stays booked");
         _backed(token, router);
 
-        // a larger ledger goes out in two parts
+        // a larger ledger goes out as one part, the budget less the surcharge the whole cost
         vault.seize(alice, other, address(token), 1_000);
         (received, debited) = vault.withdrawWithin(other, address(token), 1_000, other);
-        assertEq(received, 996);
+        assertEq(received, 998);
         assertEq(debited, 1_000);
     }
 
@@ -335,7 +335,7 @@ contract AuditFixesPart2Round32_66SweepTest is BaseTest {
         vm.prank(admin);
         vault.setPause(address(usdc), false, true);
         vm.prank(alice);
-        clearingHouse.openPosition(ETH_PERP, true, 10e18, 0);
+        clearingHouse.openPosition(ETH_PERP, true, 10e18, 0, block.timestamp);
         vm.prank(admin);
         vault.setPause(address(usdc), false, false);
         uint256 fees = clearingHouse.pendingTradeFees(router, address(usdc));

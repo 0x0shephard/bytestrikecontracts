@@ -8,6 +8,7 @@ import {IClearingHouse} from "../src/Interfaces/IClearingHouse.sol";
 import {ICollateralVault} from "../src/Interfaces/ICollateralVault.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {ChainGuard} from "./ChainGuard.sol";
+import {SeedLimits} from "./SeedLimits.sol";
 
 /**
  * @title TestDecimalFix
@@ -69,7 +70,7 @@ contract TestDecimalFix is Script {
         console.log("  Price limit:", priceLimit);
         console.log("");
 
-        try ClearingHouse(CLEARING_HOUSE).openPosition(ETH_PERP_V2, true, size, priceLimit) {
+        try ClearingHouse(CLEARING_HOUSE).openPosition(ETH_PERP_V2, true, size, priceLimit, SeedLimits.deadline()) {
             console.log("SUCCESS: Position opened");
         } catch Error(string memory reason) {
             console.log("FAILED:", reason);

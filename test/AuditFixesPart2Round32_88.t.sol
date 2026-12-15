@@ -47,7 +47,7 @@ contract AuditFixesPart2Round32_88Test is BaseTest {
         _setFee(300);
         vm.prank(alice);
         vm.expectRevert(bytes("slippage"));
-        clearingHouse.openPosition(ETH_PERP, true, SIZE, limit);
+        clearingHouse.openPosition(ETH_PERP, true, SIZE, limit, block.timestamp);
     }
 
     function test_FeeRaisedInFlightRefusesTheShort() public {
@@ -56,7 +56,7 @@ contract AuditFixesPart2Round32_88Test is BaseTest {
         _setFee(300);
         vm.prank(alice);
         vm.expectRevert(bytes("slippage"));
-        clearingHouse.openPosition(ETH_PERP, false, SIZE, limit);
+        clearingHouse.openPosition(ETH_PERP, false, SIZE, limit, block.timestamp);
     }
 
     /// @dev At the fee the limit was set for, the long fills and its quote plus fee stay inside it.
@@ -66,28 +66,28 @@ contract AuditFixesPart2Round32_88Test is BaseTest {
         uint256 fee = Calculations.mulDivRoundingUp(quote, TRADE_FEE_BPS, 10_000);
         assertLe(quote + fee, limit);
         vm.prank(alice);
-        clearingHouse.openPosition(ETH_PERP, true, SIZE, limit);
+        clearingHouse.openPosition(ETH_PERP, true, SIZE, limit, block.timestamp);
         assertEq(getPosition(alice).size, int256(uint256(SIZE)));
         // A limit at the quote alone no longer leaves room for the fee
         uint256 quoteOnly = _longQuote(SIZE);
         vm.prank(alice);
         vm.expectRevert(bytes("slippage"));
-        clearingHouse.openPosition(ETH_PERP, true, SIZE, quoteOnly);
+        clearingHouse.openPosition(ETH_PERP, true, SIZE, quoteOnly, block.timestamp);
     }
 
     /// @dev closePosition applies the same rule: closing a long, the quote net of the fee.
     function test_CloseAppliesTheFeeToTheLimit() public {
         vm.prank(alice);
-        clearingHouse.openPosition(ETH_PERP, true, SIZE, 0);
+        clearingHouse.openPosition(ETH_PERP, true, SIZE, 0, block.timestamp);
         uint256 q = _shortQuote(SIZE);
         uint256 net = q - Calculations.mulDivRoundingUp(q, TRADE_FEE_BPS, 10_000);
         _setFee(300);
         vm.prank(alice);
         vm.expectRevert(bytes("slippage"));
-        clearingHouse.closePosition(ETH_PERP, SIZE, net);
+        clearingHouse.closePosition(ETH_PERP, SIZE, net, block.timestamp);
         _setFee(uint16(TRADE_FEE_BPS));
         vm.prank(alice);
-        clearingHouse.closePosition(ETH_PERP, SIZE, net);
+        clearingHouse.closePosition(ETH_PERP, SIZE, net, block.timestamp);
         assertEq(getPosition(alice).size, 0);
     }
 }

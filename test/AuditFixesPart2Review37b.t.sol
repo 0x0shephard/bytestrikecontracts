@@ -28,9 +28,9 @@ contract AuditFixesPart2Review37bTest is BaseTest {
 
         fundAndDeposit(alice, 20_000e18);
         vm.startPrank(alice);
-        clearingHouse.openPosition(MARKET_Z, true, 10e18, 0);
-        clearingHouse.openPosition(ETH_PERP, true, 5e18, 0);
-        clearingHouse.openPosition(MARKET_C, true, 10e18, 0);
+        clearingHouse.openPosition(MARKET_Z, true, 10e18, 0, block.timestamp);
+        clearingHouse.openPosition(ETH_PERP, true, 5e18, 0, block.timestamp);
+        clearingHouse.openPosition(MARKET_C, true, 10e18, 0, block.timestamp);
         clearingHouse.addMargin(MARKET_Z, 8_800e18);
         clearingHouse.addMargin(ETH_PERP, 700e18);
         vm.stopPrank();
@@ -45,12 +45,12 @@ contract AuditFixesPart2Review37bTest is BaseTest {
         // the ETH index falls 5% and an arbitrageur sells the ETH mark down to it
         setOraclePrice(1_900e18);
         vm.prank(bob);
-        clearingHouse.openPosition(ETH_PERP, false, 30e18, 0);
+        clearingHouse.openPosition(ETH_PERP, false, 30e18, 0, block.timestamp);
 
         // the C index gaps down 15% and C is liquidated past its margin: the account is underbacked
         oracleC.setPrice(1_700e18);
         vm.prank(bob);
-        clearingHouse.openPosition(MARKET_C, false, 90e18, 0);
+        clearingHouse.openPosition(MARKET_C, false, 90e18, 0, block.timestamp);
         vm.prank(liquidator);
         clearingHouse.liquidate(alice, MARKET_C, 10e18, 0);
         assertEq(clearingHouse.getPosition(alice, MARKET_C).size, 0, "C not closed");
@@ -91,7 +91,7 @@ contract AuditFixesPart2Review37bTest is BaseTest {
     function test_FairPartialCloseStillPasses() public {
         // a partial close at the unpushed mark realizes less than its slice's backed share
         vm.prank(alice);
-        clearingHouse.closePosition(MARKET_Z, 5e18, 0);
+        clearingHouse.closePosition(MARKET_Z, 5e18, 0, block.timestamp);
         assertEq(clearingHouse.getPosition(alice, MARKET_Z).size, 5e18);
         assertFalse(clearingHouse.isLiquidatable(alice, ETH_PERP), "ETH liquidatable");
     }
@@ -105,9 +105,9 @@ contract AuditFixesPart2Review37bTest is BaseTest {
             uint256 valueBefore = getCollateralBalance(alice);
             uint256 reservedBefore = _reserved();
             vm.prank(bob);
-            clearingHouse.openPosition(MARKET_Z, false, uint128(push), 0);
+            clearingHouse.openPosition(MARKET_Z, false, uint128(push), 0, block.timestamp);
             vm.prank(alice);
-            try clearingHouse.closePosition(MARKET_Z, 5e18, 0) {
+            try clearingHouse.closePosition(MARKET_Z, 5e18, 0, block.timestamp) {
                 passed++;
                 // the close never lowers value / reserved margin, so the ETH long keeps its backing
                 assertGe(

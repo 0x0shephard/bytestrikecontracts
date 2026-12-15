@@ -32,7 +32,7 @@ contract AuditFixesPart2Review4Test is BaseTest {
     function _openAndGapTo(address user, uint256 index) internal {
         fundAndDeposit(user, 16_000e18);
         vm.prank(user);
-        clearingHouse.openPosition(ETH_PERP, true, ALICE_SIZE, 0);
+        clearingHouse.openPosition(ETH_PERP, true, ALICE_SIZE, 0, block.timestamp);
 
         setOraclePrice(index);
         fundAndDeposit(bob, 200_000e18);
@@ -40,7 +40,7 @@ contract AuditFixesPart2Review4Test is BaseTest {
         uint256 xTarget = _sqrtBase((x * y / index) * 1e18);
         if (xTarget > x) {
             vm.prank(bob);
-            clearingHouse.openPosition(ETH_PERP, false, uint128(xTarget - x), 0);
+            clearingHouse.openPosition(ETH_PERP, false, uint128(xTarget - x), 0, block.timestamp);
         }
     }
 

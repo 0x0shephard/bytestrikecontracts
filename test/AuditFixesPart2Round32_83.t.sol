@@ -25,9 +25,9 @@ contract AuditFixesPart2Round32_83Test is BaseTest {
         fundAndDeposit(alice, 100_000 * USDC_UNIT);
         fundAndDeposit(carol, 100_000 * USDC_UNIT);
         vm.prank(alice);
-        clearingHouse.openPosition(ETH_PERP, true, 10 ether, 0);
+        clearingHouse.openPosition(ETH_PERP, true, 10 ether, 0, block.timestamp);
         vm.prank(carol);
-        clearingHouse.openPosition(ETH_PERP, false, 10 ether, 0);
+        clearingHouse.openPosition(ETH_PERP, false, 10 ether, 0, block.timestamp);
     }
 
     /// @dev Shorts-pay funding for `secs` seconds at a premium of index - mark

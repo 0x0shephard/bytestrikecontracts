@@ -86,13 +86,13 @@ contract AuditFixesPart2Rescan4Test is BaseTest {
         fundAndDeposit(carol, 20_000 * U);
         fundAndDeposit(alice, 16_000 * U);
         vm.startPrank(alice);
-        clearingHouse.openPosition(B_PERP, false, 10e18, 0);
-        clearingHouse.openPosition(ETH_PERP, true, 50e18, 0);
+        clearingHouse.openPosition(B_PERP, false, 10e18, 0, block.timestamp);
+        clearingHouse.openPosition(ETH_PERP, true, 50e18, 0, block.timestamp);
         vm.stopPrank();
         vm.prank(carol);
-        clearingHouse.openPosition(B_PERP, true, 5e18, 0);
+        clearingHouse.openPosition(B_PERP, true, 5e18, 0, block.timestamp);
         vm.prank(bob);
-        clearingHouse.openPosition(B_PERP, false, 40e18, 0);
+        clearingHouse.openPosition(B_PERP, false, 40e18, 0, block.timestamp);
         IClearingHouse.PositionView memory b0 = clearingHouse.getPosition(alice, B_PERP);
         uint256 bIndex0 = (b0.margin + b0.entryPriceX18 * 10) * 10_000 / 10_250 / 10;
         oracleB.setPrice(bIndex0);
@@ -103,7 +103,7 @@ contract AuditFixesPart2Rescan4Test is BaseTest {
         (uint256 x, uint256 y) = getReserves();
         uint256 xTarget = _sqrtBase((x * y / oracle.getPrice()) * 1e18);
         vm.prank(bob);
-        clearingHouse.openPosition(ETH_PERP, false, uint128(xTarget - x), 0);
+        clearingHouse.openPosition(ETH_PERP, false, uint128(xTarget - x), 0, block.timestamp);
     }
 
     function freeValue() public view returns (uint256) {
@@ -125,7 +125,7 @@ contract AuditFixesPart2Rescan4Test is BaseTest {
         clearingHouse.liquidate(alice, ETH_PERP, 50e18, 0);
         IClearingHouse.PositionView memory a = clearingHouse.getPosition(alice, ETH_PERP);
         IClearingHouse.PositionView memory b = clearingHouse.getPosition(alice, B_PERP);
-        emit log_named_uint("owed", a.liquidationPenaltyOwed);
+        emit log_named_uint("owed", clearingHouse.liquidationPenaltyOwedUnits(alice, ETH_PERP));
         emit log_named_uint("A margin", a.margin);
         emit log_named_uint("B margin", b.margin);
         emit log_named_uint("free", freeValue());
@@ -140,7 +140,7 @@ contract AuditFixesPart2Rescan4Test is BaseTest {
         IMarketRegistry.Market memory m = marketRegistry.getMarket(ETH_PERP);
         _setMarketFee(ETH_PERP, m, 0);
         vm.prank(restorer);
-        clearingHouse.openPosition(ETH_PERP, xTarget < x, uint128(xTarget < x ? x - xTarget : xTarget - x), 0);
+        clearingHouse.openPosition(ETH_PERP, xTarget < x, uint128(xTarget < x ? x - xTarget : xTarget - x), 0, block.timestamp);
         _setMarketFee(ETH_PERP, m, m.feeBps);
         uint256 beforePay = vammB.currentCumulativeShortPayPerUnitX18();
         uint256 beforeRecv = vammB.currentCumulativeShortReceivePerUnitX18();
@@ -163,7 +163,7 @@ contract AuditFixesPart2Rescan4Test is BaseTest {
         clearingHouse.depositMargin(ETH_PERP, 1);
         a = clearingHouse.getPosition(alice, ETH_PERP);
         emit log_named_uint("A margin after target settle", a.margin);
-        emit log_named_uint("A owed after target settle", a.liquidationPenaltyOwed);
+        emit log_named_uint("A owed after target settle", clearingHouse.liquidationPenaltyOwedUnits(alice, ETH_PERP));
         oracle.setSymbolPrice("USDC", 999_700_000_000_000_000);
         emit log_named_uint("free after price", vault.getTokenValueX18(address(usdc), vault.balanceOf(alice, address(usdc))) - clearingHouse._totalReservedMargin(alice));
         uint256 absSize = uint256(a.size);
@@ -174,12 +174,9 @@ contract AuditFixesPart2Rescan4Test is BaseTest {
         uint256 topup = (topupX18 + 1e12 - 1) / 1e12;
         emit log_named_uint("topup", topup);
         uint256 badBefore = clearingHouse.totalBadDebt();
-        // The owed share is booked at the haircut value of the protocol's units (finding 4), and the
-        // episode end collects the fewest units worth it after the 1% haircut, but never more than
-        // the units it was booked from. The quote price has fallen since the booking (at par), so
-        // the cap binds: the protocol gets its booked units, the inversion at par.
-        uint256 owedGross = (a.liquidationPenaltyOwed * 10_000 + 9_899) / 9_900;
-        uint256 penaltyUnits = (owedGross * U + 1e18 - 1) / 1e18;
+        // The owed share is held in token units only, and the episode end collects exactly those
+        // units, whatever the quote price has done since the booking.
+        uint256 penaltyUnits = clearingHouse.liquidationPenaltyOwedUnits(alice, ETH_PERP);
         // No settleFunding(B) first: the top-up itself settles the sibling before the episode closes,
         // so the whole owed share is collected against the updated backing.
         vm.recordLogs();
@@ -192,7 +189,7 @@ contract AuditFixesPart2Rescan4Test is BaseTest {
             vammB.currentCumulativeShortPayPerUnitX18(),
             "sibling funding not settled"
         );
-        assertEq(clearingHouse.getPosition(alice, ETH_PERP).liquidationPenaltyOwed, 0);
+        assertEq(clearingHouse.liquidationPenaltyOwedUnits(alice, ETH_PERP), 0);
     }
     function test_SetRiskParams_RejectsFullAllowance() public {
         vm.startPrank(admin);
@@ -287,10 +284,10 @@ contract AuditFixesPart2Rescan4CapTest is Test {
         _fund(alice, 200_000 * UNIT);
         _fund(mover, 2_000_000 * UNIT);
         vm.prank(alice);
-        ch.openPosition(TARGET, true, 400_000e18, 0);
+        ch.openPosition(TARGET, true, 400_000e18, 0, block.timestamp);
         // A counterparty takes the mark back below Alice's entry; the index then falls 7%.
         vm.prank(mover);
-        ch.openPosition(TARGET, false, 797_000e18, 0);
+        ch.openPosition(TARGET, false, 797_000e18, 0, block.timestamp);
         targetOracle.setPrice(1.86e18);
         assertTrue(ch.isLiquidatable(alice, TARGET));
         // Fill bound: index * (1 - (mmr - penalty)), rounded up.

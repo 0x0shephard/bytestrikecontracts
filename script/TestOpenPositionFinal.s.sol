@@ -9,6 +9,7 @@ import {ICollateralVault} from "../src/Interfaces/ICollateralVault.sol";
 import {IVAMM} from "../src/Interfaces/IVAMM.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {ChainGuard} from "./ChainGuard.sol";
+import {SeedLimits} from "./SeedLimits.sol";
 
 /**
  * @title TestOpenPositionFinal
@@ -84,7 +85,8 @@ contract TestOpenPositionFinal is Script {
             MARKET_ID,
             true, // isLong
             positionSize,
-            0 // no price limit
+            0, // no price limit
+            SeedLimits.deadline()
         ) {
             console.log("SUCCESS: Position opened!");
             console.log("");

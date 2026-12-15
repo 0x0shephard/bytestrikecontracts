@@ -51,9 +51,9 @@ contract ReexpressedReview64eTest is BaseTest {
         // alice holds a 1 ETH long on B, a 0.1 ETH long on C and a 30 ETH long on ETH_PERP
         fundAndDeposit(alice, 5_610e18);
         vm.startPrank(alice);
-        clearingHouse.openPosition(MARKET_B, true, SIZE_B, 0);
-        clearingHouse.openPosition(MARKET_C, true, SIZE_C, 0);
-        clearingHouse.openPosition(ETH_PERP, true, ALICE_SIZE, 0);
+        clearingHouse.openPosition(MARKET_B, true, SIZE_B, 0, block.timestamp);
+        clearingHouse.openPosition(MARKET_C, true, SIZE_C, 0, block.timestamp);
+        clearingHouse.openPosition(ETH_PERP, true, ALICE_SIZE, 0, block.timestamp);
         vm.stopPrank();
 
         fundAndDeposit(bob, 100_000e18);
@@ -99,7 +99,7 @@ contract ReexpressedReview64eTest is BaseTest {
         // the ETH index gaps down to 1,800 and bob opens an 84 ETH short that brings the mark to it
         setOraclePrice(GAP_INDEX);
         vm.prank(bob);
-        clearingHouse.openPosition(ETH_PERP, false, BOB_SIZE, 0);
+        clearingHouse.openPosition(ETH_PERP, false, BOB_SIZE, 0, block.timestamp);
 
         // the ETH long's loss exceeds alice's whole balance, so its liquidation leaves her balance at 0
         liquidateFully(alice, ETH_PERP, restorer);
@@ -128,25 +128,28 @@ contract ReexpressedReview64eTest is BaseTest {
         (uint256 x, uint256 y) = vammB.getReserves();
         uint256 xTarget = _sqrtBase((x * y / B_DROP_INDEX) * 1e18);
         vm.prank(bob);
-        clearingHouse.openPosition(MARKET_B, false, uint128(xTarget - x), 0);
+        clearingHouse.openPosition(MARKET_B, false, uint128(xTarget - x), 0, block.timestamp);
         assertTrue(clearingHouse.isLiquidatable(alice, MARKET_B), "B long not liquidatable");
         vm.prank(liquidator);
         clearingHouse.liquidate(alice, MARKET_B, SIZE_B / 2, 0);
-        uint256 owed = clearingHouse.getPosition(alice, MARKET_B).liquidationPenaltyOwed;
+        uint256 owed = clearingHouse.liquidationPenaltyOwedUnits(alice, MARKET_B);
         assertGt(owed, 0, "nothing owed");
         assertGt(clearingHouse.getPosition(alice, MARKET_B).size, 0, "B closed");
         assertTrue(clearingHouse.isLiquidatable(alice, MARKET_B), "B healthy after one call");
 
         _wipeToDust();
-        assertEq(clearingHouse.getPosition(alice, MARKET_B).liquidationPenaltyOwed, owed, "episode ended");
+        assertEq(clearingHouse.liquidationPenaltyOwedUnits(alice, MARKET_B), owed, "episode ended");
 
-        // B recovers on profit alone; the settlement ends its episode, and the owed share, which the dust
-        // balance cannot pay, is dropped (issue 1 redesign: an uncollected protocol share is not bad debt)
+        // B recovers on profit alone; the settlement ends its episode (the running total resets), and
+        // the owed share, which the dust balance cannot pay, stays owed on the open position instead
+        // of being dropped: an episode end that leaves the position open never forgives. It is not
+        // bad debt either.
         _recoverB();
         uint256 badDebtBefore = clearingHouse.totalBadDebt();
         clearingHouse.settleFunding(MARKET_B, alice);
-        assertEq(clearingHouse.getPosition(alice, MARKET_B).liquidationPenaltyOwed, 0, "episode not ended");
-        assertEq(clearingHouse.totalBadDebt(), badDebtBefore, "dropped owed share recorded as bad debt");
+        assertEq(clearingHouse.getPosition(alice, MARKET_B).liquidationPenaltyCharged, 0, "episode not ended");
+        assertEq(clearingHouse.liquidationPenaltyOwedUnits(alice, MARKET_B), owed, "owed share dropped");
+        assertEq(clearingHouse.totalBadDebt(), badDebtBefore, "owed share recorded as bad debt");
         assertEq(getCollateralBalance(alice), 1, "dust balance moved");
     }
 

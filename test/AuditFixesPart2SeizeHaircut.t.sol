@@ -65,8 +65,8 @@ contract AuditFixesPart2SeizeHaircutTest is BaseTest {
     function test_Finding20_liquidationSeizureKeepsOtherMarginsBacked() public {
         fundAndDeposit(alice, 10_000e18);
         vm.startPrank(alice);
-        clearingHouse.openPosition(ETH_PERP, true, 10e18, 0);
-        clearingHouse.openPosition(MARKET_B, true, 20e18, 0);
+        clearingHouse.openPosition(ETH_PERP, true, 10e18, 0, block.timestamp);
+        clearingHouse.openPosition(MARKET_B, true, 20e18, 0, block.timestamp);
         // Keep only what backs the reserved margin at the haircut value.
         uint256 reserved = clearingHouse._totalReservedMargin(alice);
         uint256 keep = (reserved * 10_000 + 9_899) / (10_000 - HAIRCUT_BPS);
@@ -77,7 +77,7 @@ contract AuditFixesPart2SeizeHaircutTest is BaseTest {
         // A's mark and index drop; its liquidation loss leaves it short of the penalty.
         fundAndDeposit(bob, 100_000e18);
         vm.prank(bob);
-        clearingHouse.openPosition(ETH_PERP, false, 30e18, 0);
+        clearingHouse.openPosition(ETH_PERP, false, 30e18, 0, block.timestamp);
         setOraclePrice(INDEX);
         assertTrue(clearingHouse.isLiquidatable(alice, ETH_PERP), "A not liquidatable");
         assertFalse(clearingHouse.isLiquidatable(alice, MARKET_B), "B liquidatable");

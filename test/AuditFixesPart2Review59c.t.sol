@@ -59,8 +59,8 @@ contract AuditFixesPart2Review59cTest is BaseTest {
         // alice holds a healthy 10 ETH long and a 10 ETH long on B, with free collateral next to them
         fundAndDeposit(alice, 2_600e18);
         vm.startPrank(alice);
-        clearingHouse.openPosition(ETH_PERP, true, 10e18, 0);
-        clearingHouse.openPosition(MARKET_B, true, 10e18, 0);
+        clearingHouse.openPosition(ETH_PERP, true, 10e18, 0, block.timestamp);
+        clearingHouse.openPosition(MARKET_B, true, 10e18, 0, block.timestamp);
         vm.stopPrank();
         fundAndDeposit(bob, 100_000e18);
     }
@@ -80,7 +80,7 @@ contract AuditFixesPart2Review59cTest is BaseTest {
     function test_StaleSiblingIndexDoesNotBlockFairClose() public {
         _staleB();
         vm.prank(alice);
-        clearingHouse.closePosition(ETH_PERP, 5e18, 0);
+        clearingHouse.closePosition(ETH_PERP, 5e18, 0, block.timestamp);
         assertEq(getPosition(alice).size, int256(5e18), "not closed");
     }
 
@@ -88,17 +88,17 @@ contract AuditFixesPart2Review59cTest is BaseTest {
         _staleB();
         // bob pushes ETH's mark about 4% under the index, which a long's close would sell into
         vm.prank(bob);
-        clearingHouse.openPosition(ETH_PERP, false, 30e18, 0);
+        clearingHouse.openPosition(ETH_PERP, false, 30e18, 0, block.timestamp);
         assertLt(getMarkPrice(), INITIAL_ETH_PRICE * 99 / 100, "mark not pushed");
 
         vm.prank(alice);
         vm.expectPartialRevert(ClearingHouse.LiquidationPriceOutOfBand.selector);
-        clearingHouse.closePosition(ETH_PERP, 5e18, 0);
+        clearingHouse.closePosition(ETH_PERP, 5e18, 0, block.timestamp);
 
         // with every index readable, nothing is skipped and the close is not banded
         vm.clearMockedCalls();
         vm.prank(alice);
-        clearingHouse.closePosition(ETH_PERP, 5e18, 0);
+        clearingHouse.closePosition(ETH_PERP, 5e18, 0, block.timestamp);
         assertEq(getPosition(alice).size, int256(5e18), "not closed");
     }
 
@@ -111,15 +111,15 @@ contract AuditFixesPart2Review59cTest is BaseTest {
 
         // the healthy ETH long can still be closed at a fair price
         vm.prank(alice);
-        clearingHouse.closePosition(ETH_PERP, 5e18, 0);
+        clearingHouse.closePosition(ETH_PERP, 5e18, 0, block.timestamp);
         assertEq(getPosition(alice).size, int256(5e18), "not closed");
 
         // but not into a pushed mark
         vm.prank(bob);
-        clearingHouse.openPosition(ETH_PERP, false, 30e18, 0);
+        clearingHouse.openPosition(ETH_PERP, false, 30e18, 0, block.timestamp);
         vm.prank(alice);
         vm.expectPartialRevert(ClearingHouse.LiquidationPriceOutOfBand.selector);
-        clearingHouse.closePosition(ETH_PERP, 5e18, 0);
+        clearingHouse.closePosition(ETH_PERP, 5e18, 0, block.timestamp);
     }
 
     function test_LiquidatableSiblingOnActiveMarketStillBlocksClose() public {
@@ -127,7 +127,7 @@ contract AuditFixesPart2Review59cTest is BaseTest {
         assertTrue(clearingHouse.isLiquidatable(alice, MARKET_B), "B not liquidatable");
         vm.prank(alice);
         vm.expectRevert(ClearingHouse.HasLiquidatablePosition.selector);
-        clearingHouse.closePosition(ETH_PERP, 5e18, 0);
+        clearingHouse.closePosition(ETH_PERP, 5e18, 0, block.timestamp);
         vm.prank(alice);
         vm.expectRevert(ClearingHouse.HasLiquidatablePosition.selector);
         clearingHouse.addMargin(ETH_PERP, 100e18);

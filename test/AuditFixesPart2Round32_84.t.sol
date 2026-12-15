@@ -46,7 +46,7 @@ contract AuditFixesPart2Round32_84Test is BaseTest {
         underlying.setMarketRegistry(address(marketRegistry));
         fundAndDeposit(alice, 100_000e18);
         vm.prank(alice);
-        clearingHouse.openPosition(ETH_PERP, true, 10e18, 0);
+        clearingHouse.openPosition(ETH_PERP, true, 10e18, 0, block.timestamp);
         vm.prank(admin);
         marketRegistry.setOracle(ETH_PERP, address(adapter));
 
@@ -57,7 +57,7 @@ contract AuditFixesPart2Round32_84Test is BaseTest {
         underlying.removeAsset(OTHER_ID);
 
         vm.prank(alice);
-        clearingHouse.closePosition(ETH_PERP, 10e18, 0);
+        clearingHouse.closePosition(ETH_PERP, 10e18, 0, block.timestamp);
     }
 
     function test_RemovalNeedsARegistry() public {

@@ -52,13 +52,13 @@ abstract contract Round19DebtSettlementBase is Round17DebtorCloseBase {
     // dave trades against alice's exit: he sells before a long closes, buys before a short does
     function _davePushes(uint128 size) internal {
         vm.prank(dave);
-        clearingHouse.openPosition(MARKET_B, !_aliceLong(), size, 0);
+        clearingHouse.openPosition(MARKET_B, !_aliceLong(), size, 0, block.timestamp);
     }
 
     function _daveCloses() internal {
         int256 size = clearingHouse.getPosition(dave, MARKET_B).size;
         vm.prank(dave);
-        clearingHouse.closePosition(MARKET_B, uint128(uint256(size >= 0 ? size : -size)), 0);
+        clearingHouse.closePosition(MARKET_B, uint128(uint256(size >= 0 ? size : -size)), 0, block.timestamp);
     }
 
     // B's mark `bps` better for alice than the index (positive) or worse (negative)
@@ -152,7 +152,7 @@ abstract contract Round19DebtSettlementBase is Round17DebtorCloseBase {
     function _onCurveCloseRevertsOrRepays() internal returns (bool closed) {
         uint256 snap = vm.snapshotState();
         vm.prank(alice);
-        try clearingHouse.closePosition(MARKET_B, SIZE_B, 0) {
+        try clearingHouse.closePosition(MARKET_B, SIZE_B, 0, block.timestamp) {
             assertEq(_debt(), 0, "on-curve close went through and left debt");
             closed = true;
         } catch (bytes memory err) {
@@ -312,8 +312,8 @@ contract AuditFixesPart2Round19_1Test is Round19DebtSettlementBase {
             vm.revertToState(beforeDust);
 
             vm.startPrank(dave);
-            clearingHouse.openPosition(MARKET_B, true, 1e18, 0);
-            clearingHouse.closePosition(MARKET_B, 1e18, 0);
+            clearingHouse.openPosition(MARKET_B, true, 1e18, 0, block.timestamp);
+            clearingHouse.closePosition(MARKET_B, 1e18, 0, block.timestamp);
             vm.stopPrank();
             uint256 afterDust = vm.snapshotState();
             _settle();
@@ -340,14 +340,14 @@ contract AuditFixesPart2Round19_1Test is Round19DebtSettlementBase {
         _aliceCloses(SIZE_B);
         vm.prank(alice);
         vm.expectRevert(DEBT_OUTSTANDING);
-        clearingHouse.openPosition(MARKET_B, false, SIZE_B, 0);
+        clearingHouse.openPosition(MARKET_B, false, SIZE_B, 0, block.timestamp);
         _backMargin();
         assertGt(_debt(), 0, "backing repaid the debt");
         vm.expectRevert(DEBT_OUTSTANDING);
         _aliceCloses(SIZE_B / 80);
         vm.prank(alice);
         vm.expectRevert(DEBT_OUTSTANDING);
-        clearingHouse.openPosition(MARKET_B, false, SIZE_B / 80, 0);
+        clearingHouse.openPosition(MARKET_B, false, SIZE_B / 80, 0, block.timestamp);
         assertEq(_sizeB(), SIZE_B);
 
         // dave gets nothing for his sale, and the debt is settled without the pool
@@ -393,8 +393,8 @@ contract AuditFixesPart2Round19_1Test is Round19DebtSettlementBase {
 
         // the remainder is alice's: she reduces and closes it on the pool like any account
         vm.startPrank(alice);
-        clearingHouse.closePosition(MARKET_B, uint128(_sizeB() / 2), 0);
-        clearingHouse.closePosition(MARKET_B, uint128(_sizeB()), 0);
+        clearingHouse.closePosition(MARKET_B, uint128(_sizeB() / 2), 0, block.timestamp);
+        clearingHouse.closePosition(MARKET_B, uint128(_sizeB()), 0, block.timestamp);
         vm.stopPrank();
         assertEq(_sizeB(), 0);
     }
@@ -507,8 +507,8 @@ contract AuditFixesPart2Round19_1Test is Round19DebtSettlementBase {
 
         vm.startPrank(backstop);
         vm.expectRevert();
-        clearingHouse.closePosition(MARKET_B, uint128(size), size * _indexB() / 1e18);
-        clearingHouse.closePosition(MARKET_B, uint128(size), size * _indexB() / 1e18 * 85 / 100);
+        clearingHouse.closePosition(MARKET_B, uint128(size), size * _indexB() / 1e18, block.timestamp);
+        clearingHouse.closePosition(MARKET_B, uint128(size), size * _indexB() / 1e18 * 85 / 100, block.timestamp);
         vm.stopPrank();
         assertEq(_signedSize(backstop), 0);
         // what the backstop carries: the difference between the index and what the pool pays
@@ -526,7 +526,7 @@ contract AuditFixesPart2Round19_1Test is Round19DebtSettlementBase {
         vm.revertToState(snap);
 
         vm.prank(backstop);
-        clearingHouse.openPosition(MARKET_B, false, 100e18, 0);
+        clearingHouse.openPosition(MARKET_B, false, 100e18, 0, block.timestamp);
         _moveMark(MARKET_B, _indexB());
         _settle();
         assertEq(_debt(), 0);
@@ -596,8 +596,8 @@ contract AuditFixesPart2Round19_1Test is Round19DebtSettlementBase {
         _fundAndDeposit(erin, 600e6);
         _moveMark(MARKET_B, _indexB() * 108 / 100);
         vm.startPrank(erin);
-        clearingHouse.openPosition(MARKET_A, true, SIZE_A, 0);
-        clearingHouse.openPosition(MARKET_B, true, 100e18, 0);
+        clearingHouse.openPosition(MARKET_A, true, SIZE_A, 0, block.timestamp);
+        clearingHouse.openPosition(MARKET_B, true, 100e18, 0, block.timestamp);
         vm.stopPrank();
         _liquidateAAt(erin, 1_000e18);
         (uint256 insurance, uint256 penalty,) = clearingHouse.liquidationDebts(erin, address(usdc));

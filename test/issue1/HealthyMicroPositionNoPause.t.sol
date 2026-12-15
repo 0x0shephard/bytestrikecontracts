@@ -114,7 +114,7 @@ contract HealthyMicroPositionNoPauseTest is BaseTest {
         uint128 microSize = 1e11;
         fundAndDeposit(attacker, dustDeposit);
         vm.prank(attacker);
-        clearingHouse.openPosition(ETH_PERP, true, microSize, 0);
+        clearingHouse.openPosition(ETH_PERP, true, microSize, 0, block.timestamp);
 
         assertEq(clearingHouse.getPosition(attacker, ETH_PERP).size, int256(uint256(microSize)), "position not open");
         assertFalse(clearingHouse.isLiquidatable(attacker, ETH_PERP), "healthy position read liquidatable");
@@ -152,7 +152,7 @@ contract HealthyMicroPositionNoPauseTest is BaseTest {
     function test_HealthyMicroPositionDoesNotPauseDeposits6Dec() public {
         _deposit(address(usdc6), attacker, 50);
         vm.prank(attacker);
-        clearingHouse.openPosition(MARKET6, true, 1e11, 0);
+        clearingHouse.openPosition(MARKET6, true, 1e11, 0, block.timestamp);
         assertFalse(clearingHouse.isLiquidatable(attacker, MARKET6), "healthy position read liquidatable");
         assertTrue(clearingHouse.hasOpenInterest(address(usdc6)), "no open interest");
         assertLt(vault.totalBalances(address(usdc6)), 100, "ledger not below the dust bound");
@@ -194,7 +194,7 @@ contract HealthyMicroPositionNoPauseTest is BaseTest {
                 uint128 size = uint128((r >> 16) % cap + 1);
                 bool isLong = (r >> 200) % 2 == 0;
                 vm.prank(u);
-                try clearingHouse.openPosition(marketId, isLong, size, 0) {
+                try clearingHouse.openPosition(marketId, isLong, size, 0, block.timestamp) {
                     opened = true;
                 } catch {}
             } else {

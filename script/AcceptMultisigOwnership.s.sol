@@ -69,12 +69,14 @@ interface IAcceptClearingHouse {
 /// - OWNERLESS_ORACLES: as in MultisigKeyCutover
 /// - EXPECT_PARAMS (default false): when true, every router's splits must equal EXPECT_TRADE_TO_FUND_BPS /
 ///   EXPECT_LIQ_TO_FUND_BPS and every CuOracle's parameters EXPECT_CU_MAX_PRICE_MOVE_BPS,
-///   EXPECT_CU_MIN_TIME_INTERVAL, EXPECT_CU_MIN_COMMIT_REVEAL_DELAY and EXPECT_CU_MAX_COMMIT_AGE; either way
+///   EXPECT_CU_MIN_TIME_INTERVAL, EXPECT_CU_MIN_COMMIT_REVEAL_DELAY and EXPECT_CU_MAX_COMMIT_AGE (and, when
+///   set, EXPECT_CU_MAX_HANDOVER_DRIFT_BPS); either way
 ///   they are printed before anything is accepted. Every router, CuOracle and index oracle pending to a
 ///   multisig must freeze its owner levers during the handover (HandoverOwnable): the retiring key can
 ///   then neither change its splits, parameters, publishers or prices nor cancel the transfer for a week,
 ///   so the values printed are the values accepted. A contract without that freeze stops the run.
 /// - ORACLE_ADMIN_MULTISIG defaults to MAIN_ADMIN_MULTISIG
+/// - ORACLE_ANCHOR_PUBLISHER defaults to ORACLE_ADMIN_MULTISIG: every CuOracle's accepted anchor publisher
 /// - ACCEPT_MAIN (default true): accept ClearingHouse, every fee router, insurance fund and vAMM and the
 ///   registry/vault default admin as MAIN_ADMIN_MULTISIG, revoke OLD_ADMIN's registry/vault roles, then
 ///   undo whatever OLD_ADMIN could still change between the cutover and now: every router's
@@ -181,6 +183,7 @@ contract AcceptMultisigOwnership is CutoverBase {
                 // The old key owned the oracle until now and could have granted publishers
                 _revokePublishers(t.cuOracles[i], c.oraclePublisher, retiring);
                 _requirePublishers(t.cuOracles[i], c.oraclePublisher, retiring);
+                _requireAnchorPublisher(t.cuOracles[i], anchorPublisherOf(c));
             }
             for (uint256 i = 0; i < t.oracles.length; i++) _acceptIfPending(t.oracles[i], c.oracleAdmin, "Index oracle");
             if (t.oracles.length != 0) _requireNonZero(c.oraclePublisher, "ORACLE_PUBLISHER");

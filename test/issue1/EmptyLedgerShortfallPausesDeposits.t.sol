@@ -37,9 +37,9 @@ contract EmptyLedgerShortfallPausesDepositsTest is BaseTest {
         fundAndDeposit(alice, 15_000e18);
         fundAndDeposit(bob, 200_000e18);
         vm.prank(alice);
-        clearingHouse.openPosition(ETH_PERP, true, 60e18, 0);
+        clearingHouse.openPosition(ETH_PERP, true, 60e18, 0, block.timestamp);
         vm.prank(bob);
-        clearingHouse.openPosition(ETH_PERP, false, 60e18, 0);
+        clearingHouse.openPosition(ETH_PERP, false, 60e18, 0, block.timestamp);
 
         // Longs pay funding to shorts (index at 1,800 < mark ~2,000), exceeding Alice's balance
         uint256 t = vm.getBlockTimestamp();
@@ -53,7 +53,7 @@ contract EmptyLedgerShortfallPausesDepositsTest is BaseTest {
 
     function _bobExits() internal {
         vm.prank(bob);
-        clearingHouse.closePosition(ETH_PERP, 60e18, 0);
+        clearingHouse.closePosition(ETH_PERP, 60e18, 0, block.timestamp);
         uint256 bobBal = getCollateralBalance(bob);
         vm.prank(bob);
         clearingHouse.withdraw(address(usdc), bobBal);
@@ -239,7 +239,7 @@ contract EmptyLedgerShortfallPausesDepositsTest is BaseTest {
     function test_DepositAndWithdrawalSkipOpenInterestQuery() public {
         fundAndDeposit(bob, 10_000e18);
         vm.prank(bob);
-        clearingHouse.openPosition(ETH_PERP, true, 1e18, 0);
+        clearingHouse.openPosition(ETH_PERP, true, 1e18, 0, block.timestamp);
         vm.expectCall(address(clearingHouse), abi.encodeWithSignature("hasOpenInterest(address)", address(usdc)), 0);
         fundAndDeposit(carol, 10_000e18);
         assertEq(getCollateralBalance(carol), 10_000e18, "deposit not credited");

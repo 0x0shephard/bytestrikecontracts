@@ -34,12 +34,12 @@ contract AuditFixesPart2LiquidationTest is BaseTest {
         fundAndDeposit(bob, 200_000 * USDC_UNIT);
 
         vm.prank(alice);
-        clearingHouse.openPosition(ETH_PERP, true, 10 ether, 0);
+        clearingHouse.openPosition(ETH_PERP, true, 10 ether, 0, block.timestamp);
 
         // mark rallies well above alice's entry while the index drops below her maintenance
         setOraclePrice(2_300 ether);
         vm.prank(bob);
-        clearingHouse.openPosition(ETH_PERP, true, 60 ether, 0);
+        clearingHouse.openPosition(ETH_PERP, true, 60 ether, 0, block.timestamp);
         uint256 index = 1_925 ether;
         setOraclePrice(index);
         assertTrue(isLiquidatable(alice));
@@ -103,7 +103,7 @@ contract AuditFixesPart2LiquidationTest is BaseTest {
         fundAndDeposit(alice, 40_000 * USDC_UNIT);
         setOraclePrice(2_400 ether);
         vm.prank(alice);
-        clearingHouse.openPosition(ETH_PERP, true, size, 0);
+        clearingHouse.openPosition(ETH_PERP, true, size, 0, block.timestamp);
 
         // index and mark both end at 2,000, below alice's entry
         _bobMovesMarkTo(INITIAL_ETH_PRICE);
@@ -131,7 +131,7 @@ contract AuditFixesPart2LiquidationTest is BaseTest {
     function test_PushedMarkBlocksEvenTinyLiquidation() public {
         fundAndDeposit(alice, 10_000 * USDC_UNIT);
         vm.prank(alice);
-        clearingHouse.openPosition(ETH_PERP, true, 10 ether, 0);
+        clearingHouse.openPosition(ETH_PERP, true, 10 ether, 0, block.timestamp);
         setOraclePrice(1_900 ether);
         assertTrue(isLiquidatable(alice));
 
@@ -146,7 +146,7 @@ contract AuditFixesPart2LiquidationTest is BaseTest {
     function _liquidatableLong(uint256 extraMargin, uint256 index) internal {
         fundAndDeposit(alice, 10_000 * USDC_UNIT);
         vm.startPrank(alice);
-        clearingHouse.openPosition(ETH_PERP, true, 10 ether, 0);
+        clearingHouse.openPosition(ETH_PERP, true, 10 ether, 0, block.timestamp);
         if (extraMargin > 0) clearingHouse.addMargin(ETH_PERP, extraMargin);
         vm.stopPrank();
         setOraclePrice(index);
@@ -191,7 +191,7 @@ contract AuditFixesPart2LiquidationTest is BaseTest {
         uint128 slice = 2.5 ether;
         fundAndDeposit(alice, 10_000 * USDC_UNIT);
         vm.prank(alice);
-        clearingHouse.openPosition(ETH_PERP, true, size, 0);
+        clearingHouse.openPosition(ETH_PERP, true, size, 0, block.timestamp);
         // margin a multiple of 9, so the slice's share (5/9 of it) divides exactly
         uint256 m0 = getMargin(alice);
         uint256 target = 800 ether - (800 ether % 9);
@@ -260,7 +260,7 @@ contract AuditFixesPart2LiquidationTest is BaseTest {
 
         fundAndDeposit(alice, 10_000 * USDC_UNIT);
         vm.prank(alice);
-        clearingHouse.openPosition(ETH_PERP, true, 10 ether, 0);
+        clearingHouse.openPosition(ETH_PERP, true, 10 ether, 0, block.timestamp);
         uint256 index = 1_850 ether;
         setOraclePrice(index);
         assertTrue(isLiquidatable(alice));

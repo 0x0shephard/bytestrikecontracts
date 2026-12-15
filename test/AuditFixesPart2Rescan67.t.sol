@@ -85,13 +85,13 @@ contract AuditFixesPart2Rescan67Test is BaseTest {
         fundAndDeposit(carol, 20_000 * U);
         fundAndDeposit(alice, 16_000 * U);
         vm.startPrank(alice);
-        clearingHouse.openPosition(B_PERP, false, 10e18, 0);
-        clearingHouse.openPosition(ETH_PERP, true, 50e18, 0);
+        clearingHouse.openPosition(B_PERP, false, 10e18, 0, block.timestamp);
+        clearingHouse.openPosition(ETH_PERP, true, 50e18, 0, block.timestamp);
         vm.stopPrank();
         vm.prank(carol);
-        clearingHouse.openPosition(B_PERP, true, 5e18, 0);
+        clearingHouse.openPosition(B_PERP, true, 5e18, 0, block.timestamp);
         vm.prank(bob);
-        clearingHouse.openPosition(B_PERP, false, 40e18, 0);
+        clearingHouse.openPosition(B_PERP, false, 40e18, 0, block.timestamp);
     }
 
     function _free() internal view returns (uint256) {

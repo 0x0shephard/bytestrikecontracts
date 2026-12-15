@@ -124,29 +124,27 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
     ///      Replaces holdingFeeLiveSecondsAt (slot 19, no longer read) as the holding fee's clock.
     mapping(bytes32 marketId => uint256) internal holdingFeeIndexSecondsAt; // slot 24
 
-    /// @notice Keeper shares of an account's liquidations on a quote token deferred while a sibling
-    ///         position's loss could not be measured (IClearingHouse.KeeperShare), per keeper.
-    ///         Paid by the account's next settlement on the token or claimKeeperShare, or released at
-    ///         DEFERRED_KEEPER_SHARE_EXPIRY.
-    mapping(address account => mapping(address quoteToken => mapping(address keeper => KeeperShare))) public
-        deferredKeeperShares; // slot 25
-    /// @dev Sum of deferredKeeperShares' values per account and quote token, kept out of free
-    ///      collateral like owed protocol penalty shares.
-    mapping(address account => mapping(address quoteToken => uint256 valueX18)) internal _deferredKeeperTotal; // slot 26
-    /// @dev Token units the protocol's owed penalty share of each position was booked from
-    ///      (PositionView.liquidationPenaltyOwed is their value): the episode end collects no more.
-    mapping(address account => mapping(bytes32 marketId => uint256 units)) internal liquidationPenaltyOwedUnits; // slot 27
+    /// @dev Deprecated: keeper shares once deferred while a sibling position's loss could not be
+    ///      measured. A keeper is now paid at the liquidation or not at all. Never read or written.
+    mapping(address account => mapping(address quoteToken => mapping(address keeper => KeeperShare))) internal
+        _deprecatedDeferredKeeperShares; // slot 25
+    /// @dev Deprecated: the value of the deferred keeper shares, kept when they were booked at a value.
+    ///      Never read or written.
+    mapping(address account => mapping(address quoteToken => uint256 valueX18)) internal _deprecatedDeferredKeeperTotal; // slot 26
+    /// @notice Token units of the protocol's liquidation penalty share each open position still owes:
+    ///         collected as far as the loss room allows when each penalty episode ends (the rest
+    ///         stays owed while the position is open) and settled at the latest when the position
+    ///         closes. The only record of an owed penalty share.
+    mapping(address account => mapping(bytes32 marketId => uint256 units)) public liquidationPenaltyOwedUnits; // slot 27
     /// @dev Fraction of a token unit of each market's funding surplus share paid but not yet booked to
     ///      fundingSurplus (it is booked in whole units); held in the pot until it adds up to a unit.
     mapping(bytes32 marketId => uint256 valueX18) internal fundingSurplusCarryX18; // slot 28
-    /// @dev Keepers holding a deferred share (deferredKeeperShares) of each account on each quote
-    ///      token, so the account's settlements can pay them.
-    mapping(address account => mapping(address quoteToken => address[] keepers)) internal _deferredKeepers; // slot 29
+    /// @dev Deprecated: the keepers holding a deferred share. Never read or written.
+    mapping(address account => mapping(address quoteToken => address[] keepers)) internal _deprecatedDeferredKeepers; // slot 29
+    /// @dev Deprecated: markets whose closed position once kept an owed protocol share. A closing
+    ///      position's share is now collected or forgiven when it closes. Never read or written.
+    mapping(address account => mapping(address quoteToken => bytes32[] marketIds)) internal _deprecatedClosedShareMarkets; // slot 30
 
-    /// @notice Time after a keeper share was last deferred (KeeperShare.deferredAt) after which what is
-    ///         left of it unpaid is released to the account, so an unclaimable share cannot keep the
-    ///         account's collateral reserved forever. Mirrored in ClearingHouseLiquidation.
-    uint256 public constant DEFERRED_KEEPER_SHARE_EXPIRY = 7 days;
     /// @notice Band used when a market has none set: 5%.
     uint256 public constant DEFAULT_LIQUIDATION_PRICE_BAND_BPS = 500;
     /// @notice Narrowest liquidation price band a market may have, and so the smallest allowed gap
@@ -168,7 +166,7 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
     ///         sweeps and the rarely used admin setters, by delegatecall.
     address private immutable _funding;
     /// @notice ClearingHouseLiquidation, deployed by the constructor: liquidation, the penalty episode
-    ///         end and deferred keeper shares, by delegatecall.
+    ///         end, by delegatecall.
     address private immutable _liquidation;
 
     // Custom errors
@@ -198,7 +196,6 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
     error InvalidOpenInterestCaps();
     error InvalidRegistry();
     error InvalidSize();
-    error LossNotMeasurable();
     error InvalidVault();
     error LiquidationPriceOutOfBand(uint256 markPriceX18, uint256 indexPriceX18);
     error LiquidationReactionWindow();
@@ -208,6 +205,7 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
     error MarketNotActive();
     error MarketNotFound();
     error OracleProbeOutOfGas();
+    error PenaltyShareNotCovered();
     error MinExceedsMax();
     error MustLiquidateMore();
     error NoPosition();
@@ -232,6 +230,10 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
 
     /// @notice Emitted when booked fees and penalty shares are pushed to their fee router.
     event FeesSwept(address indexed feeRouter, address indexed token, uint256 tradeFees, uint256 liqPenalties);
+    /// @notice Emitted by sweepFees for a ledger whose push failed; it stays booked in full.
+    event FeeSweepFailed(
+        address indexed feeRouter, address indexed token, bool isLiquidationPenalty, uint256 amount, bytes reason
+    );
     error NotSelf();
 
     /// @notice Emitted when a market's funding surplus is moved to its insurance fund.
@@ -378,8 +380,8 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
     function withdraw(address token, uint256 amount) external override nonReentrant {
         if (!(amount > 0)) revert AmountZero();
 
-        // Settle funding for all active markets to ensure margin values are current, and pay the
-        // keeper shares deferred on `token` that can be paid now (mode 4 carries the token).
+        // Settle funding for all active markets to ensure margin values are current (mode 4 carries
+        // the token).
         _settleAccountFunding(msg.sender, bytes32(uint256(uint160(token))), 4);
 
         if (
@@ -428,8 +430,8 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
         if (!ownLiquidatable && _hasLiquidatable(msg.sender, m.quoteToken, marketId, 1) == 1) {
             revert HasLiquidatablePosition();
         }
-        // Free collateral above the reserved margin, less the protocol penalty shares still owed, which
-        // stay free until their liquidation episode ends (ClearingHouseViews.unowedFreeValue).
+        // Value of the balance without the penalty share units still owed on the token, above the
+        // reserved margin (ClearingHouseViews.unowedFreeValue).
         uint256 freeX18 = abi.decode(
             _delegate(
                 abi.encodeWithSignature(
@@ -605,8 +607,13 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
     ///         no later than `deadline`.
     /// @dev The index the trade's margin and loss are measured at is read at execution, and a fill
     ///      inside amountLimit says nothing about it: a transaction included late (sequencer downtime,
-    ///      the delayed inbox) would execute against an index the trader never saw. `deadline` bounds
-    ///      when it may execute (DeadlineExpired after it).
+    ///      the delayed inbox) would execute against an index the trader never saw. Every open carries
+    ///      a deadline (DeadlineExpired after it); there is no form without one.
+    /// @param marketId The ID of the perpetual market.
+    /// @param isLong True for a long position, false for a short position.
+    /// @param size The amount of base asset to trade.
+    /// @param amountLimit For longs (buying base): max quote to spend, trade fee included. For shorts
+    ///        (selling base): min quote to receive, net of the trade fee. 0 = no limit.
     /// @param deadline Last timestamp at which the trade may execute.
     function openPosition(bytes32 marketId, bool isLong, uint128 size, uint256 amountLimit, uint256 deadline)
         external
@@ -615,17 +622,6 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
         nonReentrant
     {
         if (block.timestamp > deadline) revert DeadlineExpired();
-        _openPosition(marketId, isLong, size, amountLimit);
-    }
-
-    /// @notice Opens a new position or increases an existing one in a perpetual market, with no
-    ///         deadline (kept for existing integrations; prefer the overload taking a deadline).
-    /// @param marketId The ID of the perpetual market.
-    /// @param isLong True for a long position, false for a short position.
-    /// @param size The amount of base asset to trade.
-    /// @param amountLimit For longs (buying base): max quote to spend, trade fee included. For shorts
-    ///        (selling base): min quote to receive, net of the trade fee. 0 = no limit.
-    function openPosition(bytes32 marketId, bool isLong, uint128 size, uint256 amountLimit) external override onlyAllowedTrader nonReentrant {
         _openPosition(marketId, isLong, size, amountLimit);
     }
 
@@ -723,16 +719,18 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
     ///      (LiquidationPriceOutOfBand otherwise), so a pushed mark cannot move collateral out.
     ///      A realized loss beyond the position's margin plus the account's free collateral reverts
     ///      (InsufficientQuoteCollateral): only a liquidation can realize a shortfall.
+    ///      A full close of a position that owes a protocol penalty share collects it in full while
+    ///      the account holds another open position on the quote token (PenaltyShareNotCovered
+    ///      otherwise, also during that position's index outage); the account's last such position
+    ///      pays what its balance holds and only the rest is forgiven. Partial reductions are never
+    ///      held back by the share.
     /// @param marketId The ID of the perpetual market.
     /// @param size The amount of base asset to trade for closing the position.
     /// @param amountLimit For closing longs (selling base): min quote to receive, net of the trade fee.
     ///        For closing shorts (buying base): max quote to spend, trade fee included. 0 = no limit.
-    function closePosition(bytes32 marketId, uint128 size, uint256 amountLimit) external override nonReentrant {
-        _closePosition(marketId, size, amountLimit);
-    }
-
-    /// @notice closePosition, if executed no later than `deadline` (DeadlineExpired after it), so a
-    ///         close included late does not fill against a mark and index the trader never saw.
+    /// @param deadline Last timestamp at which the close may execute (DeadlineExpired after it), so a
+    ///        close included late does not fill against a mark and index the trader never saw. Every
+    ///        close carries one; there is no form without it.
     function closePosition(bytes32 marketId, uint128 size, uint256 amountLimit, uint256 deadline)
         external
         override
@@ -825,9 +823,11 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
     ///      protocol's when the episode ends) only from the balance above what the account's open
     ///      positions on the token still need (ClearingHouseLiquidation._lossRoom): the insurance fund
     ///      never pays a penalty, so a bankrupt account's liquidation pays the keeper and the protocol
-    ///      nothing. While another position's loss on the token cannot be measured (its index is
-    ///      down), the keeper's share is deferred, not paid, and paid to the keeper once every loss
-    ///      can be measured (claimKeeperShare). `insurancePayout` in
+    ///      nothing. The keeper is paid in the call or not at all: what the balance above those needs
+    ///      cannot pay is forgiven, and nothing is booked for later. While another position's loss on
+    ///      the token cannot be measured (its index is down), nothing bounds what it needs, so the
+    ///      keeper is paid nothing and a closing position's protocol share is forgiven; a later
+    ///      deposit never pays either. `insurancePayout` in
     ///      LiquidationExecuted is what the waterfall drew from the fund in this call.
     ///      Runs in ClearingHouseLiquidation.liquidate.
     /// @param account The address of the user whose position is being liquidated.
@@ -979,7 +979,7 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
     ///      Settles the account's active markets (only those sharing marketId's quote token when `mode`
     ///      is not 0) and marketId itself (when non-zero), ends penalty episodes as `mode` says, and
     ///      retries markets left in funding debt. Mode 4 (withdraw) is mode 0 with the token in
-    ///      `marketId`; modes 0, 1 and 4 also settle the deferred keeper shares on the quote token.
+    ///      `marketId`.
     function _settleAccountFunding(address account, bytes32 marketId, uint256 mode) internal {
         _delegateTo(
             _funding, abi.encodeWithSignature("settleAccountFunding(address,bytes32,uint256)", account, marketId, mode)
@@ -1106,34 +1106,16 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
 
     /// @notice Pushes trade fees and liquidation penalty shares that stayed booked in the vault to
     ///         their fee router, which splits them.
-    /// @dev Callable by anyone: the amounts can only go to the router. Reverts, keeping them booked,
-    ///      while the push still fails (e.g. withdrawals of the token paused). With a quote token
+    /// @dev Callable by anyone: the amounts can only go to the router. Each ledger is pushed on its
+    ///      own, so one that fails (kept booked, FeeSweepFailed) cannot hold back the other; reverts,
+    ///      keeping both booked, when nothing moved and a push failed (e.g. withdrawals of the token
+    ///      paused). With a quote token
     ///      that takes a surcharge from the sender, the part of the booked amount the surcharge did
     ///      not leave room to send stays booked (_sendFee); the event carries what left the vault
     ///      balance.
     ///      Runs in ClearingHouseFunding.sweepFees.
     function sweepFees(address, address) external nonReentrant {
         _delegateTo(_funding, msg.data);
-    }
-
-    /// @notice Pays `keeper` its share of `account`'s liquidations on `quoteToken` that was deferred
-    ///         because another position's loss on the token could not be measured.
-    /// @dev Callable by anyone; the payout always goes to the keeper. The account's own settlements
-    ///      (trades, margin changes, withdrawals) pay it as well. Reverts (LossNotMeasurable) while a
-    ///      position's loss on the token still cannot be measured, unless the share has expired
-    ///      (DEFERRED_KEEPER_SHARE_EXPIRY), when it is released to the account. The payment is capped
-    ///      as an undeferred share: at the balance above what the account's open positions on the
-    ///      token need; what the cap leaves stays deferred until paid or released.
-    ///      Runs in ClearingHouseLiquidation.claimKeeperShare.
-    function claimKeeperShare(address, address, address) external nonReentrant {
-        _delegateTo(_liquidation, msg.data);
-    }
-
-    /// @dev Self-call only (ClearingHouseFunding.settleAccountFunding): pays or releases the account's
-    ///      deferred keeper shares on a quote token. Runs in ClearingHouseLiquidation.settleKeeperShares.
-    function settleKeeperShares(address, address) external {
-        if (msg.sender != address(this)) revert NotSelf();
-        _delegateTo(_liquidation, msg.data);
     }
 
     /// @notice Moves the trade fees and penalty shares pending for one fee router, with the vault

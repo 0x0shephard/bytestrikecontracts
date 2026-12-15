@@ -62,8 +62,8 @@ contract AuditFixesPart2SurplusMarginTest is BaseTest {
     function _setUp(uint128 sizeB, bool parkSpare) internal {
         fundAndDeposit(alice, 10_000e18);
         vm.startPrank(alice);
-        clearingHouse.openPosition(ETH_PERP, true, 10e18, 0);
-        clearingHouse.openPosition(MARKET_B, false, sizeB, 0);
+        clearingHouse.openPosition(ETH_PERP, true, 10e18, 0, block.timestamp);
+        clearingHouse.openPosition(MARKET_B, false, sizeB, 0, block.timestamp);
         if (parkSpare) clearingHouse.addMargin(MARKET_B, _freeCollateral(alice));
         else clearingHouse.withdraw(address(usdc), _freeCollateral(alice));
         vm.stopPrank();
@@ -73,7 +73,7 @@ contract AuditFixesPart2SurplusMarginTest is BaseTest {
         vm.prank(bob);
         // Pushed deep enough that the long's liquidation loss, which its larger opening margin
         // (initial margin plus its own loss at the index) absorbs, still leaves it short of the penalty.
-        clearingHouse.openPosition(ETH_PERP, false, 30e18, 0);
+        clearingHouse.openPosition(ETH_PERP, false, 30e18, 0, block.timestamp);
         setOraclePrice(INDEX);
         assertTrue(clearingHouse.isLiquidatable(alice, ETH_PERP), "A not liquidatable");
         assertFalse(clearingHouse.isLiquidatable(alice, MARKET_B), "B liquidatable");
@@ -144,8 +144,8 @@ contract AuditFixesPart2SurplusMarginTest is BaseTest {
     function test_Finding5_partialLiquidationDrawsSurplusBeforeCuttingRemainder() public {
         fundAndDeposit(alice, 10_000e18);
         vm.startPrank(alice);
-        clearingHouse.openPosition(ETH_PERP, true, 10e18, 0);
-        clearingHouse.openPosition(MARKET_B, false, 10e18, 0);
+        clearingHouse.openPosition(ETH_PERP, true, 10e18, 0, block.timestamp);
+        clearingHouse.openPosition(MARKET_B, false, 10e18, 0, block.timestamp);
         clearingHouse.addMargin(MARKET_B, _freeCollateral(alice));
         vm.stopPrank();
         assertEq(_freeCollateral(alice), 0, "free collateral left");

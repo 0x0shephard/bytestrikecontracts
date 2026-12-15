@@ -4,12 +4,14 @@ pragma solidity 0.8.28;
 import {Script} from "forge-std/Script.sol";
 import {console} from "forge-std/console.sol";
 import {ChainGuard} from "./ChainGuard.sol";
+import {SeedLimits} from "./SeedLimits.sol";
 
 interface IClearingHouse {
     function closePosition(
         bytes32 marketId,
         uint128 size,
-        uint256 priceLimitX18
+        uint256 amountLimit,
+        uint256 deadline
     ) external;
 
     function getPosition(bytes32 marketId, address trader) external view returns (
@@ -71,7 +73,8 @@ contract CloseStuckPosition is Script {
         ch.closePosition(
             MARKET_ID,
             uint128(absSize / 1e18), // Convert back to whole units
-            0 // Market price (no limit)
+            0, // Market price (no limit)
+            SeedLimits.deadline()
         );
 
         console.log("");

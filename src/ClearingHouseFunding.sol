@@ -13,7 +13,6 @@ import {ClearingHouseLogicBase} from "./ClearingHouseLogicBase.sol";
 
 interface IClearingHouseSelfCalls {
     function endPenaltyEpisode(address account, bytes32 marketId, uint256 kind) external;
-    function settleKeeperShares(address account, address quoteToken) external;
 }
 
 /// @notice Funding settlement of ClearingHouse (per market and per account), the holding fee rate
@@ -27,6 +26,10 @@ interface IClearingHouseSelfCalls {
 contract ClearingHouseFunding is ClearingHouseLogicBase {
     /// @dev Same signature as ClearingHouse.FeesSwept.
     event FeesSwept(address indexed feeRouter, address indexed token, uint256 tradeFees, uint256 liqPenalties);
+    /// @dev Same signature as ClearingHouse.FeeSweepFailed.
+    event FeeSweepFailed(
+        address indexed feeRouter, address indexed token, bool isLiquidationPenalty, uint256 amount, bytes reason
+    );
 
     /// @dev Highest holding fee rate: 100% of notional per year.
     uint256 private constant MAX_HOLDING_FEE_BPS_PER_YEAR = 10_000;
@@ -103,29 +106,26 @@ contract ClearingHouseFunding is ClearingHouseLogicBase {
     ///      left carrying funding debt are
     ///      settled again afterwards with the free collateral left at the end. A credit in another
     ///      market is reserved as that market's margin and does not pay the debt (finding 61).
-    ///      Ending an episode collects or forgives the protocol's owed share, which funding debits
-    ///      leave free until then. In modes 0 and 1 the two steps feed each other: collateral a
-    ///      collected or forgiven share frees can pay a debt, and a paid debt can make a position
-    ///      healthy, whose episode must then end. They are repeated until a round ends no episode and
+    ///      Ending an episode collects the protocol's owed share as far as the loss room allows
+    ///      (an open position keeps the rest owed), which funding debits leave alone until then. In
+    ///      modes 0 and 1 the two steps feed each other: margin a collection draws or a share it
+    ///      clears can change what a debt can use, and a paid debt can make a position healthy, whose
+    ///      episode must then end. They are repeated until a round ends no episode and
     ///      pays no debt (a further round needs an episode ended or a debt paid in the round before,
     ///      bounded by the active markets), so no healthy position the mode covers is left with its
     ///      episode open. A public settlement (mode 2) must change nothing
     ///      ClearingHouseViews.settledMargin does not replay: one retry, no episode ended before it.
     ///      It always resets a healthy `marketId`'s running penalty total (the view never reads it),
-    ///      but settles the owed share only once no market on the quote token carries funding debt,
-    ///      and only from free collateral alone (ClearingHouseLiquidation._endPenaltyEpisode, `kind` 1 or 2):
-    ///      forgiving a share then frees nothing a debt could use, and no margin is drawn. Otherwise
-    ///      the share waits for the account's next action. One settlement is final: a second one in
-    ///      the same block changes nothing.
-    ///      Mode 4 (withdraw) is mode 0 with the withdrawn token passed in `marketId`. In modes 0 (with
-    ///      a market), 1 and 4 the keeper shares deferred on the quote token (`marketId`'s, or the
-    ///      withdrawn token) are then paid, or released once expired (ClearingHouse.settleKeeperShares),
-    ///      before any episode ends, so a share is settled at the account's next action on the token
-    ///      and never needs its keeper to claim it.
+    ///      but collects the owed share only once no market on the quote token carries funding debt,
+    ///      and only from free collateral, up to what the loss room allows
+    ///      (ClearingHouseLiquidation._endPenaltyEpisode, `kind` 1 or 2): paying owed units from free
+    ///      collateral leaves the balance net of them unchanged, no margin is drawn, and nothing is
+    ///      forgiven. What it does not collect stays owed for the position's next episode end. One
+    ///      settlement is final: a second one in the same block changes nothing.
+    ///      Mode 4 (withdraw) is mode 0; `marketId` then carries the withdrawn token and is ignored.
     function settleAccountFunding(address account, bytes32 marketId, uint256 mode) external {
         address quote;
         if (mode == 4) {
-            quote = address(uint160(uint256(marketId)));
             marketId = bytes32(0);
             mode = 0;
         } else if (mode != 0 || marketId != bytes32(0)) {
@@ -143,11 +143,6 @@ contract ClearingHouseFunding is ClearingHouseLogicBase {
         }
         if (marketId != bytes32(0) && !_isMarketActive[account][marketId]) {
             _settleFundingInternal(marketId, account);
-        }
-        // Not in a public settlement (mode 2), which the health views replay, nor in a liquidation's
-        // (mode 3).
-        if (mode < 2 && quote != address(0) && _deferredKeeperTotal[account][quote] != 0) {
-            IClearingHouseSelfCalls(address(this)).settleKeeperShares(account, quote);
         }
         bool debt;
         // Round 0 and each round that ends an owed share can change state (at most n + 1 rounds);
@@ -183,11 +178,11 @@ contract ClearingHouseFunding is ClearingHouseLogicBase {
     ///      (anything charged or owed). True if the episode's owed share was settled.
     function _endPenaltyEpisodeIfOpen(address account, bytes32 marketId, uint256 kind) internal returns (bool) {
         IClearingHouse.PositionView storage position = positions[account][marketId];
-        uint256 owed = position.liquidationPenaltyOwed;
+        uint256 owed = liquidationPenaltyOwedUnits[account][marketId];
         if (position.liquidationPenaltyCharged != 0 || owed != 0) {
             IClearingHouseSelfCalls(address(this)).endPenaltyEpisode(account, marketId, kind);
         }
-        return owed != 0 && position.liquidationPenaltyOwed == 0;
+        return owed != 0 && liquidationPenaltyOwedUnits[account][marketId] == 0;
     }
 
     /// @dev Brings the market's holding fee index up to the vAMM's funding clock: the current rate is
@@ -528,19 +523,55 @@ contract ClearingHouseFunding is ClearingHouseLogicBase {
 
     /// @notice Pushes trade fees and liquidation penalty shares that stayed booked in the vault to
     ///         their fee router, which splits them.
-    /// @dev Delegatecall target of ClearingHouse.sweepFees (which holds the reentrancy guard). Callable by anyone: the amounts can only go to the router. Reverts, keeping them booked,
-    ///      while the push still fails (e.g. withdrawals of the token paused). A socialized cut of the
-    ///      router's vault balance is shared pro rata by the ledgers it cut (_livePending, _bookPending). With a quote token
-    ///      that takes a surcharge from the sender, the part of the booked amount the surcharge did
-    ///      not leave room to send stays booked (_sendFee); the event carries what left the vault
-    ///      balance.
+    /// @dev Delegatecall target of ClearingHouse.sweepFees (which holds the reentrancy guard). Callable
+    ///      by anyone: the amounts can only go to the router. A socialized cut of the router's vault
+    ///      balance is shared pro rata by the ledgers it cut (_livePending, _bookPending). With a quote
+    ///      token that takes a surcharge from the sender, the part of the booked amount the surcharge
+    ///      did not leave room to send stays booked (_sendFee).
+    ///      Each ledger is pushed in its own self-call (ClearingHouse.pushFee), so the failure of one
+    ///      (e.g. a dust ledger whose fund share the router cannot prove too small to send) cannot
+    ///      hold back the other. A ledger whose push fails stays booked in full and is reported with
+    ///      FeeSweepFailed and the push's revert data. When no ledger moved anything and a push failed,
+    ///      the sweep reverts with the first failure, keeping both booked: a pause, a deny list or a
+    ///      refusing fund fails both pushes when both ledgers send the fund a share, so it still
+    ///      reverts. When one ledger's fund share is 0 (too small for the split, or tradeToFundBps 0),
+    ///      that push does not touch the fund and goes through, and the ledger the fund refused stays
+    ///      booked and backed, reported by FeeSweepFailed: nothing is lost. The event carries what left
+    ///      the vault balance for each ledger.
     function sweepFees(address feeRouter, address token) external {
         (uint256 tradeFees, uint256 liqPenalties,) = _livePending(feeRouter, token, 0);
         delete pendingTradeFees[feeRouter][token];
         delete pendingLiqPenalties[feeRouter][token];
-        if (tradeFees > 0) tradeFees = _sendFee(feeRouter, token, tradeFees, false);
-        if (liqPenalties > 0) liqPenalties = _sendFee(feeRouter, token, liqPenalties, true);
+        bool tradeFailed;
+        bool liqFailed;
+        bytes memory tradeErr;
+        bytes memory liqErr;
+        (tradeFees, tradeFailed, tradeErr) = _sweepLedger(feeRouter, token, tradeFees, false);
+        (liqPenalties, liqFailed, liqErr) = _sweepLedger(feeRouter, token, liqPenalties, true);
+        if ((tradeFailed || liqFailed) && tradeFees + liqPenalties == 0) {
+            bytes memory err = tradeFailed ? tradeErr : liqErr;
+            assembly ("memory-safe") { revert(add(err, 32), mload(err)) }
+        }
         emit FeesSwept(feeRouter, token, tradeFees, liqPenalties);
+    }
+
+    /// @dev Pushes one ledger of `amount` through the ClearingHouse.pushFee self-call and returns
+    ///      what left the router's vault balance. A failed push books `amount` again, emits
+    ///      FeeSweepFailed and returns its revert data.
+    function _sweepLedger(address feeRouter, address token, uint256 amount, bool isLiquidationPenalty)
+        internal
+        returns (uint256 debited, bool failed, bytes memory err)
+    {
+        if (amount == 0) return (0, false, err);
+        uint256 before = ICollateralVault(vault).balanceOf(feeRouter, token);
+        bool ok;
+        (ok, err) = address(this).call(
+            abi.encodeWithSignature("pushFee(address,address,uint256,bool)", feeRouter, token, amount, isLiquidationPenalty)
+        );
+        if (ok) return (before - ICollateralVault(vault).balanceOf(feeRouter, token), false, err);
+        _bookPending(feeRouter, token, amount, isLiquidationPenalty);
+        emit FeeSweepFailed(feeRouter, token, isLiquidationPenalty, amount, err);
+        return (0, true, err);
     }
 
     /// @notice Withdraws a fee booked on a fee router's vault balance to the router and runs its split.

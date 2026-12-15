@@ -199,9 +199,9 @@ contract AuditFixesPart2Rescan70BoundsTest is BaseTest {
         fundAndDeposit(alice, 10_000 * USDC_UNIT);
         fundAndDeposit(bob, 10_000 * USDC_UNIT);
         vm.prank(alice);
-        clearingHouse.openPosition(ETH_PERP, true, 1e18, 0);
+        clearingHouse.openPosition(ETH_PERP, true, 1e18, 0, block.timestamp);
         vm.prank(bob);
-        clearingHouse.openPosition(ETH_PERP, false, 1e18, 0);
+        clearingHouse.openPosition(ETH_PERP, false, 1e18, 0, block.timestamp);
         vm.warp(block.timestamp + 2 hours);
         uint256 mark = vamm.getMarkPrice();
         vm.startPrank(admin);

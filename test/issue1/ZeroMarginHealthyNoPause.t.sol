@@ -20,15 +20,15 @@ contract ZeroMarginHealthyNoPause is BaseTest {
         assertEq(vault.totalBalances(address(usdc)), 0);
         fundAndDeposit(attacker, 2_000e18);
         vm.prank(attacker);
-        clearingHouse.openPosition(ETH_PERP, true, 10e18, 0);
+        clearingHouse.openPosition(ETH_PERP, true, 10e18, 0, block.timestamp);
 
         fundAndDeposit(bob, 1_000_000e18);
         vm.prank(bob);
-        clearingHouse.openPosition(ETH_PERP, true, 200e18, 0);
+        clearingHouse.openPosition(ETH_PERP, true, 200e18, 0, block.timestamp);
         address carol = makeAddr("carol");
         fundAndDeposit(carol, 100_000e18);
         vm.prank(carol);
-        clearingHouse.openPosition(ETH_PERP, false, 5e18, 0);
+        clearingHouse.openPosition(ETH_PERP, false, 5e18, 0, block.timestamp);
         oracle.setPrice(2_500e18);
 
         // Funding drains the attacker's margin to 0 without leaving debt.
@@ -45,12 +45,12 @@ contract ZeroMarginHealthyNoPause is BaseTest {
 
         // Every other holder leaves.
         vm.startPrank(bob);
-        clearingHouse.closePosition(ETH_PERP, 200e18, 0);
+        clearingHouse.closePosition(ETH_PERP, 200e18, 0, block.timestamp);
         clearingHouse.withdraw(address(usdc), vault.balanceOf(bob, address(usdc)));
         vm.stopPrank();
         assertEq(vault.balanceOf(bob, address(usdc)), 0);
         vm.startPrank(carol);
-        clearingHouse.closePosition(ETH_PERP, 5e18, 0);
+        clearingHouse.closePosition(ETH_PERP, 5e18, 0, block.timestamp);
         clearingHouse.withdraw(address(usdc), vault.balanceOf(carol, address(usdc)));
         vm.stopPrank();
         assertEq(vault.balanceOf(carol, address(usdc)), 0);

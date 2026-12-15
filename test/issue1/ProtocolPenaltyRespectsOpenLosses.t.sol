@@ -81,7 +81,7 @@ contract ProtocolPenaltyRespectsOpenLossesTest is BaseTest {
         uint256 xTarget = _sqrtBase((x * y / target) * 1e18);
         if (xTarget == x) return;
         vm.prank(bob);
-        clearingHouse.openPosition(marketId, xTarget < x, uint128(xTarget < x ? x - xTarget : xTarget - x), 0);
+        clearingHouse.openPosition(marketId, xTarget < x, uint128(xTarget < x ? x - xTarget : xTarget - x), 0, block.timestamp);
     }
 
     function _preparePositions() internal {
@@ -91,8 +91,8 @@ contract ProtocolPenaltyRespectsOpenLossesTest is BaseTest {
         fundAndDeposit(alice, ALICE_DEPOSIT);
 
         vm.startPrank(alice);
-        clearingHouse.openPosition(ETH_PERP, true, SIZE_A, 0);
-        clearingHouse.openPosition(MARKET_B, true, SIZE_B, 0);
+        clearingHouse.openPosition(ETH_PERP, true, SIZE_A, 0, block.timestamp);
+        clearingHouse.openPosition(MARKET_B, true, SIZE_B, 0, block.timestamp);
         vm.stopPrank();
 
         // Market A drops 3% (liquidatable, non-bankrupt); market B gaps 40% (deeply bankrupt)
@@ -118,7 +118,7 @@ contract ProtocolPenaltyRespectsOpenLossesTest is BaseTest {
         vm.prank(liquidator);
         clearingHouse.liquidate(alice, ETH_PERP, SIZE_A, 0);
         assertEq(clearingHouse.getPosition(alice, ETH_PERP).size, 0, "A not closed in one call");
-        assertEq(clearingHouse.getPosition(alice, ETH_PERP).liquidationPenaltyOwed, 0, "owed share not cleared");
+        assertEq(clearingHouse.liquidationPenaltyOwedUnits(alice, ETH_PERP), 0, "owed share not cleared");
 
         // Both penalty shares are capped by _openLossUnits: neither the keeper nor the protocol is
         // paid out of collateral B's open losses need
@@ -200,14 +200,16 @@ contract ProtocolPenaltyRespectsOpenLossesTest is BaseTest {
 
     /// @dev Another path that ends a penalty episode: a funding settlement anyone can call. A partial
     ///      liquidation of A leaves the protocol's share owed; A then recovers while B stays bankrupt,
-    ///      and settleFunding ends A's episode. The owed share is cleared and the cap drops it.
-    function test_ProtocolPenaltyAtSettlementEpisodeEndBesideBankruptSiblingIsForgiven() public {
+    ///      and settleFunding ends A's episode. The cap pays nothing of it from B's collateral, and A,
+    ///      still open, keeps the share owed: an episode end that leaves the position open never
+    ///      forgives, so the moment a caller picks cannot drop it.
+    function test_ProtocolPenaltyAtSettlementEpisodeEndBesideBankruptSiblingIsKeptOwed() public {
         _preparePositions();
 
         vm.prank(liquidator);
         clearingHouse.liquidate(alice, ETH_PERP, SIZE_A / 4, 0);
         assertTrue(clearingHouse.isLiquidatable(alice, ETH_PERP), "A no longer liquidatable");
-        assertGt(clearingHouse.getPosition(alice, ETH_PERP).liquidationPenaltyOwed, 0, "nothing owed");
+        assertGt(clearingHouse.liquidationPenaltyOwedUnits(alice, ETH_PERP), 0, "nothing owed");
 
         // A recovers; B is still bankrupt
         setOraclePrice(INITIAL_ETH_PRICE);
@@ -217,18 +219,20 @@ contract ProtocolPenaltyRespectsOpenLossesTest is BaseTest {
 
         uint256 routerBefore = usdc.balanceOf(address(feeRouter));
         uint256 aliceBefore = getCollateralBalance(alice);
+        uint256 owed = clearingHouse.liquidationPenaltyOwedUnits(alice, ETH_PERP);
         vm.prank(carol);
         clearingHouse.settleFunding(ETH_PERP, alice);
 
-        assertEq(clearingHouse.getPosition(alice, ETH_PERP).liquidationPenaltyOwed, 0, "owed share not cleared");
+        assertEq(clearingHouse.liquidationPenaltyOwedUnits(alice, ETH_PERP), owed, "owed share forgiven");
         assertEq(clearingHouse.getPosition(alice, ETH_PERP).liquidationPenaltyCharged, 0, "episode not ended");
         assertEq(usdc.balanceOf(address(feeRouter)), routerBefore, "protocol penalty taken from bankrupt sibling's collateral");
         assertEq(getCollateralBalance(alice), aliceBefore, "balance debited");
 
-        // The forgiven share is not charged again later
+        // A second settlement takes nothing from B's collateral either
         vm.prank(carol);
         clearingHouse.settleFunding(ETH_PERP, alice);
-        assertEq(usdc.balanceOf(address(feeRouter)), routerBefore, "forgiven share charged later");
+        assertEq(usdc.balanceOf(address(feeRouter)), routerBefore, "share charged against B's need");
+        assertEq(clearingHouse.liquidationPenaltyOwedUnits(alice, ETH_PERP), owed, "owed share forgiven");
     }
 
     /// @dev Control: with a healthy sibling the protocol's share is still collected in full when
@@ -237,7 +241,7 @@ contract ProtocolPenaltyRespectsOpenLossesTest is BaseTest {
         fundAndDeposit(bob, 100_000e18);
         fundAndDeposit(alice, ALICE_DEPOSIT);
         vm.prank(alice);
-        clearingHouse.openPosition(ETH_PERP, true, SIZE_A, 0);
+        clearingHouse.openPosition(ETH_PERP, true, SIZE_A, 0, block.timestamp);
         setOraclePrice(DROP_A);
         _moveMark(ETH_PERP, vamm, DROP_A);
         assertTrue(clearingHouse.isLiquidatable(alice, ETH_PERP), "A not liquidatable");

@@ -22,7 +22,7 @@ contract PositionSizeLimitsTest is BaseTest {
 
     function _open(address trader, bool isLong, uint128 size) internal {
         vm.prank(trader);
-        clearingHouse.openPosition(ETH_PERP, isLong, size, 0);
+        clearingHouse.openPosition(ETH_PERP, isLong, size, 0, block.timestamp);
     }
 
     // --- maxPositionSize ---
@@ -51,7 +51,7 @@ contract PositionSizeLimitsTest is BaseTest {
 
         vm.prank(alice);
         vm.expectRevert(ClearingHouse.ExceedsMaxSize.selector);
-        clearingHouse.openPosition(ETH_PERP, true, ethQty(1), 0);
+        clearingHouse.openPosition(ETH_PERP, true, ethQty(1), 0, block.timestamp);
     }
 
     function test_FlipAboveMaxSizeStillReverts() public {
@@ -61,7 +61,7 @@ contract PositionSizeLimitsTest is BaseTest {
         // long 10 -> short 6: a flip, checked in full
         vm.prank(alice);
         vm.expectRevert(ClearingHouse.ExceedsMaxSize.selector);
-        clearingHouse.openPosition(ETH_PERP, false, ethQty(16), 0);
+        clearingHouse.openPosition(ETH_PERP, false, ethQty(16), 0, block.timestamp);
     }
 
     // --- minPositionSize on closePosition ---
@@ -77,7 +77,7 @@ contract PositionSizeLimitsTest is BaseTest {
         forceMinReserves(baseReserve - 9.5 ether, 0);
 
         vm.prank(alice);
-        clearingHouse.closePosition(ETH_PERP, ethQty(10), 0);
+        clearingHouse.closePosition(ETH_PERP, ethQty(10), 0, block.timestamp);
         assertEq(getPosition(alice).size, -0.5 ether, "clamped close leaves the unfilled rest");
     }
 
@@ -87,10 +87,10 @@ contract PositionSizeLimitsTest is BaseTest {
 
         vm.prank(alice);
         vm.expectRevert(ClearingHouse.RemainingBelowMinCloseFull.selector);
-        clearingHouse.closePosition(ETH_PERP, 9.5 ether, 0);
+        clearingHouse.closePosition(ETH_PERP, 9.5 ether, 0, block.timestamp);
 
         vm.prank(alice);
-        clearingHouse.closePosition(ETH_PERP, ethQty(9), 0); // leaves exactly the minimum
+        clearingHouse.closePosition(ETH_PERP, ethQty(9), 0, block.timestamp); // leaves exactly the minimum
         assertEq(getPosition(alice).size, 1 ether);
     }
 }

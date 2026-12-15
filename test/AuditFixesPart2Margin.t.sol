@@ -20,13 +20,13 @@ contract AuditFixesPart2MarginTest is BaseTest {
         fundAndDeposit(alice, 10_000 * USDC_UNIT);
         fundAndDeposit(bob, 50_000 * USDC_UNIT);
         vm.startPrank(alice);
-        clearingHouse.openPosition(ETH_PERP, true, size, 0);
+        clearingHouse.openPosition(ETH_PERP, true, size, 0, block.timestamp);
         clearingHouse.addMargin(ETH_PERP, 1980 ether);
         vm.stopPrank();
 
         setOraclePrice(indexAfter);
         vm.prank(bob);
-        clearingHouse.openPosition(ETH_PERP, false, 64 ether, 0);
+        clearingHouse.openPosition(ETH_PERP, false, 64 ether, 0, block.timestamp);
 
         IClearingHouse.PositionView memory before = getPosition(alice);
         assertLt(indexAfter, before.entryPriceX18);
@@ -34,7 +34,7 @@ contract AuditFixesPart2MarginTest is BaseTest {
         uint256 reservedBefore = clearingHouse._totalReservedMargin(alice);
 
         vm.prank(alice);
-        clearingHouse.closePosition(ETH_PERP, closeAmt, 0);
+        clearingHouse.closePosition(ETH_PERP, closeAmt, 0, block.timestamp);
 
         IClearingHouse.PositionView memory afterPos = getPosition(alice);
         assertEq(afterPos.size, int256(uint256(size - closeAmt)));
@@ -55,11 +55,11 @@ contract AuditFixesPart2MarginTest is BaseTest {
         fundAndDeposit(alice, 10_000 * USDC_UNIT);
         fundAndDeposit(bob, 50_000 * USDC_UNIT);
         vm.prank(alice);
-        clearingHouse.openPosition(ETH_PERP, false, size, 0);
+        clearingHouse.openPosition(ETH_PERP, false, size, 0, block.timestamp);
 
         setOraclePrice(indexAfter);
         vm.prank(bob);
-        clearingHouse.openPosition(ETH_PERP, true, 13 ether, 0);
+        clearingHouse.openPosition(ETH_PERP, true, 13 ether, 0, block.timestamp);
 
         IClearingHouse.PositionView memory pos = getPosition(alice);
         assertGt(indexAfter, pos.entryPriceX18);
@@ -67,11 +67,11 @@ contract AuditFixesPart2MarginTest is BaseTest {
 
         uint128 onePercent = size / 100;
         vm.prank(alice);
-        clearingHouse.closePosition(ETH_PERP, onePercent, 0);
+        clearingHouse.closePosition(ETH_PERP, onePercent, 0, block.timestamp);
         assertEq(getPosition(alice).size, -int256(uint256(size - onePercent)));
 
         vm.prank(alice);
-        clearingHouse.closePosition(ETH_PERP, size / 2, 0);
+        clearingHouse.closePosition(ETH_PERP, size / 2, 0, block.timestamp);
         assertEq(getPosition(alice).size, -int256(uint256(size - onePercent - size / 2)));
         assertFalse(isLiquidatable(alice));
     }
@@ -84,14 +84,14 @@ contract AuditFixesPart2MarginTest is BaseTest {
         fundAndDeposit(alice, 10_000 * USDC_UNIT);
         fundAndDeposit(bob, 100_000 * USDC_UNIT);
         vm.startPrank(alice);
-        clearingHouse.openPosition(ETH_PERP, true, 10 ether, 0);
+        clearingHouse.openPosition(ETH_PERP, true, 10 ether, 0, block.timestamp);
         clearingHouse.addMargin(ETH_PERP, 300 ether);
         vm.stopPrank();
         IClearingHouse.PositionView memory pos = getPosition(alice);
 
         // bob pushes the mark about 9% below the unchanged index
         vm.prank(bob);
-        clearingHouse.openPosition(ETH_PERP, false, 60 ether, 0);
+        clearingHouse.openPosition(ETH_PERP, false, 60 ether, 0, block.timestamp);
         assertFalse(isLiquidatable(alice));
 
         // even at the pre-trade mark, closing half loses more than the slice's half of the margin
@@ -101,11 +101,11 @@ contract AuditFixesPart2MarginTest is BaseTest {
 
         vm.prank(alice);
         vm.expectRevert(bytes4(keccak256("IMRBreach()")));
-        clearingHouse.closePosition(ETH_PERP, 5 ether, 0);
+        clearingHouse.closePosition(ETH_PERP, 5 ether, 0, block.timestamp);
 
         // a reduction whose loss fits in its slice's margin still skips the check
         vm.prank(alice);
-        clearingHouse.closePosition(ETH_PERP, 1 ether, 0);
+        clearingHouse.closePosition(ETH_PERP, 1 ether, 0, block.timestamp);
         assertEq(getPosition(alice).size, 9 ether);
     }
 
@@ -114,12 +114,12 @@ contract AuditFixesPart2MarginTest is BaseTest {
         fundAndDeposit(alice, 10_000 * USDC_UNIT);
         fundAndDeposit(bob, 50_000 * USDC_UNIT);
         vm.prank(alice);
-        clearingHouse.openPosition(ETH_PERP, false, 10 ether, 0);
+        clearingHouse.openPosition(ETH_PERP, false, 10 ether, 0, block.timestamp);
 
         // index rises against the short and bob pushes the vAMM mark well above it
         setOraclePrice(2010 ether);
         vm.prank(bob);
-        clearingHouse.openPosition(ETH_PERP, true, 40 ether, 0);
+        clearingHouse.openPosition(ETH_PERP, true, 40 ether, 0, block.timestamp);
         assertFalse(isLiquidatable(alice));
 
         // closing a large slice at a vAMM price well above the index realizes a loss beyond
@@ -127,7 +127,7 @@ contract AuditFixesPart2MarginTest is BaseTest {
         // a reduction is held to the initial margin, which it fails first.
         vm.prank(alice);
         vm.expectRevert(bytes4(keccak256("IMRBreach()")));
-        clearingHouse.closePosition(ETH_PERP, 9 ether, 0);
+        clearingHouse.closePosition(ETH_PERP, 9 ether, 0, block.timestamp);
     }
 
     /// @dev Finding 13 (profit half, merged draft 62): a partial close in profit used to add the
@@ -140,19 +140,19 @@ contract AuditFixesPart2MarginTest is BaseTest {
         fundAndDeposit(alice, 10_000 * USDC_UNIT);
         fundAndDeposit(bob, 50_000 * USDC_UNIT);
         vm.prank(alice);
-        clearingHouse.openPosition(ETH_PERP, false, size, 0);
+        clearingHouse.openPosition(ETH_PERP, false, size, 0, block.timestamp);
 
         // the index falls and bob's short brings the vAMM mark down to it
         setOraclePrice(1800 ether);
         vm.prank(bob);
-        clearingHouse.openPosition(ETH_PERP, false, 45 ether, 0);
+        clearingHouse.openPosition(ETH_PERP, false, 45 ether, 0, block.timestamp);
 
         IClearingHouse.PositionView memory before = getPosition(alice);
         assertGt(before.entryPriceX18, getMarkPrice());
         uint256 reservedBefore = clearingHouse._totalReservedMargin(alice);
 
         vm.prank(alice);
-        clearingHouse.closePosition(ETH_PERP, closeAmt, 0);
+        clearingHouse.closePosition(ETH_PERP, closeAmt, 0, block.timestamp);
 
         IClearingHouse.PositionView memory afterPos = getPosition(alice);
         assertGt(afterPos.realizedPnL, 0);
@@ -191,7 +191,7 @@ contract AuditFixesPart2MarginTest is BaseTest {
     function test_RemoveMarginBelowInitialMarginReverts() public {
         fundAndDeposit(alice, 10_000 * USDC_UNIT);
         vm.prank(alice);
-        clearingHouse.openPosition(ETH_PERP, true, 10 ether, 0);
+        clearingHouse.openPosition(ETH_PERP, true, 10 ether, 0, block.timestamp);
 
         // the position holds exactly its initial margin; removing a tenth of it keeps it far
         // above maintenance but below the initial margin
@@ -205,7 +205,7 @@ contract AuditFixesPart2MarginTest is BaseTest {
     function test_RemoveMarginDownToInitialMargin() public {
         fundAndDeposit(alice, 10_000 * USDC_UNIT);
         vm.startPrank(alice);
-        clearingHouse.openPosition(ETH_PERP, true, 10 ether, 0);
+        clearingHouse.openPosition(ETH_PERP, true, 10 ether, 0, block.timestamp);
         clearingHouse.addMargin(ETH_PERP, 2_000 ether);
         vm.stopPrank();
 
@@ -227,7 +227,7 @@ contract AuditFixesPart2MarginTest is BaseTest {
         fundAndDeposit(alice, 10_000 * USDC_UNIT);
         fundAndDeposit(bob, 50_000 * USDC_UNIT);
         vm.prank(alice);
-        clearingHouse.openPosition(ETH_PERP, true, 10 ether, 0);
+        clearingHouse.openPosition(ETH_PERP, true, 10 ether, 0, block.timestamp);
 
         // price rises: the long is in profit at both mark and index. The open reserved its own loss
         // at the 2,000 index on top of the initial margin, so the index rises far enough for the
@@ -235,7 +235,7 @@ contract AuditFixesPart2MarginTest is BaseTest {
         uint256 index = 2_600 ether;
         setOraclePrice(index);
         vm.prank(bob);
-        clearingHouse.openPosition(ETH_PERP, true, 40 ether, 0);
+        clearingHouse.openPosition(ETH_PERP, true, 40 ether, 0, block.timestamp);
         IClearingHouse.PositionView memory pos = getPosition(alice);
         assertGt(getMarkPrice(), pos.entryPriceX18);
 
@@ -261,13 +261,13 @@ contract AuditFixesPart2MarginTest is BaseTest {
         fundAndDeposit(alice, 10_000 * USDC_UNIT);
         fundAndDeposit(bob, 50_000 * USDC_UNIT);
         vm.startPrank(alice);
-        clearingHouse.openPosition(ETH_PERP, true, 10 ether, 0);
+        clearingHouse.openPosition(ETH_PERP, true, 10 ether, 0, block.timestamp);
         clearingHouse.addMargin(ETH_PERP, 2_000 ether);
         vm.stopPrank();
 
         // bob pushes the mark about 5% below the unchanged index
         vm.prank(bob);
-        clearingHouse.openPosition(ETH_PERP, false, 40 ether, 0);
+        clearingHouse.openPosition(ETH_PERP, false, 40 ether, 0, block.timestamp);
         uint256 index = oracle.getPrice();
         assertLt(getMarkPrice(), index * 96 / 100);
 
@@ -291,7 +291,7 @@ contract AuditFixesPart2MarginTest is BaseTest {
     function test_RemoveMarginValuesAgainstPostRemovalReserved() public {
         fundAndDeposit(alice, 3_000 * USDC_UNIT);
         vm.startPrank(alice);
-        clearingHouse.openPosition(ETH_PERP, true, 10 ether, 0);
+        clearingHouse.openPosition(ETH_PERP, true, 10 ether, 0, block.timestamp);
         // reserve almost the whole balance
         uint256 free = getCollateralBalance(alice) - clearingHouse._totalReservedMargin(alice);
         clearingHouse.addMargin(ETH_PERP, free - 1 ether);
@@ -337,8 +337,8 @@ contract AuditFixesPart2MarginTest is BaseTest {
 
             uint256 snap = vm.snapshotState();
             vm.startPrank(alice);
-            clearingHouse.openPosition(ETH_PERP, false, first, 0);
-            clearingHouse.openPosition(ETH_PERP, false, second, 0); // mark falls, index unchanged
+            clearingHouse.openPosition(ETH_PERP, false, first, 0, block.timestamp);
+            clearingHouse.openPosition(ETH_PERP, false, second, 0, block.timestamp); // mark falls, index unchanged
             vm.stopPrank();
             assertEq(getPosition(alice).size, -int256(uint256(first) + uint256(second)));
             vm.revertToState(snap);

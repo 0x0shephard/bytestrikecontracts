@@ -87,9 +87,9 @@ contract AuditFixesPart2PnLConversionTest is BaseTest {
     /// credit settled at different USDC/USD answers net in tokens.
     function test_Finding7_fundingConvertedAtFixedRate() public {
         vm.prank(alice);
-        clearingHouse.openPosition(ETH_PERP, true, 10e18, 0);
+        clearingHouse.openPosition(ETH_PERP, true, 10e18, 0, block.timestamp);
         vm.prank(bob);
-        clearingHouse.openPosition(ETH_PERP, false, 10e18, 0);
+        clearingHouse.openPosition(ETH_PERP, false, 10e18, 0, block.timestamp);
 
         uint256 t = block.timestamp;
         for (uint256 i; i < 5; i++) {

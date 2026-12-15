@@ -80,9 +80,9 @@ contract AuditFixesPart2Round32_81Test is BaseTest {
         fundAndDeposit(alice, 10_000 * U);
         fundAndDeposit(bob, 10_000 * U);
         vm.prank(alice);
-        clearingHouse.openPosition(ETH_PERP, true, 1e18, 0);
+        clearingHouse.openPosition(ETH_PERP, true, 1e18, 0, block.timestamp);
         vm.prank(bob);
-        clearingHouse.openPosition(ETH_PERP, true, 1e18, 0);
+        clearingHouse.openPosition(ETH_PERP, true, 1e18, 0, block.timestamp);
         vm.prank(admin);
         clearingHouse.setHoldingFeeRate(ETH_PERP, 1); // one basis point per year
 
@@ -116,11 +116,11 @@ contract AuditFixesPart2Round32_81Test is BaseTest {
         address carol = makeAddr("carol");
         fundAndDeposit(carol, 100_000 * U);
         vm.prank(carol);
-        clearingHouse.openPosition(ETH_PERP, false, 1e18, 0);
+        clearingHouse.openPosition(ETH_PERP, false, 1e18, 0, block.timestamp);
         vm.prank(alice);
-        clearingHouse.openPosition(ETH_PERP, true, 1e18, 0);
+        clearingHouse.openPosition(ETH_PERP, true, 1e18, 0, block.timestamp);
         vm.prank(bob);
-        clearingHouse.openPosition(ETH_PERP, true, 1e18, 0);
+        clearingHouse.openPosition(ETH_PERP, true, 1e18, 0, block.timestamp);
         // The mark is above the index: longs pay
         assertGt(vamm.getMarkPrice(), oracle.getPrice());
 
@@ -157,11 +157,11 @@ contract AuditFixesPart2Round32_81Test is BaseTest {
         address carol = makeAddr("carol");
         fundAndDeposit(carol, 100_000 * U);
         vm.prank(carol);
-        clearingHouse.openPosition(ETH_PERP, false, 1e18, 0);
+        clearingHouse.openPosition(ETH_PERP, false, 1e18, 0, block.timestamp);
         vm.prank(alice);
-        clearingHouse.openPosition(ETH_PERP, true, 1e18, 0);
+        clearingHouse.openPosition(ETH_PERP, true, 1e18, 0, block.timestamp);
         vm.prank(bob);
-        clearingHouse.openPosition(ETH_PERP, true, 1e18, 0);
+        clearingHouse.openPosition(ETH_PERP, true, 1e18, 0, block.timestamp);
         assertGt(vamm.getMarkPrice(), oracle.getPrice());
 
         uint256 t0 = vm.getBlockTimestamp();

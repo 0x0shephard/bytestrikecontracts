@@ -53,8 +53,8 @@ contract AuditFixesPart2CloseGuardTest is BaseTest {
         // Alice: a 10 ETH long on ETH_PERP (A) and a 1 ETH long on B_PERP (B), with free collateral.
         fundAndDeposit(alice, 2_500e18);
         vm.startPrank(alice);
-        clearingHouse.openPosition(ETH_PERP, true, 10e18, 0);
-        clearingHouse.openPosition(B_PERP, true, 1e18, 0);
+        clearingHouse.openPosition(ETH_PERP, true, 10e18, 0, block.timestamp);
+        clearingHouse.openPosition(B_PERP, true, 1e18, 0, block.timestamp);
         vm.stopPrank();
 
         // The ETH_PERP index falls 5%: A is below maintenance, B is untouched.
@@ -68,7 +68,7 @@ contract AuditFixesPart2CloseGuardTest is BaseTest {
     function test_Finding59_CloseBlockedWhileOtherPositionLiquidatable() public {
         vm.prank(alice);
         vm.expectRevert(ClearingHouse.HasLiquidatablePosition.selector);
-        clearingHouse.closePosition(B_PERP, 1e18, 0);
+        clearingHouse.closePosition(B_PERP, 1e18, 0, block.timestamp);
     }
 
     /// @notice Free collateral cannot be parked on the healthy position either.
@@ -82,7 +82,7 @@ contract AuditFixesPart2CloseGuardTest is BaseTest {
         clearingHouse.addMargin(ETH_PERP, 800e18);
         assertFalse(clearingHouse.isLiquidatable(alice, ETH_PERP));
         vm.prank(alice);
-        clearingHouse.closePosition(B_PERP, 1e18, 0);
+        clearingHouse.closePosition(B_PERP, 1e18, 0, block.timestamp);
         assertEq(clearingHouse.getPosition(alice, B_PERP).size, 0);
     }
 }

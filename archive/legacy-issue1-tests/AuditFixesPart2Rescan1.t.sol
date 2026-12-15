@@ -244,7 +244,7 @@ abstract contract Rescan1Base is Test {
         uint256 margin
     ) public {
         vm.prank(user);
-        try clearingHouse.openPosition(marketId, isLong, size, amountLimit) {
+        try clearingHouse.openPosition(marketId, isLong, size, amountLimit, block.timestamp) {
             _topUpMargin(user, marketId, margin);
         } catch (bytes memory err) {
             if (margin == 0 || bytes4(err) != ClearingHouse.ImmediatelyLiquidatable.selector) {
@@ -253,10 +253,10 @@ abstract contract Rescan1Base is Test {
             uint128 seed = size / 1000;
             if (seed == 0) seed = 1;
             vm.prank(user);
-            clearingHouse.openPosition(marketId, isLong, seed, 0);
+            clearingHouse.openPosition(marketId, isLong, seed, 0, block.timestamp);
             _topUpMargin(user, marketId, margin);
             vm.prank(user);
-            clearingHouse.openPosition(marketId, isLong, size - seed, amountLimit);
+            clearingHouse.openPosition(marketId, isLong, size - seed, amountLimit, block.timestamp);
         }
     }
 
@@ -310,7 +310,7 @@ abstract contract Rescan1Base is Test {
             if (xTarget == x) continue;
             _setMarketFee(marketId, m, 0);
             vm.prank(restorer);
-            clearingHouse.openPosition(marketId, xTarget < x, uint128(xTarget < x ? x - xTarget : xTarget - x), 0);
+            clearingHouse.openPosition(marketId, xTarget < x, uint128(xTarget < x ? x - xTarget : xTarget - x), 0, block.timestamp);
             _setMarketFee(marketId, m, m.feeBps);
         }
         revert("liquidateFully: not closed");
@@ -341,7 +341,7 @@ abstract contract Rescan1Base is Test {
         uint256 amountLimit
     ) public {
         vm.prank(user);
-        clearingHouse.closePosition(ETH_PERP, size, amountLimit);
+        clearingHouse.closePosition(ETH_PERP, size, amountLimit, block.timestamp);
     }
 
     /// @notice Update oracle price
@@ -558,10 +558,10 @@ contract AuditFixesPart2Rescan1Test is Rescan1Base {
         charlie = makeAddr("charlie");
         fundAndDeposit(charlie, 200_000e6);
         vm.prank(charlie);
-        clearingHouse.openPosition(MARKET_B, false, SIZE_C, 0);
+        clearingHouse.openPosition(MARKET_B, false, SIZE_C, 0, block.timestamp);
         vm.startPrank(alice);
-        clearingHouse.openPosition(ETH_PERP, true, SIZE_A, 0);
-        clearingHouse.openPosition(MARKET_B, true, SIZE_B, 0);
+        clearingHouse.openPosition(ETH_PERP, true, SIZE_A, 0, block.timestamp);
+        clearingHouse.openPosition(MARKET_B, true, SIZE_B, 0, block.timestamp);
         vm.stopPrank();
 
         bytes32 publisherNonce = bytes32(uint256(2));
@@ -582,7 +582,7 @@ contract AuditFixesPart2Rescan1Test is Rescan1Base {
         uint256 xTarget = _sqrtBase((x * y / target) * 1e18);
         if (xTarget == x) return;
         vm.prank(bob);
-        clearingHouse.openPosition(marketId, xTarget < x, uint128(xTarget < x ? x - xTarget : xTarget - x), 0);
+        clearingHouse.openPosition(marketId, xTarget < x, uint128(xTarget < x ? x - xTarget : xTarget - x), 0, block.timestamp);
     }
 
     function _liquidateNoAdmin() internal returns (uint256 calls) {
@@ -618,7 +618,7 @@ contract AuditFixesPart2Rescan1Test is Rescan1Base {
 
     function _settleCharlie() internal {
         vm.prank(charlie);
-        clearingHouse.closePosition(MARKET_B, SIZE_C, 0);
+        clearingHouse.closePosition(MARKET_B, SIZE_C, 0, block.timestamp);
     }
 
     function _finish(bool profitFirst) internal returns (Result memory r) {
@@ -628,7 +628,7 @@ contract AuditFixesPart2Rescan1Test is Rescan1Base {
             // Feasible baseline: close B before A's independent index falls. The B fill
             // and the later A liquidation are identical to the losing-first branch
             vm.prank(alice);
-            clearingHouse.closePosition(MARKET_B, SIZE_B, 0);
+            clearingHouse.closePosition(MARKET_B, SIZE_B, 0, block.timestamp);
             _logBalances("after early B close");
         }
         // The CuOracle owner is permitted to publish an honestly observed gap in one reveal
@@ -638,7 +638,7 @@ contract AuditFixesPart2Rescan1Test is Rescan1Base {
         if (!profitFirst) {
             vm.prank(alice);
             vm.expectRevert(ClearingHouse.HasLiquidatablePosition.selector);
-            clearingHouse.closePosition(MARKET_B, SIZE_B, 0);
+            clearingHouse.closePosition(MARKET_B, SIZE_B, 0, block.timestamp);
         }
 
         _logBalances("before A liquidation");
@@ -648,7 +648,7 @@ contract AuditFixesPart2Rescan1Test is Rescan1Base {
         if (!profitFirst) {
             assertFalse(clearingHouse.isLiquidatable(alice, MARKET_B), "B became liquidatable");
             vm.prank(alice);
-            clearingHouse.closePosition(MARKET_B, SIZE_B, 0);
+            clearingHouse.closePosition(MARKET_B, SIZE_B, 0, block.timestamp);
             _logBalances("after late B close");
         }
         _settleCharlie();
@@ -747,7 +747,7 @@ contract AuditFixesPart2Rescan1Test is Rescan1Base {
 
         // Closing B realizes its profit, which pays the debt before anything is free.
         vm.prank(alice);
-        clearingHouse.closePosition(MARKET_B, SIZE_B, 0);
+        clearingHouse.closePosition(MARKET_B, SIZE_B, 0, block.timestamp);
         (owedInsurance, owedPenalty,) = clearingHouse.liquidationDebts(alice, address(usdc));
         assertEq(owedInsurance + owedPenalty, 0, "debt not collected at the close");
     }
@@ -756,7 +756,7 @@ contract AuditFixesPart2Rescan1Test is Rescan1Base {
         address dave = makeAddr("dave");
         fundAndDeposit(dave, 300e6);
         vm.prank(dave);
-        clearingHouse.openPosition(ETH_PERP, true, SIZE_A, 0);
+        clearingHouse.openPosition(ETH_PERP, true, SIZE_A, 0, block.timestamp);
         setOraclePrice(LOW_A);
         _moveMark(ETH_PERP, LOW_A);
         for (uint256 i; i < 100 && clearingHouse.getPosition(dave, ETH_PERP).size != 0; ++i) {

@@ -62,7 +62,7 @@ contract Issue1ReplayTest is Issue1LedgerBase {
         (uint256 x, uint256 y) = getReserves();
         bobSize = uint128(_sqrtBase((x * y / GAP_INDEX) * 1e18) - x);
         vm.prank(bob);
-        clearingHouse.openPosition(ETH_PERP, false, bobSize, 0);
+        clearingHouse.openPosition(ETH_PERP, false, bobSize, 0, block.timestamp);
         assertTrue(isLiquidatable(alice), "alice should be liquidatable");
         lastE = _E();
         _ledger("setup");
@@ -171,10 +171,10 @@ contract Issue1ReplayTest is Issue1LedgerBase {
         _setMarketFee(ETH_PERP, m, 0);
         fundAndDeposit(alice, 5_200e18);
         vm.prank(alice);
-        clearingHouse.openPosition(ETH_PERP, true, ALICE_SIZE, 0);
+        clearingHouse.openPosition(ETH_PERP, true, ALICE_SIZE, 0, block.timestamp);
         fundAndDeposit(dave, 15_000e18);
         vm.prank(dave);
-        clearingHouse.openPosition(ETH_PERP, true, ALICE_SIZE, 0);
+        clearingHouse.openPosition(ETH_PERP, true, ALICE_SIZE, 0, block.timestamp);
         fundAndDeposit(bob, 500_000e18);
         // bob pushes the mark far below the entries while the index stays at 2,000
         _moveMark(ETH_PERP, 1_500e18, bob);
@@ -187,7 +187,7 @@ contract Issue1ReplayTest is Issue1LedgerBase {
             address who = i == 0 ? alice : dave;
             vm.prank(who);
             vm.expectRevert();
-            clearingHouse.closePosition(ETH_PERP, ALICE_SIZE, 0);
+            clearingHouse.closePosition(ETH_PERP, ALICE_SIZE, 0, block.timestamp);
         }
         assertEq(usdc.balanceOf(address(insuranceFund)), fund, "fund tokens moved");
         assertEq(usdc.balanceOf(address(vault)), tokens, "vault tokens moved");
@@ -210,9 +210,9 @@ contract Issue1ReplayTest is Issue1LedgerBase {
         uint128 size = 100 ether;
         fundAndDeposit(dave, 100_000e18);
         vm.startPrank(dave);
-        clearingHouse.openPosition(ETH_PERP, true, 1 ether, 0);
+        clearingHouse.openPosition(ETH_PERP, true, 1 ether, 0, block.timestamp);
         clearingHouse.addMargin(ETH_PERP, 8_000e18);
-        clearingHouse.openPosition(ETH_PERP, true, size - 1 ether, 0);
+        clearingHouse.openPosition(ETH_PERP, true, size - 1 ether, 0, block.timestamp);
         uint256 free = getCollateralBalance(dave) - clearingHouse._totalReservedMargin(dave);
         clearingHouse.withdraw(address(usdc), free);
         vm.stopPrank();
@@ -246,7 +246,7 @@ contract Issue1ReplayTest is Issue1LedgerBase {
             (uint256 x1, uint256 yB) = getReserves();
             assertGe((yA - yB) * 1e18 / (x1 - x0), bound, "fill beyond the bound");
             vm.prank(erin);
-            clearingHouse.closePosition(ETH_PERP, uint128(x1 - x0), 0);
+            clearingHouse.closePosition(ETH_PERP, uint128(x1 - x0), 0, block.timestamp);
             _ledger("buy back");
         }
         assertEq(_absSize(dave, ETH_PERP), 0, "long not liquidated");
@@ -263,7 +263,7 @@ contract Issue1ReplayTest is Issue1LedgerBase {
     function _moveMarkUnfeed(uint256 target, address trader) internal {
         (uint256 xs, uint256 ys) = getReserves();
         vm.prank(trader);
-        clearingHouse.openPosition(ETH_PERP, false, uint128(_sqrtBase((xs * ys / target) * 1e18) - xs), 0);
+        clearingHouse.openPosition(ETH_PERP, false, uint128(_sqrtBase((xs * ys / target) * 1e18) - xs), 0, block.timestamp);
     }
 
     // ---------------------------------------------------------------------------------------------
@@ -278,11 +278,11 @@ contract Issue1ReplayTest is Issue1LedgerBase {
         fundAndDeposit(restorer, 200_000e18);
         fundAndDeposit(alice, 5_200e18);
         vm.prank(alice);
-        clearingHouse.openPosition(ETH_PERP, true, ALICE_SIZE, 0);
+        clearingHouse.openPosition(ETH_PERP, true, ALICE_SIZE, 0, block.timestamp);
         setOraclePrice(GAP_INDEX);
         fundAndDeposit(bob, 100_000e18);
         vm.prank(bob);
-        clearingHouse.openPosition(ETH_PERP, false, 84e18, 0);
+        clearingHouse.openPosition(ETH_PERP, false, 84e18, 0, block.timestamp);
         assertTrue(isLiquidatable(alice));
         lastE = _E();
         _ledger("setup");
@@ -380,9 +380,9 @@ contract Issue1ReplayTest is Issue1LedgerBase {
         fundAndDeposit(bob, 100_000e18);
         fundAndDeposit(carol, 10_000e18);
         vm.prank(alice);
-        clearingHouse.openPosition(ETH_PERP, true, 10e18, 0);
+        clearingHouse.openPosition(ETH_PERP, true, 10e18, 0, block.timestamp);
         vm.prank(bob);
-        clearingHouse.openPosition(ETH_PERP, false, 10e18, 0);
+        clearingHouse.openPosition(ETH_PERP, false, 10e18, 0, block.timestamp);
         lastE = _E();
         _ledger("open");
         uint256 t = block.timestamp;
@@ -534,10 +534,10 @@ contract Issue1ReplayTest is Issue1LedgerBase {
         fundAndDeposit(alice, 1_250e18);
         fundAndDeposit(bob, 3_000e18);
         vm.prank(alice);
-        clearingHouse.openPosition(ETH_PERP, true, 10e18, 0);
+        clearingHouse.openPosition(ETH_PERP, true, 10e18, 0, block.timestamp);
         // equal open interest: alice's whole funding debit is owed to bob (no surplus share)
         vm.prank(bob);
-        clearingHouse.openPosition(ETH_PERP, false, 10e18, 0);
+        clearingHouse.openPosition(ETH_PERP, false, 10e18, 0, block.timestamp);
         _drainInsuranceTo(0);
         lastE = _E();
         _ledger("open");
@@ -580,11 +580,11 @@ contract Issue1ReplayTest is Issue1LedgerBase {
         fundAndDeposit(restorer, 200_000e18);
         fundAndDeposit(alice, 5_200e18);
         vm.prank(alice);
-        clearingHouse.openPosition(ETH_PERP, true, ALICE_SIZE, 0);
+        clearingHouse.openPosition(ETH_PERP, true, ALICE_SIZE, 0, block.timestamp);
         setOraclePrice(GAP_INDEX);
         fundAndDeposit(bob, 100_000e18);
         vm.prank(bob);
-        clearingHouse.openPosition(ETH_PERP, false, 84e18, 0);
+        clearingHouse.openPosition(ETH_PERP, false, 84e18, 0, block.timestamp);
         lastE = _E();
         _ledger("setup");
 
@@ -623,7 +623,7 @@ contract Issue1ReplayTest is Issue1LedgerBase {
         // a trade fee is booked but cannot be pushed
         fundAndDeposit(dave, 10_000e18);
         vm.prank(dave);
-        clearingHouse.openPosition(ETH_PERP, true, 1e18, 0);
+        clearingHouse.openPosition(ETH_PERP, true, 1e18, 0, block.timestamp);
         uint256 parked = clearingHouse.pendingTradeFees(address(feeRouter), address(usdc));
         assertGt(parked, 0, "no fee parked");
         assertEq(getCollateralBalance(address(feeRouter)), parked, "parked fee not on the router balance");
@@ -685,9 +685,9 @@ contract Issue1ReplayTest is Issue1LedgerBase {
         fundAndDeposit(dave, 3_000e18);
         fundAndDeposit(carol, 3_000e18);
         vm.prank(dave);
-        clearingHouse.openPosition(B, true, 10e18, 0);
+        clearingHouse.openPosition(B, true, 10e18, 0, block.timestamp);
         vm.prank(carol);
-        clearingHouse.openPosition(B, false, 8e18, 0);
+        clearingHouse.openPosition(B, false, 8e18, 0, block.timestamp);
         _ledger("B open");
         uint256 t = vm.getBlockTimestamp();
         for (uint256 i; i < 10; i++) {
@@ -712,7 +712,7 @@ contract Issue1ReplayTest is Issue1LedgerBase {
         openWithMargin(alice, ETH_PERP, true, ALICE_SIZE, 0, 1_000e18);
         fundAndDeposit(erin, 3_000e18);
         vm.prank(erin);
-        clearingHouse.openPosition(ETH_PERP, false, 10e18, 0);
+        clearingHouse.openPosition(ETH_PERP, false, 10e18, 0, block.timestamp);
         setOraclePrice(GAP_INDEX);
         idxB.setPrice(1_900e18);
         fundAndDeposit(bob, 100_000e18);
@@ -795,7 +795,7 @@ contract Issue1ReplayTest is Issue1LedgerBase {
         // mark, shorts pay and their excess over the longs' receipt is surplus
         fundAndDeposit(dave, 10_000e18);
         vm.prank(dave);
-        clearingHouse.openPosition(ETH_PERP, true, 1e18, 0);
+        clearingHouse.openPosition(ETH_PERP, true, 1e18, 0, block.timestamp);
         _accrueHours(6, 1_850e18);
         clearingHouse.settleFunding(ETH_PERP, bob);
         _ledger("surplus accrued");
@@ -841,11 +841,11 @@ contract Issue1ReplayTest is Issue1LedgerBase {
         fundAndDeposit(restorer, 200_000e18);
         fundAndDeposit(alice, 5_200e18);
         vm.prank(alice);
-        clearingHouse.openPosition(ETH_PERP, true, ALICE_SIZE, 0);
+        clearingHouse.openPosition(ETH_PERP, true, ALICE_SIZE, 0, block.timestamp);
         setOraclePrice(GAP_INDEX);
         fundAndDeposit(bob, 100_000e18);
         vm.prank(bob);
-        clearingHouse.openPosition(ETH_PERP, false, 84e18, 0);
+        clearingHouse.openPosition(ETH_PERP, false, 84e18, 0, block.timestamp);
         lastE = _E();
         _ledger("setup");
         IClearingHouse.PositionView memory pa = clearingHouse.getPosition(alice, ETH_PERP);
@@ -914,7 +914,7 @@ contract Issue1ReplayTest is Issue1LedgerBase {
     function test_Hunt_WipeOutBlocksDepositMargin() public {
         fundAndDeposit(alice, 5_000e18);
         vm.prank(alice);
-        clearingHouse.openPosition(ETH_PERP, true, 1e18, 0);
+        clearingHouse.openPosition(ETH_PERP, true, 1e18, 0, block.timestamp);
         vm.prank(address(clearingHouse));
         vault.socializeLoss(address(usdc), type(uint256).max);
         assertTrue(vault.wipedOut(address(usdc)), "no wipe-out flag");
@@ -962,11 +962,11 @@ contract Issue1ReplayTest is Issue1LedgerBase {
         fundAndDeposit(restorer, 200_000e18);
         fundAndDeposit(alice, 5_200e18);
         vm.prank(alice);
-        clearingHouse.openPosition(ETH_PERP, true, ALICE_SIZE, 0);
+        clearingHouse.openPosition(ETH_PERP, true, ALICE_SIZE, 0, block.timestamp);
         setOraclePrice(GAP_INDEX);
         fundAndDeposit(bob, 100_000e18);
         vm.prank(bob);
-        clearingHouse.openPosition(ETH_PERP, false, 84e18, 0);
+        clearingHouse.openPosition(ETH_PERP, false, 84e18, 0, block.timestamp);
         // alice adds free collateral far above her loss (deposit, not margin)
         fundAndDeposit(alice, 100_000e18);
         lastE = _E();
@@ -988,12 +988,12 @@ contract Issue1ReplayTest is Issue1LedgerBase {
         fundAndDeposit(alice, 1_000_000e18);
         fundAndDeposit(bob, 1_000_000e18);
         vm.prank(alice);
-        clearingHouse.openPosition(ETH_PERP, true, 100e18 + 123_456_789, 0);
+        clearingHouse.openPosition(ETH_PERP, true, 100e18 + 123_456_789, 0, block.timestamp);
         for (uint256 i; i < 25; i++) {
             vm.prank(bob);
-            clearingHouse.openPosition(ETH_PERP, false, uint128(3e18 + i * 7_777_777), 0);
+            clearingHouse.openPosition(ETH_PERP, false, uint128(3e18 + i * 7_777_777), 0, block.timestamp);
             vm.prank(alice);
-            clearingHouse.openPosition(ETH_PERP, true, uint128(1e18 + i * 1_234_567_891), 0);
+            clearingHouse.openPosition(ETH_PERP, true, uint128(1e18 + i * 1_234_567_891), 0, block.timestamp);
         }
         _closeAll(alice, ETH_PERP);
         _closeAll(bob, ETH_PERP);

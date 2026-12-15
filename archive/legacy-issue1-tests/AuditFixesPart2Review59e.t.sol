@@ -22,10 +22,10 @@ contract AuditFixesPart2Review59eTest is BaseTest {
 
         // bob's long puts the mark above the index, so alice's short is owed funding
         vm.prank(bob);
-        clearingHouse.openPosition(ETH_PERP, true, 100e18, 0);
+        clearingHouse.openPosition(ETH_PERP, true, 100e18, 0, block.timestamp);
         _topUpMargin(bob, ETH_PERP, 100_000e18);
         vm.prank(alice);
-        clearingHouse.openPosition(ETH_PERP, false, ALICE_SIZE, 0);
+        clearingHouse.openPosition(ETH_PERP, false, ALICE_SIZE, 0, block.timestamp);
 
         (uint256 feeRate,,) = clearingHouse.holdingFees(ETH_PERP);
         assertEq(feeRate, 0, "holding fee set");

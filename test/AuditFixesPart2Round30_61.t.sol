@@ -114,15 +114,15 @@ contract Round30ValuationFloorKeepsSiblingBackedTest is BaseTest {
         uint256 xTarget = _sqrtBase((x * y / target) * 1e18);
         if (xTarget == x) return;
         vm.prank(bob);
-        clearingHouse.openPosition(marketId, xTarget < x, uint128(xTarget < x ? x - xTarget : xTarget - x), 0);
+        clearingHouse.openPosition(marketId, xTarget < x, uint128(xTarget < x ? x - xTarget : xTarget - x), 0, block.timestamp);
     }
 
     function test_ValuationFloorKeepsHealthySiblingBacked() public {
         // Victim opens a 1 ETH long on Market A and a 1 ETH long on Market B
         _depositH(victim, 5_000e18);
         vm.startPrank(victim);
-        clearingHouse.openPosition(MARKET_A, true, 1e18, 0);
-        clearingHouse.openPosition(MARKET_B, true, 1e18, 0);
+        clearingHouse.openPosition(MARKET_A, true, 1e18, 0, block.timestamp);
+        clearingHouse.openPosition(MARKET_B, true, 1e18, 0, block.timestamp);
         vm.stopPrank();
 
         // Target balance = 2 * x where x = 500e18 + 50:
@@ -183,7 +183,7 @@ contract Round30ValuationFloorKeepsSiblingBackedTest is BaseTest {
         // Bob opens a 1 ETH short on Market A so settling Bob advances Market A funding
         _depositH(bob, 500_000e18);
         vm.prank(bob);
-        clearingHouse.openPosition(MARKET_A, false, 1e18, 0);
+        clearingHouse.openPosition(MARKET_A, false, 1e18, 0, block.timestamp);
 
         // Accrue funding on Market A exceeding targetMargin (~490.05 USD)
         oracleA.setPrice(1_000e18);
@@ -287,8 +287,8 @@ contract Round30SettlementFinalityTest is BaseTest {
         // Victim opens a 10 ETH long on ETH_PERP (Market A) and a 50 ETH long on MARKET_B
         fundAndDeposit(victim, 15_000e18);
         vm.startPrank(victim);
-        clearingHouse.openPosition(ETH_PERP, true, 10e18, 0);
-        clearingHouse.openPosition(MARKET_B, true, 50e18, 0);
+        clearingHouse.openPosition(ETH_PERP, true, 10e18, 0, block.timestamp);
+        clearingHouse.openPosition(MARKET_B, true, 50e18, 0, block.timestamp);
         vm.stopPrank();
 
         // Withdraw all free collateral so victim holds only reserved margin
@@ -300,12 +300,12 @@ contract Round30SettlementFinalityTest is BaseTest {
         // B still liquidatable and creates a nonzero deferred protocol penalty share (liquidationPenaltyOwed)
         oracleB.setPrice(1_850e18);
         vm.prank(bob);
-        clearingHouse.openPosition(MARKET_B, false, 60e18, 0);
+        clearingHouse.openPosition(MARKET_B, false, 60e18, 0, block.timestamp);
         assertTrue(clearingHouse.isLiquidatable(victim, MARKET_B), "B not liquidatable for partial liq");
 
         vm.prank(liquidator);
         clearingHouse.liquidate(victim, MARKET_B, 10e18, 0);
-        uint256 owedB = clearingHouse.getPosition(victim, MARKET_B).liquidationPenaltyOwed;
+        uint256 owedB = clearingHouse.liquidationPenaltyOwedUnits(victim, MARKET_B);
         assertGt(owedB, 0, "B has no deferred liquidationPenaltyOwed");
         assertTrue(clearingHouse.isLiquidatable(victim, MARKET_B), "B episode ended during partial liq");
 
@@ -315,7 +315,7 @@ contract Round30SettlementFinalityTest is BaseTest {
 
         // Bob takes a small short on ETH_PERP so longs pay large funding on Market A while Market B stays neutral
         vm.prank(bob);
-        clearingHouse.openPosition(ETH_PERP, false, 1e18, 0);
+        clearingHouse.openPosition(ETH_PERP, false, 1e18, 0, block.timestamp);
         uint256 markB = vammB.getMarkPrice();
         oracleB.setPrice(markB);
         clearingHouse.settleFunding(MARKET_B, address(0));
@@ -343,7 +343,7 @@ contract Round30SettlementFinalityTest is BaseTest {
         clearingHouse.settleFunding(ETH_PERP, victim);
         uint256 debtA0 = clearingHouse.getPosition(victim, ETH_PERP).fundingDebt;
         assertEq(clearingHouse.getPosition(victim, ETH_PERP).margin, 0, "A margin not spent");
-        assertGt(clearingHouse.getPosition(victim, MARKET_B).liquidationPenaltyOwed, 0, "B owed cleared early");
+        assertGt(clearingHouse.liquidationPenaltyOwedUnits(victim, MARKET_B), 0, "B owed cleared early");
 
         // Ensure free collateral equals B's owed protocol penalty share (blocked from A by owedB)
         uint256 reservedB = clearingHouse._totalReservedMargin(victim);
@@ -352,7 +352,6 @@ contract Round30SettlementFinalityTest is BaseTest {
         if (curBal < targetBal) {
             fundAndDeposit(victim, targetBal - curBal);
         }
-        uint256 depositAmt = owedB;
         uint256 balBefore = getCollateralBalance(victim);
         assertEq(balBefore, targetBal, "free collateral does not equal owedB");
         assertGt(debtA0, balBefore, "A fundingDebt must exceed balance so _capToLossRoom returns 0");
@@ -379,8 +378,10 @@ contract Round30SettlementFinalityTest is BaseTest {
         clearingHouse.settleFunding(ETH_PERP, victim);
         _assertUnchanged(debtA0, owedB, balBefore, ratioBefore, dA0, mA0, dB0, mB0);
 
-        // An action that ends B's episode (a top-up) forgives the share and, in the same call, the
-        // freed collateral pays A's debt; a settlement afterwards changes nothing.
+        // An action that ends B's episode (a top-up) resets its running total but forgives nothing:
+        // A's funding debt is in the loss room, so B's share stays owed (A's counterparties are paid
+        // ahead of it by A's liquidation), and A's debt is unchanged; a settlement afterwards changes
+        // nothing.
         // B's index is lowered (same block, no funding) until B is below its initial margin, so a
         // top-up is allowed, while it stays healthy.
         fundUser(victim, 1e18);
@@ -396,9 +397,10 @@ contract Round30SettlementFinalityTest is BaseTest {
             } catch {}
         }
         assertTrue(toppedUp, "no top-up");
-        assertEq(clearingHouse.getPosition(victim, MARKET_B).liquidationPenaltyOwed, 0, "B episode did not end");
+        assertEq(clearingHouse.getPosition(victim, MARKET_B).liquidationPenaltyCharged, 0, "B episode did not end");
+        assertEq(clearingHouse.liquidationPenaltyOwedUnits(victim, MARKET_B), owedB, "B share forgiven");
         uint256 debtA1 = clearingHouse.getPosition(victim, ETH_PERP).fundingDebt;
-        assertEq(debtA0 - debtA1, depositAmt, "freed collateral did not pay A debt in the same call");
+        assertEq(debtA1, debtA0, "A debt paid from the owed share");
         uint256 bal1 = getCollateralBalance(victim);
         (uint256 dA1, int256 mA1) = _sm(ETH_PERP);
         assertEq(dA1, debtA1, "view debt A after top-up");
@@ -429,7 +431,7 @@ contract Round30SettlementFinalityTest is BaseTest {
         int256 mB0
     ) internal {
         assertEq(clearingHouse.getPosition(victim, ETH_PERP).fundingDebt, debtA0, "A debt moved");
-        assertEq(clearingHouse.getPosition(victim, MARKET_B).liquidationPenaltyOwed, owedB, "B owed moved");
+        assertEq(clearingHouse.liquidationPenaltyOwedUnits(victim, MARKET_B), owedB, "B owed moved");
         assertEq(getCollateralBalance(victim), bal0, "balance moved");
         assertEq(clearingHouse.getMarginRatio(victim, ETH_PERP), ratio0, "margin ratio diverged");
         (uint256 dA, int256 mA) = _sm(ETH_PERP);

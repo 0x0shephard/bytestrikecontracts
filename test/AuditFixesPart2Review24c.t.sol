@@ -14,7 +14,7 @@ contract AuditFixesPart2Review24cTest is BaseTest {
         // alice opens a 10 ETH long with almost all of her deposit reserved as margin
         fundAndDeposit(alice, 1_400e18);
         vm.prank(alice);
-        clearingHouse.openPosition(ETH_PERP, true, 10e18, 0);
+        clearingHouse.openPosition(ETH_PERP, true, 10e18, 0, block.timestamp);
 
         // she keeps wallet USDC to top up with
         fundUser(alice, 10_000e18);

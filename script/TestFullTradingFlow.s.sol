@@ -6,6 +6,7 @@ import "../src/ClearingHouse.sol";
 import "../src/Interfaces/IClearingHouse.sol";
 import "../src/Interfaces/ICollateralVault.sol";
 import {ChainGuard} from "./ChainGuard.sol";
+import {SeedLimits} from "./SeedLimits.sol";
 
 interface IERC20Mintable {
     function balanceOf(address) external view returns (uint256);
@@ -93,7 +94,7 @@ contract TestFullTradingFlow is Script {
         uint128 size = uint128(0.1e18); // 0.1 GPU hours
         uint128 priceLimit = 0; // No limit
 
-        ch.openPosition(H100_MARKET, true, size, priceLimit);
+        ch.openPosition(H100_MARKET, true, size, priceLimit, SeedLimits.deadline());
         console.log("  Position opened!");
         console.log("");
 

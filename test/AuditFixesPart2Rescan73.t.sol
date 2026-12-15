@@ -44,7 +44,11 @@ contract AuditFixesPart2Rescan73Test is Test {
         cuOracle.registerAsset(ASSET);
         cuOracle.grantRole(oldPublisherA);
         cuOracle.grantRole(oldPublisherB);
+        // the cutover's precondition: the oracle multisig accepted the anchor publisher role
+        cuOracle.setAnchorPublisher(oracleMs);
         vm.stopPrank();
+        vm.prank(oracleMs);
+        cuOracle.acceptAnchorPublisher();
         // Only this variable is set here: the other cutover tests read the same process environment
         vm.setEnv("OLD_ORACLE_PUBLISHERS", vm.toString(oldPublisherB));
     }

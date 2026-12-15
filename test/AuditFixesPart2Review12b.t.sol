@@ -77,15 +77,15 @@ contract AuditFixesPart2Review12bTest is BaseTest {
         // alice shorts 10 ETH on B; carol's larger long lifts B's mark above its index, so shorts receive
         fundAndDeposit(alice, 10_000e18);
         vm.prank(alice);
-        clearingHouse.openPosition(MARKET_B, false, SIZE_B, 0);
+        clearingHouse.openPosition(MARKET_B, false, SIZE_B, 0, block.timestamp);
         fundAndDeposit(carol, 100_000e18);
         vm.prank(carol);
-        clearingHouse.openPosition(MARKET_B, true, 20e18, 0);
+        clearingHouse.openPosition(MARKET_B, true, 20e18, 0, block.timestamp);
         assertGt(vammB.getMarkPrice(), oracleB.getPrice());
 
         // alice opens an ETH long at the initial margin and withdraws her free collateral
         vm.startPrank(alice);
-        clearingHouse.openPosition(ETH_PERP, true, 10e18, 0);
+        clearingHouse.openPosition(ETH_PERP, true, 10e18, 0, block.timestamp);
         clearingHouse.withdraw(address(usdc), _freeCollateral(alice));
         vm.stopPrank();
 
@@ -104,7 +104,7 @@ contract AuditFixesPart2Review12bTest is BaseTest {
         // the ETH index falls
         fundAndDeposit(bob, 100_000e18);
         vm.prank(bob);
-        clearingHouse.openPosition(ETH_PERP, false, 30e18, 0);
+        clearingHouse.openPosition(ETH_PERP, false, 30e18, 0, block.timestamp);
         setOraclePrice(INDEX_A);
         assertTrue(clearingHouse.isLiquidatable(alice, ETH_PERP), "A not liquidatable");
 

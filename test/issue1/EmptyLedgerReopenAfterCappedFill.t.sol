@@ -37,9 +37,9 @@ contract EmptyLedgerReopenAfterCappedFillTest is BaseTest {
         fundAndDeposit(alice, 15_000e18);
         fundAndDeposit(bob, 200_000e18);
         vm.prank(alice);
-        clearingHouse.openPosition(ETH_PERP, true, 60e18, 0);
+        clearingHouse.openPosition(ETH_PERP, true, 60e18, 0, block.timestamp);
         vm.prank(bob);
-        clearingHouse.openPosition(ETH_PERP, false, 60e18, 0);
+        clearingHouse.openPosition(ETH_PERP, false, 60e18, 0, block.timestamp);
         uint256 t = vm.getBlockTimestamp();
         for (uint256 i; i < 80; ++i) {
             t += 1 hours;
@@ -48,7 +48,7 @@ contract EmptyLedgerReopenAfterCappedFillTest is BaseTest {
             settleFunding(bob);
         }
         vm.prank(bob);
-        clearingHouse.closePosition(ETH_PERP, 60e18, 0);
+        clearingHouse.closePosition(ETH_PERP, 60e18, 0, block.timestamp);
         uint256 bobBal = getCollateralBalance(bob);
         vm.prank(bob);
         clearingHouse.withdraw(address(usdc), bobBal);
@@ -91,7 +91,7 @@ contract EmptyLedgerReopenAfterCappedFillTest is BaseTest {
         usdc.approve(address(vault), 100_000e18);
         clearingHouse.deposit(address(usdc), 100_000e18);
         uint256 markBefore = vamm.getMarkPrice();
-        clearingHouse.openPosition(ETH_PERP, true, 40e18, 0);
+        clearingHouse.openPosition(ETH_PERP, true, 40e18, 0, block.timestamp);
         vm.stopPrank();
         assertGt(vamm.getMarkPrice(), markBefore, "mark not restored");
         _liquidateRemainder();
@@ -123,7 +123,7 @@ contract EmptyLedgerReopenAfterCappedFillTest is BaseTest {
         assertEq(getCollateralBalance(carol), 100_000e18, "arbitrage deposit not credited");
         uint256 markBefore = vamm.getMarkPrice();
         vm.prank(carol);
-        clearingHouse.openPosition(ETH_PERP, true, 40e18, 0);
+        clearingHouse.openPosition(ETH_PERP, true, 40e18, 0, block.timestamp);
         assertGt(vamm.getMarkPrice(), markBefore, "mark not restored");
 
         // Alice can top up her own position too

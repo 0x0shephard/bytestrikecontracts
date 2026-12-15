@@ -88,7 +88,7 @@ A perpetual futures DEX for trading GPU compute pricing. Traders can hedge or sp
 
 **Key State**:
 ```solidity
-mapping(address user => mapping(bytes32 marketId => PositionView)) public positions;
+mapping(address user => mapping(bytes32 marketId => PositionView)) internal positions; // read with getPosition(user, marketId)
 mapping(bytes32 marketId => MarketRiskParams) public marketRiskParams;
 mapping(address user => bytes32[] marketIds) private _userActiveMarkets;
 mapping(address user => mapping(bytes32 marketId => bool)) private _isMarketActive;
@@ -104,7 +104,9 @@ struct PositionView {                // IClearingHouse.PositionView (abridged)
     uint256 lastFundingReceiveIndex;  // Receive index of the position's side at last settlement
     int256 realizedPnL;               // Accumulated realized profit/loss
     uint256 fundingDebt;              // Funding the account could not pay yet (see "Funding debt")
-    // ... surplus index and debt surplus share, see IClearingHouse.PositionView
+    // ... plus lastFundingSurplusIndex, fundingDebtSurplus, lastHoldingFeeIndexX18,
+    //     liquidationPenaltyCharged, deprecatedLiquidationPenaltyOwed, liquidationSizeRef,
+    //     fundingRoundCreditX18, holdingFeeRoundCreditX18 (see IClearingHouse.PositionView)
 }
 ```
 
@@ -121,11 +123,17 @@ struct MarketRiskParams {
 ```
 
 **Access Control**:
-- `owner` (Ownable2Step): Can set risk parameters, open-interest caps, liquidation price bands and
-  holding fees, whitelist liquidators, set the allowlist manager and enforcement, and upgrade the proxy.
-  Markets are paused through `MarketRegistry`, not the ClearingHouse
-- `whitelistedLiquidator`: Can execute liquidations
-- Anyone: Can deposit, trade, withdraw (opening positions needs an allowlisted wallet while the allowlist is enforced)
+- `owner` (two-step, `HandoverOwnableUpgradeable`; `renounceOwnership` is disabled): Can set risk
+  parameters, open-interest caps, liquidation price bands and holding fees, whitelist liquidators
+  (`setWhitelistedLiquidator`), set the allowlist manager and enforcement, reroute pending fees
+  (`reroutePendingFees`), and upgrade the proxy. These levers, the upgrade included, are frozen while
+  an ownership transfer is pending. Markets are paused through `MarketRegistry`, not the ClearingHouse
+- `allowlistManager`, or the owner while its levers are live (its path is frozen while an ownership
+  transfer is pending; the allowlist manager's is not): `setAllowedTraders`
+- Whitelisted liquidators (`whitelistedLiquidators`, set by the owner): Can call `liquidate`
+- Anyone: Can deposit, trade, withdraw. While the allowlist is enforced (`allowlistEnforced`),
+  opening a position needs an allowlisted wallet, and `deposit` refuses a wallet that is neither
+  allowlisted nor holding an open position (so a holder removed from the allowlist can still top up)
 
 ---
 
@@ -144,7 +152,7 @@ struct MarketRiskParams {
 ```solidity
 mapping(address user => mapping(address token => uint256 shares)) internal _shares; // balances are shares of totalBalances
 mapping(address token => CollateralConfig) public collateralConfigs;
-address public clearinghouse;  // Only authorized caller for withdrawFor
+address public clearinghouse;  // Only caller of deposits, withdrawals and ledger changes (set once)
 address public oracle;         // For collateral price lookup
 ```
 
@@ -158,7 +166,7 @@ struct CollateralConfig {
     uint256 cap;             // Max total deposits (credited liability, totalBalances; tokens sent outside deposit do not count)
     uint256 accountCap;      // Max per-account deposits
     bool enabled;
-    bool depositPaused;      // Only setPause changes it on a registered token
+    bool depositPaused;      // setPause on a registered token; a wipe-out (socializeLoss) also sets it
     bool withdrawPaused;     // Only setPause changes it on a registered token
     string oracleSymbol;     // For price lookup
 }
@@ -275,9 +283,9 @@ quoteReserve -= quoteOut
 
 **Key State**:
 ```solidity
-address public quoteToken;
+address public immutable quoteToken;
 address public insuranceFund;
-address public treasuryAdmin;   // may withdraw the treasury share (as may the owner)
+address public treasuryAdmin;   // may withdraw the treasury share (as may the owner while its levers are live)
 address public clearinghouse;   // the only caller of onTradeFee / onLiquidationPenalty
 uint16 public tradeToFundBps;    // % of trade fees to insurance (e.g., 5000 = 50%)
 uint16 public liqToFundBps;      // % of liquidation penalties to insurance
@@ -324,7 +332,7 @@ function authorizedAt(uint256 index) external view returns (address);
 - Cover liquidation shortfalls: when a liquidation realizes a loss (or settles funding debt) beyond the account's whole vault balance in the quote token, ClearingHouse pays the uncovered part from the market's fund into the CollateralVault (only what the vault receives counts). It is the only payout the fund makes for losses: there are no funding advances, no liquidation debt and the fund never pays a liquidator
 - Track `totalReceived` / `totalPaid`; payouts are limited to the tracked balance `totalReceived - totalPaid`. `totalPaid` counts what the fund lost (a payout plus any surcharge the token takes from the sender), and `payout` returns the amount it sent, which is less than asked when the surcharge has to fit the balance too
 
-**Graceful Degradation**: ClearingHouse sizes every payout by the fund's tracked balance, so an underfunded fund pays what it can rather than reverting. What it cannot pay goes down the shortfall waterfall (see "Liquidation shortfalls"): the unswept funding surplus of the quote token's markets, then a pro-rata cut of every vault balance in the token, then its funding pots once every balance is gone, and only what exceeds all of them is recorded as uncovered. A payout whose token transfer reverts (the quote token paused, or the fund's address blocked) reverts the liquidation rather than socializing what the fund holds. `totalBadDebt` is a statistic of socialized plus uncovered amounts. A voluntary trade whose realized loss exceeds the trader's vault balance reverts instead of creating a shortfall.
+**Graceful Degradation**: ClearingHouse sizes every payout by the fund's tracked balance, so an underfunded fund pays what it can rather than reverting. What it cannot pay goes down the shortfall waterfall (see "Liquidation shortfalls"): the unswept funding surplus of the quote token's markets, then a pro-rata cut of every vault balance in the token, then its funding pots once every balance is gone, and only what exceeds all of them is recorded as uncovered. A payout pays less than asked (possibly nothing) only on proof that the payout and its surcharge do not fit what the fund may spend, its tracked balance capped at what it holds (see "Sender-surcharge collateral" for the proofs); tokens donated or sent to the fund directly are not part of that and cannot change it. A payout whose token transfer fails for any other reason reverts the liquidation rather than socializing what the fund holds, whatever order the token checks things in: the quote token paused, the fund or the vault deny-listed, the vault missing from a permissioned token's allowlist, a minimum transfer, a cooldown or rate limit (transfers or outflow per block), or a per-transfer limit. A limit is crossed in up to three transfers when they can deliver the payout (or, once the payout is shown not to fit, everything that fits); otherwise it reverts, so it never silently cuts what the fund pays. What the rule makes revert (exact cases in "Sender-surcharge collateral"): a fund that can send nothing at all under a token that does not name it short, e.g. a fund holding less than a flat surcharge the token reports with its own message, or less than a minimum transfer plus the surcharge. Anyone can put an empty fund in that state by donating a unit (or the minimum), and anyone can take it out by donating what it lacks (the surcharge); until then liquidations that draw on that fund revert. The fund's own payouts never leave it there: a payout that leaves a tracked balance no unit can leave records it as dust, and a later payout of it pays 0 when a one-unit transfer still fails exactly as it did then (see "Sender-surcharge collateral"; under a token with a cooldown or rate limit such dust can revert instead). `totalBadDebt` is a statistic of socialized plus uncovered amounts. A voluntary trade whose realized loss exceeds the trader's vault balance reverts instead of creating a shortfall.
 
 ---
 
@@ -339,13 +347,13 @@ User calls: clearingHouse.openPosition(marketId, isLong, size, amountLimit, dead
 The trade reverts with DeadlineExpired when it executes after `deadline`: amountLimit bounds the
 fill, but the index the trade's margin and fill loss are measured at is read at execution, so a
 transaction included late (sequencer downtime, the delayed inbox) must not execute against an index
-the trader never saw. The four-argument form without a deadline is kept for existing integrations
-and never expires; frontends and scripts should pass a deadline.
+the trader never saw. There is no form without a deadline: every open and close carries one.
 
 Flow:
 1. Settle any pending funding for user
-2. Check user has no liquidatable positions in any market
-3. Check size >= minPositionSize and (maxPositionSize == 0 || size <= maxPositionSize)
+2. Check the user has no liquidatable position in the target market's quote token
+3. After the fill, the resulting |position size| must be >= minPositionSize (unless it is 0) and
+   <= maxPositionSize (unless maxPositionSize is 0 or the trade only reduced the position)
 4. Get market config from MarketRegistry
 5. Execute swap on vAMM:
    - Long: Buy base (size), pay quote
@@ -368,7 +376,7 @@ Flow:
 #### 2. Closing a Position
 ```
 User calls: clearingHouse.closePosition(marketId, size, amountLimit, deadline)
-(DeadlineExpired after `deadline`; the three-argument form never expires)
+(DeadlineExpired after `deadline`)
 
 Flow:
 1. Settle pending funding
@@ -459,7 +467,10 @@ clearingHouse.removeMargin(marketId, amount)
 ### Liquidation Flow
 
 ```
-Liquidator calls: clearingHouse.liquidate(user, marketId)
+Liquidator calls: clearingHouse.liquidate(user, marketId, size, amountLimit)
+(amountLimit: minimum quote closing a long, maximum quote closing a short; 0 = no limit)
+(No deadline: the keeper pays nothing and takes no position, and whether the position is
+liquidatable, the fill band and the penalty are all measured when the call executes)
 
 Flow:
 1. Settle user's pending funding (updates unrealizedPnL). Liquidation stays closed for 30 minutes
@@ -500,24 +511,73 @@ Flow:
    closePosition, settleFunding and liquidate on another market leave the position's episode
    open. A top-up that leaves it liquidatable keeps the episode open.
    A call that leaves size open collects only the keeper's half of its penalty; the protocol's
-   half stays owed on the position (PositionView.liquidationPenaltyOwed) until the episode ends,
-   so the account's collateral first covers the loss of the later calls and the insurance fund
-   never pays for loss that half would have covered. At the end of the episode the owed half is
-   collected (free collateral, then surplus margin); what the account cannot pay is dropped (it is
-   protocol income, never a loss to anyone else, and is not recorded as bad debt).
-   The owed share is booked at the value the balance checks give its token units (the haircut,
-   par-capped quote value) and collected as the fewest units worth it, so every check that keeps
-   it out of free collateral reserves exactly what its units are worth. The units are booked with
-   it, and the collection never takes more of them: if the quote price has fallen since, the
-   protocol receives the units it was allocated, so the keeper's and the protocol's shares never
-   take more than the units the penalty was converted to.
-   While an episode is open its owed share stays out of the free collateral the account can
+   half stays owed on the position until the episode ends, so the account's collateral first
+   covers the loss of the later calls and the insurance fund never pays for loss that half would
+   have covered. At the end of the episode the owed half is collected (free collateral, then
+   surplus margin) up to what the loss room of step 6 allows. While the position stays open,
+   nothing of it is ever forgiven: what the room or the collection leaves stays owed on the
+   position for its next episode end (a top-up, a settlement of its market, the owner's next
+   trade or withdrawal, a liquidation that leaves it healthy). The room counts the open
+   positions' losses at their fill bound, which may never be realized, so forgiving what it cannot pay at one moment would let
+   whoever picks that moment (the owner's top-up, anyone's `settleFunding`) decide what the
+   protocol receives. A public `settleFunding(marketId, account)` collects only from free
+   collateral (never from margin), and only once no position on the quote token carries funding
+   debt; the rest waits. A share can be forgiven in exactly two cases, both when its position
+   closes:
+     - a voluntary close of the account's last open position on the quote token. Its share is
+       settled after the trade has realized the position's PnL and released its margin, so no
+       margin is reserved on the balance and no other share is owed in it: every unit of the
+       balance counts at its face (no quote price, haircut or sibling enters the amount), the
+       share is collected from the whole balance, and only what the balance does not hold is
+       forgiven;
+     - a liquidation that closes the position: its share is paid what the room above the other
+       positions' losses allows (nothing during a same-quote sibling's index outage, step 6) and
+       the rest is forgiven. The moment is a whitelisted keeper's, never the owner's.
+   A voluntary close of the whole position while the account holds any other open position on
+   the quote token never forgives: it must collect the share in full (the units actually
+   collected, free collateral then the other positions' surplus margin, above the room) or it
+   reverts with `PenaltyShareNotCovered`, also during that sibling's index outage. So no state the
+   owner can pick (a sibling deep under water, a paused or stale sibling, a quote price below par,
+   a haircut raise, a socialized cut) makes a voluntary close pay less than the share. The owner
+   can always reduce the position to any size the market allows without this check, top up any
+   position, deposit, or close the other positions first; a liquidation is never blocked by it.
+   The owed units stay in the balance meanwhile, counted as units: no voluntary trade's realized
+   loss or fee, no withdrawal and no funding or holding-fee debit ever moves more than the units
+   of the balance beyond them (`_capUnits`, `_spendableUnits`, the withdrawal's unit check), also
+   when the balance without them is worth less than the reserved margin (a quote below par, a
+   haircut, a socialized cut). A trade whose loss or fee would need them reverts with
+   `InsufficientQuoteCollateral` (reduce in smaller steps, or deposit first); funding the bound
+   leaves unpaid becomes funding debt. So every close, at any mark a second account can push it
+   to, finds the share in the balance, and the last close pays it in full whenever the balance
+   held it before the close. Only losses senior to the share (a liquidation's settlement, a
+   socialized cut of every balance) can take them first.
+   A forgiven share is protocol income, never a loss to anyone else, and is not recorded as bad
+   debt.
+   The owed protocol share is the only penalty state that outlives a liquidation call. It is held
+   as token units only (`liquidationPenaltyOwedUnits(account, marketId)`), on an open position
+   only: no value is stored with it, it never moves to another market, and it is collected when
+   the position's episode ends (as far as the room allows), at the latest when the position
+   closes. The keeper's share is never owed: it is paid in the liquidation call or not at all (step 6). The penalty is
+   converted to units once and split, and each share is paid at most its units, so the two shares
+   never take more than the units the penalty was converted to, whatever the quote price does in
+   between.
+   Every check that keeps owed shares out of free collateral values the balance without the owed
+   units, exactly as it values the balance (the quote price capped at par, less the haircut): it
+   reserves what those units take from the balance's value at the live price, no more and no
+   less, and paying an owed unit leaves that value unchanged. Without reserved margin the units
+   are compared as units, so the balance is not valued and no price is needed.
+   While a share is owed it stays out of the free collateral the account can
    spend: a later penalty (the keeper's share of a later call included), addMargin, a voluntary trade's realized loss, fee or margin
-   reservation, and a funding or holding-fee debit (including the funding debt a voluntary
-   close settles) on any position on the same quote token use only free collateral net of the
-   owed shares. Funding the cap leaves unpaid stays on the position as funding debt; only a
-   liquidation's settlement of funding debt may still spend the owed shares, so counterparties
-   are paid before the protocol's deferred share. The health check replays pending funding under
+   reservation, a withdrawal, and a funding or holding-fee debit (including the funding debt a
+   voluntary close settles) on any position on the same quote token use only the balance without
+   the owed units: the value caps value the balance without them (floored at the reserved margin,
+   so a margin's backing ratio is measured as before), and the units any of these may move are
+   bounded, as units, by the balance less the owed units, so the floor never makes an owed unit
+   spendable. A liquidation's own funding settlement and the debt a partial liquidation pays
+   are held to the same cap. Funding the cap leaves unpaid stays on the position as funding
+   debt; only a liquidation that closes the position's side may pay that debt from the owed
+   shares (a partial liquidation that would need them reverts with `MustLiquidateMore`, so the
+   keeper closes the side in full), so counterparties are paid before the protocol's owed share. The health check replays pending funding under
    the same cap, so a position whose settlement would leave funding debt that only its owed shares
    could pay stays liquidatable and its episode stays open (running total and owed share kept).
 5. Realize the fill's PnL and settle the position's funding debt against the account's WHOLE
@@ -541,29 +601,32 @@ Flow:
    funding debt (the protocol's share when its episode ends, by a liquidation, a margin top-up or
    a funding settlement), so splitting a bankrupt position into capped calls, or liquidating one
    position beside a bankrupt sibling, pays neither the keeper nor the protocol out of collateral
-   those losses need; the protocol share the cap drops is forgiven with the episode, never owed
-   later. A same-quote position whose index cannot be read counts as needing the whole balance,
-   since its loss cannot be measured:
-     - the keeper's share is deferred, not paid: it is booked for that keeper
-       (`deferredKeeperShares(account, quoteToken, keeper)`: its value, its units and when it was
-       last added to) and kept out of free collateral like an owed protocol share. Once every loss
-       on the token can be measured it is paid to the keeper, capped as above (at most its booked
-       units), by the account's next settlement on the token (a trade, a margin top-up or a
-       withdrawal of the token) or by `claimKeeperShare(account, quoteToken, keeper)`, which anyone
-       may call (the payout always goes to the keeper). What the cap leaves unpaid stays deferred,
-       so whoever triggers the payment cannot make the keeper lose it by picking a moment when the
-       losses leave little room. `DEFERRED_KEEPER_SHARE_EXPIRY` (7 days) after it was last added
-       to, whatever is still unpaid is released to the account (`KeeperShareReleased`), so a share
-       nobody claims never keeps the account's collateral reserved. Keepers keep an incentive to
-       liquidate during the outage, and a bankrupt sibling's loss still comes first;
+   those losses need. The keeper's share the cap drops is forgiven: the keeper is paid in the
+   liquidation call or never, and nothing is booked for a keeper to collect later. The protocol's
+   share the cap holds back stays owed while the position is open (step 4); only the two closes
+   step 4 names can forgive it.
+   A same-quote position whose index cannot be read (a reverting or zero index) has a loss that
+   cannot be measured, and nothing a readable price could be bounds it (a short's loss has no
+   bound, and a long's pending funding and holding fee are priced from the index), so it counts as
+   needing the whole balance: while it lasts the room is zero.
+     - the keeper's share of a liquidation during such an outage is not paid, and forgiven;
      - an open position keeps its owed protocol share until an episode end that can read every
-       index;
-     - a position that closes (a voluntary full close, or a liquidation's own close) moves its owed
-       share onto the unreadable sibling (event `PenaltyShareMoved`), where it stays owed and
-       backed, junior to that sibling's loss, until that sibling's episode ends. The close is never
-       blocked by the outage and does not forgive the share. Only while the quote price itself is
-       unreadable does a voluntary full close of a position still owing a share revert
-       (`QuoteOracleUnavailable`), since the share cannot be sized.
+       index (it stays out of free collateral meanwhile);
+     - a liquidation that closes the position during the outage ends its episode with the close:
+       its protocol share is paid what the room allows, which is nothing during the outage, and
+       the rest is forgiven. Nothing is kept for a later settlement;
+     - a voluntary full close during the outage reverts (`PenaltyShareNotCovered`) while it owes a
+       share, since nothing can be collected past the unmeasurable loss; it never forgives for
+       the outage. Reductions, top-ups and deposits stay open, and the close pays in full once the
+       sibling's index is back (or once the sibling is closed). A voluntary close or a liquidation
+       reverts while the quote price is unreadable, so a share is never forgiven for that reason.
+   So a liquidation during a sibling's outage pays the keeper and the protocol nothing beyond what
+   is provably payable at that moment (nothing), never more than the same liquidation pays with
+   every price readable, and a later deposit never pays a penalty share of a closed position. The
+   trade-off is that keepers and the protocol forgo the penalty share of liquidations that close a
+   position during a same-quote sibling's index outage. Liquidation itself stays open and never
+   reverts for the outage; like a bankrupt account's, it is then unpaid work for the protocol's
+   whitelisted keepers.
    Liquidating a bankrupt account is therefore unpaid work for the protocol's whitelisted keepers.
 7. The account owes nothing after the liquidation: there is no liquidation debt, no debtor state,
    no backstop and no index settlement. It trades under the ordinary rules.
@@ -647,16 +710,17 @@ IERC20(usdc).approve(address(vault), amount);
 // 2. Deposit collateral (goes to vault balance)
 clearingHouse.deposit(usdc, amount);
 
-// 3. Open position (long 10 units, max price $5); IMR is reserved from free collateral
-clearingHouse.openPosition(marketId, true, 10e18, 5e18);
+// 3. Open position (long 10 units, spending at most 50 quote, trade fee included, and only if
+//    executed within 5 minutes); IMR is reserved from free collateral
+clearingHouse.openPosition(marketId, true, 10e18, 50e18, block.timestamp + 5 minutes);
 
 // 4. Optionally add margin to the open position
 clearingHouse.addMargin(marketId, marginAmount);
 
 // ... time passes, funding accrues ...
 
-// 5. Close position (min price $4)
-clearingHouse.closePosition(marketId, 10e18, 4e18);
+// 5. Close position (receiving at least 40 quote, net of the trade fee, within 5 minutes)
+clearingHouse.closePosition(marketId, 10e18, 40e18, block.timestamp + 5 minutes);
 
 // 6. Remove margin back to vault balance
 clearingHouse.removeMargin(marketId, profitAmount);
@@ -672,8 +736,11 @@ bool canLiquidate = clearingHouse.isLiquidatable(user, marketId);
 
 if (canLiquidate) {
     // Execute liquidation
-    clearingHouse.liquidate(user, marketId);
-    // Receives liquidation reward (half of penalty, capped by user's equity)
+    clearingHouse.liquidate(user, marketId, size, amountLimit);
+    // Keeper share: half of the penalty's token units, paid in this call only from the balance left
+    // after the position's loss and what the account's other positions on the quote token need.
+    // What that cannot pay is forgiven; if a same-quote sibling's index cannot be read, nothing is
+    // paid. Nothing is ever owed to the keeper later.
 }
 ```
 
@@ -696,7 +763,7 @@ if (canLiquidate) {
 
 ### Trading Fees
 - Charged on every position open/close
-- Calculated: `notionalValue * feeBps / 10000` using the market's feeBps
+- Calculated: `|quote exchanged in the fill| * feeBps / 10000`, rounded up, using the market's feeBps
 - Typical: 20 bps (0.2%)
 - The vAMM swap fee is fixed at 0: a fee kept in the virtual reserves would drift the mark
   and leave USDC in the vault that no account owns
@@ -752,20 +819,137 @@ Liquidation Penalty
 **Purpose**: Commit-reveal oracle for GPU prices (prevents front-running).
 
 **Flow**:
-1. Admin commits: `commitPrice(assetId, keccak256(price, nonce))`
+1. The owner (while its levers are live) or a publisher granted with `grantRole` commits:
+   `commitPrice(assetId, keccak256(abi.encodePacked(price, nonce)))` (nonce a non-zero bytes32)
 2. Wait minimum delay
-3. Admin reveals: `updatePrices(assetId, price, nonce)`
+3. The commit's maker (or the owner while its levers are live) reveals: `updatePrices(assetId, price, nonce)`
 
 **Publisher bounds**: a publisher (non-owner) reveal must be within `maxPriceMoveBps` (default 300 = 3%)
-of both the asset's last price and the owner's last revealed price (`ownerAnchorPrices`), so chained
-publisher reveals cannot compound. Only the owner can set the first price or move beyond the band; an
-owner reveal re-centres the anchor.
+of both the asset's last price and the anchor (`ownerAnchorPrices`), so chained publisher reveals
+cannot compound. Only an anchor setter can set the first price or move beyond the band, and its reveal
+re-centres the anchor: the owner while its levers are live, and the `anchorPublisher`. The anchor
+publisher takes two steps: the owner nominates it (`setAnchorPublisher`) and the nominee calls
+`acceptAnchorPublisher()`, so a mistyped or unusable address never holds the role; the owner can
+`removeAnchorPublisher()` at once. A nomination is withdrawn when an ownership transfer starts or is
+taken back, and naming, accepting and removing are frozen while a transfer is pending or cooling down.
+
+**Handover window**: the owner's own price rights freeze while a transfer is pending or cooling down,
+but the anchor publisher's do not, so the index does not go stale in a handover as long as a publisher
+keeps revealing or the anchor publisher refreshes it at least once per `maxAge - minCommitRevealDelay`
+of the shortest adapter (below). In that window the anchor publisher is bounded:
+- it commits and reveals in a slot of its own (`anchorCommitOf`), and only there: it cannot replace,
+  reveal or block a publisher's commitment, and a publisher cannot block its own. That slot is exempt
+  from `minTimeInterval` (its reveals are limited by the step interval and the drift cap below, and its
+  commitments reach no one else); the commit-reveal delay and expiry still apply;
+- each of its reveals must be within `maxPriceMoveBps` of the current anchor and of the last price
+  (a price revealed by a publisher suspended in the window does not count: the last price revealed by
+  anyone else is used instead, and none if that revealer is suspended too), and, while a publisher
+  revealed within `HANDOVER_PUBLISHER_PRICE_TTL` (1 hour), within half of `maxPriceMoveBps` of the
+  latest non-suspended publisher price;
+- the anchor moves at most once per `HANDOVER_ANCHOR_STEP_INTERVAL` (10 minutes, `anchorMovedAt`). A
+  reveal at exactly the current anchor (a refresh) does not move it, so it is not a step: it is exempt
+  from the interval and does not restart it (only reveals that change the anchor count), so it never
+  lets a move come sooner. Refreshes keep the index fresh between steps whatever the markets' `maxAge`
+  (with a 5-minute `maxAge` and a silent publisher, a refresh every few minutes); each is still subject
+  to the commit-reveal delay, the `handoverPriceBound()` commitment age, the band and the half-band rule
+  (a publisher that last revealed more than half a band from the anchor and then fell silent is
+  suspended first, below, after which nothing it revealed bounds a refresh);
+- the anchor stays within `maxHandoverDriftBps` (default 5000 = 50%, set by the active owner, frozen in
+  a window and recorded in the cutover snapshot) of the anchor at the window's start
+  (`handoverWindowAnchor`).
+
+**Hostile or stuck publisher**: `revokeRole` is frozen in the window, so without a remedy a publisher
+that keeps re-revealing a stale price within `HANDOVER_PUBLISHER_PRICE_TTL` would, through the half-band
+rule, keep the anchor within half a band of that price for the whole window (a 40% real fall never
+followed, underwater positions never liquidatable). In a window the accepted anchor publisher may
+therefore call `suspendPublisher(publisher)` (suspend only; nothing can be granted this way, and no one,
+the suspended publisher included, can lift it). The suspension lasts until the window ends
+(`suspendedInWindow`; a later window starts with none, and outside a window the owner manages the
+publisher set as usual). A suspended publisher keeps its role and stays in `publisherCount`, its price
+bounds the anchor publisher in no way (it is neither the last price an anchor publisher reveal is
+checked against nor the half-band reference, and it does not replace an earlier non-suspended
+publisher price there), and it cannot commit or reveal an asset (not even a commitment
+made before the suspension) only while the asset's current price was revealed by the anchor publisher
+and its stamp (`lastUpdatedAt`, the commit time the adapters measure freshness from) is younger than
+`handoverPriceBound()` (`publisherSuspended`). That bound is `HANDOVER_PUBLISHER_PRICE_TTL` (1 hour) or
+half of the smallest `maxAge` among the registry's markets reading the oracle (`minActiveMaxAge`),
+whichever is shorter, and in a window the anchor publisher cannot reveal a commitment older than it
+(`CommitExpired`), so it cannot land pre-aged prices to hold the lockout while the index goes stale. As
+soon as the price is `handoverPriceBound()` old, or was revealed by a publisher, the suspended publisher
+may commit and reveal within the band again (its price still does not bound the anchor publisher, as
+above).
+MarketRegistry keeps `2 * minCommitRevealDelay <= maxAge` for every such market, so the suspended
+publisher can land a fresh price within `handoverPriceBound() + minCommitRevealDelay <= maxAge` of the
+last stamp, provided the publishers' slot is free for it by then (at least `minTimeInterval` since the
+last commitment there, and no live commitment of another non-suspended publisher, which lapses after
+`maxCommitAge`; with the defaults, one publisher and second-scale `minTimeInterval` and
+`minCommitRevealDelay`, it is). So the anchor publisher cannot keep a market's index stale by suspending
+and stalling, and a silent or stalling publisher cannot either while the anchor publisher refreshes at
+least once per `maxAge - minCommitRevealDelay` (above). `handoverPriceBound()` is read live, so a registry
+`MARKET_ADMIN_ROLE` holder (not frozen by the oracle's handover) pointing a market with a shorter
+`maxAge` at the oracle shortens it mid-window; that only lets a suspended publisher back in sooner, so
+staleness stays covered by construction, and it cannot slow the anchor publisher. After suspending, the
+anchor publisher's reveals are the index (`latestPrices`, read by the adapters) and stay bounded by one
+band per interval and the drift cap: an honest anchor publisher steps a full band every
+`HANDOVER_ANCHOR_STEP_INTERVAL` (its slot ignores `minTimeInterval`, and a suspended publisher that
+re-enters at the opposite band edge between two steps does not shrink the next one), so it follows a
+real move within the catch-up time below (a 40% fall in 17 steps, 2 h 40 min after the first) whatever
+the publisher does, irrespective of `minTimeInterval` and of the markets' `maxAge`, and keeps the index
+fresh between steps by refreshing at the anchor (a refresh is not a step). A hostile anchor
+publisher gains nothing new: suspending a publisher only puts it where it already was with a silent or
+colluding publisher, whose worst case is the documented one band per interval and
+`maxHandoverDriftBps` from the window-start anchor.
+
+**How long a window lasts**: from the transfer's start until the acceptance, plus any cooldown after a
+cancel (7 days from the cancelled transfer's start). An owner in a cooldown (the incoming multisig after
+accepting, or an address a retiring key restarted the transfer to) can start and cancel another transfer,
+which extends the cooldown; the window continues with the same index, so the same drift base
+(`handoverWindowAnchor`) and the same suspensions. This is deliberate: an extension only keeps that
+owner's own levers frozen longer and never widens the anchor publisher's range (the cap still counts
+from the original window start), and refusing transfers in a cooldown would change the handover rules
+every `HandoverOwnable` contract shares for no gain. A real move beyond the cap is then followed only up
+to it until the window finally ends.
+
+What this guarantees: against a publisher that keeps revealing the real price, and while the anchor
+publisher follows it, the anchor stays within half a band of it and the index within about one band of
+it (the half-band rule removes the (1 - b)(1 + b) = 1 - b^2 drift each step could otherwise compound). A
+hostile anchor publisher that does not follow a real move beyond the band holds the honest publisher at
+the band edge of the anchor (the publisher cannot reveal beyond it); outside a window the owner removes
+such an anchor publisher at once; within one the index stays within one band of an anchor that is
+itself within `maxHandoverDriftBps` of the window-start anchor. With no publisher revealing for
+over an hour (or a publisher that colludes, or one it suspended) the anchor publisher can move the anchor by at most one band per interval and
+at most `maxHandoverDriftBps` in the whole window; 50% is far beyond a realistic move of GPU rental
+rates over a 7-day window. The cost, inherent to any step bound: a real move beyond the band is
+reflected in the index only in steps, one band per interval as long as the publisher reveals at the
+band edge at least once per interval (the anchor publisher then confirms the publisher's price), or
+after the anchor publisher suspended it (one step per interval whatever `minTimeInterval` is). A move of X takes n = ceil(ln(1 - X) / ln(1 - b)) steps down
+(ln(1 + X) / ln(1 + b) up) and the index reaches it n - 1 intervals after the first step: with the 3%
+band a 40% fall takes 17 steps (0.97^17 = 0.596), reached 2 h 40 min after the first step, and a 40%
+rise 12 steps (1.03^12 = 1.426), 1 h 50 min. Until then the index (the ClearingHouse risk price) lags
+the real price, so a position underwater only at the real price becomes liquidatable up to that much
+later; a real move beyond `maxHandoverDriftBps` within one window is followed only up to the cap, and
+the index keeps lagging by the rest until the window ends. The pause guardian (unaffected by the
+handover) can pause the markets, and the insurance fund covers bad debt from the delay. Closes,
+trades and liquidations execute at the lagging index price throughout (not at the real price).
+
+The owner can never hold the publisher role: `grantRole` refuses it, and a transfer cannot start while
+the owner holds it (`OwnerIsPublisher`), so the outgoing owner keeps no price right in the window. Outside
+a window the anchor publisher keeps the owner-equivalent unbounded right (to set first prices and follow
+a jump in one reveal); that is no more than the owner's own right, and the active owner can remove it at
+once. A CuOracle refuses to start a transfer without a publisher other than the anchor publisher and an
+accepted anchor publisher other than its owner.
 
 **State**:
 ```solidity
-mapping(bytes32 assetId => uint256 price) public prices;
-mapping(bytes32 assetId => uint256 timestamp) public lastUpdated;
-mapping(bytes32 assetId => bytes32 commitment) public commitments;
+mapping(bytes32 => bool) public supportedAssets;
+mapping(bytes32 => bytes32) public priceCommits;          // pending commit per asset
+mapping(bytes32 => uint256) public commitTimestamps;
+mapping(bytes32 => uint256) public lastCommitTimestamp;
+mapping(bytes32 => PriceData) public latestPrices;        // {price, lastUpdatedAt}, read with getLatestPrice
+mapping(address => bool) public allowedRoles;             // publishers (grantRole / revokeRole)
+mapping(bytes32 => address) public commitOwners;
+mapping(bytes32 => uint256) public ownerAnchorPrices;
+mapping(bytes32 => uint256) public slotTimestamps;
 ```
 
 ### CuOracleAdapter.sol
@@ -773,9 +957,11 @@ mapping(bytes32 assetId => bytes32 commitment) public commitments;
 
 ```solidity
 function getPrice() external view returns (uint256) {
-    (uint256 price, uint256 timestamp) = cuOracle.getPrice(assetId);
-    require(block.timestamp - timestamp <= maxAge, "stale");
-    return price;
+    CuOracle.PriceData memory data = cuOracle.getLatestPrice(assetId);
+    if (data.price == 0) revert CuOracleAdapter_PriceZero();
+    // maxAge == 0 disables the staleness bound
+    if (maxAge != 0 && block.timestamp - data.lastUpdatedAt > maxAge) revert CuOracleAdapter_PriceStale();
+    return data.price;
 }
 ```
 
@@ -964,9 +1150,11 @@ non-privileged seed wallets (`SEED_LONG_PK`, `SEED_SHORT_PK`) from the environme
   `ORACLE_PUBLISHER` before its transfer starts. An index whose publisher cannot be resolved, or is
   not the one the registry binds, stops the run, as does a contract with neither an owner nor a known
   underlying oracle, or a publisher without an owner, unless it is listed in `OWNERLESS_ORACLES`.
-  `FeeRouter`, `CuOracle`, `MultiAssetOracle` and `UpdatableETHOracle` freeze their owner levers
-  while an ownership transfer is pending (`HandoverOwnable`): the outgoing owner can no longer set
-  splits, the fund or the treasury admin, withdraw treasury fees, change a CuOracle parameter, grant
+  `FeeRouter`, `InsuranceFund`, the collateral `Oracle`, `CuOracle`, `MultiAssetOracle` and
+  `UpdatableETHOracle` freeze their owner levers while an ownership transfer is pending
+  (`HandoverOwnable`; `ClearingHouse` and `vAMM` likewise through `HandoverOwnableUpgradeable`, their
+  upgrades included): the outgoing owner can no longer set splits, the fund or the treasury admin,
+  withdraw treasury fees, change a fund's grantees or routers, set a collateral feed, change a CuOracle parameter, grant
   or revoke publishers, commit or reveal as owner, publish a `MultiAssetOracle` / `UpdatableETHOracle`
   price as owner, or register or remove an asset, and it cannot redirect the transfer until
   `HANDOVER_CANCEL_DELAY` (7 days) after it started. It can take a transfer back at once (to zero or
@@ -979,12 +1167,51 @@ non-privileged seed wallets (`SEED_LONG_PK`, `SEED_SHORT_PK`) from the environme
   verifier require every accepted contract and the registry/vault default admin to have no transfer
   pending and no cooldown left. Granted publishers (CuOracle publishers, and the `ORACLE_PUBLISHER`
   the cutover names on every `MultiAssetOracle` / `UpdatableETHOracle`) keep publishing through the
-  window. `MultisigKeyCutover` makes every change before it starts the transfers, and it and
+  window. Each CuOracle's anchor publisher is `ORACLE_ANCHOR_PUBLISHER` (its own variable, default
+  `ORACLE_ADMIN_MULTISIG`), and it must have accepted the role before the cutover: run
+  `MultisigKeyCutover --sig "nominate()"` with the retiring key, have the nominee call
+  `acceptAnchorPublisher()` on every CuOracle, then run the cutover. The cutover stops before sending
+  anything unless every CuOracle's accepted anchor publisher is that address with no nomination
+  pending (a mistyped address can never accept, so no transfer starts), the acceptance and the
+  verifier require the same, and the snapshot records it. Through the window (pending, or a cooldown
+  after a cancelled transfer that outlasts the multisig's acceptance) the anchor publisher keeps
+  moving the anchor, bounded as the CuOracle section describes: its own commit slot, one step of at
+  most `maxPriceMoveBps` per `HANDOVER_ANCHOR_STEP_INTERVAL`, within half a band of the publisher's
+  latest price, and within `maxHandoverDriftBps` of the window-start anchor. A real 40% fall is
+  reflected in the index after 17 steps (2 h 40 min after the first; liquidations of positions
+  underwater only at the real price wait that long, the pause guardian and the insurance fund cover
+  it). That bound holds for any anchor publisher: a compromised retiring key that named a second key
+  of its own before the handover can, through that key, hold the index at most about one band from
+  the price the honest `ORACLE_PUBLISHER` reveals, and with no publisher revealing (or after
+  suspending it, see below) move the anchor at most `maxHandoverDriftBps` (default 50%) from where the window started, until the cooldown ends and
+  the new owner removes it. The reverse case is covered too: the cutover leaves `ORACLE_PUBLISHER` as
+  the only publisher and nobody can revoke it in the window, so if it turns hostile or gets stuck
+  re-revealing an old price (which would otherwise hold the anchor within half a band of that price
+  for the whole cooldown), `ORACLE_ANCHOR_PUBLISHER` calls `suspendPublisher(ORACLE_PUBLISHER)` on that
+  CuOracle. The suspension lasts until the window ends; the anchor publisher then publishes the index
+  itself (each reveal at most `handoverPriceBound()` old when it lands, and the publisher is kept out
+  only while the latest such price is younger than that bound, so the publisher can always refresh the
+  index before any adapter's `maxAge` runs out) and follows a real move in the same steps (a 40% fall in 17 steps, 2 h 40 min
+  after the first). Suspension grants nothing, so a hostile anchor publisher gets no more than with a
+  silent publisher (the drift cap), and the role and `publisherCount` are unchanged, so the acceptance
+  and the verifier see the publisher roster as recorded. An owner in a cooldown can start and cancel
+  another transfer, which extends the window (same drift base, same suspensions; see the CuOracle
+  section). The incoming owner cannot rename the anchor publisher during a cooldown
+  (the address that accepted may be one the retiring key restarted the transfer to), and needs not:
+  the anchor publisher it accepted before the cutover re-centres in steps while the transfer is
+  pending and through the cooldown alike. What stays
+  frozen is configuration the snapshot records: CuOracle parameters, the publisher set and the anchor
+  publisher, router and fund settings, collateral feeds, vAMM and ClearingHouse parameters, the
+  liquidator roster (the cutover's `NEW_LIQUIDATOR` keeps liquidating) and upgrades. No operational
+  duty depends on it: liquidations, funding settlement, fee sweeps, donations, index publishing
+  (`ORACLE_PUBLISHER`), treasury withdrawals (`TREASURY_MULTISIG`), allowlist management
+  (`ALLOWLIST_MANAGER`) and the registry/vault pause guardian, market, parameter and vault admin roles
+  keep working. `MultisigKeyCutover` makes every change before it starts the transfers, and it and
   `AcceptMultisigOwnership` refuse a router or oracle without the freeze. Both acceptance and
   `VerifyProtocolKeyState` print every router's splits and every CuOracle's parameters, and with
   `EXPECT_PARAMS=true` require `EXPECT_TRADE_TO_FUND_BPS`, `EXPECT_LIQ_TO_FUND_BPS`,
   `EXPECT_CU_MAX_PRICE_MOVE_BPS`, `EXPECT_CU_MIN_TIME_INTERVAL`, `EXPECT_CU_MIN_COMMIT_REVEAL_DELAY`
-  and `EXPECT_CU_MAX_COMMIT_AGE`.
+  and `EXPECT_CU_MAX_COMMIT_AGE` (and `EXPECT_CU_MAX_HANDOVER_DRIFT_BPS` when set).
   The scripts also revoke what the retiring key granted to other addresses, read from each
   contract's own enumeration: payout authorizations on every insurance fund
   (`InsuranceFund.authorizedCount` / `authorizedAt`; the ClearingHouse keeps its own), whitelisted
@@ -994,7 +1221,7 @@ non-privileged seed wallets (`SEED_LONG_PK`, `SEED_SHORT_PK`) from the environme
   multisigs stay). The cutover sweeps before the handover, the acceptance sweeps again once the
   multisig holds the authority, and the verifier fails on any grantee left. A ClearingHouse proxy
   upgraded in place only lists liquidators whitelisted after the upgrade, so list every liquidator
-  the retiring key ever whitelisted in `OLD_LIQUIDATORS` (from the `LiquidatorWhitelisted` events):
+  the retiring key ever whitelisted in `OLD_LIQUIDATORS` (from the `LiquidatorWhitelistUpdated(liquidator, true)` events):
   those, `OLD_LIQUIDATOR` and `OLD_ADMIN` are removed and checked by mapping in all three scripts.
   Between the cutover and the acceptance the retiring key still owns every router, fund and oracle,
   so the acceptance sets every router's `treasuryAdmin` back to `TREASURY_MULTISIG`, repeats the
@@ -1005,8 +1232,23 @@ non-privileged seed wallets (`SEED_LONG_PK`, `SEED_SHORT_PK`) from the environme
   `ALLOWLIST_MANAGER`) may be `OLD_ADMIN`, `OLD_ORACLE_PUBLISHER`, an `OLD_ORACLE_PUBLISHERS` address,
   `OLD_LIQUIDATOR` or an `OLD_LIQUIDATORS` address: all three scripts refuse it
   (`CutoverBase.requireFreshKeys`).
-  The cutover records a snapshot of every owner/admin-settable value (`CUTOVER_SNAPSHOT`) that the
-  acceptance and the verifier require unchanged; that only proves nothing moved after the cutover.
+  The cutover records a snapshot of the owner/admin-settable configuration (`CUTOVER_SNAPSHOT`,
+  listed in `CutoverBase.stateSnapshot`) that the acceptance and the verifier require unchanged; that
+  only proves nothing it records moved after the cutover. Sets a contract cannot enumerate are
+  recorded over what the scripts know. For each CuOracle it records, next to the publisher count,
+  whether ORACLE_PUBLISHER is a publisher; the cutover leaves it the only one, so a count of one pins
+  the publisher set. For each fund it records which of the market routers and of the accounts the
+  scripts name (the keys and core contracts, `CutoverBase.knownAccounts`) it accepts as fee routers.
+  For the assets a market's index or funding oracle reads it records which each CuOracle supports and
+  each MultiAssetOracle registers. The vAMM reserves move with every trade, so only the time of the
+  owner's last `resetReserves` is recorded. Not recorded: the allowlisted trader set (not enumerable,
+  and managed in the window by `ALLOWLIST_MANAGER`, while the owner's path is frozen), a router
+  outside those named that a fund accepts, and assets no market reads. It records configuration only,
+  so trades, funding settlements, price publishes, liquidations and fee sweeps during the window do
+  not invalidate it: reserves, open interest, funding indices and clocks, prices, balances and
+  pending fee ledgers are left out. A vAMM's quote token, which the
+  first funding settlement of its market binds, is recorded as the registry market's quote token
+  while unbound, and all three scripts require a bound one to equal it.
   What runs must also be the audited build, and all three scripts refuse to run without these pins,
   each an address plus the keccak256 of its runtime code: `EXPECT_CH_IMPL` /
   `EXPECT_CH_IMPL_CODEHASH` (the ClearingHouse proxy's implementation), `EXPECT_CH_LOGIC`,
@@ -1044,12 +1286,130 @@ non-privileged seed wallets (`SEED_LONG_PK`, `SEED_SHORT_PK`) from the environme
   through `CollateralVault.withdrawWithin`, which sends less so that the vault's whole debit fits the
   booked amount (what was not debited stays booked and backed, and goes out with a later sweep);
   `InsuranceFund.payout` books what the fund actually lost and pays what fits its balance; and the
-  fee router pulls the fund's share in two parts when the treasury's share cannot absorb the surcharge.
-  These budgeted transfers (`BudgetedTransfer.sendWithin`) never revert because of a surcharge: the
-  whole amount is tried first, then half of it (rounded down) followed by what still fits, and when
-  not even the first half fits nothing is sent and the amount stays booked. A zero push to the fee
-  router routes nothing, so a dust ledger cannot block the sweep of the other. A failure of the token
-  unrelated to the budget (for example a refused recipient) still reverts.
+  fee router sends the fund's share within the router's balance when the treasury's share cannot absorb
+  the surcharge.
+  These budgeted transfers (`BudgetedTransfer.sendWithin`) follow one rule: less than the whole is
+  sent only on proof that the whole does not fit what the holder may spend (the target: the smaller
+  of its budget and its balance). It assumes the holder's balance falls by the amount sent plus a
+  surcharge that does not shrink as the amount grows (flat, proportional, both, rounded either way,
+  stepped or capped), so a transfer never costs less than its amount and costs more for more. The
+  whole is tried first; if it goes through within the budget it is sent. Otherwise the proofs are:
+  - the whole went through but cost more than the budget (it is undone);
+  - the whole is more than the target;
+  - a probe (a smaller transfer to the same recipient, zero included, always undone) went through
+    at a surcharge that puts the whole plus that surcharge above the target;
+  - the token reverted the whole with OpenZeppelin 5's `ERC20InsufficientBalance` naming the holder
+    with a balance below what was needed. No other message counts, and no message counts about
+    another account.
+  Every other failure of the whole is bubbled, so a pause, a deny list on either side, an allowlist
+  that does not include the recipient, a minimum transfer, a cooldown or rate limit, a per-transfer limit, a refusing recipient
+  or a token returning false reverts, in whatever order the token checks them.
+  The same facts size what is sent: a probe of `y` that went through at a surcharge `s` shows every
+  amount up to the smaller of `y` and the target less `s` to fit, and every amount from the larger of
+  `y` and the target less `s` plus one not to fit (as does an amount the token named the holder short
+  for). Probes narrow the two bounds: the whole less one unit (or the target), then zero, then one,
+  then amounts interpolated between the costs measured, bisecting once two fail; while nothing has
+  gone through, the widest gap between two failed amounts whose failures differ in kind (a minimum
+  transfer below, a shortage above) is bisected first. At most 10 probes size a part (26 while nothing
+  has gone through); then, while
+  amounts right above the largest one shown to fit were never probed, the gap up to the smallest
+  failure or amount shown not to fit above it is bisected (at most 16 more). The largest amount shown
+  to fit is sent. Parts go out one after the other, each sized against what is left, at most three;
+  the surcharge of the smallest amount that went through also bounds the next part, since no larger
+  amount costs less surcharge. A probe between the two bounds that failed other than by the token
+  naming the holder short is a refusal, which may hide what the holder could pay (a limit); the
+  failure of the one amount right above a part that went through is not counted as one, since it
+  leaves at most the surcharge's rounding there unpaid and the next part tries to send it.
+  - While the whole is not shown not to fit, the parts must deliver all of it, or the whole's failure
+    is bubbled (a per-transfer limit refusing a whole that fits the target is crossed in up to three
+    parts, else reverts). One exception: once parts that paid a surcharge have gone out, a last unit of
+    which nothing fits, whose transfer fails with exactly the whole's revert data, is their rounding
+    and is left unsent (e.g. a payout of 101 from a fund of 106 under a 5% surcharge rounded up,
+    reported with the token's own message: 101 costs 107, the probe of 100 at 105 does not rule it
+    out, so 100 goes out and the last unit fails as 101 did). A part went through to the same
+    recipient in the same transfer, so a pause or a deny list cannot be what refused it, and a limit
+    that refused the whole lets one unit through, so a unit failing exactly as the whole did was not
+    refused by a limit, unless the token reports a limit and a shortage alike (returning false for
+    both, say); then at most that one unit is left unpaid. A larger rest, or one failing otherwise,
+    must still be delivered or the whole's failure is bubbled.
+  - Once it is, a part is final when the rest is shown not to fit what is left with no refusal between
+    the bounds, and no earlier part stopped short of a refusal with amounts between them never
+    probed. After a final part, what is left is sent best effort (a failure, such as a per-block
+    limit, ends the transfer and keeps what was sent); before one, a failed part, or three parts
+    without a final one, bubble the whole's failure. So a refusal is crossed in parts or reverts, and
+    never silently cuts what fits.
+  - Nothing at all is therefore sent only when, besides the proof, no amount is shown to fit and no
+    probe below the smallest amount shown not to fit was refused (zero and one are among the first
+    probes), or when the fund refused a pull of the whole for delivering it nothing (dust under a
+    recipient-side fee). After parts a limit forced, a rest the fund refuses for the same reason is
+    kept the same way.
+  Without a refusal, a part stops short of the largest amount that fits only if the probes run out
+  with amounts between it and the smallest amount shown not to fit never probed.
+  The fee router sends the fund's share the same way, and every move, probes included, is the fund's
+  real pull (`InsuranceFund.onFeeReceived`), so the fund's own checks run each time; a share the fund
+  refuses because it delivered nothing stays with the treasury, and a zero push routes nothing.
+  `ClearingHouse.sweepFees` pushes each of a router's two ledgers in its own self-call: a ledger whose
+  push fails stays booked in full and is reported (`FeeSweepFailed`, with the revert data), and the
+  other ledger is still swept, so a dust ledger whose share the router cannot prove too small (below)
+  does not hold back the other. When no ledger moved anything and a push failed, the sweep reverts
+  with the first failure and keeps both booked, so a pause, a deny list or a fund refusing the router
+  still revert it when both ledgers send the fund a share (both pushes fail). When one ledger's fund
+  share is 0 (a ledger too small for the split to give the fund a unit, or `tradeToFundBps` 0), that
+  ledger's push does not touch the fund and goes through, so the sweep succeeds for it, and the
+  ledger whose push the fund refused stays booked and backed, reported by `FeeSweepFailed` with the
+  token's revert data: nothing is lost, and a later sweep sends it once the fund accepts again.
+  What the rule makes revert, since no transfer can tell these from a refusal:
+  - A holder that can move no positive amount under a token that does not name it short, when no
+    move that goes through shows a surcharge ruling out the whole: a flat surcharge `s` reported with
+    the token's own message (or by returning false) and a balance below `s` (a zero transfer costs `s`
+    and fails too); a minimum transfer `m` and a balance below what sending `m` costs; a proportional
+    surcharge rounded up, its own message, and a balance of one unit (zero moves free and shows
+    nothing, one unit costs two). Where a zero move is refused outright, as the fund refuses a zero
+    pull from the fee router, the flat-surcharge window is a balance of at most `s`: such a fee
+    ledger stays booked and is swept on its own (above).
+    The insurance fund never puts itself in this state with its own payouts: a payout that paid a
+    surcharge and leaves a tracked balance of at most that surcharge, all of it held, records that
+    balance as dust (`InsuranceFund.unspendableDust`) when a one-unit transfer to the same recipient
+    right after (a probe, undone) went through costing more than what is left (a proof: under the
+    surcharge model nothing fits) or failed. A failed probe is no proof by itself: right after the
+    payout's own transfer a token can refuse it for another reason (a cooldown, a per-block transfer
+    count or outflow cap, a pause after an outflow). So the record keeps the probe's revert data, and
+    a later payout of at most the dust pays 0 without a transfer only when, in its own transaction, a
+    one-unit probe to its recipient fails with exactly that data again (or the record was the proof).
+    Any other outcome (the unit moves within the budget, or fails differently: a pause, a deny list,
+    a cooldown that is over and a shortage reported instead) runs the payout as usual, which pays what
+    fits or bubbles the failure. So a liquidation drawing on a fund holding genuine dust goes on down
+    the shortfall waterfall instead of reverting, and every inflow (`donate`, a fee, a surplus,
+    `sync`) clears the record. At most the dust can be left unpaid this way (no payout above it exists
+    while it is recorded: payouts are capped at the tracked balance), and only under a token that
+    refuses a one-unit transfer with the same revert data in both transactions for a reason other
+    than a shortage: a minimum transfer above one unit while a larger amount up to the dust (at most
+    the surcharge just paid) fits, or a cooldown or rate limit active in both, under which nothing at
+    all could move in that transaction. Under a token with a cooldown or rate limit, dust whose probe
+    hit the limit and which then fails as a shortage is the residual below: a later payout of it
+    reverts until an inflow (at most the surcharge) lets a unit move. What remains is a fund that a
+    donation alone left in this state: anyone can force it on an
+    empty fund by donating a unit (the minimum `m` for a minimum-transfer token), at the cost of that
+    donation plus the donor's surcharge; anyone can undo it by donating what the fund lacks (at most
+    the surcharge), and fee inflows undo it too. A donation can force it only on a fund that holds
+    nothing it can send: an empty one, or one holding recorded dust (the donation adds to the dust and
+    clears the record, and the sum may still be too small to send). Until it is undone,
+    liquidations that draw on that fund revert. Under a token that names the holder short with
+    OpenZeppelin 5's error, the fund pays nothing instead.
+  - A surcharge that is zero up to some amount `X` and then jumps past the target: no probe shows it,
+    so the parts must deliver the whole, which needs it to be at most three times `X`. A donation can
+    push a draining payout's tracked balance above that, as it can push a fund above a per-transfer
+    limit.
+  - A refusal between the bounds that three parts do not get past: a per-transfer limit below about a
+    third of what fits or that the probes do not pin down to the unit, or a shortage the token does
+    not name under a surcharge that grows by more than one unit per unit sent (a step, or a rate
+    above 100%), until the rest is shown not to fit. Only the token's design brings these about.
+  - A part shown to fit that the token refuses (below a minimum transfer, say) before a final part.
+  A budgeted transfer of a token without a surcharge goes through whole and runs no probe, so
+  `test_LiquidationGas` is unchanged; one sized by probes costs roughly 5,000 to 35,000 gas more per
+  probe, depending on the token, with at most 26 probes per part and three parts. In the draining-liquidation gas test, a draw that goes through whole costs
+  272,821 gas, one whose surcharge the token reports with OpenZeppelin 5's error 434,706, and one
+  whose surcharge probes show 414,433.
 - **Versions that go together.** The ClearingHouse calls `CollateralVault.withdrawWithin`,
   `InsuranceFund.onSurplusReceived` (the funding surplus is paid from the vault straight into the
   fund) and reads the amount `InsuranceFund.payout` returns. Run a ClearingHouse implementation of

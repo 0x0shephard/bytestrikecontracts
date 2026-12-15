@@ -16,9 +16,9 @@ contract AuditFixesPart2Rescan71Test is BaseTest {
         fundAndDeposit(alice, 100_000e18);
         fundAndDeposit(bob, 100_000e18);
         vm.prank(alice);
-        clearingHouse.openPosition(ETH_PERP, true, 10e18, 0);
+        clearingHouse.openPosition(ETH_PERP, true, 10e18, 0, block.timestamp);
         vm.prank(bob);
-        clearingHouse.openPosition(ETH_PERP, false, 1e18, 0);
+        clearingHouse.openPosition(ETH_PERP, false, 1e18, 0, block.timestamp);
         clearingHouse.settleFunding(ETH_PERP, address(0));
     }
 

@@ -34,7 +34,7 @@ contract AuditFixesPart2VaultTest is BaseTest {
         _setUsdcAccountCap(1_000 * USDC_UNIT);
 
         vm.prank(alice);
-        clearingHouse.openPosition(ETH_PERP, true, 8e18, 0);
+        clearingHouse.openPosition(ETH_PERP, true, 8e18, 0, block.timestamp);
         setOraclePrice(1_880e18);
         assertTrue(isLiquidatable(alice), "alice should be liquidatable");
 
@@ -71,7 +71,7 @@ contract AuditFixesPart2VaultTest is BaseTest {
     function test_Finding64_disabledQuoteTokenStillAllowsTopUpAndClose() public {
         fundAndDeposit(alice, 10_000 * USDC_UNIT);
         vm.prank(alice);
-        clearingHouse.openPosition(ETH_PERP, true, 9e18, 0);
+        clearingHouse.openPosition(ETH_PERP, true, 9e18, 0, block.timestamp);
 
         _setUsdcEnabled(false);
         assertGt(vault.getTokenValueX18(address(usdc), 1_000 * USDC_UNIT), 0, "existing balances keep value");
@@ -86,7 +86,7 @@ contract AuditFixesPart2VaultTest is BaseTest {
 
         vm.startPrank(alice);
         clearingHouse.addMargin(ETH_PERP, 500 * USDC_UNIT);
-        clearingHouse.closePosition(ETH_PERP, 9e18, 0);
+        clearingHouse.closePosition(ETH_PERP, 9e18, 0, block.timestamp);
         vm.stopPrank();
         assertEq(getPosition(alice).size, 0, "alice closed");
     }
@@ -95,7 +95,7 @@ contract AuditFixesPart2VaultTest is BaseTest {
     function test_Finding64_disabledQuoteTokenStillAllowsLiquidation() public {
         fundAndDeposit(alice, 1_000 * USDC_UNIT);
         vm.prank(alice);
-        clearingHouse.openPosition(ETH_PERP, true, 8e18, 0);
+        clearingHouse.openPosition(ETH_PERP, true, 8e18, 0, block.timestamp);
 
         _setUsdcEnabled(false);
         setOraclePrice(1_880e18);

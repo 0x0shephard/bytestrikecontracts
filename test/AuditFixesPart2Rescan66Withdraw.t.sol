@@ -106,7 +106,7 @@ contract AuditFixesPart2Rescan66WithdrawTest is BaseTest {
         assertTrue(_vaultDebitsSurcharge(), "vault does not debit the surcharge");
         _deposit(alice, 10_000 * U);
         vm.prank(alice);
-        clearingHouse.openPosition(ETH_PERP, true, 10e18, 0);
+        clearingHouse.openPosition(ETH_PERP, true, 10e18, 0, block.timestamp);
         uint256 reserved = clearingHouse._totalReservedMargin(alice);
         uint256 reservedUnits = (reserved + 1e12 - 1) / 1e12;
         uint256 balance = vault.balanceOf(alice, address(usdc));

@@ -5,7 +5,7 @@ import {IInsuranceFund} from "./Interfaces/IInsuranceFund.sol";
 import {IFeeRouter} from "./Interfaces/IFeeRouter.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
-import {BudgetedTransfer} from "./Libraries/BudgetedTransfer.sol";
+import {BudgetedTransfer, IBudgetedSender} from "./Libraries/BudgetedTransfer.sol";
 import {Ownable} from "@openzeppelin/contracts/access/Ownable2Step.sol";
 import {HandoverOwnable} from "./Libraries/HandoverOwnable.sol";
 
@@ -25,10 +25,7 @@ interface IRouterDependencies {
 ///      The owner's levers (splits, fund, treasury admin, treasury withdrawals) freeze while an
 ///      ownership transfer is pending (HandoverOwnable), so the outgoing key cannot change what the
 ///      new owner accepts.
-contract FeeRouter is IFeeRouter, HandoverOwnable {
-	/// @dev Result of probeZeroTransfer, carried by its revert.
-	error ZeroTransferProbe(bool ok);
-
+contract FeeRouter is IFeeRouter, IBudgetedSender, HandoverOwnable {
 	using SafeERC20 for IERC20;
 
 	uint256 public constant BPS_DENOMINATOR = 10_000;
@@ -124,94 +121,62 @@ contract FeeRouter is IFeeRouter, HandoverOwnable {
 	/// @dev Lets the insurance fund pull its share of a fee (pull pattern) and returns what it pulled.
 	///      A quote token that takes a surcharge from the sender on top of the amount costs the router
 	///      more than the fund pulls. The treasury's share normally absorbs it; when the fund's share
-	///      leaves too little for that (a split close to 100%), the pull of the whole share fails. It
-	///      is then pulled half first (rounded down: with a surcharge no larger than the part, the part
-	///      and its surcharge never exceed the share the router holds), which shows the surcharge, and
-	///      then what still fits, so the fee is routed instead of staying booked in the ClearingHouse.
-	///      A share of one unit has no smaller part: when its whole pull fails for want of tokens it
-	///      stays with the treasury, and any other failure of it reverts. For a larger share, any other
-	///      failure of the fund repeats on the first half and reverts as before; a second part that does
-	///      not fit is left with the treasury.
-	///      A share (or its first half) that the token delivers to the fund as nothing, e.g. dust
-	///      under a fee taken from the recipient, is refused by the fund ("IF: no tokens received");
-	///      that pull is undone and the share stays with the treasury instead of reverting the fee's
-	///      routing, so a dust fee cannot block the sweep of the router's other ledger.
+	///      leaves too little for that (a split close to 100%), the pull of the whole share fails or
+	///      costs more than the router holds. The share is then sent as a budgeted transfer
+	///      (BudgetedTransfer.sendWithin, budget: the router's balance) whose every move, probes
+	///      included, is the fund's real pull (budgetedSend), so the fund's own checks run each time.
+	///      What does not fit stays with the treasury only on proof that the whole share does not fit
+	///      the router's balance (see BudgetedTransfer); any other failure (a paused or blocked token, a
+	///      per-transfer limit on a share the router could send, a fund refusing this router) reverts.
+	///      A share (or part) that the token delivers to the fund as nothing, e.g. dust under a fee
+	///      taken from the recipient, is refused by the fund ("IF: no tokens received"); that pull is
+	///      undone and the part stays with the treasury instead of reverting the fee's routing.
+	///      A share whose failure carries no proof reverts the routing even when it is dust: e.g. a flat
+	///      surcharge `s` reported with the token's own message and a router holding at most `s` (the
+	///      fund refuses zero pulls, so no move shows the surcharge). Such a fee stays booked in the
+	///      ClearingHouse, and ClearingHouse.sweepFees pushes each ledger on its own, so it cannot hold
+	///      back the sweep of the router's other ledger.
 	function _payFund(uint256 share) internal returns (uint256 pulled) {
 		if (share == 0) return 0;
 		IERC20 token = IERC20(quoteToken);
-		IInsuranceFund fund = IInsuranceFund(insuranceFund);
-		token.forceApprove(address(fund), share);
-		try fund.onFeeReceived(share) {
+		address fund = insuranceFund;
+		// The whole share first, directly: a pull that goes through cannot cost more than the router
+		// holds, the budget below. Any failure is handed, undone, to the budgeted transfer, which
+		// tries the whole again and classifies the failure.
+		token.forceApprove(fund, share);
+		try IInsuranceFund(fund).onFeeReceived(share) {
 			return share;
-		} catch (bytes memory err) {
-			if (_nothingReceived(err)) {
-				token.forceApprove(address(fund), 0);
-				return 0;
-			}
-			// A one-unit share has no half to retry with, so its failure is classified here: it stays
-			// with the treasury only when it failed for want of tokens: the router holds less than two
-			// units, and the token reverted with an insufficient-balance error
-			// (BudgetedTransfer.isShortageRevert) or a transfer of nothing to the fund goes through. A
-			// paused or blocked token or a refusing fund shows neither and reverts, as it does for a
-			// larger share.
-			if (
-				share == 1
-					&& !(
-						token.balanceOf(address(this)) < 2
-							&& (BudgetedTransfer.isShortageRevert(err) || _zeroTransferSucceeds(address(fund)))
-					)
-			) {
-				assembly ("memory-safe") {
-					revert(add(err, 32), mload(err))
-				}
-			}
+		} catch {
+			token.forceApprove(fund, 0);
 		}
-		pulled = share / 2;
-		if (pulled != 0) {
-			uint256 budget = token.balanceOf(address(this));
-			try fund.onFeeReceived(pulled) {}
-			catch (bytes memory err) {
-				if (!_nothingReceived(err)) {
-					assembly ("memory-safe") {
-						revert(add(err, 32), mload(err))
-					}
-				}
-				token.forceApprove(address(fund), 0);
-				return 0;
-			}
-			uint256 loss = budget - token.balanceOf(address(this));
-			uint256 room = budget - loss;
-			uint256 surcharge = loss > pulled ? loss - pulled : 0;
-			room = room > surcharge ? room - surcharge : 0;
-			uint256 second = share - pulled;
-			if (second > room) second = room;
-			if (second > 0) {
-				try fund.onFeeReceived(second) {
-					pulled += second;
-				} catch {}
-			}
-		}
-		token.forceApprove(address(fund), 0);
+		(pulled,) = BudgetedTransfer.sendWithin(token, fund, share, token.balanceOf(address(this)));
 	}
 
-	/// @dev Self-call of _zeroTransferSucceeds: transfers nothing from the router to `to` and always
-	///      reverts, reporting whether the transfer went through, so it leaves nothing behind.
-	function probeZeroTransfer(address to) external {
-		require(msg.sender == address(this), "FR: self only");
-		(bool success, bytes memory ret) = quoteToken.call(abi.encodeCall(IERC20.transfer, (to, 0)));
-		bool ok = success && (ret.length == 0 ? quoteToken.code.length != 0 : (ret.length >= 32 && abi.decode(ret, (bool))));
-		revert ZeroTransferProbe(ok);
+	/// @inheritdoc IBudgetedSender
+	/// @dev Self-call of _payFund (BudgetedTransfer.sendWithin): approves the fund for `amount`, lets it
+	///      pull (InsuranceFund.onFeeReceived) and settles the router's loss, reverting (undoing the
+	///      pull) over `maxLoss` or for a probe. The fund's refusal of a pull that delivered nothing is
+	///      reported as BudgetedTransfer.NothingDelivered; any other failure is bubbled.
+	function budgetedSend(address token, address to, uint256 amount, uint256 maxLoss)
+		external
+		override
+		returns (uint256 loss)
+	{
+		if (msg.sender != address(this)) revert BudgetedTransfer.NotSelf();
+		uint256 balanceBefore = IERC20(token).balanceOf(address(this));
+		IERC20(token).forceApprove(to, amount);
+		try IInsuranceFund(to).onFeeReceived(amount) {}
+		catch (bytes memory err) {
+			if (_nothingReceived(err)) revert BudgetedTransfer.NothingDelivered();
+			_bubble(err);
+		}
+		IERC20(token).forceApprove(to, 0);
+		return BudgetedTransfer.settle(token, balanceBefore, maxLoss);
 	}
 
-	/// @dev Whether a transfer of nothing from the router to `to` would go through (undone afterwards).
-	function _zeroTransferSucceeds(address to) internal returns (bool ok) {
-		try this.probeZeroTransfer(to) {}
-		catch (bytes memory r) {
-			if (r.length == 36 && bytes4(r) == ZeroTransferProbe.selector) {
-				assembly ("memory-safe") {
-					ok := mload(add(r, 36))
-				}
-			}
+	function _bubble(bytes memory err) internal pure {
+		assembly ("memory-safe") {
+			revert(add(err, 32), mload(err))
 		}
 	}
 

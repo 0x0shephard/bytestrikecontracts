@@ -17,9 +17,9 @@ contract AuditFixesPart2FundingRoundingTest is BaseTest {
         fundAndDeposit(bob, 10_000e18);
         // Alice's long lifts the mark above the index, so longs pay funding.
         vm.prank(alice);
-        clearingHouse.openPosition(ETH_PERP, true, ODD_SIZE, 0);
+        clearingHouse.openPosition(ETH_PERP, true, ODD_SIZE, 0, block.timestamp);
         vm.prank(bob);
-        clearingHouse.openPosition(ETH_PERP, false, 1e18, 0);
+        clearingHouse.openPosition(ETH_PERP, false, 1e18, 0, block.timestamp);
 
         vm.warp(block.timestamp + 37 minutes);
         IClearingHouse.PositionView memory p = clearingHouse.getPosition(alice, ETH_PERP);

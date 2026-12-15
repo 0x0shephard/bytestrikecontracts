@@ -40,9 +40,9 @@ contract AuditFixesPart2Review61bTest is BaseTest {
         // alice opens S first, then the ETH target, then C, and keeps no free collateral
         fundAndDeposit(alice, 1_000e18);
         vm.startPrank(alice);
-        clearingHouse.openPosition(MARKET_S, true, 1e18, 0);
-        clearingHouse.openPosition(ETH_PERP, true, 1e18, 0);
-        clearingHouse.openPosition(MARKET_C, true, 1e18, 0);
+        clearingHouse.openPosition(MARKET_S, true, 1e18, 0, block.timestamp);
+        clearingHouse.openPosition(ETH_PERP, true, 1e18, 0, block.timestamp);
+        clearingHouse.openPosition(MARKET_C, true, 1e18, 0, block.timestamp);
         vm.stopPrank();
         uint256 free = _free();
         vm.prank(alice);
@@ -56,12 +56,12 @@ contract AuditFixesPart2Review61bTest is BaseTest {
         fundAndDeposit(bob, 100_000e18);
         fundAndDeposit(carol, 10_000e18);
         vm.startPrank(bob);
-        clearingHouse.openPosition(MARKET_S, true, 100e18, 0);
-        clearingHouse.openPosition(ETH_PERP, true, 100e18, 0);
+        clearingHouse.openPosition(MARKET_S, true, 100e18, 0, block.timestamp);
+        clearingHouse.openPosition(ETH_PERP, true, 100e18, 0, block.timestamp);
         vm.stopPrank();
         vm.startPrank(carol);
-        clearingHouse.openPosition(MARKET_S, false, 1e18, 0);
-        clearingHouse.openPosition(ETH_PERP, false, 1e18, 0);
+        clearingHouse.openPosition(MARKET_S, false, 1e18, 0, block.timestamp);
+        clearingHouse.openPosition(ETH_PERP, false, 1e18, 0, block.timestamp);
         vm.stopPrank();
         _poke();
         assertGt(vammS.getMarkPrice(), INDEX, "S longs do not pay funding");

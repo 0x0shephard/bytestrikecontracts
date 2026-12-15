@@ -100,8 +100,8 @@ contract AuditFixesPart2Rescan5Test is Test {
         address siblingMover = address(0xB0);
         _fund(alice, 5_000 * UNIT);
         vm.startPrank(alice);
-        ch.openPosition(TARGET, true, 500e18, 0);
-        ch.openPosition(SIBLING, true, 9_900e18, 0);
+        ch.openPosition(TARGET, true, 500e18, 0, block.timestamp);
+        ch.openPosition(SIBLING, true, 9_900e18, 0, block.timestamp);
         vm.stopPrank();
 
         IClearingHouse.PositionView memory initialTarget = ch.getPosition(alice, TARGET);
@@ -116,15 +116,15 @@ contract AuditFixesPart2Rescan5Test is Test {
 
         _fund(shortTrader, 100_000 * UNIT);
         vm.startPrank(shortTrader);
-        ch.openPosition(TARGET, false, 1e18, 0);
-        ch.openPosition(SIBLING, false, 1e18, 0);
+        ch.openPosition(TARGET, false, 1e18, 0, block.timestamp);
+        ch.openPosition(SIBLING, false, 1e18, 0, block.timestamp);
         vm.stopPrank();
         _fund(targetMover, 1_000_000 * UNIT);
         _fund(siblingMover, 1_000_000 * UNIT);
         vm.prank(targetMover);
-        ch.openPosition(TARGET, true, 250_000e18, 0);
+        ch.openPosition(TARGET, true, 250_000e18, 0, block.timestamp);
         vm.prank(siblingMover);
-        ch.openPosition(SIBLING, true, 147_000e18, 0);
+        ch.openPosition(SIBLING, true, 147_000e18, 0, block.timestamp);
 
         uint256 start = block.timestamp;
         for (uint256 hour = 1; hour <= 24; hour++) {
@@ -136,11 +136,11 @@ contract AuditFixesPart2Rescan5Test is Test {
         vm.prank(targetMover);
         ch.addMargin(TARGET, 100_000e18);
         vm.prank(targetMover);
-        ch.closePosition(TARGET, 250_000e18, 0);
+        ch.closePosition(TARGET, 250_000e18, 0, block.timestamp);
         vm.prank(siblingMover);
         ch.addMargin(SIBLING, 100_000e18);
         vm.prank(siblingMover);
-        ch.closePosition(SIBLING, 147_000e18, 0);
+        ch.closePosition(SIBLING, 147_000e18, 0, block.timestamp);
 
         IClearingHouse.PositionView memory target = ch.getPosition(alice, TARGET);
         IClearingHouse.PositionView memory sibling = ch.getPosition(alice, SIBLING);

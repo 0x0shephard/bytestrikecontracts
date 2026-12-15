@@ -29,7 +29,7 @@ contract AuditFixesPart2SeedLimitsTest is BaseTest {
 
         (, uint256 quoteBefore) = getReserves();
         vm.prank(seedLong);
-        clearingHouse.openPosition(ETH_PERP, true, SEED, maxIn);
+        clearingHouse.openPosition(ETH_PERP, true, SEED, maxIn, block.timestamp);
         (, uint256 quoteAfter) = getReserves();
         assertEq(quoteAfter - quoteBefore, expectedIn, "long filled at the expected quote");
 
@@ -38,7 +38,7 @@ contract AuditFixesPart2SeedLimitsTest is BaseTest {
         uint256 expectedOutAllIn = expectedOut - (expectedOut * TRADE_FEE_BPS + 9_999) / 10_000;
         assertGe(minOut, expectedOutAllIn * 9_990 / 10_000, "short limit more than 10 bps below the fill");
         vm.prank(seedShort);
-        clearingHouse.openPosition(ETH_PERP, false, SEED, minOut);
+        clearingHouse.openPosition(ETH_PERP, false, SEED, minOut, block.timestamp);
         (, uint256 quoteEnd) = getReserves();
         assertEq(quoteAfter - quoteEnd, expectedOut, "short filled at the expected quote");
     }
@@ -50,11 +50,11 @@ contract AuditFixesPart2SeedLimitsTest is BaseTest {
         uint256 maxIn = SeedLimits.longMaxQuoteIn(v, SEED, TRADE_FEE_BPS);
 
         vm.prank(bob);
-        clearingHouse.openPosition(ETH_PERP, true, 5 ether, 0);
+        clearingHouse.openPosition(ETH_PERP, true, 5 ether, 0, block.timestamp);
 
         vm.prank(seedLong);
         vm.expectRevert(bytes("slippage"));
-        clearingHouse.openPosition(ETH_PERP, true, SEED, maxIn);
+        clearingHouse.openPosition(ETH_PERP, true, SEED, maxIn, block.timestamp);
     }
 
     /// @notice Finding 65: a sell sequenced ahead of the seed short makes it revert.
@@ -63,11 +63,11 @@ contract AuditFixesPart2SeedLimitsTest is BaseTest {
         uint256 minOut = SeedLimits.shortMinQuoteOut(v, SEED, TRADE_FEE_BPS);
 
         vm.prank(bob);
-        clearingHouse.openPosition(ETH_PERP, false, 5 ether, 0);
+        clearingHouse.openPosition(ETH_PERP, false, 5 ether, 0, block.timestamp);
 
         vm.prank(seedShort);
         vm.expectRevert(bytes("slippage"));
-        clearingHouse.openPosition(ETH_PERP, false, SEED, minOut);
+        clearingHouse.openPosition(ETH_PERP, false, SEED, minOut, block.timestamp);
     }
 
     /// @notice Finding 65: every seeding script takes its limits from SeedLimits, and the first

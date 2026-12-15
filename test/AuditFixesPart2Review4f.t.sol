@@ -74,8 +74,8 @@ contract AuditFixesPart2Review4fTest is BaseTest {
         // alice opens a 50 ETH long and a 10 unit long on Z, and keeps SPARE of free collateral
         fundAndDeposit(alice, 20_000e18);
         vm.startPrank(alice);
-        clearingHouse.openPosition(ETH_PERP, true, ALICE_SIZE, 0);
-        clearingHouse.openPosition(MARKET_Z, true, ALICE_Z_SIZE, 0);
+        clearingHouse.openPosition(ETH_PERP, true, ALICE_SIZE, 0, block.timestamp);
+        clearingHouse.openPosition(MARKET_Z, true, ALICE_Z_SIZE, 0, block.timestamp);
         vm.stopPrank();
         uint256 excess = _free() - SPARE;
         vm.prank(alice);
@@ -87,7 +87,7 @@ contract AuditFixesPart2Review4fTest is BaseTest {
         (uint256 x, uint256 y) = getReserves();
         uint256 xTarget = _sqrtBase((x * y / INDEX) * 1e18);
         vm.prank(bob);
-        clearingHouse.openPosition(ETH_PERP, false, uint128(xTarget - x), 0);
+        clearingHouse.openPosition(ETH_PERP, false, uint128(xTarget - x), 0, block.timestamp);
         assertTrue(isLiquidatable(alice), "ETH long not liquidatable");
     }
 
@@ -115,7 +115,7 @@ contract AuditFixesPart2Review4fTest is BaseTest {
         vm.prank(liquidator);
         clearingHouse.liquidate(alice, ETH_PERP, ALICE_SIZE, 0);
         uint256 firstCharged = getPosition(alice).liquidationPenaltyCharged;
-        uint256 owed = getPosition(alice).liquidationPenaltyOwed;
+        uint256 owed = clearingHouse.liquidationPenaltyOwedUnits(alice, ETH_PERP);
         assertGt(firstCharged, 0, "nothing charged");
         assertGt(owed, 0, "nothing owed");
         assertNotEq(getPosition(alice).size, 0, "closed");
@@ -123,19 +123,19 @@ contract AuditFixesPart2Review4fTest is BaseTest {
         // bob buys ETH and carol sells less: the mark and index both rise above alice's entry, keeping her
         // long healthy, but the mark stays above the index so the long pays funding
         vm.prank(bob);
-        clearingHouse.openPosition(ETH_PERP, true, 200e18, 0);
+        clearingHouse.openPosition(ETH_PERP, true, 200e18, 0, block.timestamp);
         address carol = makeAddr("carol");
         fundAndDeposit(carol, 100_000e18);
         vm.prank(carol);
-        clearingHouse.openPosition(ETH_PERP, false, 20e18, 0);
+        clearingHouse.openPosition(ETH_PERP, false, 20e18, 0, block.timestamp);
         setOraclePrice(2_500e18);
         assertGt(vamm.getMarkPrice(), 2_500e18, "long does not pay funding");
         assertFalse(isLiquidatable(alice), "ETH long liquidatable");
 
         // alice closes Z; the ETH episode stays open
         vm.prank(alice);
-        clearingHouse.closePosition(MARKET_Z, ALICE_Z_SIZE, 0);
-        assertEq(getPosition(alice).liquidationPenaltyOwed, owed, "ETH episode ended by the Z close");
+        clearingHouse.closePosition(MARKET_Z, ALICE_Z_SIZE, 0, block.timestamp);
+        assertEq(clearingHouse.liquidationPenaltyOwedUnits(alice, ETH_PERP), owed, "ETH episode ended by the Z close");
 
         // a keeper settles the ETH market hourly, so alice's settlement debits three days of funding at once
         address keeper = makeAddr("funding keeper");
@@ -154,7 +154,7 @@ contract AuditFixesPart2Review4fTest is BaseTest {
         // share are kept, nothing is routed and no bad debt is recorded
         IClearingHouse.PositionView memory p = getPosition(alice);
         assertGt(p.fundingDebt, 0, "no funding debt");
-        assertEq(p.liquidationPenaltyOwed, owed, "episode ended with funding debt");
+        assertEq(clearingHouse.liquidationPenaltyOwedUnits(alice, ETH_PERP), owed, "episode ended with funding debt");
         assertEq(p.liquidationPenaltyCharged, firstCharged, "running total reset");
         assertEq(clearingHouse.totalBadDebt(), badDebtBefore, "bad debt recorded");
         assertEq(usdc.balanceOf(address(feeRouter)) + insuranceFund.totalReceived(), routedBefore, "owed share routed");

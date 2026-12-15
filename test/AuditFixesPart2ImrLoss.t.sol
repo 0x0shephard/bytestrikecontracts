@@ -29,7 +29,7 @@ contract AuditFixesPart2ImrLossTest is BaseTest {
     /// @notice A fresh open reserves its own loss at the index, so it starts at the initial margin.
     function test_Finding40_freshOpenStartsAtInitialMargin() public {
         vm.prank(alice);
-        clearingHouse.openPosition(ETH_PERP, false, 30e18, 0);
+        clearingHouse.openPosition(ETH_PERP, false, 30e18, 0, block.timestamp);
         (int256 equity, uint256 required) = _imrState(alice);
         assertGe(equity, int256(required), "short opens below its initial margin");
     }
@@ -37,7 +37,7 @@ contract AuditFixesPart2ImrLossTest is BaseTest {
     /// @notice A losing long between maintenance and initial margin cannot be grown.
     function test_Finding40_losingLongCannotGrowPastMaxLeverage() public {
         vm.prank(alice);
-        clearingHouse.openPosition(ETH_PERP, true, 10e18, 0);
+        clearingHouse.openPosition(ETH_PERP, true, 10e18, 0, block.timestamp);
         IClearingHouse.PositionView memory p = getPosition(alice);
 
         // Index where the equity sits halfway between maintenance and initial margin of 10 ETH.
@@ -52,21 +52,21 @@ contract AuditFixesPart2ImrLossTest is BaseTest {
         (uint256 x, uint256 y) = getReserves();
         uint256 xTarget = _sqrtBase((x * y / (idx * 999 / 1000)) * 1e18);
         vm.prank(bob);
-        clearingHouse.openPosition(ETH_PERP, false, uint128(xTarget - x), 0);
+        clearingHouse.openPosition(ETH_PERP, false, uint128(xTarget - x), 0, block.timestamp);
         assertFalse(isLiquidatable(alice));
 
         vm.prank(alice);
         vm.expectRevert(ClearingHouse.IMRBreach.selector);
-        clearingHouse.openPosition(ETH_PERP, true, 10e18, 0);
+        clearingHouse.openPosition(ETH_PERP, true, 10e18, 0, block.timestamp);
     }
 
     /// @notice A short grown at an unchanged index passes the initial margin check: its averaged entry
     ///         is rounded up, so its loss at the index never exceeds what its slices reserved.
     function test_Finding40_shortGrowsAtUnchangedIndex() public {
         vm.prank(alice);
-        clearingHouse.openPosition(ETH_PERP, false, 30e18, 0);
+        clearingHouse.openPosition(ETH_PERP, false, 30e18, 0, block.timestamp);
         vm.prank(alice);
-        clearingHouse.openPosition(ETH_PERP, false, 10e18, 0);
+        clearingHouse.openPosition(ETH_PERP, false, 10e18, 0, block.timestamp);
         assertEq(getPosition(alice).size, -40e18);
         (int256 equity, uint256 required) = _imrState(alice);
         assertGe(equity, int256(required), "grown short below its initial margin");

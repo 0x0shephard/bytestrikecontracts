@@ -188,7 +188,7 @@ abstract contract Issue1LedgerBase is BaseTest {
         if (xTarget == x) return;
         _setMarketFee(id, m, 0);
         vm.prank(trader);
-        clearingHouse.openPosition(id, xTarget < x, uint128(xTarget < x ? x - xTarget : xTarget - x), 0);
+        clearingHouse.openPosition(id, xTarget < x, uint128(xTarget < x ? x - xTarget : xTarget - x), 0, block.timestamp);
         _setMarketFee(id, m, m.feeBps);
     }
 
@@ -201,7 +201,7 @@ abstract contract Issue1LedgerBase is BaseTest {
         uint128 s = _absSize(user, id);
         if (s == 0) return;
         vm.prank(user);
-        clearingHouse.closePosition(id, s, 0);
+        clearingHouse.closePosition(id, s, 0, block.timestamp);
     }
 
     function _accrueHours(uint256 n, uint256 index) internal {

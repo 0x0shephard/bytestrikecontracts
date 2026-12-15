@@ -73,15 +73,15 @@ contract AuditFixesPart2Review64dTest is BaseTest {
         // alice holds a 1 ETH long on B and a 30 ETH long on ETH_PERP
         fundAndDeposit(alice, 5_600e18);
         vm.startPrank(alice);
-        clearingHouse.openPosition(MARKET_B, true, SIZE_B, 0);
-        clearingHouse.openPosition(ETH_PERP, true, ALICE_SIZE, 0);
+        clearingHouse.openPosition(MARKET_B, true, SIZE_B, 0, block.timestamp);
+        clearingHouse.openPosition(ETH_PERP, true, ALICE_SIZE, 0, block.timestamp);
         vm.stopPrank();
 
         // the ETH index gaps down to 1,800 and bob opens an 84 ETH short that brings the mark to it
         setOraclePrice(GAP_INDEX);
         fundAndDeposit(bob, 100_000e18);
         vm.prank(bob);
-        clearingHouse.openPosition(ETH_PERP, false, BOB_SIZE, 0);
+        clearingHouse.openPosition(ETH_PERP, false, BOB_SIZE, 0, block.timestamp);
     }
 
     function _setQuoteHaircut(uint16 haircutBps) internal {

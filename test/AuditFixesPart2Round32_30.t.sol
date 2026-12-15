@@ -172,9 +172,8 @@ contract AuditFixesPart2Round32_30Test is CutoverFixture {
         marketRegistry.beginDefaultAdminTransfer(deployer);
         vault.beginDefaultAdminTransfer(deployer);
         vm.stopPrank();
-        vm.startPrank(oracleMs);
-        for (uint256 i = 0; i < oracles.length; i++) IOwnable2StepT(oracles[i]).transferOwnership(deployer);
-        vm.stopPrank();
+        _oracleMsHandsOraclesTo(deployer);
+        c.snapshot = _config().snapshot;
         _warpPastAdminDelay();
 
         new AcceptMultisigOwnership().execute(c);
@@ -449,9 +448,9 @@ contract AuditFixesPart2Round32_30cTest is BaseTest {
         fundAndDeposit(alice, 100_000 * USDC_UNIT);
         fundAndDeposit(carol, 100_000 * USDC_UNIT);
         vm.prank(alice);
-        clearingHouse.openPosition(ETH_PERP, true, 10 ether, 0);
+        clearingHouse.openPosition(ETH_PERP, true, 10 ether, 0, block.timestamp);
         vm.prank(carol);
-        clearingHouse.openPosition(ETH_PERP, false, 10 ether, 0);
+        clearingHouse.openPosition(ETH_PERP, false, 10 ether, 0, block.timestamp);
     }
 
     /// @notice The publisher keeps the index fresh through a mistyped handover, and the owner takes the
@@ -501,7 +500,7 @@ contract AuditFixesPart2Round32_30cTest is BaseTest {
         vm.prank(pricePublisher);
         multi.updatePrice(ASSET, px);
         vm.prank(alice);
-        clearingHouse.closePosition(ETH_PERP, 10 ether, 0);
+        clearingHouse.closePosition(ETH_PERP, 10 ether, 0, block.timestamp);
 
         // levers live again a week after the last cancelled transfer started
         vm.warp(t0 + 31 minutes + 7 days);
@@ -537,7 +536,7 @@ contract AuditFixesPart2Round32_30cTest is BaseTest {
         u.updatePrice(px);
         clearingHouse.isLiquidatable(carol, ETH_PERP);
         vm.prank(alice);
-        clearingHouse.closePosition(ETH_PERP, 10 ether, 0);
+        clearingHouse.closePosition(ETH_PERP, 10 ether, 0, block.timestamp);
     }
 
     /// @notice A transfer cannot start while the owner is the only one able to publish
@@ -553,6 +552,14 @@ contract AuditFixesPart2Round32_30cTest is BaseTest {
         vm.expectRevert(CuOracle.OnlyAllowedRole.selector);
         cu.transferOwnership(makeAddr("next"));
         cu.grantRole(pricePublisher);
+        vm.expectRevert(CuOracle.AnchorPublisherRequired.selector);
+        cu.transferOwnership(makeAddr("next"));
+        // a nominee that has not accepted is not enough
+        cu.setAnchorPublisher(makeAddr("next"));
+        vm.expectRevert(CuOracle.AnchorPublisherRequired.selector);
+        cu.transferOwnership(makeAddr("next"));
+        vm.prank(makeAddr("next"));
+        cu.acceptAnchorPublisher();
         cu.transferOwnership(makeAddr("next"));
     }
 }

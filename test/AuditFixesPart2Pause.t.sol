@@ -10,7 +10,7 @@ contract AuditFixesPart2PauseTest is BaseTest {
     function _openThinLongAndPause() internal {
         fundAndDeposit(alice, 10_000 * USDC_UNIT);
         vm.prank(alice);
-        clearingHouse.openPosition(ETH_PERP, true, 10 ether, 0);
+        clearingHouse.openPosition(ETH_PERP, true, 10 ether, 0, block.timestamp);
         vm.prank(admin);
         marketRegistry.pauseMarket(ETH_PERP, true);
     }
@@ -44,7 +44,7 @@ contract AuditFixesPart2PauseTest is BaseTest {
         vm.expectRevert(ClearingHouse.MarketNotActive.selector);
         clearingHouse.removeMargin(ETH_PERP, 100 * USDC_UNIT);
         vm.expectRevert();
-        clearingHouse.closePosition(ETH_PERP, 10 ether, 0);
+        clearingHouse.closePosition(ETH_PERP, 10 ether, 0, block.timestamp);
         vm.stopPrank();
     }
 
@@ -67,9 +67,9 @@ contract AuditFixesPart2PauseTest is BaseTest {
         fundAndDeposit(alice, 100_000 * USDC_UNIT);
         fundAndDeposit(carol, 100_000 * USDC_UNIT);
         vm.prank(alice);
-        clearingHouse.openPosition(ETH_PERP, true, 10 ether, 0);
+        clearingHouse.openPosition(ETH_PERP, true, 10 ether, 0, block.timestamp);
         vm.prank(carol);
-        clearingHouse.openPosition(ETH_PERP, false, 1 ether, 0);
+        clearingHouse.openPosition(ETH_PERP, false, 1 ether, 0, block.timestamp);
         uint256 t = block.timestamp;
         settleFunding(carol); // cache the pre-pause index (mark is above it: longs would pay)
 

@@ -38,20 +38,20 @@ contract DustInsolvency18DecimalsTest is RegressionBase {
             bool isLong = k % 2 == 0;
             uint256 size = 300e18 + k * 7_919_000_001_234_567 + 123_456_789;
             vm.prank(trader);
-            sys.ch.openPosition(sys.ids[2], isLong, uint128(size), 0);
+            sys.ch.openPosition(sys.ids[2], isLong, uint128(size), 0, block.timestamp);
             _restore(2);
             vm.prank(trader);
-            sys.ch.closePosition(sys.ids[2], uint128(size / 3), 0);
+            sys.ch.closePosition(sys.ids[2], uint128(size / 3), 0, block.timestamp);
             uint256 rest = _size(trader, 2);
             vm.prank(trader);
-            sys.ch.closePosition(sys.ids[2], uint128(rest), 0);
+            sys.ch.closePosition(sys.ids[2], uint128(rest), 0, block.timestamp);
             _restore(2);
         }
         // The arbitrageur's restoring position is closed too: the book is empty.
         uint256 arbSize = _size(sys.arb, 2);
         if (arbSize != 0) {
             vm.prank(sys.arb);
-            sys.ch.closePosition(sys.ids[2], uint128(arbSize), 0);
+            sys.ch.closePosition(sys.ids[2], uint128(arbSize), 0, block.timestamp);
         }
         assertEq(_size(trader, 2), 0);
         assertEq(_size(sys.arb, 2), 0);

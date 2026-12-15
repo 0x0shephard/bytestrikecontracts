@@ -16,9 +16,9 @@ contract AuditFixesPart2HoldingFeeTest is BaseTest {
         fundAndDeposit(bob, 20_000e18);
         // A delta-neutral pair: Alice long, Bob short, same size.
         vm.prank(alice);
-        clearingHouse.openPosition(ETH_PERP, true, 5e18, 0);
+        clearingHouse.openPosition(ETH_PERP, true, 5e18, 0, block.timestamp);
         vm.prank(bob);
-        clearingHouse.openPosition(ETH_PERP, false, 5e18, 0);
+        clearingHouse.openPosition(ETH_PERP, false, 5e18, 0, block.timestamp);
     }
 
     function _setRate(uint256 bps) internal {
@@ -112,7 +112,7 @@ contract AuditFixesPart2HoldingFeeTest is BaseTest {
         address carol = makeAddr("carol");
         fundAndDeposit(carol, 20_000e18);
         vm.prank(carol);
-        clearingHouse.openPosition(ETH_PERP, true, 1e18, 0);
+        clearingHouse.openPosition(ETH_PERP, true, 1e18, 0, block.timestamp);
         (, uint256 cumulative,) = clearingHouse.holdingFees(ETH_PERP);
         assertGt(cumulative, 0);
         assertEq(clearingHouse.getPosition(carol, ETH_PERP).lastHoldingFeeIndexX18, cumulative);

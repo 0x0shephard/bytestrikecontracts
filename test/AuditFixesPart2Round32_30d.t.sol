@@ -318,6 +318,29 @@ contract AuditFixesPart2Round32_30dTest is CutoverFixture {
     // Item 3: no incoming key may be a retiring key
     // ------------------------------------------------------------------------------------------
 
+    /// @dev Incoming key number `k` set to the retiring key `bad` fails requireFreshKeys with `err`
+    function _requireRetiredKeyRefused(uint256 k, address bad, address oldPub, address oldKeeper, string memory err)
+        internal
+    {
+        CutoverBase.Config memory c = _config();
+        c.oldOraclePublishers = new address[](1);
+        c.oldOraclePublishers[0] = oldPub;
+        c.oldLiquidators = new address[](1);
+        c.oldLiquidators[0] = oldKeeper;
+        cutover.requireFreshKeys(c);
+        if (k == 0) c.mainAdmin = bad;
+        if (k == 1) c.oracleAdmin = bad;
+        if (k == 2) c.riskParamAdmin = bad;
+        if (k == 3) c.pauseGuardian = bad;
+        if (k == 4) c.treasury = bad;
+        if (k == 5) c.oraclePublisher = bad;
+        if (k == 6) c.newLiquidator = bad;
+        if (k == 7) c.allowlistManager = bad;
+        if (k == 8) c.anchorPublisher = bad;
+        vm.expectRevert(bytes(err));
+        cutover.requireFreshKeys(c);
+    }
+
     function test_Finding30_retiringKeyCannotBeAnIncomingKey() public {
         string memory suffix = " is a retiring key (OLD_ADMIN, OLD_ORACLE_PUBLISHER(S) or OLD_LIQUIDATOR(S))";
         CutoverBase.Config memory c = _config();
@@ -332,7 +355,7 @@ contract AuditFixesPart2Round32_30dTest is CutoverFixture {
         // every incoming key, against OLD_ADMIN and the old publisher / liquidator rosters
         address oldPub = makeAddr("oldPublisher");
         address oldKeeper = makeAddr("oldKeeper");
-        string[8] memory names = [
+        string[9] memory names = [
             "MAIN_ADMIN_MULTISIG",
             "ORACLE_ADMIN_MULTISIG",
             "RISK_PARAM_MULTISIG",
@@ -340,27 +363,13 @@ contract AuditFixesPart2Round32_30dTest is CutoverFixture {
             "TREASURY_MULTISIG",
             "ORACLE_PUBLISHER",
             "NEW_LIQUIDATOR",
-            "ALLOWLIST_MANAGER"
+            "ALLOWLIST_MANAGER",
+            "ORACLE_ANCHOR_PUBLISHER"
         ];
         address[3] memory retired = [deployer, oldPub, oldKeeper];
-        for (uint256 k = 0; k < 8; k++) {
+        for (uint256 k = 0; k < 9; k++) {
             for (uint256 r = 0; r < 3; r++) {
-                c = _config();
-                c.oldOraclePublishers = new address[](1);
-                c.oldOraclePublishers[0] = oldPub;
-                c.oldLiquidators = new address[](1);
-                c.oldLiquidators[0] = oldKeeper;
-                cutover.requireFreshKeys(c);
-                if (k == 0) c.mainAdmin = retired[r];
-                if (k == 1) c.oracleAdmin = retired[r];
-                if (k == 2) c.riskParamAdmin = retired[r];
-                if (k == 3) c.pauseGuardian = retired[r];
-                if (k == 4) c.treasury = retired[r];
-                if (k == 5) c.oraclePublisher = retired[r];
-                if (k == 6) c.newLiquidator = retired[r];
-                if (k == 7) c.allowlistManager = retired[r];
-                vm.expectRevert(bytes(string.concat(names[k], suffix)));
-                cutover.requireFreshKeys(c);
+                _requireRetiredKeyRefused(k, retired[r], oldPub, oldKeeper, string.concat(names[k], suffix));
             }
         }
 

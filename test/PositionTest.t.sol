@@ -45,7 +45,7 @@ contract PositionTest is BaseTest {
         fundAndDeposit(alice, depositAmount);
 
         vm.startPrank(alice);
-        clearingHouse.openPosition(ETH_PERP, true, size, 0);
+        clearingHouse.openPosition(ETH_PERP, true, size, 0, block.timestamp);
         vm.stopPrank();
 
         IClearingHouse.PositionView memory pos = getPosition(alice);
@@ -79,7 +79,7 @@ contract PositionTest is BaseTest {
         vm.startPrank(alice);
 
         vm.expectRevert("slippage"); // vAMM error message
-        clearingHouse.openPosition(ETH_PERP, true, size, maxQuoteIn);
+        clearingHouse.openPosition(ETH_PERP, true, size, maxQuoteIn, block.timestamp);
         vm.stopPrank();
     }
 
@@ -116,7 +116,7 @@ contract PositionTest is BaseTest {
         vm.startPrank(alice);
 
         vm.expectRevert(ClearingHouse.InsufficientQuoteCollateral.selector);
-        clearingHouse.openPosition(ETH_PERP, true, size, 0);
+        clearingHouse.openPosition(ETH_PERP, true, size, 0, block.timestamp);
         vm.stopPrank();
     }
 

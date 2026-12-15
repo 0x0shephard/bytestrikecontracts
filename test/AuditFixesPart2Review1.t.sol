@@ -47,12 +47,12 @@ contract AuditFixesPart2Review1Test is BaseTest {
 
         fundAndDeposit(alice, 5_200e18);
         vm.prank(alice);
-        clearingHouse.openPosition(ETH_PERP, true, ALICE_SIZE, 0);
+        clearingHouse.openPosition(ETH_PERP, true, ALICE_SIZE, 0, block.timestamp);
 
         setOraclePrice(GAP_INDEX);
         fundAndDeposit(bob, 100_000e18);
         vm.prank(bob);
-        clearingHouse.openPosition(ETH_PERP, false, BOB_SIZE, 0);
+        clearingHouse.openPosition(ETH_PERP, false, BOB_SIZE, 0, block.timestamp);
     }
 
     function _sumBalances() internal view returns (uint256) {
@@ -69,7 +69,7 @@ contract AuditFixesPart2Review1Test is BaseTest {
         int256 s = getPosition(user).size;
         if (s == 0) return;
         vm.prank(user);
-        clearingHouse.closePosition(ETH_PERP, uint128(uint256(s > 0 ? s : -s)), 0);
+        clearingHouse.closePosition(ETH_PERP, uint128(uint256(s > 0 ? s : -s)), 0, block.timestamp);
     }
 
     function test_InsuranceDrawCountsOnlyWhatTheVaultReceived() public {
