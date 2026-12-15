@@ -143,6 +143,23 @@ contract R34AdjustableFlatFeeToken is MockERC20 {
     }
 }
 
+/// @dev Flat 2-unit sender surcharge, own shortage message, refusing a transfer to oneself ahead of
+///      its balance check.
+contract R34NoSelfTransferToken is MockERC20 {
+    constructor() MockERC20("NoSelf", "USDC", 6) {}
+
+    function _update(address from, address to, uint256 value) internal override {
+        if (from != address(0) && to != address(0)) {
+            require(from != to, "NS: self");
+            require(balanceOf(from) >= value + 2, "NS: low balance");
+            super._update(from, to, value);
+            super._update(from, address(0), 2);
+            return;
+        }
+        super._update(from, to, value);
+    }
+}
+
 /// @notice Finding 66: InsuranceFund keeps no record about its balance (no dust cache to go stale or
 ///         to hide spendable reserves); a tiny balance pays 0 only when a unit fails with the data
 ///         the token gave for a proven shortage right after a transfer out of the fund. BudgetedTransfer's search no longer treats a free zero move as a move that went
@@ -475,5 +492,80 @@ contract AuditFixesPart2Round34_66Test is Test {
         fund.donate(15);
         vm.prank(ch);
         assertEq(fund.payout(vaultAddr, 15), 0);
+    }
+
+    /// A fund that never paid out records how the token reports a shortage on its first inflow: a
+    /// 1-unit donation, or a 1-unit fee, under a flat 2-unit surcharge pays 0 instead of reverting.
+    /// A pause or a blocked vault (checked before the balance) still reverts.
+    function test_NeverPaidFundTinyInflowPaysZero() public {
+        R66fOwnMessageToken token = new R66fOwnMessageToken(2, 0);
+        token.mint(address(this), 1_000);
+
+        InsuranceFund fund = new InsuranceFund(address(token), ch);
+        token.approve(address(fund), type(uint256).max);
+        fund.donate(1);
+        vm.prank(ch);
+        assertEq(fund.payout(vaultAddr, 1), 0);
+
+        token.setPaused(true);
+        vm.prank(ch);
+        vm.expectRevert(bytes("OWN: paused"));
+        fund.payout(vaultAddr, 1);
+        token.setPaused(false);
+        token.setBlocked(vaultAddr, true);
+        vm.prank(ch);
+        vm.expectRevert(bytes("OWN: blocked"));
+        fund.payout(vaultAddr, 1);
+        token.setBlocked(vaultAddr, false);
+
+        InsuranceFund feeFund = new InsuranceFund(address(token), ch);
+        feeFund.setFeeRouter(router, true);
+        token.mint(router, 10);
+        vm.startPrank(router);
+        token.approve(address(feeFund), 1);
+        feeFund.onFeeReceived(1);
+        vm.stopPrank();
+        vm.prank(ch);
+        assertEq(feeFund.payout(vaultAddr, 1), 0);
+    }
+
+    /// The first-inflow record is a one-time cost: a later inflow runs no probe.
+    function test_FirstInflowRecordIsOneTime() public {
+        R66fOwnMessageToken token = new R66fOwnMessageToken(0, 0);
+        InsuranceFund fund = new InsuranceFund(address(token), ch);
+        token.mint(address(this), 1_000);
+        token.approve(address(fund), type(uint256).max);
+        fund.donate(1); // warm the token's storage slots
+        InsuranceFund fresh = new InsuranceFund(address(token), ch);
+        token.approve(address(fresh), type(uint256).max);
+        uint256 g = gasleft();
+        fresh.donate(10);
+        uint256 first = g - gasleft();
+        g = gasleft();
+        fresh.donate(10);
+        uint256 second = g - gasleft();
+        emit log_named_uint("first donation", first);
+        emit log_named_uint("second donation", second);
+        assertLt(second, first);
+    }
+
+    /// A token refusing a self-transfer ahead of its balance check records that refusal on the first
+    /// inflow: the never-paid fund's tiny balance reverts (it never pays 0 wrongly) until its first
+    /// payout that sends something records the real shortage, after which dust pays 0.
+    function test_SelfTransferRefusingTokenRevertsUntilAPayout() public {
+        R34NoSelfTransferToken token = new R34NoSelfTransferToken();
+        InsuranceFund fund = new InsuranceFund(address(token), ch);
+        token.mint(address(this), 1_000);
+        token.approve(address(fund), type(uint256).max);
+        fund.donate(1);
+        vm.prank(ch);
+        vm.expectRevert(bytes("NS: low balance"));
+        fund.payout(vaultAddr, 1);
+
+        fund.donate(100);
+        vm.prank(ch);
+        assertEq(fund.payout(vaultAddr, 97), 97); // costs 99, leaves 2
+        vm.prank(ch);
+        assertEq(fund.payout(vaultAddr, 2), 0);
     }
 }
