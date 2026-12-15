@@ -693,6 +693,11 @@ An oracle read that fails because the caller supplied too little gas is not take
 
 ### Complete Trading Flow
 ```solidity
+// `deadline` is a unix timestamp the trader computes off-chain when signing (e.g. now + 5 minutes)
+// and passes in as a constant. Never derive it on-chain from block.timestamp (in a router, vault or
+// other wrapper): block.timestamp is read at execution, so such a deadline always lies in the future
+// and gives no protection against late inclusion.
+
 // 1. Approve collateral
 IERC20(usdc).approve(address(vault), amount);
 
@@ -700,16 +705,17 @@ IERC20(usdc).approve(address(vault), amount);
 clearingHouse.deposit(usdc, amount);
 
 // 3. Open position (long 10 units, spending at most 50 quote, trade fee included, and only if
-//    executed within 5 minutes); IMR is reserved from free collateral
-clearingHouse.openPosition(marketId, true, 10e18, 50e18, block.timestamp + 5 minutes);
+//    executed by `deadline`); IMR is reserved from free collateral
+clearingHouse.openPosition(marketId, true, 10e18, 50e18, deadline);
 
 // 4. Optionally add margin to the open position
 clearingHouse.addMargin(marketId, marginAmount);
 
 // ... time passes, funding accrues ...
 
-// 5. Close position (receiving at least 40 quote, net of the trade fee, within 5 minutes)
-clearingHouse.closePosition(marketId, 10e18, 40e18, block.timestamp + 5 minutes);
+// 5. Close position (receiving at least 40 quote, net of the trade fee, by its own off-chain
+//    `closeDeadline`)
+clearingHouse.closePosition(marketId, 10e18, 40e18, closeDeadline);
 
 // 6. Remove margin back to vault balance
 clearingHouse.removeMargin(marketId, profitAmount);
