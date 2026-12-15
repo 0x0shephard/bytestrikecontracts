@@ -49,6 +49,8 @@ abstract contract CutoverFixture is BaseTest {
     address internal oracleMs;
     /// @dev ORACLE_ANCHOR_PUBLISHER: its own key, apart from the oracle multisig that becomes the owner
     address internal anchorMs;
+    /// @dev OLD_ORACLE_PUBLISHER: the legacy publisher key the cutover retires
+    address internal legacyPub;
     address internal treasuryMs;
     address internal pauseMs;
     address internal publisher;
@@ -70,6 +72,7 @@ abstract contract CutoverFixture is BaseTest {
         mainMs = makeAddr("mainMultisig");
         oracleMs = makeAddr("oracleMultisig");
         anchorMs = makeAddr("oracleAnchorPublisher");
+        legacyPub = makeAddr("legacyPublisher");
         treasuryMs = makeAddr("treasuryMultisig");
         pauseMs = makeAddr("pauseMultisig");
         publisher = makeAddr("publisher");
@@ -225,10 +228,11 @@ abstract contract CutoverFixture is BaseTest {
         address[] memory main = _mainOwnables();
         address[] memory oracles = _oracleOwnables();
         vm.startPrank(admin);
-        // A CuOracle hands over only with a publisher outside the owner levers; the deployer key is
-        // the publisher the cutover retires
-        cuOracle.grantRole(deployer);
-        cuOracle2.grantRole(deployer);
+        // A CuOracle hands over only with a publisher outside the owner levers; the legacy publisher key
+        // (OLD_ORACLE_PUBLISHER) is the one the cutover retires. It is not the deployer: a CuOracle never
+        // lets a publisher become its owner.
+        cuOracle.grantRole(legacyPub);
+        cuOracle2.grantRole(legacyPub);
         // and an accepted anchor publisher other than the owner and the publisher it needs, to move the
         // band while the owner is frozen
         cuOracle.setAnchorPublisher(makeAddr("legacyAnchorPublisher"));
@@ -286,7 +290,7 @@ abstract contract CutoverFixture is BaseTest {
         c.pauseGuardian = pauseMs;
         c.treasury = treasuryMs;
         c.oraclePublisher = publisher;
-        c.oldOraclePublisher = deployer;
+        c.oldOraclePublisher = legacyPub;
         c.newLiquidator = keeper;
         c.clearingHouse = address(clearingHouse);
         c.vault = address(vault);

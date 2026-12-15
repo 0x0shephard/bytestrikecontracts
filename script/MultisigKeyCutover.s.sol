@@ -243,7 +243,6 @@ contract MultisigKeyCutover is CutoverBase {
         _requireNonZero(c.mainAdmin, "MAIN_ADMIN_MULTISIG");
         _requireNonZero(c.oracleAdmin, "ORACLE_ADMIN_MULTISIG");
         _requireNonZero(c.oraclePublisher, "ORACLE_PUBLISHER");
-        anchorPublisherOf(c);
         _requireNonZero(c.treasury, "TREASURY_MULTISIG");
         _requireNonZero(c.pauseGuardian, "PAUSE_GUARDIAN_MULTISIG");
         _requireNonZero(c.riskParamAdmin, "RISK_PARAM_MULTISIG");
@@ -258,11 +257,14 @@ contract MultisigKeyCutover is CutoverBase {
         console.log("pause guardian multisig:", c.pauseGuardian);
         console.log("oracle admin multisig:", c.oracleAdmin);
         console.log("oracle publisher:", c.oraclePublisher);
-        console.log("oracle anchor publisher:", anchorPublisherOf(c));
+        console.log("oracle anchor publisher:", c.anchorPublisher);
         console.log("treasury multisig:", c.treasury);
 
         Targets memory t = cutoverTargets(c);
         requireConsistent(c, t);
+        // ORACLE_ANCHOR_PUBLISHER set and apart from the new owner and the publisher, and the publisher apart
+        // from the new owner, before anything is sent (as AcceptMultisigOwnership and VerifyProtocolKeyState)
+        if (t.cuOracles.length != 0) anchorPublisherOf(c);
         // Every CuOracle's anchor publisher must already have accepted the role (nominate(), then
         // acceptAnchorPublisher by the nominee): a CuOracle refuses to start a transfer without an
         // accepted one, and checking here stops a mistyped address before anything is sent

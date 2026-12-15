@@ -941,7 +941,9 @@ handover) can pause the markets, and the insurance fund covers bad debt from the
 trades and liquidations execute at the lagging index price throughout (not at the real price).
 
 The owner can never hold the publisher role: `grantRole` refuses it, and a transfer cannot start while
-the owner holds it (`OwnerIsPublisher`), so the outgoing owner keeps no price right in the window. Outside
+the owner holds it (`OwnerIsPublisher`), nor to or by a publisher (`transferOwnership` and
+`acceptOwnership` refuse one), so the outgoing owner keeps no price right in the window and the incoming
+owner can always hand the oracle on. Outside
 a window the anchor publisher keeps the owner-equivalent unbounded right (to set first prices and follow
 a jump in one reveal); that is no more than the owner's own right, and the active owner can remove it at
 once. A CuOracle refuses to start a transfer without a publisher other than the anchor publisher and an
@@ -1190,7 +1192,9 @@ non-privileged seed wallets (`SEED_LONG_PK`, `SEED_SHORT_PK`) from the environme
   window. Each CuOracle's anchor publisher is `ORACLE_ANCHOR_PUBLISHER`, its own required variable: all three
   scripts stop at once unless it is set and differs from `ORACLE_ADMIN_MULTISIG` (a CuOracle cannot
   start a transfer while its owner is the anchor publisher, so the new owner could never hand the
-  oracle on) and from `ORACLE_PUBLISHER` (nor while the anchor publisher is its only publisher). It
+  oracle on) and from `ORACLE_PUBLISHER` (nor while the anchor publisher is its only publisher), and
+  `ORACLE_PUBLISHER` must differ from `ORACLE_ADMIN_MULTISIG` (a CuOracle never lets a publisher become
+  its owner: `transferOwnership` and `acceptOwnership` revert with `OwnerIsPublisher`). It
   must have accepted the role before the cutover: run
   `MultisigKeyCutover --sig "nominate()"` with the retiring key, have the nominee call
   `acceptAnchorPublisher()` on every CuOracle, then run the cutover. The cutover stops before sending

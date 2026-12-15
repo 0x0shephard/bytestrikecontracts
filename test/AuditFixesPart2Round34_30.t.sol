@@ -263,6 +263,20 @@ contract AuditFixesPart2Round34_30Test is BaseTest {
         assertEq(marketRegistry.minActiveMaxAge(address(0xdead)), 0);
     }
 
+    /// @notice A publisher can never become the owner: a transfer to one does not start, so the next owner
+    ///         can always hand the oracle on (a CuOracle refuses a transfer while its owner is a publisher)
+    function test_TransferToAPublisherRefused() public {
+        vm.prank(admin);
+        vm.expectRevert(CuOracle.OwnerIsPublisher.selector);
+        cu.transferOwnership(publisher);
+        assertEq(cu.pendingOwner(), address(0));
+        vm.prank(admin);
+        cu.transferOwnership(newOwner);
+        vm.prank(newOwner);
+        cu.acceptOwnership();
+        assertEq(cu.owner(), newOwner);
+    }
+
     /// @notice maxCommitAge, the other limit on a reveal's commit age, must also exceed twice the delay.
     function test_MaxCommitAgeKeepsRevealSlack() public {
         vm.startPrank(admin);
@@ -317,6 +331,12 @@ contract AuditFixesPart2Round34_30ScriptTest is CutoverFixture {
         CutoverBase.Config memory c = _config();
         c.anchorPublisher = publisher;
         _expectAllRefuse(c, "ORACLE_ANCHOR_PUBLISHER is ORACLE_PUBLISHER");
+    }
+
+    function test_PublisherCannotBeTheIncomingOwner() public {
+        CutoverBase.Config memory c = _config();
+        c.oraclePublisher = oracleMs;
+        _expectAllRefuse(c, "ORACLE_PUBLISHER is ORACLE_ADMIN_MULTISIG");
     }
 
     /// @notice With a separate anchor publisher the oracle multisig can hand the CuOracle on after the

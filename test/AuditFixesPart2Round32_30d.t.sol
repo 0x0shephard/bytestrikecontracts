@@ -498,7 +498,7 @@ contract AuditFixesPart2Round32_30dTest is CutoverFixture {
 
         // a CuOracle found that way is still held to the publisher check
         vm.prank(oracleMs);
-        cuOracle2.grantRole(deployer);
+        cuOracle2.grantRole(legacyPub);
         vm.expectRevert(bytes("CuOracle: retired publisher still authorized"));
         verifier.execute(v);
     }

@@ -607,11 +607,20 @@ contract CuOracle is HandoverOwnable {
      * nominee of the outgoing owner can never accept after the handover.
      */
     function transferOwnership(address newOwner) public override {
+        // The owner never holds the publisher role (grantRole refuses it), so neither may the next one
+        if (allowedRoles[newOwner]) revert OwnerIsPublisher();
         bool wasFrozen = _handoverFrozen();
         super.transferOwnership(newOwner);
         if (pendingAnchorPublisher != address(0)) delete pendingAnchorPublisher;
         // A new handover window starts: the anchor drift cap counts from the anchor as it stands now
         if (!wasFrozen && _handoverFrozen()) handoverWindow += 1;
+    }
+
+    /// @dev A publisher cannot become the owner (grantRole is frozen while a transfer is pending, so this
+    ///      only backs up the check when the transfer starts)
+    function acceptOwnership() public override {
+        if (allowedRoles[msg.sender]) revert OwnerIsPublisher();
+        super.acceptOwnership();
     }
 
     /**
