@@ -660,16 +660,37 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
         cap = cap > keepUnits ? cap - keepUnits : 0;
         uint256 want = amount < cap ? amount : cap;
         if (want == 0) return (0, amount);
-        uint256 free = _freeUnitsAbove(balance, quoteToken, _reservedMarginForToken(account, quoteToken));
+        uint256 reserved = _reservedMarginForToken(account, quoteToken);
+        uint256 free = _freeUnitsAbove(balance, quoteToken, reserved);
         uint256 available = free > keepUnits ? free - keepUnits : 0;
         uint256 seized = want <= available ? want : available;
         if (seized < want) {
-            // Surplus margin drawn goes first to the owed units not yet free (`deficit`), so they
-            // become free collateral their own share can be collected from, and only the rest is
-            // seized for this recipient.
-            uint256 deficit = keepUnits - (free - seized);
-            uint256 drawn = _drawSurplusMargin(account, quoteToken, deficit + want - seized, balance - seized, bytes32(0));
-            seized += drawn > deficit ? drawn - deficit : 0;
+            if (keepUnits == 0) {
+                seized += _drawSurplusMargin(account, quoteToken, want - seized, balance - seized, bytes32(0));
+            } else {
+                // The owed units must be free collateral after the seize, not only in the balance: the
+                // reserved margin is lowered to what balance - want - keepUnits is worth, so want and
+                // keepUnits both sit above the units still worth it (_freeUnitsAbove inverts
+                // _quoteValueX18). The draw releases reserved / max(reserved, value) of margin per unit
+                // of the balance left, which also covers what an underbacked balance is worth less
+                // than the reserved margin. The seize is then read from the margin actually left, so
+                // no unit is paid out unless keepUnits stay free.
+                uint256 left = balance - seized;
+                uint256 value = _quoteValueX18(quoteToken, left);
+                uint256 target = _quoteValueX18(quoteToken, balance - want - keepUnits);
+                if (reserved > target) {
+                    _drawSurplusMargin(
+                        account,
+                        quoteToken,
+                        Calculations.mulDivRoundingUp(reserved - target, left, reserved > value ? reserved : value),
+                        left,
+                        bytes32(0)
+                    );
+                }
+                free = _freeUnitsAbove(balance, quoteToken, _reservedMarginForToken(account, quoteToken));
+                available = free > keepUnits ? free - keepUnits : 0;
+                seized = want <= available ? want : available;
+            }
         }
         // After a socialization the vault burns shares rounded up, so a seize can lower the balance by
         // one unit more than it moves; it is cut by that unit, so the account never loses more than
