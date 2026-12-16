@@ -1399,8 +1399,9 @@ non-privileged seed wallets (`SEED_LONG_PK`, `SEED_SHORT_PK`) from the environme
     of its own, so a pause, a freeze, a deny list, a per-block cap or a cooldown, whatever the token
     does with zero transfers and whatever the fund's history, makes a payout revert, never pay less.
     Under a token that names the holder short with OpenZeppelin 5's error the fund pays 0 instead
-    in every such case (the token's own account that the fund lacks the tokens), and the liquidation
-    goes on down the shortfall waterfall.
+    whenever that error is what the token reports (the token's own account that the fund lacks the
+    tokens), and the liquidation goes on down the shortfall waterfall. A token that checks its pause
+    or deny list before the balance reports the pause or block instead, so the payout reverts.
   - Under a surcharge rounded up and reported with the token's own message, the rounding a measured
     probe does not rule out: e.g. a payout of 101 from a fund of 106 under 5% rounded up (the probe of
     100 at 105 leaves 101 possible; 101 costs 107 and fails). The failure right above the part is a
@@ -1436,8 +1437,11 @@ non-privileged seed wallets (`SEED_LONG_PK`, `SEED_SHORT_PK`) from the environme
   shortage must also revert without consuming all the gas it is given (not an invalid opcode or
   `assert`, as in some legacy tokens); such a token makes a refused transfer run out of gas and
   revert. Pausable and deny-listing tokens are supported: a pause or a block reverts the operation
-  that hits it, whatever order the token checks things in and whatever it does with zero transfers,
-  including every insurance payout. Not supported, and to be refused at market listing (the
+  that hits it, whatever it does with zero transfers, including every insurance payout, with one
+  exception that moves nothing: under a surcharge token that reports `ERC20InsufficientBalance`
+  before checking its pause or deny list, a balance too small to send anything out of (an insurance
+  fund's dust, or a vault balance below one transfer's surcharge) pays 0 as it would unpaused,
+  because the token's first answer is that nothing fits. Not supported, and to be refused at market listing (the
   registry owner's review of the token): minimum transfers, per-transfer or per-block limits,
   cooldowns and rate limits, and rebasing or balance-shrinking tokens. The protocol stays safe under
   these: a budgeted transfer never sends more than its budget and reverts rather than book a loss
