@@ -708,7 +708,8 @@ An oracle read that fails because the caller supplied too little gas is not take
 // 1. Approve collateral
 IERC20(usdc).approve(address(vault), amount);
 
-// 2. Deposit collateral (goes to vault balance)
+// 2. Deposit collateral (goes to vault balance). While the trader allowlist is enforced, the wallet
+//    must be allowlisted (setAllowedTraders) to deposit and open a position
 clearingHouse.deposit(usdc, amount);
 
 // 3. Open position (long 10 units, spending at most 50 quote, trade fee included, and only if
@@ -946,8 +947,8 @@ The owner can never hold the publisher role: `grantRole` refuses it, and a trans
 the owner holds it (`OwnerIsPublisher`), nor to or by a publisher (`transferOwnership` and
 `acceptOwnership` refuse one), so the outgoing owner keeps no price right in the window and the incoming
 owner never holds the publisher role. The incoming owner can hand the oracle on once an anchor
-publisher other than itself has accepted: neither check refuses the current anchor publisher as the
-new owner, but such an owner's own transfer reverts (`AnchorPublisherRequired`) until it nominates
+publisher other than itself has accepted: neither check refuses an anchor publisher that does not also
+hold the publisher role as the new owner, but such an owner's own transfer reverts (`AnchorPublisherRequired`) until it nominates
 another anchor publisher (`setAnchorPublisher`) and the nominee calls `acceptAnchorPublisher`. Outside
 a window the anchor publisher keeps the owner-equivalent unbounded right (to set first prices and follow
 a jump in one reveal); that is no more than the owner's own right, and the active owner can remove it at
