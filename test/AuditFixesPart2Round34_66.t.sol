@@ -204,10 +204,11 @@ contract R34ExemptPauseToken is MockERC20 {
     }
 }
 
-/// @notice Finding 66: InsuranceFund keeps no record about its balance (no dust cache to go stale or
-///         to hide spendable reserves); a tiny balance pays 0 only when a unit fails with the data
-///         the token gave for a proven shortage right after a transfer out of the fund. BudgetedTransfer's search no longer treats a free zero move as a move that went
-///         through, for the probe budget or for the surcharge carried to the next part.
+/// @notice Finding 66: InsuranceFund keeps no record about its balance or about how the token failed
+///         before. A tiny balance under a surcharge token that does not name the fund short reverts
+///         until topped up (never pays 0 while reserves may be spendable). BudgetedTransfer's search
+///         no longer treats a free zero move as a move that went through, for the probe budget or for
+///         the surcharge carried to the next part.
 contract AuditFixesPart2Round34_66Test is Test {
     address internal ch = makeAddr("ch");
     address internal router = makeAddr("router");
@@ -247,8 +248,14 @@ contract AuditFixesPart2Round34_66Test is Test {
         vm.expectRevert(bytes("CD: cooldown"));
         fund.payout(vaultAddr, 11_950);
 
-        // next block: the remainder pays what fits
+        // next block: 11,380 fits (cost 11,949) and 11,381 fails with the token's own message (cost
+        // 11,951), which a cap refusing exactly there would match, so the payout reverts; one more
+        // unit donated makes 11,381 cost exactly what the fund holds, and the remainder pays
         vm.roll(102);
+        vm.prank(ch);
+        vm.expectRevert(bytes("CD: exceeds balance"));
+        fund.payout(vaultAddr, 11_950);
+        fund.donate(1);
         vm.prank(ch);
         uint256 paid = fund.payout(vaultAddr, 11_950);
         assertGt(paid, 11_000);
@@ -322,8 +329,9 @@ contract AuditFixesPart2Round34_66Test is Test {
     }
 
     /// The flat 2-unit own-message token: after a draining payout, a 1-unit fee inflow leaves a
-    /// tracked balance of 1 the fund cannot send. The next payout of it pays 0 instead of reverting.
-    function test_SmallFeeInflowIntoEmptyFundPaysZero() public {
+    /// tracked balance of 1 the fund cannot send. The token does not name the fund short, so the
+    /// payout of it reverts with the token's shortage (it never pays 0) until topped up.
+    function test_SmallFeeInflowIntoEmptyFundReverts() public {
         R34FlatOwnMessageToken token = new R34FlatOwnMessageToken();
         InsuranceFund fund = new InsuranceFund(address(token), ch);
         fund.setFeeRouter(router, true);
@@ -344,7 +352,8 @@ contract AuditFixesPart2Round34_66Test is Test {
 
         vm.roll(block.number + 10);
         vm.prank(ch);
-        assertEq(fund.payout(vaultAddr, 1), 0, "pays 0, does not revert");
+        vm.expectRevert(bytes("FLT: low balance"));
+        fund.payout(vaultAddr, 1);
         assertEq(_tracked(fund), 1);
 
         // a donation that makes a unit affordable lets the fund pay again
@@ -354,8 +363,9 @@ contract AuditFixesPart2Round34_66Test is Test {
     }
 
     /// The same state reached through a funding-surplus inflow, under a pausable token with a deny
-    /// list: the tiny balance pays 0, while a pause or a blocked recipient still reverts the payout.
-    function test_SmallSurplusInflowPaysZeroButPauseAndDenyListRevert() public {
+    /// list: the tiny balance reverts with the token's shortage, and a pause or a blocked recipient
+    /// reverts with its own error.
+    function test_SmallSurplusInflowRevertsAsDoPauseAndDenyList() public {
         R66fOwnMessageToken token = new R66fOwnMessageToken(2, 0);
         InsuranceFund fund = new InsuranceFund(address(token), ch);
         token.mint(address(this), 1_000);
@@ -371,7 +381,8 @@ contract AuditFixesPart2Round34_66Test is Test {
         assertEq(_tracked(fund), 1);
 
         vm.prank(ch);
-        assertEq(fund.payout(vaultAddr, 1), 0);
+        vm.expectRevert(bytes("ERC20: transfer amount exceeds balance"));
+        fund.payout(vaultAddr, 1);
 
         token.setPaused(true);
         vm.prank(ch);
@@ -417,11 +428,12 @@ contract AuditFixesPart2Round34_66Test is Test {
         assertEq(_tracked(fund), 0);
     }
 
-    /// A fund above a 40,000 per-transfer limit (flat 100 surcharge) pays 80,000 of 80,250 in two
-    /// parts and keeps 50, which no unit can leave (one costs 101). The shortage data is measured on
-    /// what is left after the transfer, not on the large balance the limit refuses, so the next
-    /// payout of the 50 pays 0, as for a fund that reached the same 50 from below the limit.
-    function test_PerTransferLimitDoesNotPoisonTheShortageRecord() public {
+    /// A fund above a 40,000 per-transfer limit (flat 100 surcharge, own message) pays 80,000 of
+    /// 80,250 in two parts: the 100 surcharge measured on a unit proves no amount fits the 50 left
+    /// (every positive amount costs at least itself plus 100). The 50 left, like the 50 a smaller
+    /// fund keeps after a payout that fits whole, is dust the token does not name: a later payout of
+    /// it, which measures nothing that moves, reverts with the token's shortage instead of paying 0.
+    function test_PerTransferLimitLeavesDustThatReverts() public {
         for (uint256 k = 0; k < 2; k++) {
             R34MaxTxFlatToken token = new R34MaxTxFlatToken(k == 1);
             token.mint(address(this), 1_000_000);
@@ -435,10 +447,10 @@ contract AuditFixesPart2Round34_66Test is Test {
             assertEq(big.payout(vaultAddr, 80_250), 80_000);
             assertEq(_tracked(big), 50);
             assertEq(token.balanceOf(address(big)), 50);
-
             vm.roll(block.number + 1);
             vm.prank(ch);
-            assertEq(big.payout(vaultAddr, 50), 0, "dust pays 0");
+            vm.expectRevert(bytes("MTF: low balance"));
+            big.payout(vaultAddr, 50);
 
             InsuranceFund small = new InsuranceFund(address(token), ch);
             token.approve(address(small), type(uint256).max);
@@ -447,15 +459,15 @@ contract AuditFixesPart2Round34_66Test is Test {
             assertEq(small.payout(vaultAddr, 850), 850); // costs 950, leaves 50
             assertEq(_tracked(small), 50);
             vm.prank(ch);
-            assertEq(small.payout(vaultAddr, 50), 0);
+            vm.expectRevert(bytes("MTF: low balance"));
+            small.payout(vaultAddr, 50);
         }
     }
 
-    /// Documented behaviour: under a token that checks the balance before its pause and deny list,
-    /// a balance too small to send anything pays 0 while paused or with the vault blocked, as it
-    /// would unpaused (the shortage the token reports is real: nothing fits either way). With more
-    /// than the unit surcharge tracked, the pause reverts.
-    function test_BalanceFirstTokenReportsTheRealShortageInTheDustState() public {
+    /// Under a token that checks the balance before its pause and deny list, a balance too small to
+    /// send anything reverts with the shortage while paused or with the vault blocked, as it does
+    /// unpaused (never 0). With more than the unit surcharge tracked, the pause reverts.
+    function test_BalanceFirstTokenRevertsInTheDustState() public {
         R34BalanceFirstPausableToken token = new R34BalanceFirstPausableToken();
         InsuranceFund fund = new InsuranceFund(address(token), ch);
         token.mint(address(this), 1_000);
@@ -467,12 +479,14 @@ contract AuditFixesPart2Round34_66Test is Test {
 
         token.setPaused(true);
         vm.prank(ch);
-        assertEq(fund.payout(vaultAddr, 1), 0, "real shortage reported first");
+        vm.expectRevert(bytes("BF: low balance"));
+        fund.payout(vaultAddr, 1);
         token.setPaused(false);
 
         token.setBlocked(vaultAddr);
         vm.prank(ch);
-        assertEq(fund.payout(vaultAddr, 1), 0, "real shortage reported first");
+        vm.expectRevert(bytes("BF: low balance"));
+        fund.payout(vaultAddr, 1);
         token.setBlocked(address(0));
 
         fund.donate(10);
@@ -490,8 +504,9 @@ contract AuditFixesPart2Round34_66Test is Test {
     }
 
     /// The issuer raises a flat surcharge from 2 to 10 after the fund paid out; 5 donated into the
-    /// empty fund cannot move (zero costs 10): the payout pays 0. Lowered back, it pays again.
-    function test_RaisedSurchargeStillPaysZeroOnDust() public {
+    /// empty fund cannot move (zero costs 10): the payout reverts with the token's shortage. Lowered
+    /// to 1, a zero move shows the surcharge and the payout pays what fits.
+    function test_RaisedSurchargeRevertsOnDust() public {
         R34AdjustableFlatFeeToken token = new R34AdjustableFlatFeeToken(2);
         InsuranceFund fund = _adjFund(token, 100);
         vm.prank(ch);
@@ -501,7 +516,8 @@ contract AuditFixesPart2Round34_66Test is Test {
         token.setFee(10);
         fund.donate(5);
         vm.prank(ch);
-        assertEq(fund.payout(vaultAddr, 5), 0, "nothing fits: pays 0");
+        vm.expectRevert(bytes("ADJ: low balance"));
+        fund.payout(vaultAddr, 5);
         assertEq(_tracked(fund), 5);
 
         token.setFee(1);
@@ -509,9 +525,9 @@ contract AuditFixesPart2Round34_66Test is Test {
         assertEq(fund.payout(vaultAddr, 5), 4, "a lowered surcharge pays what fits");
     }
 
-    /// Under a zero fee every payout goes through whole, and each still records the shortage data;
-    /// once the issuer turns on a 10-unit fee, the 5 left pay 0 instead of reverting.
-    function test_FeeEnabledAfterWholePayoutsPaysZeroOnDust() public {
+    /// Under a zero fee every payout goes through whole; once the issuer turns on a 10-unit fee, the
+    /// payout of the 5 left reverts with the token's shortage (it never pays 0).
+    function test_FeeEnabledAfterWholePayoutsRevertsOnDust() public {
         R34AdjustableFlatFeeToken token = new R34AdjustableFlatFeeToken(0);
         InsuranceFund fund = _adjFund(token, 100_000);
         vm.prank(ch);
@@ -522,12 +538,13 @@ contract AuditFixesPart2Round34_66Test is Test {
 
         token.setFee(10);
         vm.prank(ch);
-        assertEq(fund.payout(vaultAddr, 5), 0);
+        vm.expectRevert(bytes("ADJ: low balance"));
+        fund.payout(vaultAddr, 5);
     }
 
     /// A draining payout under a 10-unit fee, then the fee raised to 20 and a 15-unit inflow: one
-    /// unit costs 21, so nothing fits and the payout pays 0.
-    function test_FeeInflowAfterRaisePaysZeroOnDust() public {
+    /// unit costs 21, nothing fits and the token does not name the fund, so the payout reverts.
+    function test_FeeInflowAfterRaiseRevertsOnDust() public {
         R34AdjustableFlatFeeToken token = new R34AdjustableFlatFeeToken(10);
         InsuranceFund fund = _adjFund(token, 50);
         vm.prank(ch);
@@ -536,14 +553,14 @@ contract AuditFixesPart2Round34_66Test is Test {
         token.setFee(20);
         fund.donate(15);
         vm.prank(ch);
-        assertEq(fund.payout(vaultAddr, 15), 0);
+        vm.expectRevert(bytes("ADJ: low balance"));
+        fund.payout(vaultAddr, 15);
     }
 
-    /// A fund that never paid out records how the token reports a shortage on its first inflow: a
-    /// 1-unit donation, or a 1-unit fee, under a 1% surcharge rounded up (a unit costs 2, zero moves
-    /// free) pays 0 instead of reverting. A pause or a blocked vault (checked before the balance)
-    /// still reverts.
-    function test_NeverPaidFundTinyInflowPaysZero() public {
+    /// A fresh fund given a 1-unit donation, or a 1-unit fee, under a 1% surcharge rounded up and
+    /// reported with the token's own message (a unit costs 2, zero moves free): the payout reverts
+    /// with the token's shortage, as a pause or a blocked vault reverts with its own error.
+    function test_NeverPaidFundTinyInflowReverts() public {
         R66fOwnMessageToken token = new R66fOwnMessageToken(0, 100);
         token.mint(address(this), 1_000);
 
@@ -551,7 +568,8 @@ contract AuditFixesPart2Round34_66Test is Test {
         token.approve(address(fund), type(uint256).max);
         fund.donate(1);
         vm.prank(ch);
-        assertEq(fund.payout(vaultAddr, 1), 0);
+        vm.expectRevert(bytes("ERC20: transfer amount exceeds balance"));
+        fund.payout(vaultAddr, 1);
 
         token.setPaused(true);
         vm.prank(ch);
@@ -572,33 +590,14 @@ contract AuditFixesPart2Round34_66Test is Test {
         feeFund.onFeeReceived(1);
         vm.stopPrank();
         vm.prank(ch);
-        assertEq(feeFund.payout(vaultAddr, 1), 0);
+        vm.expectRevert(bytes("ERC20: transfer amount exceeds balance"));
+        feeFund.payout(vaultAddr, 1);
     }
 
-    /// The first-inflow record is a one-time cost: a later inflow runs no probe.
-    function test_FirstInflowRecordIsOneTime() public {
-        R66fOwnMessageToken token = new R66fOwnMessageToken(0, 0);
-        InsuranceFund fund = new InsuranceFund(address(token), ch);
-        token.mint(address(this), 1_000);
-        token.approve(address(fund), type(uint256).max);
-        fund.donate(1); // warm the token's storage slots
-        InsuranceFund fresh = new InsuranceFund(address(token), ch);
-        token.approve(address(fresh), type(uint256).max);
-        uint256 g = gasleft();
-        fresh.donate(10);
-        uint256 first = g - gasleft();
-        g = gasleft();
-        fresh.donate(10);
-        uint256 second = g - gasleft();
-        emit log_named_uint("first donation", first);
-        emit log_named_uint("second donation", second);
-        assertLt(second, first);
-    }
-
-    /// A token refusing a self-transfer ahead of its balance check (zero included) gives the first
-    /// inflow nothing to record: the never-paid fund's tiny balance reverts (it never pays 0
-    /// wrongly) until its first payout that sends something records the real shortage, after which
-    /// dust pays 0.
+    /// A token refusing a self-transfer ahead of its balance check (zero included): the fund's
+    /// 1-unit balance reverts with the token's shortage. After a payout leaving 2, a zero move to the
+    /// vault goes through at the flat surcharge of 2, which shows no unit fits: that dust pays 0 by
+    /// proof, not by any record.
     function test_SelfTransferRefusingTokenRevertsUntilAPayout() public {
         R34NoSelfTransferToken token = new R34NoSelfTransferToken();
         InsuranceFund fund = new InsuranceFund(address(token), ch);
@@ -616,9 +615,8 @@ contract AuditFixesPart2Round34_66Test is Test {
         assertEq(fund.payout(vaultAddr, 2), 0);
     }
 
-    /// A fund frozen as a sender before its first inflow still receives a donation; the first-inflow
-    /// probe fails with the freeze, and so does a zero move, so the freeze is not recorded: payouts
-    /// revert with it instead of paying 0. Once unfrozen, the fund pays in full.
+    /// A fund frozen as a sender still receives a donation; its payouts revert with the freeze
+    /// instead of paying 0. Once unfrozen, the fund pays in full.
     function test_SenderFreezeIsNotRecordedAsShortage() public {
         R34SenderFreezeToken token = new R34SenderFreezeToken();
         InsuranceFund fund = new InsuranceFund(address(token), ch);
@@ -636,8 +634,8 @@ contract AuditFixesPart2Round34_66Test is Test {
         assertEq(fund.payout(vaultAddr, 500_000), 500_000);
     }
 
-    /// A pause that exempts the donor lets a donation land during the pause; the pause fails the
-    /// zero move too, so it is not recorded: payouts during the pause revert.
+    /// A pause that exempts the donor lets a donation land during the pause; payouts during the
+    /// pause revert with it.
     function test_PauseWithExemptDonorIsNotRecordedAsShortage() public {
         R34ExemptPauseToken token = new R34ExemptPauseToken();
         InsuranceFund fund = new InsuranceFund(address(token), ch);

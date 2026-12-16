@@ -47,16 +47,17 @@ contract R66gCooldownSurchargeToken is MockERC20 {
     }
 }
 
-/// @notice Finding 66: a one-unit probe that fails right after a payout for a reason other than a
-///         shortage (a per-sender cooldown) does not make the remainder dust that pays 0 later.
+/// @notice Finding 66: a cooldown never makes a payout pay less or 0; under an own-message surcharge
+///         token, dust and the rounding no probe rules out revert until the fund is topped up.
 contract AuditFixesPart2Round33_66gDustTest is Test {
     address internal ch = makeAddr("ch");
     address internal vaultAddr = makeAddr("vault");
 
     /// A 5% sender-surcharge token with a one-transfer-per-block cooldown. The fund tracks 1,000,000;
-    /// a payout of 940,000 (cost 987,000) leaves 13,000 tracked, and the dust probe right after fails
-    /// on the cooldown. The record keeps that failure, so in a later block, where a one-unit probe
-    /// goes through, the payout runs as usual and pays what fits instead of 0.
+    /// a payout of 940,000 (cost 987,000) leaves 13,000 tracked. In a later block the payout of
+    /// 13,000 finds 12,380 to fit (cost 12,999) and 12,381 failing with the token's own message (cost
+    /// 13,001), which a cap refusing exactly there would match, so it reverts. One more unit donated
+    /// makes 12,381 cost exactly what the fund holds, and it pays that.
     function test_CooldownProbeDoesNotStrandTheRemainder() public {
         R66gCooldownSurchargeToken token = new R66gCooldownSurchargeToken(500);
         InsuranceFund fund = new InsuranceFund(address(token), ch);
@@ -71,9 +72,14 @@ contract AuditFixesPart2Round33_66gDustTest is Test {
 
         vm.roll(200);
         vm.prank(ch);
+        vm.expectRevert(bytes("CD: exceeds balance"));
+        fund.payout(vaultAddr, 13_000);
+
+        fund.donate(1);
+        vm.prank(ch);
         uint256 paid = fund.payout(vaultAddr, 13_000);
         assertGe(paid, 12_000, "the remainder is paid in the next block");
-        assertLe(paid, 12_380, "no more than fits");
+        assertLe(paid, 12_381, "no more than fits");
         assertEq(token.balanceOf(vaultAddr), 940_000 + paid);
         assertEq(fund.totalReceived() - fund.totalPaid(), token.balanceOf(address(fund)), "backed");
     }
@@ -93,9 +99,10 @@ contract AuditFixesPart2Round33_66gDustTest is Test {
         assertEq(fund.payout(vaultAddr, 12_000), 12_000);
     }
 
-    /// A genuine shortage is still recorded and pays 0: a flat 2-unit surcharge (own message) after a
-    /// partial payout of 97 from 100 leaves 1 unit; later payouts of it pay 0, in later blocks too.
-    function test_GenuineShortageStillRecordsDust() public {
+    /// A flat 2-unit surcharge (own message) after a partial payout of 97 from 100 leaves 1 unit; a
+    /// later payout of it reverts with the token's shortage (never pays 0), and a deny list on the
+    /// recipient reverts with the deny list.
+    function test_FlatSurchargeDustRevertsWithTheShortage() public {
         R66fOwnMessageToken token = new R66fOwnMessageToken(2, 0);
         InsuranceFund fund = new InsuranceFund(address(token), ch);
         token.mint(address(this), 1_000);
@@ -105,7 +112,8 @@ contract AuditFixesPart2Round33_66gDustTest is Test {
         assertEq(fund.payout(vaultAddr, 97), 97);
         vm.roll(block.number + 5);
         vm.prank(ch);
-        assertEq(fund.payout(vaultAddr, 1), 0, "pays 0");
+        vm.expectRevert(bytes("ERC20: transfer amount exceeds balance"));
+        fund.payout(vaultAddr, 1);
         // a deny list on the recipient is not the shortage: it reverts
         token.setBlocked(vaultAddr, true);
         vm.prank(ch);
@@ -113,9 +121,9 @@ contract AuditFixesPart2Round33_66gDustTest is Test {
         fund.payout(vaultAddr, 1);
     }
 
-    /// A shortage proven by a unit that moves at a cost above what is left (1% rounded up, one unit
-    /// costs 2 with 1 left) is recorded and pays 0.
-    function test_ProvenShortageRecordsDust() public {
+    /// A draining payout under 1% rounded up (own message) with rounding slack: 990,000 fits and
+    /// 990,001 fails with the token's own message, so the payout reverts until topped up.
+    function test_RoundingSlackRevertsUntilToppedUp() public {
         R66fOwnMessageToken token = new R66fOwnMessageToken(0, 100);
         uint256 t = 101 * 9_900 + 1;
         InsuranceFund fund = new InsuranceFund(address(token), ch);
@@ -123,9 +131,11 @@ contract AuditFixesPart2Round33_66gDustTest is Test {
         token.approve(address(fund), type(uint256).max);
         fund.donate(t);
         vm.prank(ch);
-        assertEq(fund.payout(vaultAddr, t), 990_000);
+        vm.expectRevert(bytes("ERC20: transfer amount exceeds balance"));
+        fund.payout(vaultAddr, t);
+        fund.donate(1);
         vm.prank(ch);
-        assertEq(fund.payout(vaultAddr, 1), 0);
+        assertEq(fund.payout(vaultAddr, t), 990_001);
     }
 }
 

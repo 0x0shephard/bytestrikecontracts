@@ -58,10 +58,11 @@ contract R66fOwnMessageToken is MockERC20 {
     }
 }
 
-/// @notice Finding 66: a payout of the fund never leaves it in a state where the next payout reverts
-///         for want of tokens. A payout that leaves a tracked balance no transfer can send out of
-///         records it as dust, and a later payout of it pays 0; every inflow clears the record.
-///         Pauses and deny lists still revert.
+/// @notice Finding 66: under a surcharge token that reports a shortage with its own message, a
+///         payout never pays less than fits without proof. A balance no transfer can send out of
+///         (dust), or the rounding a measured probe does not rule out, reverts with the token's
+///         shortage until the fund is topped up; it never pays 0 and socializes reserves. Pauses
+///         and deny lists still revert.
 contract AuditFixesPart2Round33_66fFundDustTest is Test {
     address internal ch = makeAddr("ch");
     address internal vaultAddr = makeAddr("vault");
@@ -78,34 +79,45 @@ contract AuditFixesPart2Round33_66fFundDustTest is Test {
     }
 
     /// A draining payout under a 1% surcharge rounded up (own message) whose tracked balance no
-    /// amount costs exactly pays what fits and leaves one unit, recorded as dust: the next payout of
-    /// it pays 0 instead of reverting. A donation clears the record and the fund pays again.
-    function test_DrainingPayoutLeavesDustThatPaysNothing() public {
+    /// amount costs exactly: 990,000 costs 999,900 of 999,901, and 990,001 fails with the token's
+    /// own message, which a cap refusing exactly there would match, so the payout reverts instead of
+    /// keeping the unit. One unit donated makes 990,001 cost exactly what the fund holds: it pays
+    /// that and empties the fund. A unit donated then is dust the token does not name, so its payout
+    /// reverts too.
+    function test_DrainingPayoutRoundingRevertsUntilToppedUp() public {
         R66fOwnMessageToken token = new R66fOwnMessageToken(0, 100);
         uint256 t = 101 * 9_900 + 1;
         InsuranceFund fund = _fund(token, t);
 
         vm.prank(ch);
-        assertEq(fund.payout(vaultAddr, t), 990_000, "pays what fits");
-        assertEq(_tracked(fund), 1, "one unit left tracked");
-        assertEq(token.balanceOf(address(fund)), 1, "and held");
+        vm.expectRevert(bytes("ERC20: transfer amount exceeds balance"));
+        fund.payout(vaultAddr, t);
+        assertEq(_tracked(fund), t, "nothing booked");
 
-        // what ClearingHouseLogicBase._drawInsurance would draw next: pays 0, does not revert
+        fund.donate(1);
         vm.prank(ch);
-        assertEq(fund.payout(vaultAddr, 1), 0);
-        assertEq(_tracked(fund), 1);
-        assertEq(token.balanceOf(vaultAddr), 990_000);
+        assertEq(fund.payout(vaultAddr, t), 990_001, "pays what fits");
+        assertEq(_tracked(fund), 0, "emptied");
+        assertEq(token.balanceOf(address(fund)), 0, "and holds nothing");
 
-        // an inflow clears the record, and the fund pays again
+        fund.donate(1);
+
+        // what ClearingHouseLogicBase._drawInsurance would draw next: reverts, never pays 0
+        vm.prank(ch);
+        vm.expectRevert(bytes("ERC20: transfer amount exceeds balance"));
+        fund.payout(vaultAddr, 1);
+        assertEq(_tracked(fund), 1);
+
+        // topped up, the fund pays again
         fund.donate(100);
         vm.prank(ch);
         assertEq(fund.payout(vaultAddr, 50), 50);
     }
 
-    /// A partial payout under a flat 2-unit surcharge (own message) leaves 1 unit, recorded as dust;
-    /// the next payout pays 0. Paused, the dust payout reverts with the pause (its one-unit probe no
-    /// longer fails as the shortage did), and after a donation a paused payout reverts too.
-    function test_PartialPayoutLeavesDustThatPaysNothing() public {
+    /// A partial payout under a flat 2-unit surcharge (own message) leaves 1 unit; the next payout
+    /// of it reverts with the token's shortage (no move shows the surcharge). Paused, it reverts with
+    /// the pause, and after a donation a paused payout reverts too.
+    function test_PartialPayoutDustReverts() public {
         R66fOwnMessageToken token = new R66fOwnMessageToken(2, 0);
         InsuranceFund fund = _fund(token, 100);
 
@@ -115,7 +127,8 @@ contract AuditFixesPart2Round33_66fFundDustTest is Test {
         assertEq(_tracked(fund), 1);
 
         vm.prank(ch);
-        assertEq(fund.payout(vaultAddr, 1), 0);
+        vm.expectRevert(bytes("ERC20: transfer amount exceeds balance"));
+        fund.payout(vaultAddr, 1);
 
         token.setPaused(true);
         vm.prank(ch);
@@ -123,7 +136,8 @@ contract AuditFixesPart2Round33_66fFundDustTest is Test {
         fund.payout(vaultAddr, 1);
         token.setPaused(false);
         vm.prank(ch);
-        assertEq(fund.payout(vaultAddr, 1), 0, "unpaused, the dust pays 0 again");
+        vm.expectRevert(bytes("ERC20: transfer amount exceeds balance"));
+        fund.payout(vaultAddr, 1);
 
         fund.donate(10);
         token.setPaused(true);
@@ -136,10 +150,10 @@ contract AuditFixesPart2Round33_66fFundDustTest is Test {
     }
 
     /// A partial payout of 101 from a fund of 106 under a 5% surcharge rounded up: 101 costs 107, and
-    /// the probe of 100 (cost 105) does not rule it out. 100 goes out, and the last unit, no larger
-    /// than the surcharge just paid, is left as rounding instead of reverting the payout; it is then
-    /// recorded as dust. Paused, the same payout reverts.
-    function test_PartialPayoutRoundingLeavesTheLastUnit() public {
+    /// the probe of 100 (cost 105) does not rule it out. The failure of 101 is the token's own
+    /// message, which a cap refusing exactly there would match, so the payout reverts rather than
+    /// keep the last unit. Paused, it reverts with the pause. One more unit in the fund pays 101.
+    function test_PartialPayoutRoundingReverts() public {
         R66fOwnMessageToken token = new R66fOwnMessageToken(0, 500);
         InsuranceFund fund = _fund(token, 106);
 
@@ -150,17 +164,18 @@ contract AuditFixesPart2Round33_66fFundDustTest is Test {
         token.setPaused(false);
 
         vm.prank(ch);
-        assertEq(fund.payout(vaultAddr, 101), 100);
-        assertEq(token.balanceOf(vaultAddr), 100);
-        assertEq(_tracked(fund), 1);
-        assertEq(token.balanceOf(address(fund)), 1);
+        vm.expectRevert(bytes("ERC20: transfer amount exceeds balance"));
+        fund.payout(vaultAddr, 101);
+
+        fund.donate(1);
         vm.prank(ch);
-        assertEq(fund.payout(vaultAddr, 1), 0, "the last unit pays 0");
+        assertEq(fund.payout(vaultAddr, 101), 101);
+        assertEq(token.balanceOf(vaultAddr), 101);
+        assertEq(_tracked(fund), 0);
     }
 
-    /// A remainder that some unit can still leave is not dust: under a 1% surcharge rounded up, two
-    /// units left after a payout whose surcharge was larger are not recorded (one unit costs two),
-    /// and the next payout sends one.
+    /// A remainder that some unit can still leave is not dust: under a 1% surcharge rounded up, ten
+    /// units left after a payout (one unit costs two), and the next payout sends some.
     function test_RemainderThatCanMoveIsNotDust() public {
         R66fOwnMessageToken token = new R66fOwnMessageToken(0, 100);
         InsuranceFund fund = _fund(token, 1_000);
@@ -174,9 +189,10 @@ contract AuditFixesPart2Round33_66fFundDustTest is Test {
     }
 
     /// Fuzz: sequences of partial and draining payouts under flat, proportional rounded-up and mixed
-    /// sender surcharges reported with the token's own message. No payout reverts after the fund's
-    /// own payouts, none pays more than asked, the tracked balance stays backed, and while more than
-    /// the dust is tracked, a pause or a deny list on the fund or the recipient reverts a payout.
+    /// sender surcharges reported with the token's own message. A payout either reverts with the
+    /// token's own shortage message (dust or rounding no probe rules out: nothing moves or is booked)
+    /// or goes through; none pays more than asked, the tracked balance stays backed, and while
+    /// anything is tracked, a pause or a deny list on the fund or the recipient reverts a payout.
     function testFuzz_OwnPayoutsNeverStrandTheFund(uint256 seed, uint8 kind, uint256 param, uint256 start) public {
         uint256 flat;
         uint256 bps;
@@ -195,9 +211,18 @@ contract AuditFixesPart2Round33_66fFundDustTest is Test {
             uint256 amount = r % 3 == 0 ? tracked : bound(r >> 2, 1, tracked);
             uint256 heldBefore = token.balanceOf(address(fund));
             vm.prank(ch);
-            uint256 paid = fund.payout(vaultAddr, amount);
-            assertLe(paid, amount, "pays at most what is asked");
-            assertEq(heldBefore - token.balanceOf(address(fund)), tracked - _tracked(fund), "books what it lost");
+            try fund.payout(vaultAddr, amount) returns (uint256 paid) {
+                assertLe(paid, amount, "pays at most what is asked");
+                assertEq(heldBefore - token.balanceOf(address(fund)), tracked - _tracked(fund), "books what it lost");
+            } catch (bytes memory err) {
+                assertEq(
+                    keccak256(err),
+                    keccak256(abi.encodeWithSignature("Error(string)", "ERC20: transfer amount exceeds balance")),
+                    "only the token's shortage reverts"
+                );
+                assertEq(token.balanceOf(address(fund)), heldBefore, "a reverted payout moves nothing");
+                assertEq(_tracked(fund), tracked, "and books nothing");
+            }
             assertLe(_tracked(fund), token.balanceOf(address(fund)), "tracked stays backed");
         }
 
