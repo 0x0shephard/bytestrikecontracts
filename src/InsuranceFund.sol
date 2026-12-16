@@ -48,10 +48,6 @@ contract InsuranceFund is IInsuranceFund, IBudgetedSender, HandoverOwnable {
     // ========= Accounting =========
     uint256 private _totalReceived;
     uint256 private _totalPaid;
-    /// @dev Hash of the revert data with which the token refused, right after a transfer out of the
-    ///      fund went through, one more than the fund held: a shortage (see payout). A fact about
-    ///      the token, refreshed by every payout that sends something.
-    bytes32 private _shortage;
 
     /// @param quoteToken_ ERC20 token used for all accounting and payouts (e.g., USDC/WETH).
     /// @param clearinghouse_ Core clearinghouse authorized to request payouts. There is no later setter and
@@ -83,42 +79,26 @@ contract InsuranceFund is IInsuranceFund, IBudgetedSender, HandoverOwnable {
         require(received > 0, "IF: no tokens received");
         
         _totalReceived += received;
-        _recordFirstShortage();
         emit FeeReceived(msg.sender, received);
     }
 
     /// @inheritdoc IInsuranceFund
     /// @dev Books what the fund actually lost. A quote token that takes a surcharge from the sender
     ///      costs the fund more than it pays out, so the payout is sized for the payout and its
-    ///      surcharge together to fit the tracked balance and the tokens held
-    ///      (BudgetedTransfer.sendWithin). It pays less, possibly nothing, only on proof that the
-    ///      payout and its surcharge do not fit what the fund may spend (its tracked balance, capped
-    ///      at what it holds), and the tracked balance never exceeds the tokens behind it. Any other
-    ///      failure reverts: a pause, a deny list, an allowlist, a minimum transfer, a cooldown or rate
-    ///      limit, a per-transfer limit the payout cannot cross in a few parts (see BudgetedTransfer for the exact rule and
-    ///      what it makes revert).
-    ///      Dust. Under a sender surcharge the fund can hold a tracked balance too small to send
-    ///      anything out of (left by a payout, brought into an empty fund by a small inflow, or left
-    ///      below a surcharge the issuer raised), under a token that does not name the fund short
-    ///      (e.g. a flat surcharge of 2 and 1 unit held). No transfer in that state can tell it from a
-    ///      refusal: a pause fails a unit and zero too. So the fund records how the token reports a
-    ///      shortage: right after a transfer out of it went through (every payout that sends
-    ///      something, one that fits whole included), the revert data of one more than it holds,
-    ///      which costs more than it holds, unless a zero move fails with the same data (a refusal of
-    ///      every amount: a pause, a freeze, a cooldown the transfer set off); before sizing a payout
-    ///      once a unit has moved, the same probe and check on the balance then; and, while there is no record yet, on a donation, fee or surplus
-    ///      the fund books (see _recordFirstShortage). Revert data that tells nothing apart (none,
-    ///      or a false return) is never recorded. A payout that does not go through whole at no surcharge
-    ///      (tried first with a budget of exactly the amount, undone if it costs more) probes one
-    ///      unit (undone): if it fails with exactly the recorded shortage data, no amount fits (none
-    ///      costs less than a unit) and the payout pays 0 without a transfer. Any other failure (a
-    ///      pause, a deny list, a cooldown, a minimum transfer) runs the payout as usual, which pays
-    ///      what fits or bubbles the failure, unless the token reports the real shortage before
-    ///      checking those (nothing could be paid then anyway). Nothing is recorded about the balance
-    ///      or the surcharge, so neither can go stale. This relies on the token reporting a shortage
-    ///      with data it gives no refusal (see the README's supported quote tokens): a token that
-    ///      reports a refusal exactly as a shortage (returning false for both, say) would have it
-    ///      read as a shortage here.
+    ///      surcharge together to fit what the fund may spend, its tracked balance capped at the
+    ///      tokens it holds (BudgetedTransfer.sendWithin). A token that takes nothing beyond the
+    ///      amount pays min(amount, what the fund may spend) whole, in one transfer. Less, possibly
+    ///      nothing, is paid only on proof that the payout and its surcharge do not fit: a move that
+    ///      went through showing its surcharge, or OpenZeppelin 5's ERC20InsufficientBalance naming
+    ///      the fund. Every other failure reverts the payout (and the liquidation drawing on it): a
+    ///      pause, a freeze or deny list on either side, a cooldown, a per-block limit, a
+    ///      per-transfer limit the payout cannot cross in a few parts, a minimum transfer, a token
+    ///      that returns false, whatever the token does with a zero transfer. The fund keeps no record of earlier transfers or failures, so no earlier
+    ///      inflow, payout or token state can make a later payout pay less.
+    ///      Dust under a sender surcharge (a tracked balance too small to send any amount out of,
+    ///      e.g. 1 unit under a flat surcharge of 2) pays 0 when the token names the fund short with
+    ///      ERC20InsufficientBalance; under a token that reports it otherwise, the payout reverts
+    ///      until the fund is topped up (see the README's supported quote tokens).
     function payout(address to, uint256 amount) external override returns (uint256 paid) {
         require(_authorized.contains(msg.sender), "IF: not authorized");
         require(to != address(0), "IF: to=0");
@@ -128,70 +108,10 @@ contract InsuranceFund is IInsuranceFund, IBudgetedSender, HandoverOwnable {
         uint256 held = IERC20(_quoteToken).balanceOf(address(this));
         if (held < budget) budget = held;
         require(budget > 0, "IF: no balance");
-        // A token that takes nothing from the fund beyond the amount pays it whole, without probes
-        try IBudgetedSender(address(this)).budgetedSend(_quoteToken, to, amount, amount) returns (uint256 l) {
-            _totalPaid += l;
-            _recordShortage(to, amount);
-            emit Payout(to, amount);
-            return amount;
-        } catch {}
-        (bool moved,, bytes memory reason) = BudgetedTransfer.probe(IERC20(_quoteToken), to, 1);
-        if (!moved) {
-            // A unit refused as a shortage: no amount fits (none costs less than a unit)
-            if (keccak256(reason) == _shortage) {
-                emit Payout(to, 0);
-                return 0;
-            }
-        } else {
-            // A unit moves (no minimum above one unit): one more than held fails as a shortage
-            _recordShortage(to, 1);
-        }
         uint256 loss;
         (paid, loss) = BudgetedTransfer.sendWithin(IERC20(_quoteToken), to, amount, budget);
         _totalPaid += loss;
-        // (a unit that moved shows no minimum transfer above one unit can be what refuses the probe)
-        if (paid != 0 && moved) _recordShortage(to, 1);
         emit Payout(to, paid);
-    }
-
-    /// @dev Records the revert data with which the token refuses a transfer to `to` of one more than
-    ///      the fund holds, or `floor` if larger (either costs more than the fund holds; callers pass
-    ///      an amount that just moved, so a minimum transfer is not what refuses it), unless a zero
-    ///      move to `to` fails with the same data: a refusal of every amount (a pause, a freeze of the
-    ///      fund, a cooldown the transfer set off) is not a shortage. A shortage lets zero through or
-    ///      fails it differently, except under a surcharge on zero moves above the balance, when
-    ///      nothing is recorded.
-    function _recordShortage(address to, uint256 floor) internal {
-        IERC20 token = IERC20(_quoteToken);
-        uint256 a = token.balanceOf(address(this)) + 1;
-        (bool moved,, bytes memory reason) = BudgetedTransfer.probe(token, to, a > floor ? a : floor);
-        if (moved) return;
-        bytes memory zero;
-        (moved,, zero) = BudgetedTransfer.probe(token, to, 0);
-        if (moved || keccak256(zero) != keccak256(reason)) _setShortage(reason);
-    }
-
-    /// @dev Records `reason` as the token's shortage data unless it tells nothing apart: no data, or
-    ///      a false return (a token may report a pause the same way).
-    function _setShortage(bytes memory reason) internal {
-        if (reason.length == 0 || (reason.length == 4 && bytes4(reason) == BudgetedTransfer.TransferReturnedFalse.selector)) {
-            return;
-        }
-        _shortage = keccak256(reason);
-    }
-
-    /// @dev Until the fund has a shortage record, a donation, fee or surplus it books records one,
-    ///      with the fund itself as recipient (see _recordShortage): a deny list on a payout
-    ///      recipient cannot be what is recorded, and a pause or a freeze of the fund that let the
-    ///      inflow land still fails the zero move alike, so it is not recorded. One more than the
-    ///      fund holds is more than the inflow, which moved in one transfer, so a minimum transfer
-    ///      cannot refuse it (sync, which books tokens no transfer may have brought, records
-    ///      nothing). A token refusing a self-transfer ahead of its balance check but letting zero
-    ///      through records that refusal, which no payout probe to another recipient matches (a
-    ///      payout reverts instead of paying 0 until a payout that sends something records the
-    ///      shortage).
-    function _recordFirstShortage() internal {
-        if (_shortage == bytes32(0)) _recordShortage(address(this), 0);
     }
 
     /// @inheritdoc IBudgetedSender
@@ -218,7 +138,6 @@ contract InsuranceFund is IInsuranceFund, IBudgetedSender, HandoverOwnable {
         require(received > 0, "IF: no tokens received");
 
         _totalReceived += received;
-        _recordFirstShortage();
         emit Donated(msg.sender, received);
     }
 
@@ -266,7 +185,6 @@ contract InsuranceFund is IInsuranceFund, IBudgetedSender, HandoverOwnable {
             booked = tokenBalance - tracked;
             if (booked > amount) booked = amount;
             _totalReceived += booked;
-            _recordFirstShortage();
             emit Donated(msg.sender, booked);
         }
     }

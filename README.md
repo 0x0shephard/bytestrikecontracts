@@ -308,7 +308,7 @@ function authorizedAt(uint256 index) external view returns (address);
 - Cover liquidation shortfalls: when a liquidation realizes a loss (or settles funding debt) beyond the account's whole vault balance in the quote token, ClearingHouse pays the uncovered part from the market's fund into the CollateralVault (only what the vault receives counts). It is the only payout the fund makes for losses: there are no funding advances, no liquidation debt and the fund never pays a liquidator
 - Track `totalReceived` / `totalPaid`; payouts are limited to the tracked balance `totalReceived - totalPaid`. `totalPaid` counts what the fund lost (a payout plus any surcharge the token takes from the sender), and `payout` returns the amount it sent, which is less than asked when the surcharge has to fit the balance too
 
-**Graceful Degradation**: ClearingHouse sizes every payout by the fund's tracked balance, so an underfunded fund pays what it can rather than reverting. What it cannot pay goes down the shortfall waterfall (see "Liquidation shortfalls"): the unswept funding surplus of the quote token's markets, then a pro-rata cut of every vault balance in the token, then its funding pots once every balance is gone, and only what exceeds all of them is recorded as uncovered. A payout pays less than asked (possibly nothing) only on proof that the payout and its surcharge do not fit what the fund may spend, its tracked balance capped at what it holds (see "Sender-surcharge collateral" for the proofs); tokens sent to the fund directly (a plain transfer, without `donate`, `onFeeReceived` or `onSurplusReceived`) are not part of that and cannot change it until the owner books them with `sync`. A payout whose token transfer fails for any other reason reverts the liquidation rather than socializing what the fund holds, whatever order the token checks things in: the quote token paused, the fund or the vault deny-listed, the vault missing from a permissioned token's allowlist, a minimum transfer, a cooldown or rate limit (transfers or outflow per block), or a per-transfer limit. A limit is crossed in up to three transfers when they can deliver the payout (or, once the payout is shown not to fit, everything that fits); otherwise it reverts, so it never silently cuts what the fund pays. What the rule makes revert (exact cases in "Sender-surcharge collateral"): a fund that can send nothing at all under a token that does not name it short, e.g. a fund holding less than a flat surcharge the token reports with its own message, or less than a minimum transfer plus the surcharge. For the fund this is handled for supported quote tokens: once the fund has recorded how the token reports a shortage (on its first inflow, then after every payout that sends something), a payout pays 0 when a unit fails exactly as the token reported a proven shortage, however the tiny balance arose (left by a payout, a small donation, fee or surplus into an empty fund, or a surcharge the issuer raised); a pause or deny list still reverts unless the token reports the real shortage first, when nothing could be paid anyway (see "Sender-surcharge collateral" and "Supported quote tokens"). Under tokens outside that boundary (a minimum transfer, say) such a balance reverts the liquidation until anyone donates what it lacks. `totalBadDebt` is a statistic of socialized plus uncovered amounts. A voluntary trade whose realized loss exceeds the trader's vault balance reverts instead of creating a shortfall.
+**Graceful Degradation**: ClearingHouse sizes every payout by the fund's tracked balance, so an underfunded fund pays what it can rather than reverting. What it cannot pay goes down the shortfall waterfall (see "Liquidation shortfalls"): the unswept funding surplus of the quote token's markets, then a pro-rata cut of every vault balance in the token, then its funding pots once every balance is gone, and only what exceeds all of them is recorded as uncovered. A payout pays less than asked (possibly nothing) only on proof that the payout and its surcharge do not fit what the fund may spend, its tracked balance capped at what it holds (see "Sender-surcharge collateral" for the proofs); tokens sent to the fund directly (a plain transfer, without `donate`, `onFeeReceived` or `onSurplusReceived`) are not part of that and cannot change it until the owner books them with `sync`. A payout whose token transfer fails for any other reason reverts the liquidation rather than socializing what the fund holds, whatever order the token checks things in: the quote token paused, the fund or the vault deny-listed, the vault missing from a permissioned token's allowlist, a minimum transfer, a cooldown or rate limit (transfers or outflow per block), or a per-transfer limit. A limit is crossed in up to three transfers when they can deliver the payout (or, once the payout is shown not to fit, everything that fits); otherwise it reverts, so it never silently cuts what the fund pays. The fund keeps no record of how the token failed before and reads no failure as a shortage except OpenZeppelin 5's `ERC20InsufficientBalance` naming the fund, so no earlier inflow, payout, pause, freeze, cap or zero-transfer behaviour can make a later payout pay less: a plain token pays the whole (or, when the fund holds less than it tracks, everything it holds) or the payout reverts. A balance too small to send anything out of under a sender surcharge (dust: e.g. 1 unit under a flat surcharge of 2, however it arose) pays 0 when the token names the fund short with `ERC20InsufficientBalance` (or when a transfer that goes through, such as a zero move charged a flat surcharge, shows that nothing fits), and the liquidation goes on down the waterfall; otherwise, under any other surcharge token or below a minimum transfer, such a balance reverts the liquidation until anyone donates what it lacks, which is safe and never socializes what the fund holds (see "Sender-surcharge collateral" and "Supported quote tokens"). `totalBadDebt` is a statistic of socialized plus uncovered amounts. A voluntary trade whose realized loss exceeds the trader's vault balance reverts instead of creating a shortfall.
 
 ---
 
@@ -1344,22 +1344,15 @@ non-privileged seed wallets (`SEED_LONG_PK`, `SEED_SHORT_PK`) from the environme
   to fit is sent. Parts go out one after the other, each sized against what is left, at most three;
   the surcharge of the smallest amount that went through at a positive surcharge also bounds the
   next part, since no larger amount costs less surcharge (a free move, zero say, bounds nothing; nor
-  does a zero that goes through count as a move that went through for the 26-probe budget). A probe between the two bounds that failed other than by the token
-  naming the holder short is a refusal, which may hide what the holder could pay (a limit); the
-  failure of the one amount right above a part that went through is not counted as one, since it
-  leaves at most the surcharge's rounding there unpaid and the next part tries to send it.
+  does a zero that goes through count as a move that went through for the 26-probe budget). A probe
+  between the two bounds that failed other than by the token naming the holder short is a refusal,
+  which may hide what the holder could pay (a limit, a cap), the one amount right above a part
+  included. Nothing is kept between transfers, and the only failure read as a shortage is
+  `ERC20InsufficientBalance` naming the holder (the kind of other failures only steers where the
+  next probe goes).
   - While the whole is not shown not to fit, the parts must deliver all of it, or the whole's failure
     is bubbled (a per-transfer limit refusing a whole that fits the target is crossed in up to three
-    parts, else reverts). One exception: once parts that paid a surcharge have gone out, a last unit of
-    which nothing fits, whose transfer fails with exactly the whole's revert data, is their rounding
-    and is left unsent (e.g. a payout of 101 from a fund of 106 under a 5% surcharge rounded up,
-    reported with the token's own message: 101 costs 107, the probe of 100 at 105 does not rule it
-    out, so 100 goes out and the last unit fails as 101 did). A part went through to the same
-    recipient in the same transfer, so a pause or a deny list cannot be what refused it, and a limit
-    that refused the whole lets one unit through, so a unit failing exactly as the whole did was not
-    refused by a limit, unless the token reports a limit and a shortage alike (returning false for
-    both, say); then at most that one unit is left unpaid. A larger rest, or one failing otherwise,
-    must still be delivered or the whole's failure is bubbled.
+    parts, else reverts).
   - Once it is, a part is final when the rest is shown not to fit what is left with no refusal between
     the bounds, and no earlier part stopped short of a refusal with amounts between them never
     probed. After a final part, what is left is sent best effort (a failure, such as a per-block
@@ -1395,43 +1388,19 @@ non-privileged seed wallets (`SEED_LONG_PK`, `SEED_SHORT_PK`) from the environme
     nothing, one unit costs two). Where a zero move is refused outright, as the fund refuses a zero
     pull from the fee router, the flat-surcharge window is a balance of at most `s`: such a fee
     ledger stays booked and is swept on its own (above).
-    The insurance fund keeps no record about its balance or the token's surcharge; it records only
-    how the token reports a shortage. Right after a transfer out of the fund went through (every
-    payout that sends something, one that fits whole included), it probes one more than it holds
-    (always undone; that amount costs more than it holds) and records the revert data, unless a zero
-    move fails with exactly the same data (a refusal of every amount, such as a pause, a freeze of
-    the fund or a cooldown the transfer set off, is not a shortage; then the earlier record stays).
-    Before sizing a payout, once a unit has moved in it, the same probe and check on the balance then
-    refresh the record. A payout that does not go
-    through whole at no surcharge (tried first, undone if it costs more than the amount) sends one
-    unit to its recipient as a probe (always undone); if the unit fails with exactly the recorded
-    shortage data, no amount fits (none costs less than a unit) and the payout pays 0 without a
-    transfer. Any other failure (a pause, a deny list on either side, a cooldown, a minimum
-    transfer, a shortage reported differently) runs the payout as usual, which pays what fits or
-    bubbles the failure. So a balance too small to send anything out of pays 0 however it arose:
-    left by a payout, brought into an empty fund by a donation, a fee or a funding surplus, or left
-    below a surcharge the issuer turned on or raised since; a liquidation drawing on it goes on down
-    the shortfall waterfall instead of reverting. In this state a pause or deny list reverts the
-    payout when the token checks it before the balance; a token that checks the balance first
-    reports the real shortage, and the payout pays 0, as it would once unpaused, since nothing fits
-    either way. This relies on the token reporting a shortage with data it gives no refusal (see
-    "Supported quote tokens"); a token that reports a refusal exactly as a shortage (returning false
-    for both, say) would have the refusal read as a shortage here. Before any payout has sent
-    something, the record comes from the fund's first booked donation, fee or surplus: the same probe
-    and zero-move check, once recorded, with the fund itself as recipient. A deny list on the vault
-    cannot be what is recorded, and a pause or a freeze of the fund that still let the inflow land (a
-    sender-only blacklist, a pause exempting the donor) fails the zero move alike and is not recorded.
-    One more than the balance is more than the inflow that just moved, so a minimum transfer cannot
-    be what refuses it. `sync` records nothing, since tokens it books may have been minted rather than
-    transferred. Revert data that tells nothing apart (none, or a false return) is never recorded,
-    so a token reporting every failure by returning false keeps such a balance reverting rather than
-    paying 0. What still reverts rather than paying 0 (never the reverse): a fund that has never paid
-    out and has never held more than a zero move costs under a surcharge on zero moves (the zero move
-    fails like the shortage, so nothing tells it from a freeze), a fund whose only inflows came
-    through `sync`, and, until its first payout that sends something, a fund under a token that
-    refuses a self-transfer ahead of its balance check. Anyone can undo the first two by donating
-    what the fund lacks. Under a token that names the holder short with
-    OpenZeppelin 5's error, the fund pays nothing instead in every case.
+    An insurance payout of such a balance reverts the same way until the fund is topped up (anyone
+    can donate what it lacks); the liquidation drawing on it reverts with it, so what the fund holds
+    is never socialized. The fund keeps no record of earlier transfers or failures and runs no probe
+    of its own, so a pause, a freeze, a deny list, a per-block cap or a cooldown, whatever the token
+    does with zero transfers and whatever the fund's history, makes a payout revert, never pay less.
+    Under a token that names the holder short with OpenZeppelin 5's error the fund pays 0 instead
+    in every such case (the token's own account that the fund lacks the tokens), and the liquidation
+    goes on down the shortfall waterfall.
+  - Under a surcharge rounded up and reported with the token's own message, the rounding a measured
+    probe does not rule out: e.g. a payout of 101 from a fund of 106 under 5% rounded up (the probe of
+    100 at 105 leaves 101 possible; 101 costs 107 and fails). The failure right above the part is a
+    refusal for all the transfer can tell (a cap refusing exactly there fails alike), so it reverts.
+    A token that names the holder short pays 100 here.
   - A surcharge that is zero up to some amount `X` and then jumps past the target: no probe shows it,
     so the parts must deliver the whole, which needs it to be at most three times `X`. A donation can
     push a draining payout's tracked balance above that, as it can push a fund above a per-transfer
@@ -1442,30 +1411,33 @@ non-privileged seed wallets (`SEED_LONG_PK`, `SEED_SHORT_PK`) from the environme
     above 100%), until the rest is shown not to fit. Only the token's design brings these about.
   - A part shown to fit that the token refuses (below a minimum transfer, say) before a final part.
   A budgeted transfer of a token without a surcharge goes through whole and runs no probe, so
-  `test_LiquidationGas` (no insurance draw) is unchanged. An insurance payout of such a token goes
-  through whole on its first try and then runs the two shortage-record probes (one more than what
-  is left, which fails, and a zero move); the fund's first donation, fee or surplus runs one probe
-  and stores the first record, once. Under a sender-surcharge token the payout first tries the
-  whole at no surcharge (undone), then probes one unit and one more than its balance before sizing,
-  and the same two record probes after sending (see the dust rule above); a transfer sized by probes
-  costs roughly 5,000 to 35,000 gas more per probe, depending on the token, with at most 26 probes
-  per part and three parts. In the draining-liquidation gas test (a surcharge token throughout), a
-  draw that fits whole costs 324,156 gas, one whose surcharge the token reports with OpenZeppelin 5's
-  error 483,298, and one whose surcharge probes show 461,501.
+  `test_LiquidationGas` (no insurance draw) is unchanged. An insurance payout is one budgeted
+  transfer and nothing else: a token without a surcharge, or a surcharge that fits, goes through
+  whole on the first try with no probe, and donations, fees and surplus run no probe at all. Under a
+  sender-surcharge token whose whole does not fit, the payout is sized by probes like any budgeted
+  transfer: roughly 5,000 to 35,000 gas more per probe, depending on the token, with at most 26
+  probes per part and three parts. No probe is ever sent above the holder's balance on purpose. In the draining-liquidation gas test (a surcharge token throughout), a
+  draw that fits whole costs 272,108 gas, one whose surcharge the token reports with OpenZeppelin 5's
+  error 434,225, and one whose surcharge probes show 413,856.
 - **Supported quote tokens.** A market's quote token must be one of: a plain ERC20 that moves exactly
   the amount asked (USDC, WETH and the like), or one that also takes a sender surcharge that does not
   shrink as the amount grows (flat, proportional, both, rounded either way) and reports a shortage
-  either with OpenZeppelin 5's `ERC20InsufficientBalance` or with one fixed revert message (the same
-  data whatever the amounts) that it uses for no refusal (a token returning false for every
-  failure is not supported). Pausable and deny-listing tokens are supported: a pause or a block
-  reverts the operation that hits it (except an insurance payout of a balance too small to send
-  anything, under a token that reports the real shortage before its pause or deny list: it pays 0,
-  as it would unpaused). Not supported, and to be refused at market listing (the
+  with OpenZeppelin 5's `ERC20InsufficientBalance` naming the sender. Sender-surcharge dust
+  auto-zeroing (a payout of a balance too small to send anything out of pays 0) and paying what fits
+  where a surcharge's rounding leaves the last units in doubt rely on that error. Other surcharge
+  tokens (a shortage reported with the token's own message, by returning false, or with no data) are
+  not supported: under them a payout of such dust, or one whose rounding no probe rules out, reverts
+  until the fund is topped up (it pays less only where a transfer that goes through proves it), which is safe and never socializes what the fund holds. A token's
+  shortage must also revert without consuming all the gas it is given (not an invalid opcode or
+  `assert`, as in some legacy tokens); such a token makes a refused transfer run out of gas and
+  revert. Pausable and deny-listing tokens are supported: a pause or a block reverts the operation
+  that hits it, whatever order the token checks things in and whatever it does with zero transfers,
+  including every insurance payout. Not supported, and to be refused at market listing (the
   registry owner's review of the token): minimum transfers, per-transfer or per-block limits,
-  cooldowns and rate limits, surcharges reported with revert data that embeds amounts, and rebasing
-  or balance-shrinking tokens. The protocol
-  stays safe under these (a budgeted transfer never sends more than its budget and reverts rather
-  than book a loss it cannot prove), but liveness for the edge cases listed above is only claimed
+  cooldowns and rate limits, and rebasing or balance-shrinking tokens. The protocol stays safe under
+  these: a budgeted transfer never sends more than its budget and reverts rather than book a loss
+  it cannot prove, so a per-block cap or a cooldown makes an insurance payout revert, never pay less
+  or 0 while the fund holds what it tracks; liveness for the edge cases listed above is only claimed
   for supported tokens.
 - **Versions that go together.** The ClearingHouse calls `CollateralVault.withdrawWithin`,
   `InsuranceFund.onSurplusReceived` (the funding surplus is paid from the vault straight into the
