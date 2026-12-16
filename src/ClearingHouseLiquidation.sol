@@ -154,6 +154,12 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
         // paid: the keeper is paid only from free collateral above them. This call's own protocol
         // share is booked on the position only while size stays open.
         LossRoom memory room = _lossRoom(account, m.quoteToken);
+        // A call that closes a position whose earlier calls booked a share ends the episode before
+        // the keeper is paid (both may need the same surplus margin of the siblings): the booked
+        // share is collected first, then this call's own share, in one collection, so the keeper
+        // never takes what the booked share needed and the close then forgives.
+        bool early = position.size == 0 && liquidationPenaltyOwedUnits[account][marketId] != 0;
+        if (early) _endPenaltyEpisode(account, marketId, 0, m, room, routeUnits);
         if (liqIncentiveInQuote != 0) {
             _collectQuote(
                 account,
@@ -183,7 +189,7 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
         // next episode gets a full cap. A call that closes the position passes its own share's units
         // here instead of booking them (_chargeLiquidationPenalty); what cannot be collected now is
         // forgiven with the position (_endPenaltyEpisode).
-        _endPenaltyEpisode(account, marketId, 0, m, room, position.size != 0 ? 0 : routeUnits);
+        if (!early) _endPenaltyEpisode(account, marketId, 0, m, room, position.size != 0 ? 0 : routeUnits);
 
         emit IClearingHouse.LiquidationExecuted(
             marketId,
@@ -635,10 +641,10 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
     }
 
     /// @dev Attempt to seize quote collateral up to `amount` for a recipient, capped at the balance
-    ///      above `need` token units (read from the same balance). Returns what was
-    ///      received and what is left of `amount`. Free collateral pays first, except `keepUnits`
-    ///      (penalty share units the account still owes elsewhere, which stay in the balance until
-    ///      paid); then surplus margin.
+    ///      above `need` + `keepUnits` token units (read from the same balance; `keepUnits` are the
+    ///      penalty share units the account still owes elsewhere, which stay in the balance until
+    ///      paid). Returns what was received and what is left of `amount`. Free collateral beyond
+    ///      `keepUnits` pays first, then surplus margin, within the same cap.
     function _collectQuote(
         address account,
         address recipient,
@@ -648,14 +654,22 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
         uint256 need
     ) internal returns (uint256 actualReceived, uint256 shortfall) {
         uint256 balance = ICollateralVault(vault).balanceOf(account, quoteToken);
+        // Capped above both the open losses (`need`) and the owed units (`keepUnits`), so neither the
+        // free collateral nor the surplus margin drawn below can pay out units another share is owed.
         uint256 cap = balance > need ? balance - need : 0;
+        cap = cap > keepUnits ? cap - keepUnits : 0;
         uint256 want = amount < cap ? amount : cap;
         if (want == 0) return (0, amount);
-        uint256 available = _freeUnitsAbove(balance, quoteToken, _reservedMarginForToken(account, quoteToken));
-        available = available > keepUnits ? available - keepUnits : 0;
+        uint256 free = _freeUnitsAbove(balance, quoteToken, _reservedMarginForToken(account, quoteToken));
+        uint256 available = free > keepUnits ? free - keepUnits : 0;
         uint256 seized = want <= available ? want : available;
         if (seized < want) {
-            seized += _drawSurplusMargin(account, quoteToken, want - seized, balance - seized, bytes32(0));
+            // Surplus margin drawn goes first to the owed units not yet free (`deficit`), so they
+            // become free collateral their own share can be collected from, and only the rest is
+            // seized for this recipient.
+            uint256 deficit = keepUnits - (free - seized);
+            uint256 drawn = _drawSurplusMargin(account, quoteToken, deficit + want - seized, balance - seized, bytes32(0));
+            seized += drawn > deficit ? drawn - deficit : 0;
         }
         // After a socialization the vault burns shares rounded up, so a seize can lower the balance by
         // one unit more than it moves; it is cut by that unit, so the account never loses more than

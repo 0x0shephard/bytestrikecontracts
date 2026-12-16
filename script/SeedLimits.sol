@@ -34,7 +34,9 @@ library SeedLimits {
     /// @notice Deadline for a script's trade (every ClearingHouse.openPosition and closePosition takes
     ///         one): a trade included later than DEADLINE_SECONDS (default SEED_DEADLINE_SECONDS)
     ///         after the script ran reverts instead of executing against an index its limits were not
-    ///         read at.
+    ///         read at. block.timestamp is read when the script simulates, and the broadcast carries the
+    ///         resulting constant, so the deadline is fixed off-chain; a contract computing it from
+    ///         block.timestamp on-chain would get a deadline that never expires.
     function deadline() internal view returns (uint256) {
         return block.timestamp + VM.envOr("DEADLINE_SECONDS", SEED_DEADLINE_SECONDS);
     }

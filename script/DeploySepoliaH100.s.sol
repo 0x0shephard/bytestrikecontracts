@@ -266,7 +266,8 @@ contract DeploySepoliaH100 is Script {
         d.registry.setClearingHouse(address(d.ch));         // one-shot; addMarket checks the vAMM against it
         // The H100 adapter has a staleness bound, so its CuOracle must read this registry: addMarket
         // requires max(minTimeInterval, minCommitRevealDelay) + minCommitRevealDelay <=
-        // CU_ORACLE_MAX_AGE, and the oracle's cadence setters keep it that way afterwards.
+        // CU_ORACLE_MAX_AGE and 2 * minCommitRevealDelay < min(handoverPriceBound(), CU_ORACLE_MAX_AGE / 2),
+        // and the oracle's cadence setters keep both afterwards.
         d.cuOracle.setMarketRegistry(address(d.registry));
         d.insuranceFund.setFeeRouter(address(d.feeRouter), true);
         // setAuthorized(ch, true) already happened in IF constructor

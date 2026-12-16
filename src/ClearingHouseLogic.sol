@@ -736,8 +736,10 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
                 uint256 keep = _unitsWorth(quoteToken, reservedForToken);
                 available = balance > keep ? balance - keep : 0;
             }
-            // Nor the owed penalty share units (_spendableUnits).
-            if (spendable < available) available = spendable;
+            // Nor the owed penalty share units (balance - spendable, _spendableUnits), taken off the
+            // free units as units, as _unowedFreeUnits does.
+            uint256 owed = balance > spendable ? balance - spendable : 0;
+            available = available > owed ? available - owed : 0;
         }
         // The balance drop, which share rounding can make a unit larger than the seize, stays within
         // the free collateral (_fitDebit), so the fee never takes reserved margin's backing.

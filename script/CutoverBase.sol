@@ -270,9 +270,9 @@ abstract contract CutoverBase is Script {
         address oldAdmin;
         address mainAdmin;
         address oracleAdmin;
-        /// @dev Every CuOracle's anchor publisher (ORACLE_ANCHOR_PUBLISHER; zero: ORACLE_ADMIN_MULTISIG, see
-        ///      anchorPublisherOf). Named on its own, not taken from the transfer target, and it must
-        ///      have accepted the role before the cutover starts any transfer.
+        /// @dev Every CuOracle's anchor publisher (ORACLE_ANCHOR_PUBLISHER, required, see anchorPublisherOf).
+        ///      Named on its own, not taken from the transfer target, and it must have accepted the role
+        ///      before the cutover starts any transfer.
         address anchorPublisher;
         address riskParamAdmin;
         address pauseGuardian;
@@ -877,10 +877,19 @@ abstract contract CutoverBase is Script {
         }
     }
 
-    /// @notice The anchor publisher every CuOracle must have accepted: ORACLE_ANCHOR_PUBLISHER, or
-    ///         ORACLE_ADMIN_MULTISIG when it is not set.
-    function anchorPublisherOf(Config memory c) public pure returns (address) {
-        return c.anchorPublisher != address(0) ? c.anchorPublisher : c.oracleAdmin;
+    /// @notice The anchor publisher every CuOracle must have accepted: ORACLE_ANCHOR_PUBLISHER, which must be
+    ///         set and differ from ORACLE_ADMIN_MULTISIG and ORACLE_PUBLISHER (requireFreshKeys keeps it
+    ///         apart from the retiring keys); ORACLE_PUBLISHER must differ from ORACLE_ADMIN_MULTISIG too.
+    ///         A CuOracle refuses to start an ownership transfer while its owner is the anchor publisher or
+    ///         a publisher, or while the anchor publisher is its only publisher, so any of these would leave
+    ///         ORACLE_ADMIN_MULTISIG unable to hand the oracle on after the cutover (and the CuOracle now
+    ///         refuses such an owner outright).
+    function anchorPublisherOf(Config memory c) public pure returns (address a) {
+        a = c.anchorPublisher;
+        require(a != address(0), "ORACLE_ANCHOR_PUBLISHER not set");
+        require(a != c.oracleAdmin, "ORACLE_ANCHOR_PUBLISHER is ORACLE_ADMIN_MULTISIG");
+        require(a != c.oraclePublisher, "ORACLE_ANCHOR_PUBLISHER is ORACLE_PUBLISHER");
+        require(c.oraclePublisher != c.oracleAdmin, "ORACLE_PUBLISHER is ORACLE_ADMIN_MULTISIG");
     }
 
     /// @dev The CuOracle's accepted anchor publisher is the configured one (anchorPublisherOf), with no

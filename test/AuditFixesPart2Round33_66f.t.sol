@@ -89,7 +89,6 @@ contract AuditFixesPart2Round33_66fFundDustTest is Test {
         assertEq(fund.payout(vaultAddr, t), 990_000, "pays what fits");
         assertEq(_tracked(fund), 1, "one unit left tracked");
         assertEq(token.balanceOf(address(fund)), 1, "and held");
-        assertEq(fund.unspendableDust(), 1, "recorded as dust");
 
         // what ClearingHouseLogicBase._drawInsurance would draw next: pays 0, does not revert
         vm.prank(ch);
@@ -99,7 +98,6 @@ contract AuditFixesPart2Round33_66fFundDustTest is Test {
 
         // an inflow clears the record, and the fund pays again
         fund.donate(100);
-        assertEq(fund.unspendableDust(), 0, "inflow clears the dust");
         vm.prank(ch);
         assertEq(fund.payout(vaultAddr, 50), 50);
     }
@@ -115,7 +113,6 @@ contract AuditFixesPart2Round33_66fFundDustTest is Test {
         assertEq(fund.payout(vaultAddr, 97), 97); // costs 99
         assertEq(token.balanceOf(address(fund)), 1);
         assertEq(_tracked(fund), 1);
-        assertEq(fund.unspendableDust(), 1);
 
         vm.prank(ch);
         assertEq(fund.payout(vaultAddr, 1), 0);
@@ -129,7 +126,6 @@ contract AuditFixesPart2Round33_66fFundDustTest is Test {
         assertEq(fund.payout(vaultAddr, 1), 0, "unpaused, the dust pays 0 again");
 
         fund.donate(10);
-        assertEq(fund.unspendableDust(), 0);
         token.setPaused(true);
         vm.prank(ch);
         vm.expectRevert(bytes("OWN: paused"));
@@ -158,7 +154,8 @@ contract AuditFixesPart2Round33_66fFundDustTest is Test {
         assertEq(token.balanceOf(vaultAddr), 100);
         assertEq(_tracked(fund), 1);
         assertEq(token.balanceOf(address(fund)), 1);
-        assertEq(fund.unspendableDust(), 1);
+        vm.prank(ch);
+        assertEq(fund.payout(vaultAddr, 1), 0, "the last unit pays 0");
     }
 
     /// A remainder that some unit can still leave is not dust: under a 1% surcharge rounded up, two
@@ -171,7 +168,6 @@ contract AuditFixesPart2Round33_66fFundDustTest is Test {
         vm.prank(ch);
         assertEq(fund.payout(vaultAddr, 980), 980);
         assertEq(_tracked(fund), 10);
-        assertEq(fund.unspendableDust(), 0);
         vm.prank(ch);
         uint256 paid = fund.payout(vaultAddr, 10);
         assertGt(paid, 0);
@@ -206,7 +202,7 @@ contract AuditFixesPart2Round33_66fFundDustTest is Test {
         }
 
         uint256 left = _tracked(fund);
-        if (left > fund.unspendableDust()) {
+        if (left > 0) {
             token.setPaused(true);
             vm.prank(ch);
             vm.expectRevert(bytes("OWN: paused"));

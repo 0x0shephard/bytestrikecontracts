@@ -51,7 +51,7 @@ interface IVerifyClearingHouse is IVerifyOwnable {
 ///      market's vAMM, fee router and insurance fund are owned by MAIN_ADMIN_MULTISIG, every CuOracle,
 ///      every owned contract controlling an index (adapter chain and bound publisher) and the collateral
 ///      Oracle by ORACLE_ADMIN_MULTISIG, every CuOracle's accepted anchor publisher is
-///      ORACLE_ANCHOR_PUBLISHER (default ORACLE_ADMIN_MULTISIG) with no nomination pending,
+///      ORACLE_ANCHOR_PUBLISHER (required, distinct from ORACLE_ADMIN_MULTISIG) with no nomination pending,
 ///      and that MAIN_ADMIN_MULTISIG (not OLD_ADMIN) holds the MarketRegistry and CollateralVault admin
 ///      roles. Also requires PAUSE_GUARDIAN_MULTISIG, NEW_LIQUIDATOR, TREASURY_MULTISIG and (when a
 ///      market reads a CuOracle) ORACLE_PUBLISHER, and asserts that nobody else holds a registry/vault
@@ -86,6 +86,8 @@ contract VerifyProtocolKeyState is CutoverBase {
 
         Targets memory t = cutoverTargets(c);
         requireConsistent(c, t);
+        // ORACLE_ANCHOR_PUBLISHER set and apart from the new owner and the publisher
+        if (t.cuOracles.length != 0) anchorPublisherOf(c);
         // The audited build, before anything else is reported
         _requireExpectedImplementations(c, t);
 

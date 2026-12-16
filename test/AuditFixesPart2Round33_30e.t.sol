@@ -225,7 +225,7 @@ contract AuditFixesPart2Round33_30eTest is BaseTest {
         vm.expectRevert(CuOracle.OwnerIsPublisher.selector);
         cu.grantRole(admin);
 
-        // a publisher that became owner
+        // a publisher can never become the owner: a transfer to one does not start
         address carl = makeAddr("carl");
         CuOracle o = new CuOracle(address(this), 1);
         o.grantRole(carl);
@@ -233,16 +233,14 @@ contract AuditFixesPart2Round33_30eTest is BaseTest {
         o.setAnchorPublisher(ms);
         vm.prank(ms);
         o.acceptAnchorPublisher();
+        vm.expectRevert(CuOracle.OwnerIsPublisher.selector);
+        o.transferOwnership(carl);
+        o.revokeRole(carl);
         o.transferOwnership(carl);
         vm.prank(carl);
         o.acceptOwnership();
         vm.prank(carl);
-        vm.expectRevert(CuOracle.OwnerIsPublisher.selector);
         o.transferOwnership(ms);
-        vm.startPrank(carl);
-        o.revokeRole(carl);
-        o.transferOwnership(ms);
-        vm.stopPrank();
 
         // the outgoing owner cannot commit in the window
         _nominateAndAccept(ms);

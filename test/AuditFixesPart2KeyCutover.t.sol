@@ -38,9 +38,9 @@ contract AuditFixesPart2KeyCutoverTest is BaseTest {
         vm.warp(block.timestamp + 10);
         cuOracle.updatePrices(asset, INITIAL_ETH_PRICE, bytes32(uint256(1)));
         marketRegistry.setOracle(ETH_PERP, address(new CuOracleAdapter(address(cuOracle), asset, 0)));
-        // A CuOracle hands over only with a publisher outside the owner levers; the deployer key is the
-        // publisher the cutover retires
-        cuOracle.grantRole(DEFAULT_SENDER);
+        // A CuOracle hands over only with a publisher outside the owner levers; the legacy publisher key is
+        // the one the cutover retires (not the deployer: a publisher can never become the owner)
+        cuOracle.grantRole(makeAddr("legacyPublisher"));
         // and an accepted anchor publisher other than its owner and that publisher, to move the band
         // while the owner is frozen
         cuOracle.setAnchorPublisher(makeAddr("legacyAnchorPublisher"));
@@ -102,8 +102,9 @@ contract AuditFixesPart2KeyCutoverTest is BaseTest {
     function _setEnv(address main, address oracleAdmin, address oldAdmin) internal {
         vm.setEnv("MAIN_ADMIN_MULTISIG", vm.toString(main));
         vm.setEnv("ORACLE_ADMIN_MULTISIG", vm.toString(oracleAdmin));
+        vm.setEnv("ORACLE_ANCHOR_PUBLISHER", vm.toString(makeAddr("oracleAnchorPublisher")));
         vm.setEnv("OLD_ADMIN", vm.toString(oldAdmin));
-        vm.setEnv("OLD_ORACLE_PUBLISHER", vm.toString(oldAdmin));
+        vm.setEnv("OLD_ORACLE_PUBLISHER", vm.toString(makeAddr("legacyPublisher")));
         vm.setEnv("ORACLE_PUBLISHER", vm.toString(makeAddr("publisher")));
         vm.setEnv("TREASURY_MULTISIG", vm.toString(makeAddr("treasuryMultisig")));
         vm.setEnv("PAUSE_GUARDIAN_MULTISIG", vm.toString(makeAddr("pauseMultisig")));
@@ -162,10 +163,12 @@ contract AuditFixesPart2KeyCutoverTest is BaseTest {
 
         // Cutover: TRANSFER_COLLATERAL_ORACLE is not set, so the collateral Oracle moves by default.
         MultisigKeyCutover cutover = new MultisigKeyCutover();
-        // First step: the anchor publisher (ORACLE_ADMIN_MULTISIG by default) is nominated and accepts
+        // First step: the anchor publisher (ORACLE_ANCHOR_PUBLISHER, apart from the oracle multisig) is
+        // nominated and accepts
         cutover.nominate();
-        assertEq(cuOracle.pendingAnchorPublisher(), oracleMs, "anchor publisher not nominated");
-        vm.prank(oracleMs);
+        address anchorPub = makeAddr("oracleAnchorPublisher");
+        assertEq(cuOracle.pendingAnchorPublisher(), anchorPub, "anchor publisher not nominated");
+        vm.prank(anchorPub);
         cuOracle.acceptAnchorPublisher();
         cutover.run();
         assertEq(clearingHouse.owner(), deployer, "CH moved in one step");
@@ -225,12 +228,7 @@ contract AuditFixesPart2KeyCutoverTest is BaseTest {
         marketRegistry.beginDefaultAdminTransfer(deployer);
         vault.beginDefaultAdminTransfer(deployer);
         vm.stopPrank();
-        vm.startPrank(oracleMs);
-        // a CuOracle refuses a transfer while its owner is the anchor publisher
-        cuOracle.setAnchorPublisher(deployer);
-        vm.stopPrank();
-        vm.prank(deployer);
-        cuOracle.acceptAnchorPublisher();
+        // the anchor publisher is not the oracle multisig, so the multisig can hand the CuOracle on as is
         vm.startPrank(oracleMs);
         cuOracle.transferOwnership(deployer);
         collateralOracle.transferOwnership(deployer);

@@ -285,7 +285,7 @@ contract AuditFixesPart2Round33_30cTest is BaseTest {
 }
 
 /// @notice The same through the cutover scripts: every CuOracle's anchor publisher is
-///         ORACLE_ANCHOR_PUBLISHER (default ORACLE_ADMIN_MULTISIG), nominated and accepted before the
+///         ORACLE_ANCHOR_PUBLISHER (required, apart from ORACLE_ADMIN_MULTISIG), nominated and accepted before the
 ///         cutover, a price move beyond the band in the window is followed in steps without
 ///         invalidating the snapshot, and all three scripts require the anchor publisher.
 contract AuditFixesPart2Round33_30cScriptsTest is CutoverFixture {
@@ -324,15 +324,15 @@ contract AuditFixesPart2Round33_30cScriptsTest is CutoverFixture {
     }
 
     function test_Finding30_cutoverNamesTheIncomingOwnerAnchorPublisher() public {
-        // the retiring key nominated the oracle multisig before the cutover and it accepted
-        assertEq(cuOracle.anchorPublisher(), oracleMs);
-        assertEq(cuOracle2.anchorPublisher(), oracleMs);
+        // the retiring key nominated ORACLE_ANCHOR_PUBLISHER before the cutover and it accepted
+        assertEq(cuOracle.anchorPublisher(), anchorMs);
+        assertEq(cuOracle2.anchorPublisher(), anchorMs);
         _keep(cutover.execute(_config()));
-        assertEq(cuOracle.anchorPublisher(), oracleMs);
-        assertEq(cuOracle2.anchorPublisher(), oracleMs);
+        assertEq(cuOracle.anchorPublisher(), anchorMs);
+        assertEq(cuOracle2.anchorPublisher(), anchorMs);
 
-        // the price moves 20% in the window: the publisher alone cannot follow it, the incoming
-        // multisig cannot jump it but steps both oracles there and the publisher keeps publishing
+        // the price moves 20% in the window: the publisher alone cannot follow it, the anchor
+        // publisher cannot jump it but steps both oracles there and the publisher keeps publishing
         vm.warp(vm.getBlockTimestamp() + 1);
         vm.prank(publisher);
         cuOracle.commitPrice(B200_ASSET, keccak256(abi.encodePacked(uint256(6e18), bytes32(uint256(7)))));
@@ -340,16 +340,16 @@ contract AuditFixesPart2Round33_30cScriptsTest is CutoverFixture {
         vm.prank(publisher);
         vm.expectRevert(abi.encodeWithSelector(CuOracle.PriceMoveTooLarge.selector, 5e18, 6e18));
         cuOracle.updatePrices(B200_ASSET, 6e18, bytes32(uint256(7)));
-        vm.prank(oracleMs);
+        vm.prank(anchorMs);
         cuOracle.commitPrice(B200_ASSET, keccak256(abi.encodePacked(uint256(6e18), bytes32(uint256(8)))));
         vm.warp(vm.getBlockTimestamp() + 1);
-        vm.prank(oracleMs);
+        vm.prank(anchorMs);
         vm.expectRevert(abi.encodeWithSelector(CuOracle.PriceMoveTooLarge.selector, 5e18, 6e18));
         cuOracle.updatePrices(B200_ASSET, 6e18, bytes32(uint256(8)));
         // 1.03^7 > 1.2: seven steps
-        assertEq(_stepTo(cuOracle, B200_ASSET, oracleMs, 6e18), 7);
+        assertEq(_stepTo(cuOracle, B200_ASSET, anchorMs, 6e18), 7);
         _reveal(cuOracle, B200_ASSET, publisher, 6.1e18);
-        assertEq(_stepTo(cuOracle2, A100_ASSET, oracleMs, 3.6e18), 7);
+        assertEq(_stepTo(cuOracle2, A100_ASSET, anchorMs, 3.6e18), 7);
         _reveal(cuOracle2, A100_ASSET, publisher, 3.65e18);
 
         // prices are not configuration: the acceptance's snapshot check passes, and after the
@@ -362,7 +362,7 @@ contract AuditFixesPart2Round33_30cScriptsTest is CutoverFixture {
     }
 
     /// @notice All three scripts require the accepted anchor publisher to be ORACLE_ANCHOR_PUBLISHER
-    ///         (default ORACLE_ADMIN_MULTISIG) with no nomination pending
+    ///         (required, apart from ORACLE_ADMIN_MULTISIG) with no nomination pending
     function test_Finding30_wrongAnchorPublisherIsRefused() public {
         _keep(cutover.execute(_config()));
         _multisigsAcceptByHand();
@@ -371,7 +371,7 @@ contract AuditFixesPart2Round33_30cScriptsTest is CutoverFixture {
         cuOracle2.setAnchorPublisher(publisher);
         vm.expectRevert(bytes("CuOracle: anchor publisher nomination pending"));
         verifier.execute(_config());
-        // the anchor publisher is moved off the oracle multisig after the acceptance
+        // the anchor publisher is moved off ORACLE_ANCHOR_PUBLISHER after the acceptance
         vm.prank(publisher);
         cuOracle2.acceptAnchorPublisher();
         vm.expectRevert(bytes("CuOracle: ORACLE_ANCHOR_PUBLISHER has not accepted the anchor publisher role"));
