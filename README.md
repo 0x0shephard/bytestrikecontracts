@@ -720,12 +720,14 @@ clearingHouse.addMargin(marketId, marginAmount);
 
 // ... time passes, funding accrues ...
 
-// 5. Close position (receiving at least 40 quote, net of the trade fee, by its own off-chain
-//    `closeDeadline`)
-clearingHouse.closePosition(marketId, 10e18, 40e18, closeDeadline);
+// 5. Optionally remove margin from the still-open position back to the vault balance (only what
+//    the position does not need for its IMR; reverts otherwise)
+clearingHouse.removeMargin(marketId, excessMargin);
 
-// 6. Remove margin back to vault balance
-clearingHouse.removeMargin(marketId, profitAmount);
+// 6. Close position (receiving at least 40 quote, net of the trade fee, by its own off-chain
+//    `closeDeadline`); a full close returns the position's margin and realized PnL to the vault
+//    balance, so no removeMargin is needed (or possible) afterwards
+clearingHouse.closePosition(marketId, 10e18, 40e18, closeDeadline);
 
 // 7. Withdraw from vault
 clearingHouse.withdraw(usdc, totalAmount);
@@ -943,7 +945,10 @@ trades and liquidations execute at the lagging index price throughout (not at th
 The owner can never hold the publisher role: `grantRole` refuses it, and a transfer cannot start while
 the owner holds it (`OwnerIsPublisher`), nor to or by a publisher (`transferOwnership` and
 `acceptOwnership` refuse one), so the outgoing owner keeps no price right in the window and the incoming
-owner can always hand the oracle on. Outside
+owner never holds the publisher role. The incoming owner can hand the oracle on once an anchor
+publisher other than itself has accepted: neither check refuses the current anchor publisher as the
+new owner, but such an owner's own transfer reverts (`AnchorPublisherRequired`) until it nominates
+another anchor publisher (`setAnchorPublisher`) and the nominee calls `acceptAnchorPublisher`. Outside
 a window the anchor publisher keeps the owner-equivalent unbounded right (to set first prices and follow
 a jump in one reveal); that is no more than the owner's own right, and the active owner can remove it at
 once. A CuOracle refuses to start a transfer without a publisher other than the anchor publisher and an
@@ -1191,8 +1196,8 @@ non-privileged seed wallets (`SEED_LONG_PK`, `SEED_SHORT_PK`) from the environme
   the cutover names on every `MultiAssetOracle` / `UpdatableETHOracle`) keep publishing through the
   window. Each CuOracle's anchor publisher is `ORACLE_ANCHOR_PUBLISHER`, its own required variable: all three
   scripts stop at once unless it is set and differs from `ORACLE_ADMIN_MULTISIG` (a CuOracle cannot
-  start a transfer while its owner is the anchor publisher, so the new owner could never hand the
-  oracle on) and from `ORACLE_PUBLISHER` (nor while the anchor publisher is its only publisher), and
+  start a transfer while its owner is the anchor publisher, so the new owner could not hand the
+  oracle on until another anchor publisher accepts) and from `ORACLE_PUBLISHER` (nor while the anchor publisher is its only publisher), and
   `ORACLE_PUBLISHER` must differ from `ORACLE_ADMIN_MULTISIG` (a CuOracle never lets a publisher become
   its owner: `transferOwnership` and `acceptOwnership` revert with `OwnerIsPublisher`). It
   must have accepted the role before the cutover: run
@@ -1334,11 +1339,11 @@ non-privileged seed wallets (`SEED_LONG_PK`, `SEED_SHORT_PK`) from the environme
   The same facts size what is sent: a probe of `y` that went through at a surcharge `s` shows every
   amount up to the smaller of `y` and the target less `s` to fit, and every amount from the larger of
   `y` and the target less `s` plus one not to fit (as does an amount the token named the holder short
-  for). Probes narrow the two bounds: the whole less one unit (or the target), then zero, then one,
-  then amounts interpolated between the costs measured, bisecting once two fail; while nothing has
-  gone through, the widest gap between two failed amounts whose failures differ in kind (a minimum
-  transfer below, a shortage above) is bisected first. At most 10 probes size a part (26 while nothing
-  has gone through); then, while
+  for). Probes narrow the two bounds: first the whole less one unit (or the target); while nothing
+  has gone through, half of that, then zero, then one, then the widest gap between two failed
+  amounts whose failures differ in kind (a minimum transfer below, a shortage above) is bisected;
+  once something has gone through, amounts interpolated between the costs measured, bisecting once
+  two fail. At most 10 probes size a part (26 while nothing has gone through); then, while
   amounts right above the largest one shown to fit were never probed, the gap up to the smallest
   failure or amount shown not to fit above it is bisected (at most 16 more). The largest amount shown
   to fit is sent. Parts go out one after the other, each sized against what is left, at most three;
