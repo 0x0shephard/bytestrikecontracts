@@ -507,7 +507,9 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
     ///        sibling's index outage too (nothing can be collected past an unmeasurable loss, so the
     ///        close reverts). The test is on the units actually collected, not on an estimate, so
     ///        no quote price, haircut, socialization or sibling state the owner picks can make the
-    ///        close collect less. Reductions to any size the market allows, top-ups, deposits and
+    ///        close collect less. On an underbacked account the margin the close released backs the
+    ///        other positions first, so the close can revert although the balance holds the
+    ///        share's units; depositing or closing the other positions first lets it through. Reductions to any size the market allows, top-ups, deposits and
     ///        liquidations are never blocked by it; the close goes through once the balance pays
     ///        the share (or once the account's other positions on the quote token are closed);
     ///      - a voluntary close of the account's last open position on the quote token collects

@@ -541,6 +541,12 @@ Flow:
    can always reduce the position without this check, down to 1 base unit (a position owing a
    share is exempt from minPositionSize on closePosition, and keeps the share on the remainder),
    top up any position, deposit, or close the other positions first; a liquidation is never blocked by it.
+   On an underbacked account (the balance worth less than the reserved margin, e.g. the quote token
+   below par) the margin such a close releases first goes to back the other positions, and since an
+   open position's share is collected from free collateral only (so a top-up keeps its margin), this
+   close can revert although the balance holds the share's units. Reducing to 1 base unit does not
+   avoid it, because the last close is the same close; depositing enough to back the other positions
+   again, or closing them first, does.
    The owed units stay in the balance meanwhile, counted as units: no voluntary trade's realized
    loss or fee, no withdrawal and no funding or holding-fee debit ever moves more than the units
    of the balance beyond them (`_capUnits`, `_spendableUnits`, the withdrawal's unit check), also

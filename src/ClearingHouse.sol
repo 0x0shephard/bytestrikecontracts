@@ -725,7 +725,9 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
     ///      the account holds another open position on the quote token (PenaltyShareNotCovered
     ///      otherwise, also during that position's index outage); the account's last such position
     ///      pays what its balance holds and only the rest is forgiven. Partial reductions are never
-    ///      held back by the share.
+    ///      held back by the share. On an underbacked account the released margin backs the other
+    ///      positions first, so such a full close can revert although the balance holds the share's
+    ///      units, until the account deposits or closes the other positions.
     /// @param marketId The ID of the perpetual market.
     /// @param size The amount of base asset to trade for closing the position.
     /// @param amountLimit For closing longs (selling base): min quote to receive, net of the trade fee.
