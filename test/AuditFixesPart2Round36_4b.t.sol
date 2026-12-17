@@ -190,7 +190,7 @@ abstract contract Round36Finding4bBase is BaseTest {
 // keeps all of its margin because an open position's share is collected from free collateral only.
 // A full close of A beside B then reverts with PenaltyShareNotCovered while the margin it releases
 // is needed to back B, and goes through, collecting A's share in full, once the account deposits or
-// closes B first. At par the same close collects the share at once.
+// closes B first. At par the top-up's episode end pays A's share from free collateral at once.
 contract Round36Finding4bTest is Round36Finding4bBase {
     bytes4 internal constant NOT_COVERED = bytes4(keccak256("PenaltyShareNotCovered()"));
 
@@ -199,7 +199,6 @@ contract Round36Finding4bTest is Round36Finding4bBase {
         _bEdge();
         _topUpA(2_000e18);
         assertFalse(clearingHouse.isLiquidatable(alice, ETH_PERP), "A not cured");
-        assertEq(routed, 0, "top-up collected a share");
         assertEq(_margin(ETH_PERP), marginBefore + addedValue, "top-up lost margin");
     }
 
@@ -215,6 +214,7 @@ contract Round36Finding4bTest is Round36Finding4bBase {
 
     function test_UnderbackedFullCloseRevertsUntilTheAccountDeposits() public {
         _cureAt(0.8e18);
+        assertEq(routed, 0, "underbacked top-up collected a share");
         uint128 size = uint128(uint256(clearingHouse.getPosition(alice, ETH_PERP).size));
         vm.prank(alice);
         vm.expectRevert(NOT_COVERED);
@@ -230,6 +230,7 @@ contract Round36Finding4bTest is Round36Finding4bBase {
 
     function test_UnderbackedFullCloseGoesThroughAfterClosingTheSibling() public {
         _cureAt(0.8e18);
+        assertEq(routed, 0, "underbacked top-up collected a share");
         uint128 sizeB = uint128(uint256(clearingHouse.getPosition(alice, MARKET_B).size));
         vm.recordLogs();
         vm.prank(alice);
@@ -241,10 +242,13 @@ contract Round36Finding4bTest is Round36Finding4bBase {
         assertGe(got, owedA, "share of A not collected in full");
     }
 
+    // At par the free collateral pays A's share when the top-up ends the episode, the top-up keeps
+    // all of its margin, and the full close then goes through with nothing left to collect.
     function test_FullCloseAtParCollectsTheShare() public {
         _cureAt(1e18);
-        uint256 got = _closeA();
-        assertGe(got, owedA, "share of A not collected in full");
+        assertGe(routed, owedA, "share of A not collected from free collateral");
+        assertEq(clearingHouse.liquidationPenaltyOwedUnits(alice, ETH_PERP), 0, "A share left owed");
+        _closeA();
         assertEq(clearingHouse.liquidationPenaltyOwedUnits(alice, MARKET_B), owedB, "share of B changed");
     }
 }
