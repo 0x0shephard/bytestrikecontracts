@@ -132,9 +132,9 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
     ///      Never read or written.
     mapping(address account => mapping(address quoteToken => uint256 valueX18)) internal _deprecatedDeferredKeeperTotal; // slot 26
     /// @notice Token units of the protocol's liquidation penalty share each open position still owes:
-    ///         collected as far as the loss room allows when each penalty episode ends (the rest
-    ///         stays owed while the position is open) and settled at the latest when the position
-    ///         closes. The only record of an owed penalty share.
+    ///         collected as far as the loss room allows when each penalty episode ends, from free
+    ///         collateral only while the position stays open (the rest stays owed), and settled at
+    ///         the latest when the position closes. The only record of an owed penalty share.
     mapping(address account => mapping(bytes32 marketId => uint256 units)) public liquidationPenaltyOwedUnits; // slot 27
     /// @dev Fraction of a token unit of each market's funding surplus share paid but not yet booked to
     ///      fundingSurplus (it is booked in whole units); held in the pot until it adds up to a unit.
@@ -350,7 +350,9 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
     /// @param amount The amount of the market's quote token to deposit, in token units.
     function depositMargin(bytes32 marketId, uint256 amount) external override nonReentrant {
         // Every position on the market's quote token is settled first, so the penalty episode this
-        // top-up may close collects its owed share against the backing their funding leaves.
+        // top-up may close collects its owed share against the backing their funding leaves. The
+        // position stays open, so the share is paid from free collateral only and the top-up keeps
+        // its margin (ClearingHouseLiquidation._endPenaltyEpisode).
         _settleAccountFunding(msg.sender, marketId, 1);
         if (!(amount > 0)) revert AmountZero();
         if (positions[msg.sender][marketId].size == 0) revert NoPosition();

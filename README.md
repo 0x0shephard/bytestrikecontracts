@@ -493,17 +493,36 @@ Flow:
    A call that leaves size open collects only the keeper's half of its penalty; the protocol's
    half stays owed on the position until the episode ends, so the account's collateral first
    covers the loss of the later calls and the insurance fund never pays for loss that half would
-   have covered. At the end of the episode the owed half is collected (free collateral, then
-   surplus margin) up to what the loss room of step 6 allows. While the position stays open,
-   nothing of it is ever forgiven: what the room or the collection leaves stays owed on the
-   position for its next episode end (a top-up, a settlement of its market, the owner's next
-   trade or withdrawal, a liquidation that leaves it healthy). The room counts the open
-   positions' losses at their fill bound, which may never be realized, so forgiving what it cannot pay at one moment would let
-   whoever picks that moment (the owner's top-up, anyone's `settleFunding`) decide what the
-   protocol receives. A public `settleFunding(marketId, account)` collects only from free
-   collateral (never from margin), and only once no position on the quote token carries funding
-   debt; the rest waits. A share can be forgiven in exactly two cases, both when its position
-   closes:
+   have covered. At the end of the episode the owed half is collected up to what the loss room of
+   step 6 allows. While the position stays open (the episode ends with a top-up that cures it, a
+   settlement of its market, the owner's next trade or withdrawal, or a liquidation that leaves it
+   healthy), its share is collected from free collateral only, net of the other shares owed on
+   the quote token: no margin is released for it, neither from the position itself nor from the
+   account's other positions, so a curing top-up (addMargin, depositMargin) keeps all the margin
+   it added. Nothing of it is ever forgiven while the position stays open: what free collateral,
+   the room or the collection leaves stays owed on the position for its next episode end. The
+   room counts the open positions' losses at their fill bound, which may never be realized, so
+   forgiving what it cannot pay at one moment would let whoever picks that moment (the owner's
+   top-up, anyone's `settleFunding`) decide what the protocol receives. A public
+   `settleFunding(marketId, account)` also collects only once no position on the quote token
+   carries funding debt; the rest waits. A share left owed longer this way is collected when the
+   position closes, and can then be forgiven in the cases below.
+   Margin is released from the account's open positions on the quote token (their surplus above
+   maintenance and their penalty floor; the margin released stays in the balance as free
+   collateral) only in these cases:
+     - when a position closes (a voluntary close of the whole position or a liquidation that
+       closes it), its share is collected from free collateral, then from the other open
+       positions' surplus margin;
+     - when a liquidation charges its penalty, what free collateral (net of the owed units) does
+       not cover is released from the other positions' surplus margin, then taken from the
+       liquidated position's margin; while size stays open the release also covers what an
+       underbacked balance (worth less than the reserved margin) is short of it;
+     - when a liquidation pays its keeper, what free collateral above the owed units does not
+       cover is released from the surplus margin of any open position on the quote token, the
+       liquidated one included, sized so the owed units stay free collateral afterwards.
+   On an underbacked account the last two, and the collection at a close, can release more
+   margin than they pay out, also when nothing is paid. A share can be forgiven in exactly two
+   cases, both when its position closes:
      - a voluntary close of the account's last open position on the quote token. Its share is
        settled after the trade has realized the position's PnL and released its margin, so no
        margin is reserved on the balance and no other share is owed in it: every unit of the
@@ -537,8 +556,8 @@ Flow:
    The owed protocol share is the only penalty state that outlives a liquidation call. It is held
    as token units only (`liquidationPenaltyOwedUnits(account, marketId)`), on an open position
    only: no value is stored with it, it never moves to another market, and it is collected when
-   the position's episode ends (as far as the room allows), at the latest when the position
-   closes. The keeper's share is never owed: it is paid in the liquidation call or not at all (step 6),
+   the position's episode ends (as far as the room allows, and from free collateral only while
+   the position stays open), at the latest when the position closes. The keeper's share is never owed: it is paid in the liquidation call or not at all (step 6),
    and only from the balance above the room and every owed share on the quote token: neither the
    free collateral nor the siblings' surplus margin drawn for it may take an owed unit, and
    surplus margin drawn while the owed units are not all free goes to them first (they become free

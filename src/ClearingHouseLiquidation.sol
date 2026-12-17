@@ -160,6 +160,10 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
         // never takes what the booked share needed and the close then forgives.
         bool early = position.size == 0 && liquidationPenaltyOwedUnits[account][marketId] != 0;
         if (early) _endPenaltyEpisode(account, marketId, 0, m, room, routeUnits);
+        // What free collateral above the owed units cannot pay is released from the surplus margin
+        // of any open position on the quote token, this one included (_collectQuote); on an
+        // underbacked account the release can exceed what the keeper receives, and stays in the
+        // balance as free collateral.
         if (liqIncentiveInQuote != 0) {
             _collectQuote(
                 account,
@@ -185,7 +189,8 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
         }
 
         // The episode ends once the position is healthy again (or closed): the protocol's owed share is
-        // collected as far as the room allows (the rest stays owed while size stays open) and the
+        // collected as far as the room allows (from free collateral only, the rest staying owed, while
+        // size stays open) and the
         // next episode gets a full cap. A call that closes the position passes its own share's units
         // here instead of booking them (_chargeLiquidationPenalty); what cannot be collected now is
         // forgiven with the position (_endPenaltyEpisode).
@@ -486,8 +491,14 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
     ///      forgiving what it cannot pay at one moment would let whoever chooses that moment (the
     ///      owner's top-up, anyone's settlement) decide what the protocol receives; keeping it owed
     ///      makes the total the protocol receives independent of the order of cures, rescues and
-    ///      settlements. A public settlement (`kind` 1) collects only from free collateral, never
-    ///      from margin, and `kind` 2 (funding debt left) collects nothing.
+    ///      settlements. An open position's share (any `kind` that leaves it open: a top-up, a
+    ///      settlement, the owner's trade or withdrawal, a liquidation that cures it) and a public
+    ///      settlement (`kind` 1) are collected only from free collateral net of the other owed
+    ///      shares, never from margin: no margin is released for them, neither from the position
+    ///      itself nor from its siblings, so a curing top-up keeps its margin. `kind` 2 (funding
+    ///      debt left) collects nothing. Only a closing position's share draws surplus margin (from
+    ///      the open siblings, _collectQuote); a liquidation's penalty charge and keeper payment
+    ///      also draw it (_chargeLiquidationPenalty, liquidate).
     ///      A position that closes ends its episode with the close and never keeps a share:
     ///      - a voluntary close of the whole position (`kind` 3, ClearingHouseLogic._applyTrade, run
     ///        after the trade has realized its PnL, released its margin and left the active markets)
@@ -546,8 +557,10 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
             if (!room.known) room = _lossRoom(account, m.quoteToken);
             if (room.need != type(uint256).max && (_quoteOracleLive(m.quoteToken) || (kind == 3 && !mustPay))) {
                 units = owed;
-                // A public settlement pays only from free collateral (net of the other owed shares).
-                if (kind == 1) {
+                // A position that stays open (and any public settlement) pays only from free
+                // collateral net of the other owed shares, so no margin is released for it, not even
+                // from the position itself (a curing top-up keeps its margin); the rest stays owed.
+                if (kind == 1 || !closing) {
                     uint256 free = _unowedFreeUnits(
                         account, m.quoteToken, _owedUnits(account, m.quoteToken, marketId) - booked
                     );
@@ -740,6 +753,9 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
     ///         share (owed per _endPenaltyEpisode) for market `m`'s fee router, and
     ///         returns the units collected.
     /// @dev Free collateral first, then surplus margin on the account's positions (_collectQuote).
+    ///      For a position that stays open _endPenaltyEpisode passes at most the free collateral net
+    ///      of the other owed shares, so no margin is drawn; only a closing position's share draws
+    ///      surplus margin, from the open siblings.
     ///      The caller has already cleared the share's owed units, and decides what becomes of the
     ///      part not collected: it is protocol income, never insured, socialized or owed by anyone
     ///      else.

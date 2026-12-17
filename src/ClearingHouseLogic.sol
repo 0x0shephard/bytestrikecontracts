@@ -443,7 +443,8 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
         }
 
         // A voluntary close ends the healthy position's penalty episode before the trade
-        // (settleAccountFunding), collecting its owed share; what the room left there stays owed.
+        // (settleAccountFunding), collecting what free collateral pays of its owed share; the rest
+        // stays owed.
         // The close's own episode end (`kind` 3) runs once the trade has realized the position's PnL
         // and released its margin: while the account holds another open position on the quote token
         // the share must be collected in full (PenaltyShareNotCovered otherwise); the account's last
