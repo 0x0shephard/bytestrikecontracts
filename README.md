@@ -1420,7 +1420,12 @@ non-privileged seed wallets (`SEED_LONG_PK`, `SEED_SHORT_PK`) from the environme
   A budgeted transfer of a token without a surcharge goes through whole and runs no probe, so
   `test_LiquidationGas` (no insurance draw) is unchanged. An insurance payout is one budgeted
   transfer and nothing else: a token without a surcharge, or a surcharge that fits, goes through
-  whole on the first try with no probe, and donations, fees and surplus run no probe at all. Under a
+  whole on the first try with no probe, and the fund's own bookkeeping of donations, fees and surplus
+  runs no probe at all. The transfers that bring a fee share or a funding surplus to the fund are
+  budgeted transfers like any other: under a sender-surcharge token, a market's funding surplus swept
+  out of the vault (`sweepFundingSurplus`, through `CollateralVault::withdrawWithin`) and a fee share
+  that does not fit the router's balance (`FeeRouter`) are sized by probes when their whole does not
+  fit. Under a
   sender-surcharge token whose whole does not fit, the payout is sized by probes like any budgeted
   transfer: roughly 5,000 to 35,000 gas more per probe, depending on the token, with at most 26
   probes per part and three parts. No probe is ever sent above the holder's balance on purpose. In the draining-liquidation gas test (a surcharge token throughout), a
