@@ -1429,7 +1429,10 @@ non-privileged seed wallets (`SEED_LONG_PK`, `SEED_SHORT_PK`) from the environme
 - **Supported quote tokens.** A market's quote token must be one of: a plain ERC20 that moves exactly
   the amount asked (USDC, WETH and the like), or one that also takes a sender surcharge that does not
   shrink as the amount grows (flat, proportional, both, rounded either way) and reports a shortage
-  with OpenZeppelin 5's `ERC20InsufficientBalance` naming the sender. Sender-surcharge dust
+  with OpenZeppelin 5's `ERC20InsufficientBalance` naming the sender, and only for a real shortage of
+  the sender's balance: a token that also reports a freeze, a partly frozen or locked balance, or any
+  other restriction with that error is not supported, because the protocol reads that error as the
+  balance being short and would pay less instead of reverting. Sender-surcharge dust
   auto-zeroing (a payout of a balance too small to send anything out of pays 0) and paying what fits
   where a surcharge's rounding leaves the last units in doubt rely on that error. Other surcharge
   tokens (a shortage reported with the token's own message, by returning false, or with no data) are
