@@ -517,17 +517,36 @@ Flow:
    A call that leaves size open collects only the keeper's half of its penalty; the protocol's
    half stays owed on the position until the episode ends, so the account's collateral first
    covers the loss of the later calls and the insurance fund never pays for loss that half would
-   have covered. At the end of the episode the owed half is collected (free collateral, then
-   surplus margin) up to what the loss room of step 6 allows. While the position stays open,
-   nothing of it is ever forgiven: what the room or the collection leaves stays owed on the
-   position for its next episode end (a top-up, a settlement of its market, the owner's next
-   trade or withdrawal, a liquidation that leaves it healthy). The room counts the open
-   positions' losses at their fill bound, which may never be realized, so forgiving what it cannot pay at one moment would let
-   whoever picks that moment (the owner's top-up, anyone's `settleFunding`) decide what the
-   protocol receives. A public `settleFunding(marketId, account)` collects only from free
-   collateral (never from margin), and only once no position on the quote token carries funding
-   debt; the rest waits. A share can be forgiven in exactly two cases, both when its position
-   closes:
+   have covered. At the end of the episode the owed half is collected up to what the loss room of
+   step 6 allows. While the position stays open (the episode ends with a top-up that cures it, a
+   settlement of its market, the owner's next trade or withdrawal, or a liquidation that leaves it
+   healthy), its share is collected from free collateral only, net of the other shares owed on
+   the quote token: no margin is released for it, neither from the position itself nor from the
+   account's other positions, so a curing top-up (addMargin, depositMargin) keeps all the margin
+   it added. Nothing of it is ever forgiven while the position stays open: what free collateral,
+   the room or the collection leaves stays owed on the position for its next episode end. The
+   room counts the open positions' losses at their fill bound, which may never be realized, so
+   forgiving what it cannot pay at one moment would let whoever picks that moment (the owner's
+   top-up, anyone's `settleFunding`) decide what the protocol receives. A public
+   `settleFunding(marketId, account)` also collects only once no position on the quote token
+   carries funding debt; the rest waits. A share left owed longer this way is collected when the
+   position closes, and can then be forgiven in the cases below.
+   Margin is released from the account's open positions on the quote token (their surplus above
+   maintenance and their penalty floor; the margin released stays in the balance as free
+   collateral) only in these cases:
+     - when a position closes (a voluntary close of the whole position or a liquidation that
+       closes it), its share is collected from free collateral, then from the other open
+       positions' surplus margin;
+     - when a liquidation charges its penalty, what free collateral (net of the owed units) does
+       not cover is released from the other positions' surplus margin, then taken from the
+       liquidated position's margin; while size stays open the release also covers what an
+       underbacked balance (worth less than the reserved margin) is short of it;
+     - when a liquidation pays its keeper, what free collateral above the owed units does not
+       cover is released from the surplus margin of any open position on the quote token, the
+       liquidated one included, sized so the owed units stay free collateral afterwards.
+   On an underbacked account the last two, and the collection at a close, can release more
+   margin than they pay out, also when nothing is paid. A share can be forgiven in exactly two
+   cases, both when its position closes:
      - a voluntary close of the account's last open position on the quote token. Its share is
        settled after the trade has realized the position's PnL and released its margin, so no
        margin is reserved on the balance and no other share is owed in it: every unit of the
@@ -546,6 +565,12 @@ Flow:
    can always reduce the position without this check, down to 1 base unit (a position owing a
    share is exempt from minPositionSize on closePosition, and keeps the share on the remainder),
    top up any position, deposit, or close the other positions first; a liquidation is never blocked by it.
+   On an underbacked account (the balance worth less than the reserved margin, e.g. the quote token
+   below par) the margin such a close releases first goes to back the other positions, and since an
+   open position's share is collected from free collateral only (so a top-up keeps its margin), this
+   close can revert although the balance holds the share's units. Reducing to 1 base unit does not
+   avoid it, because the last close is the same close; depositing enough to back the other positions
+   again, or closing them first, does.
    The owed units stay in the balance meanwhile, counted as units: no voluntary trade's realized
    loss or fee, no withdrawal and no funding or holding-fee debit ever moves more than the units
    of the balance beyond them (`_capUnits`, `_spendableUnits`, the withdrawal's unit check), also
@@ -561,8 +586,8 @@ Flow:
    The owed protocol share is the only penalty state that outlives a liquidation call. It is held
    as token units only (`liquidationPenaltyOwedUnits(account, marketId)`), on an open position
    only: no value is stored with it, it never moves to another market, and it is collected when
-   the position's episode ends (as far as the room allows), at the latest when the position
-   closes. The keeper's share is never owed: it is paid in the liquidation call or not at all (step 6),
+   the position's episode ends (as far as the room allows, and from free collateral only while
+   the position stays open), at the latest when the position closes. The keeper's share is never owed: it is paid in the liquidation call or not at all (step 6),
    and only from the balance above the room and every owed share on the quote token: neither the
    free collateral nor the siblings' surplus margin drawn for it may take an owed unit, and
    surplus margin drawn while the owed units are not all free goes to them first (they become free
@@ -1444,7 +1469,12 @@ non-privileged seed wallets (`SEED_LONG_PK`, `SEED_SHORT_PK`) from the environme
   A budgeted transfer of a token without a surcharge goes through whole and runs no probe, so
   `test_LiquidationGas` (no insurance draw) is unchanged. An insurance payout is one budgeted
   transfer and nothing else: a token without a surcharge, or a surcharge that fits, goes through
-  whole on the first try with no probe, and donations, fees and surplus run no probe at all. Under a
+  whole on the first try with no probe, and the fund's own bookkeeping of donations, fees and surplus
+  runs no probe at all. The transfers that bring a fee share or a funding surplus to the fund are
+  budgeted transfers like any other: under a sender-surcharge token, a market's funding surplus swept
+  out of the vault (`sweepFundingSurplus`, through `CollateralVault::withdrawWithin`) and a fee share
+  that does not fit the router's balance (`FeeRouter`) are sized by probes when their whole does not
+  fit. Under a
   sender-surcharge token whose whole does not fit, the payout is sized by probes like any budgeted
   transfer: roughly 5,000 to 35,000 gas more per probe, depending on the token, with at most 26
   probes per part and three parts. No probe is ever sent above the holder's balance on purpose. In the draining-liquidation gas test (a surcharge token throughout), a
@@ -1453,7 +1483,10 @@ non-privileged seed wallets (`SEED_LONG_PK`, `SEED_SHORT_PK`) from the environme
 - **Supported quote tokens.** A market's quote token must be one of: a plain ERC20 that moves exactly
   the amount asked (USDC, WETH and the like), or one that also takes a sender surcharge that does not
   shrink as the amount grows (flat, proportional, both, rounded either way) and reports a shortage
-  with OpenZeppelin 5's `ERC20InsufficientBalance` naming the sender. Sender-surcharge dust
+  with OpenZeppelin 5's `ERC20InsufficientBalance` naming the sender, and only for a real shortage of
+  the sender's balance: a token that also reports a freeze, a partly frozen or locked balance, or any
+  other restriction with that error is not supported, because the protocol reads that error as the
+  balance being short and would pay less instead of reverting. Sender-surcharge dust
   auto-zeroing (a payout of a balance too small to send anything out of pays 0) and paying what fits
   where a surcharge's rounding leaves the last units in doubt rely on that error. Other surcharge
   tokens (a shortage reported with the token's own message, by returning false, or with no data) are

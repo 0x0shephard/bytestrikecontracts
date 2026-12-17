@@ -117,9 +117,12 @@ interface ICollateralVault {
     ///         balance is debited at most `budget`, a sender-side surcharge of the token included
     ///         (CH only). Used for the protocol's own withdrawals, which hold exactly what they send.
     ///         With `user` 0 it sends tokens the vault holds for no account (a market's funding
-    ///         surplus, booked by the clearing house) and debits no balance. A surcharge never makes
-    ///         it revert: it sends less, or nothing (received and debited 0), and the caller keeps
-    ///         the rest of `budget` booked.
+    ///         surplus, booked by the clearing house) and debits no balance. Under a supported quote
+    ///         token (a plain token, or a sender-surcharge token that reports a shortage with
+    ///         OpenZeppelin 5's ERC20InsufficientBalance naming the vault) a surcharge never makes it
+    ///         revert: it sends less, or nothing (received and debited 0), and the caller keeps the
+    ///         rest of `budget` booked. A surcharge token that reports a shortage with its own message
+    ///         can still make it revert where no transfer that goes through proves what fits.
     /// @return received Actual amount received by destination.
     /// @return debited What the user's balance was debited: the amount sent plus any surcharge.
     function withdrawWithin(address user, address token, uint256 budget, address to)

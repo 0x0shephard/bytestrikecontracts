@@ -882,8 +882,11 @@ abstract contract CutoverBase is Script {
     ///         apart from the retiring keys); ORACLE_PUBLISHER must differ from ORACLE_ADMIN_MULTISIG too.
     ///         A CuOracle refuses to start an ownership transfer while its owner is the anchor publisher or
     ///         a publisher, or while the anchor publisher is its only publisher, so any of these would leave
-    ///         ORACLE_ADMIN_MULTISIG unable to hand the oracle on after the cutover (and the CuOracle now
-    ///         refuses such an owner outright).
+    ///         ORACLE_ADMIN_MULTISIG unable to hand the oracle on after the cutover. The CuOracle itself
+    ///         refuses only an owner that holds the publisher role (transferOwnership and
+    ///         acceptOwnership); an anchor publisher without that role can become owner, and its own
+    ///         transfer then reverts until another anchor publisher has accepted, so the script keeps
+    ///         the three keys apart.
     function anchorPublisherOf(Config memory c) public pure returns (address a) {
         a = c.anchorPublisher;
         require(a != address(0), "ORACLE_ANCHOR_PUBLISHER not set");

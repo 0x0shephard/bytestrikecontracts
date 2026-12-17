@@ -106,11 +106,12 @@ contract ClearingHouseFunding is ClearingHouseLogicBase {
     ///      left carrying funding debt are
     ///      settled again afterwards with the free collateral left at the end. A credit in another
     ///      market is reserved as that market's margin and does not pay the debt (finding 61).
-    ///      Ending an episode collects the protocol's owed share as far as the loss room allows
-    ///      (an open position keeps the rest owed), which funding debits leave alone until then. In
-    ///      modes 0 and 1 the two steps feed each other: margin a collection draws or a share it
-    ///      clears can change what a debt can use, and a paid debt can make a position healthy, whose
-    ///      episode must then end. They are repeated until a round ends no episode and
+    ///      Ending an episode collects the protocol's owed share as far as the loss room allows,
+    ///      from free collateral only (net of the other owed shares) for a position that stays open,
+    ///      so no margin is released for it; the position keeps the rest owed, which funding debits
+    ///      leave alone until then. In modes 0 and 1 the two steps feed each other: a share a
+    ///      collection clears can change what a debt can use, and a paid debt can make a position
+    ///      healthy, whose episode must then end. They are repeated until a round ends no episode and
     ///      pays no debt (a further round needs an episode ended or a debt paid in the round before,
     ///      bounded by the active markets), so no healthy position the mode covers is left with its
     ///      episode open. A public settlement (mode 2) must change nothing
