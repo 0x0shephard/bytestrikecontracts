@@ -477,12 +477,16 @@ Flow:
    penalty = min(notional * liquidationPenaltyBps / 10000, penaltyCap * filled / sizeRef)
    where sizeRef (PositionView.liquidationSizeRef) is the absolute size the position had at its
    first liquidation since its owner last traded it (openPosition or closePosition). The cap is
-   shared out over that size in proportion to what each call fills, so all the liquidations
-   between two trades of the owner pay at most penaltyCap together: a liquidation split over
+   shared out over that size in proportion to what each call fills, so while penaltyCap is
+   unchanged all the liquidations between two trades of the owner pay at most penaltyCap
+   together: a liquidation split over
    several calls pays no more than one done at once, and a position that recovers and becomes
    liquidatable again pays the share of the cap left for the size it still has, whether or not
    anyone settled it while it was healthy (no caller can change a penalty by choosing when to
-   settle). Only the owner's next trade starts a new sizeRef. The episode's running total
+   settle). Only the owner's next trade starts a new sizeRef. Each call uses the penaltyCap in
+   force when it runs, and setRiskParams does not re-base the shares earlier calls paid, so if the
+   owner lowers or sets the cap between two calls, the total for that episode can exceed the new
+   cap (the calls before the change paid their share of the old cap, or no cap). The episode's running total
    (PositionView.liquidationPenaltyCharged) is kept for reference and resets once the position is
    no longer liquidatable, at the first of: a liquidation that leaves it healthy or closed, a
    top-up (addMargin, depositMargin) that cures it, the settlement before the account opens or

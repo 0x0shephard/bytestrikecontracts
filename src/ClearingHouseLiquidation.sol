@@ -366,9 +366,12 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
         uint256 charged = position.liquidationPenaltyCharged;
         if (rp.penaltyCap > 0) {
             // penaltyCap is shared out over the size the position had at its first liquidation since
-            // its owner last traded it, in proportion to the size each call fills: the liquidations
-            // between two trades of the owner pay at most penaltyCap together, however a keeper
-            // splits them and whether or not the position became healthy in between unobserved.
+            // its owner last traded it, in proportion to the size each call fills: while penaltyCap is
+            // unchanged, the liquidations between two trades of the owner pay at most penaltyCap
+            // together, however a keeper splits them and whether or not the position became healthy in
+            // between unobserved. Each call applies the cap in force when it runs and setRiskParams
+            // does not re-base the shares already paid, so a cap changed between calls bounds only the
+            // calls after the change (their share of the new cap), and the total can exceed the new cap.
             uint256 ref = position.liquidationSizeRef;
             if (ref == 0) {
                 ref = absSizeBefore;
