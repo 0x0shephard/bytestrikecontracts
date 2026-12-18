@@ -74,7 +74,9 @@ contract UpdatableETHOracle is IOracle, IOracleHistory, IIndexSource, HandoverOw
     /// @dev A handover freezes the owner's own publishing, so a publisher other than the owner must be
     ///      named first. An owner that is also the publisher (the deployer default) would keep publishing
     ///      through the window as the publisher, so a transfer from it is refused too (PublisherIsOwner),
-    ///      as CuOracle refuses an owner holding the publisher role.
+    ///      as CuOracle refuses to transfer from an owner holding the publisher role. Unlike CuOracle, the
+    ///      publisher may accept ownership; it then cannot hand the oracle on until it names another
+    ///      publisher, which it can do only once no transfer is pending or cooling down.
     function _requirePublishingSurvivesHandover() internal view override {
         address p = publisher;
         if (p == address(0)) revert NotPublisher();

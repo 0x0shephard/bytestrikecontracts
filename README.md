@@ -1226,9 +1226,12 @@ non-privileged seed wallets (`SEED_LONG_PK`, `SEED_SHORT_PK`) from the environme
   the cutover names on every `MultiAssetOracle` / `UpdatableETHOracle`) keep publishing through the
   window. A `MultiAssetOracle` / `UpdatableETHOracle` refuses to start a transfer while its publisher
   is zero (`NotPublisher`) or is its owner (`PublisherIsOwner`, the deployer default), as a
-  `CuOracle` refuses an owner holding the publisher role, and its publisher cannot be changed while
-  the transfer is pending or cooling down, so the outgoing owner cannot keep publishing as the
-  publisher either. Each CuOracle's anchor publisher is `ORACLE_ANCHOR_PUBLISHER`, its own required variable: all three
+  `CuOracle` refuses to transfer from an owner holding the publisher role, and its publisher cannot
+  be changed while the transfer is pending or cooling down, so the outgoing owner cannot keep
+  publishing as the publisher either. Unlike a `CuOracle`, it lets its publisher accept ownership;
+  that owner then names another publisher before it can hand the oracle on. All three scripts stop
+  unless `ORACLE_PUBLISHER` differs from `ORACLE_ADMIN_MULTISIG` (`requireFreshKeys`), with or
+  without CuOracles. Each CuOracle's anchor publisher is `ORACLE_ANCHOR_PUBLISHER`, its own required variable: all three
   scripts stop at once unless it is set and differs from `ORACLE_ADMIN_MULTISIG` (a CuOracle cannot
   start a transfer while its owner is the anchor publisher, so the new owner could not hand the
   oracle on until another anchor publisher accepts) and from `ORACLE_PUBLISHER` (nor while the anchor publisher is its only publisher), and

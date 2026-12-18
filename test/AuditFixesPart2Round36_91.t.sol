@@ -5,6 +5,9 @@ import {Test} from "forge-std/Test.sol";
 import {HandoverOwnable} from "../src/Libraries/HandoverOwnable.sol";
 import {MultiAssetOracle} from "../src/Oracle/MultiAssetOracle.sol";
 import {UpdatableETHOracle} from "../src/Oracle/UpdatableETHOracle.sol";
+import {CutoverFixture} from "./utils/CutoverFixture.sol";
+import {CutoverBase} from "../script/CutoverBase.sol";
+import {MultisigKeyCutover} from "../script/MultisigKeyCutover.s.sol";
 
 /// @dev MultiAssetOracle and UpdatableETHOracle refuse to start an ownership transfer while their
 ///      publisher is the owner (the deployer default), so the outgoing owner can never keep publishing
@@ -128,5 +131,18 @@ contract Round36Finding91Test is Test {
         vm.prank(publisherKey);
         single.updatePrice(3e18);
         assertEq(single.getPrice(), 3e18);
+    }
+}
+
+/// @dev Every cutover script stops unless ORACLE_PUBLISHER differs from ORACLE_ADMIN_MULTISIG, also in
+///      a deployment without CuOracles: an index oracle whose owner is its publisher cannot be handed on.
+contract Round36Finding91CutoverTest is CutoverFixture {
+    function test_FreshKeysRefusePublisherAsOracleAdmin() public {
+        MultisigKeyCutover cutover = new MultisigKeyCutover();
+        CutoverBase.Config memory c = _config();
+        cutover.requireFreshKeys(c);
+        c.oraclePublisher = c.oracleAdmin;
+        vm.expectRevert(bytes("ORACLE_PUBLISHER is ORACLE_ADMIN_MULTISIG"));
+        cutover.requireFreshKeys(c);
     }
 }
