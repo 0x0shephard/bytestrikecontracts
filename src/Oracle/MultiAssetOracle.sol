@@ -15,9 +15,11 @@ interface IMarketRegistryAssetUse {
  * @notice Simple oracle that stores index prices for multiple assets with owner update capability
  * @dev Each asset is identified by a bytes32 assetId. Prices are stored in 1e18 format.
  *      Ownership moves in two steps (Ownable2Step) and cannot be renounced. Prices are written by the
- *      publisher (and by the owner while its levers are live). While a transfer is pending the outgoing
- *      owner can neither publish nor change anything (HandoverOwnable), and the publisher keeps
- *      publishing, so a handover never leaves the index stale.
+ *      publisher (and by the owner while its levers are live). A transfer starts only once a publisher
+ *      other than the owner is named (PublisherIsOwner), and the publisher cannot be changed while it is
+ *      pending or cooling down, so in that window the outgoing owner can neither publish nor change
+ *      anything (HandoverOwnable), and the publisher keeps publishing, so a handover never leaves the
+ *      index stale.
  */
 contract MultiAssetOracle is HandoverOwnable {
     // --- Errors ---
@@ -75,12 +77,15 @@ contract MultiAssetOracle is HandoverOwnable {
 
     /// @notice The price publisher, besides the owner. Its rights are not owner levers: it keeps
     ///         publishing while an ownership transfer is pending or cooling down, so a handover (or a
-    ///         mistyped one) never stops prices, while the outgoing owner cannot publish in that window.
-    ///         Starts as the deployer; the owner replaces it with setPublisher.
+    ///         mistyped one) never stops prices, while the outgoing owner cannot publish in that window:
+    ///         its own owner right to publish is frozen, and a transfer cannot start while the owner is
+    ///         also the publisher (PublisherIsOwner). Starts as the deployer; the owner replaces it with
+    ///         setPublisher before handing over.
     address public publisher;
 
     event PublisherSet(address indexed publisher);
     error NotPublisher();
+    error PublisherIsOwner();
 
     /// @dev The publisher, or the owner while its levers are live
     modifier onlyPublisher() {
@@ -88,9 +93,14 @@ contract MultiAssetOracle is HandoverOwnable {
         _;
     }
 
-    /// @dev A handover freezes the owner's own publishing, so a publisher must be named first
+    /// @dev A handover freezes the owner's own publishing, so a publisher other than the owner must be
+    ///      named first. An owner that is also the publisher (the deployer default) would keep publishing
+    ///      through the window as the publisher, so a transfer from it is refused too (PublisherIsOwner),
+    ///      as CuOracle refuses an owner holding the publisher role.
     function _requirePublishingSurvivesHandover() internal view override {
-        if (publisher == address(0)) revert NotPublisher();
+        address p = publisher;
+        if (p == address(0)) revert NotPublisher();
+        if (p == owner()) revert PublisherIsOwner();
     }
 
     /// @notice Names the price publisher (zero: the owner alone)
