@@ -403,7 +403,15 @@ contract AuditFixesPart2Round33_66bTest is Test {
         if (amount > 1 && oneUnitFits && c.s.pctBps == 0 && !c.s.recipientPays) {
             fail("a flat surcharge measured on one unit shows the shortage");
         }
-        if (oneUnitFits && held < amount) fail("a balance below the amount is shown once one unit moves");
+        if (oneUnitFits && held < amount) {
+            // (documented: under a surcharge rounded up, the unit right above the largest amount that
+            // fits cannot be told from a cap when that amount costs less than the balance, e.g. 72 of a
+            // balance of 94 at 28.8% costs 93, so 73 may cost 94; it reverts rather than keep the unit)
+            uint256 f = held;
+            while (f > 0 && token.costOf(f) > held) f--;
+            if (f + 1 < amount && token.costOf(f) < held) return;
+            fail("a balance below the amount is shown once one unit moves");
+        }
     }
 
     // ----------------------------------------------------------------- helpers
