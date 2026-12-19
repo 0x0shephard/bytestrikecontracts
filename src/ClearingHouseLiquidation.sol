@@ -211,7 +211,7 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
     }
 
     /// @notice Size and quote limit a liquidation trades: `size`, or the largest size whose average fill
-    ///         stays inside the fill bound (_maxLiquidationBase) when `size` reaches it, with
+    ///         stays inside the fill bound (_maxBandFillBase) when `size` reaches it, with
     ///         `amountLimit` scaled to the capped size so it keeps the same average price.
     /// @dev Step of liquidate, before the trade. Reverts if the mark is
     ///      outside the market's band around the index (_checkLiquidationMark) or nothing can be filled.
@@ -229,7 +229,10 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
     {
         IVAMM vamm = IVAMM(vammAddr);
         _checkLiquidationMark(marketId, closingLong, vamm.getMarkPrice(), riskPrice);
-        uint256 maxBase = _maxLiquidationBase(vamm, marketRiskParams[marketId], closingLong, riskPrice);
+        IClearingHouse.MarketRiskParams storage rp = marketRiskParams[marketId];
+        uint256 maxBase = _maxBandFillBase(
+            vamm, rp.mmrBps > rp.liquidationPenaltyBps ? rp.mmrBps - rp.liquidationPenaltyBps : 0, closingLong, riskPrice
+        );
         if (maxBase == 0) revert LiquidationPriceOutOfBand(vamm.getMarkPrice(), riskPrice);
         tradeSize = size;
         limit = amountLimit;
@@ -248,7 +251,7 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
     /// @dev Stops an attacker from pushing the vAMM price just before a liquidation to turn the
     ///      victim's loss into bad debt. Only the side that hurts the protocol is checked: a mark below
     ///      the index when closing a long, or above it when closing a short. The close's own price
-    ///      impact is bounded separately by capping the filled size (_maxLiquidationBase).
+    ///      impact is bounded separately by capping the filled size (_maxBandFillBase).
     function _checkLiquidationMark(
         bytes32 marketId,
         bool closingLong,
@@ -264,45 +267,6 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
             uint256 ceilPx = Calculations.mulDiv(indexPriceX18, BPS_DENOMINATOR + band, BPS_DENOMINATOR);
             if (markPriceX18 > ceilPx) revert LiquidationPriceOutOfBand(markPriceX18, indexPriceX18);
         }
-    }
-
-    /// @notice Largest base size a liquidation can close from the current vAMM reserves with its
-    ///         average fill no worse than index * (1 - d) closing a long, or index * (1 + d) closing
-    ///         a short, where d = mmrBps - liquidationPenaltyBps.
-    /// @dev Bounds the close's own price impact, so a position at the maintenance edge always keeps
-    ///      enough margin for its loss and the penalty. Constant product with no swap fee (the vAMM
-    ///      fee is fixed at 0): selling dx fills at y / (x + dx), buying dx at y / (x - dx). The size
-    ///      allows for the vAMM's rounding of the quote, so the executed quote itself meets the bound.
-    function _maxLiquidationBase(IVAMM vamm, IClearingHouse.MarketRiskParams memory rp, bool closingLong, uint256 indexPriceX18)
-        internal
-        view
-        returns (uint256)
-    {
-        uint256 d = rp.mmrBps > rp.liquidationPenaltyBps ? rp.mmrBps - rp.liquidationPenaltyBps : 0;
-        (uint256 x, uint256 y) = vamm.getReserves();
-        // `edge` is the base reserve at which the unrounded average fill meets the bound price.
-        uint256 boundPx;
-        uint256 edge;
-        uint256 maxBase;
-        if (closingLong) {
-            boundPx = Calculations.mulDivRoundingUp(indexPriceX18, BPS_DENOMINATOR - d, BPS_DENOMINATOR);
-            edge = Calculations.mulDiv(y, 1e18, boundPx);
-            maxBase = edge > x ? edge - x : 0;
-        } else {
-            boundPx = Calculations.mulDiv(indexPriceX18, BPS_DENOMINATOR + d, BPS_DENOMINATOR);
-            edge = Calculations.mulDivRoundingUp(y, 1e18, boundPx);
-            maxBase = x > edge ? x - edge : 0;
-        }
-        if (maxBase == 0) return 0;
-        // The vAMM rounds the quote against the trader (a sale's output down, a purchase's input up),
-        // and the bound in quote is rounded the other way, so the size is cut by enough base to gain
-        // two quote wei on the bound: stepping the reserve k wei back from the edge gains
-        // k * boundPx / 1e18 per unit of the remaining size, and k = ceil(8e18 * edge / (boundPx * maxBase))
-        // + 1 gains 2 * (edge + k) / (maxBase - k) while k <= maxBase / 2 and k <= edge. A size too
-        // small to give that up is dust and is not filled.
-        uint256 k = Calculations.mulDivRoundingUp(8e18, edge, boundPx * maxBase) + 1;
-        if (k > maxBase / 2 || k > edge) return 0;
-        return maxBase - k;
     }
 
     /// @notice Reverts while liquidations of positions on `quoteToken` wait for traders to top up:
@@ -605,7 +569,7 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
     ///      if liquidated now, plus their funding debt and their pending (unsettled) funding debits;
     ///      unrealized profits are not counted against the losses. Each position's loss is taken at
     ///      its liquidation fill bound, the index moved against it by mmrBps - liquidationPenaltyBps
-    ///      (_maxLiquidationBase): a fill capped by that bound leaves its remainder to later calls
+    ///      (_maxBandFillBase): a fill capped by that bound leaves its remainder to later calls
     ///      that may fill as far from the index, so a share paid now must leave room for that loss,
     ///      not only the loss at the index. A penalty share (keeper's or protocol's) is paid only
     ///      from the balance above this, so it never comes out of collateral those losses need, which

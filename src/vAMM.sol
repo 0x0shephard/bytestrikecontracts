@@ -236,11 +236,14 @@ contract vAMM is Initializable, UUPSUpgradeable, HandoverOwnableUpgradeable, IVA
 		return _sellBase(baseAmount, minQuoteOut, true);
 	}
 
-	/// @notice Closes a liquidated position: buys (`buy`) or sells `baseAmount` of base, ignoring the
-	///         reserve floors, so a trade that parks a reserve on its floor cannot block liquidations.
+	/// @notice Closes a position through the reserve floors: buys (`buy`) or sells `baseAmount` of base,
+	///         ignoring the floors, so a reserve parked on its floor cannot block a liquidation or a close.
 	/// @dev ClearingHouse-only. ClearingHouse.liquidate caps the size so the average fill stays within
-	///      mmrBps - liquidationPenaltyBps of the index (_maxLiquidationBase), which bounds how far the
-	///      reserves can move. The floors still clamp every other trade.
+	///      mmrBps - liquidationPenaltyBps of the index, and a position reduction (closePosition, or the
+	///      closing swap of a flip) only uses it when a fill inside the market's price band around the
+	///      index (never wider than that) would cross a floor, capped to that band
+	///      (ClearingHouseLogicBase._maxBandFillBase), which bounds how far the reserves can move. The
+	///      floors still clamp every trade that adds exposure.
 	/// @param amountLimit maxQuoteIn when buying, minQuoteOut when selling; 0 = no limit.
 	function liquidationSwap(
 		bool buy,
@@ -1031,9 +1034,11 @@ contract vAMM is Initializable, UUPSUpgradeable, HandoverOwnableUpgradeable, IVA
 	}
 
 	/// @notice Sets minimum reserve thresholds to prevent reserve depletion
-	/// @dev Each floor may be at most MAX_FLOOR_BPS (half) of the live reserve, so a floor never sits at
-	///      or just under a reserve and blocks closes and liquidations on one side. A rescue sets the
-	///      floors after resetReserves, not before.
+	/// @dev Each floor may be at most MAX_FLOOR_BPS (half) of the live reserve when it is set. Later trades
+	///      and index moves can still bring a reserve down to its floor, so closes and liquidations do not
+	///      rely on that room: both trade through the floors within an index band (liquidationSwap). The
+	///      floors only clamp trades that add exposure. A rescue sets the floors after resetReserves,
+	///      not before.
 	/// @param minBase_ Minimum base reserve (1e18 units)
 	/// @param minQuote_ Minimum quote reserve (1e18 units)
 	function setMinReserves(uint256 minBase_, uint256 minQuote_) external onlyActiveOwner {

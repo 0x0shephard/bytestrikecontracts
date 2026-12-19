@@ -928,6 +928,46 @@ abstract contract ClearingHouseLogicBase {
 
     // Shared by ClearingHouseViews and ClearingHouseLiquidation.
 
+    /// @notice Largest base size a close can trade from the current vAMM reserves with its average
+    ///         fill no worse than index * (1 - d) closing a long, or index * (1 + d) closing a short.
+    /// @dev A liquidation passes d = mmrBps - liquidationPenaltyBps, so a position at the maintenance
+    ///      edge always keeps enough margin for its loss and the penalty
+    ///      (ClearingHouseLiquidation._liquidationFill); a voluntary close that crosses a reserve
+    ///      floor passes the market's price band (ClearingHouseViews.fillOpen). Constant product with no swap fee (the vAMM
+    ///      fee is fixed at 0): selling dx fills at y / (x + dx), buying dx at y / (x - dx). The size
+    ///      allows for the vAMM's rounding of the quote, so the executed quote itself meets the bound.
+    function _maxBandFillBase(IVAMM vamm, uint256 d, bool closingLong, uint256 indexPriceX18)
+        internal
+        view
+        returns (uint256)
+    {
+        (uint256 x, uint256 y) = vamm.getReserves();
+        // `edge` is the base reserve at which the unrounded average fill meets the bound price.
+        uint256 boundPx;
+        uint256 edge;
+        uint256 maxBase;
+        if (closingLong) {
+            boundPx = Calculations.mulDivRoundingUp(indexPriceX18, BPS_DENOMINATOR - d, BPS_DENOMINATOR);
+            edge = Calculations.mulDiv(y, 1e18, boundPx);
+            maxBase = edge > x ? edge - x : 0;
+        } else {
+            boundPx = Calculations.mulDiv(indexPriceX18, BPS_DENOMINATOR + d, BPS_DENOMINATOR);
+            edge = Calculations.mulDivRoundingUp(y, 1e18, boundPx);
+            maxBase = x > edge ? x - edge : 0;
+        }
+        if (maxBase == 0) return 0;
+        // The vAMM rounds the quote against the trader (a sale's output down, a purchase's input up),
+        // and the bound in quote is rounded the other way, so the size is cut by enough base to gain
+        // two quote wei on the bound: stepping the reserve k wei back from the edge gains
+        // k * boundPx / 1e18 per unit of the remaining size, and k = ceil(8e18 * edge / (boundPx * maxBase))
+        // + 1 gains 2 * (edge + k) / (maxBase - k) while k <= maxBase / 2 and k <= edge. A size too
+        // small to give that up is dust and is not filled.
+        uint256 k = Calculations.mulDivRoundingUp(8e18, edge, boundPx * maxBase) + 1;
+        if (k > maxBase / 2 || k > edge) return 0;
+        return maxBase - k;
+    }
+
+
     /// @dev Effective liquidation price band of a market (ClearingHouse.liquidationPriceBandBps).
     function _bandBps(bytes32 marketId) internal view returns (uint256) {
         uint256 band = _liquidationPriceBandBps[marketId];
