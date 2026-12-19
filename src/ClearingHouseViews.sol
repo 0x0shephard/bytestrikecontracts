@@ -548,7 +548,8 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
     /// @dev Largest base amount a fee-free constant product swap on reserves (x, y) can buy (`buy`) or
     ///      sell with the mark y / x after it no worse than index * (1 + band) buying, or
     ///      index * (1 - band) selling: the base reserve stays at least sqrt(x * y / bound) buying, at
-    ///      most that selling, kept two wei inside for the vAMM's rounding of the quote. 0 when the
+    ///      most that selling, kept inside it by enough wei for the vAMM's rounding of the quote
+    ///      (two selling; ceil(1e18 / bound) + 2 buying, where the quote paid rounds up). 0 when the
     ///      mark is already past the bound.
     function _maxBandMarkBase(uint256 x, uint256 y, uint256 band, bool buy, uint256 indexX18)
         internal
@@ -557,7 +558,11 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
     {
         if (buy) {
             uint256 hi = Calculations.mulDiv(indexX18, BPS_DENOMINATOR + band, BPS_DENOMINATOR);
-            uint256 xMin = Calculations.sqrt(Calculations.mulDivRoundingUp(x, y * 1e18, hi)) + 2;
+            // The vAMM rounds the quote paid up by up to one wei, which lifts the mark after by up to
+            // 1e18 / x'; each wei the base reserve stays above the root lowers it by about
+            // 2 * hi / x', so ceil(1e18 / hi) + 2 wei cover it at any price
+            uint256 xMin = Calculations.sqrt(Calculations.mulDivRoundingUp(x, y * 1e18, hi))
+                + Calculations.mulDivRoundingUp(1e18, 1, hi) + 2;
             return x > xMin ? x - xMin : 0;
         }
         uint256 lo = Calculations.mulDivRoundingUp(indexX18, BPS_DENOMINATOR - band, BPS_DENOMINATOR);
