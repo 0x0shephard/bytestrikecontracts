@@ -239,10 +239,10 @@ contract vAMM is Initializable, UUPSUpgradeable, HandoverOwnableUpgradeable, IVA
 	/// @notice Closes a position through the reserve floors: buys (`buy`) or sells `baseAmount` of base,
 	///         ignoring the floors, so a reserve parked on its floor cannot block a liquidation or a close.
 	/// @dev ClearingHouse-only. ClearingHouse.liquidate caps the size so the average fill stays within
-	///      mmrBps - liquidationPenaltyBps of the index, and a position reduction (closePosition, or the
-	///      closing swap of a flip) only uses it when a fill inside the market's price band around the
-	///      index (never wider than that) would cross a floor, capped to that band
-	///      (ClearingHouseLogicBase._maxBandFillBase), which bounds how far the reserves can move. The
+	///      mmrBps - liquidationPenaltyBps of the index. A position reduction (closePosition, or the
+	///      closing swap of a flip) only uses it when a fill that leaves the mark inside the market's
+	///      price band around the index (never wider than that) would cross a floor, capped to that
+	///      size (ClearingHouseViews._maxBandMarkBase), which bounds how far the reserves can move. The
 	///      floors still clamp every trade that adds exposure.
 	/// @param amountLimit maxQuoteIn when buying, minQuoteOut when selling; 0 = no limit.
 	function liquidationSwap(

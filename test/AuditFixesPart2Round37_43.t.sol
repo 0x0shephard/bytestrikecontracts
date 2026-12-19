@@ -115,24 +115,103 @@ contract Round37Finding43CloseFloorTest is BaseTest {
         clearingHouse.openPosition(ETH_PERP, true, 1 ether, 0, block.timestamp);
     }
 
-    /// @notice A close larger than the band allows is cut to the band: the fill stays inside it and
-    ///         the rest of the position stays open.
+    /// @notice A close larger than the band allows is cut where the mark reaches the band edge: the
+    ///      mark and the fill stay inside the band and the rest of the position stays open. Once
+    ///      arbitrage brings the mark back, the rest closes in further parts.
     function test_Finding43_closeThroughFloorIsCappedToBand() public {
         vm.prank(alice);
-        clearingHouse.openPosition(ETH_PERP, false, 10 ether, 0, block.timestamp);
+        clearingHouse.openPosition(ETH_PERP, false, 30 ether, 0, block.timestamp);
         _parkBaseFloor(2 ether);
         uint256 index = _mark();
+        uint256 hi = index * (10_000 + BAND_BPS) / 10_000;
         (uint256 x0, uint256 y0) = getReserves();
 
         vm.prank(alice);
-        clearingHouse.closePosition(ETH_PERP, 10 ether, 0, block.timestamp);
+        clearingHouse.closePosition(ETH_PERP, 30 ether, 0, block.timestamp);
 
         (uint256 x1, uint256 y1) = getReserves();
         uint256 filled = x0 - x1;
         assertGt(filled, 2 ether, "fill no larger than the floored swap");
-        assertLt(filled, 10 ether, "fill not capped to the band");
-        assertEq(getPosition(alice).size, -int256(10 ether - filled), "remainder not kept open");
-        assertLe(_avg(int256(filled), int256(y1 - y0)), index * (10_000 + BAND_BPS) / 10_000, "fill outside band");
+        assertLt(filled, 30 ether, "fill not capped to the band");
+        assertEq(getPosition(alice).size, -int256(30 ether - filled), "remainder not kept open");
+        assertLe(_mark(), hi, "mark left the band");
+        assertGt(_mark(), index * (10_000 + BAND_BPS - 1) / 10_000, "cap well short of the band edge");
+        assertLe(_avg(int256(filled), int256(y1 - y0)), hi, "fill outside band");
+
+        // Arbitrage shorts the mark back to the index; the rest of the position closes.
+        address carol = makeAddr("carol");
+        fundAndDeposit(carol, 100_000 * USDC_UNIT);
+        vm.prank(carol);
+        clearingHouse.openPosition(ETH_PERP, false, uint128(filled), 0, block.timestamp);
+        vm.prank(alice);
+        clearingHouse.closePosition(ETH_PERP, uint128(30 ether - filled), 0, block.timestamp);
+        assertLt(-getPosition(alice).size, int256(30 ether - filled), "rest did not close further");
+        assertLe(_mark(), hi, "mark left the band");
+    }
+
+    /// @notice From a mark far on the position's good side, the close stops where the mark reaches
+    ///         the band edge: it cannot carry the mark (and the reserves) past it.
+    function test_Finding43_closeFromFarSideStopsAtBandEdge() public {
+        address carol = makeAddr("carol");
+        fundAndDeposit(alice, 1_000_000 * USDC_UNIT);
+        fundAndDeposit(carol, 1_000_000 * USDC_UNIT);
+        vm.prank(alice);
+        clearingHouse.openPosition(ETH_PERP, false, 400 ether, 0, block.timestamp);
+        vm.prank(carol);
+        clearingHouse.openPosition(ETH_PERP, true, 200 ether, 0, block.timestamp);
+        (uint256 x0,) = getReserves();
+        forceMinReserves(x0 - 50 ether, 0);
+        setOraclePrice(2_000 ether);
+        assertLt(_mark(), 1_500 ether, "mark not far below the index");
+
+        vm.prank(alice);
+        clearingHouse.closePosition(ETH_PERP, 400 ether, 0, block.timestamp);
+        assertLt(getPosition(alice).size, 0, "close not capped");
+        assertLe(_mark(), 2_000 ether * (10_000 + BAND_BPS) / 10_000, "mark carried past the band");
+    }
+
+    /// @notice A close through the floor leaves the mark inside the band, so another short beside it
+    ///         can still be liquidated (the liquidation's mark check passes after it).
+    function test_Finding43_closeThroughFloorKeepsLiquidationsOpen() public {
+        address carol = makeAddr("carol");
+        fundAndDeposit(carol, 110 * USDC_UNIT);
+        vm.prank(carol);
+        clearingHouse.openPosition(ETH_PERP, false, 1 ether, 0, block.timestamp);
+        vm.prank(alice);
+        clearingHouse.openPosition(ETH_PERP, false, 30 ether, 0, block.timestamp);
+        vm.prank(alice);
+        clearingHouse.addMargin(ETH_PERP, 20_000 * USDC_UNIT);
+        _parkBaseFloor(2 ether);
+
+        // The index rises 6% above carol's entry: she falls under maintenance, and alice's close has
+        // room up to the band.
+        uint256 index = getPosition(carol).entryPriceX18 * 10_600 / 10_000;
+        setOraclePrice(index);
+        assertTrue(isLiquidatable(carol), "carol not liquidatable");
+
+        vm.prank(alice);
+        clearingHouse.closePosition(ETH_PERP, 30 ether, 0, block.timestamp);
+        (uint256 x,) = getReserves();
+        assertLt(x, vamm.minReserveBase(), "close did not cross the floor");
+        assertLe(_mark(), index * (10_000 + BAND_BPS) / 10_000, "mark left the band");
+
+        vm.prank(liquidator);
+        clearingHouse.liquidate(carol, ETH_PERP, 1 ether, 0);
+        assertEq(getPosition(carol).size, 0, "liquidation held up by the close");
+    }
+
+    /// @notice A flip whose closing swap crosses the floor ends at the close: the opening swap (new
+    ///         exposure, which the floor stops) is skipped instead of reverting the trade.
+    function test_Finding43_flipEndsAtACrossingClose() public {
+        vm.prank(alice);
+        clearingHouse.openPosition(ETH_PERP, false, 1 ether, 0, block.timestamp);
+        _parkBaseFloor(2 ether);
+
+        vm.prank(alice);
+        clearingHouse.openPosition(ETH_PERP, true, 2 ether, 0, block.timestamp);
+        assertEq(getPosition(alice).size, 0, "flip did not end at the close");
+        (uint256 x,) = getReserves();
+        assertLt(x, vamm.minReserveBase(), "closing swap did not cross");
     }
 
     /// @notice With the mark already past the band against the position, the close does not cross the

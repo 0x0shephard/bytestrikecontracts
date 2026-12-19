@@ -930,10 +930,10 @@ abstract contract ClearingHouseLogicBase {
 
     /// @notice Largest base size a close can trade from the current vAMM reserves with its average
     ///         fill no worse than index * (1 - d) closing a long, or index * (1 + d) closing a short.
-    /// @dev A liquidation passes d = mmrBps - liquidationPenaltyBps, so a position at the maintenance
-    ///      edge always keeps enough margin for its loss and the penalty
-    ///      (ClearingHouseLiquidation._liquidationFill); a voluntary close that crosses a reserve
-    ///      floor passes the market's price band (ClearingHouseViews.fillOpen). Constant product with no swap fee (the vAMM
+    /// @dev ClearingHouseLiquidation._liquidationFill passes d = mmrBps - liquidationPenaltyBps, so a
+    ///      position at the maintenance edge always keeps enough margin for its loss and the penalty.
+    ///      (A voluntary reduction through a reserve floor is bounded by where it leaves the mark
+    ///      instead, ClearingHouseViews._maxBandMarkBase.) Constant product with no swap fee (the vAMM
     ///      fee is fixed at 0): selling dx fills at y / (x + dx), buying dx at y / (x - dx). The size
     ///      allows for the vAMM's rounding of the quote, so the executed quote itself meets the bound.
     function _maxBandFillBase(IVAMM vamm, uint256 d, bool closingLong, uint256 indexPriceX18)
