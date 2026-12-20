@@ -787,7 +787,7 @@ if (canLiquidate) {
 | `imrBps` | Initial Margin Requirement | 1000 (10%) | 10x |
 | `mmrBps` | Maintenance Margin Requirement | 500 (5%) | Liquidation at 5% |
 | `liquidationPenaltyBps` | Penalty on liquidation | 250 (2.5%) | - |
-| `penaltyCap` | Maximum penalty in USD for all liquidations of a position between two trades of its owner (shared pro rata by size filled) | 1000e18 ($1000) | - |
+| `penaltyCap` | Maximum penalty in USD for all liquidations of a position between two trades of its owner while the cap is unchanged (shared pro rata by size filled; each call uses the cap in force when it runs, see liquidation step 4) | 1000e18 ($1000) | - |
 | `maxPositionSize` | Maximum position per user | 0 (unlimited) | - |
 | `minPositionSize` | Minimum position size | 1e18 (1 unit) | Prevents dust |
 
