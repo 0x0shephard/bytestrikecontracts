@@ -61,16 +61,27 @@ contract AuditFixesPart2OwnershipTest is BaseTest {
         vm.startPrank(admin);
         MultiAssetOracle mao = new MultiAssetOracle();
         UpdatableETHOracle eth = new UpdatableETHOracle(2000e18);
+        // a transfer cannot start while the owner is still the publisher (the deployer default)
+        vm.expectRevert(abi.encodeWithSignature("PublisherIsOwner()"));
+        mao.transferOwnership(newOwner);
+        vm.expectRevert(abi.encodeWithSignature("PublisherIsOwner()"));
+        eth.transferOwnership(newOwner);
+        address pricePublisher = makeAddr("pricePublisher");
+        mao.setPublisher(pricePublisher);
+        eth.setPublisher(pricePublisher);
         mao.transferOwnership(newOwner);
         eth.transferOwnership(newOwner);
         assertEq(mao.owner(), admin);
         assertEq(eth.owner(), admin);
-        // the outgoing owner's levers freeze while the transfer is pending (finding 30); publishing is
-        // not an owner lever, so the publisher (the deployer until replaced) keeps the price fresh
+        // the outgoing owner's levers freeze while the transfer is pending (finding 30), its own
+        // publishing included; publishing is not an owner lever, so the publisher keeps the price fresh
         vm.expectRevert(abi.encodeWithSignature("OwnershipHandoverPending()"));
         eth.setPublisher(newOwner);
+        vm.expectRevert(abi.encodeWithSignature("NotPublisher()"));
         eth.updatePrice(2100e18);
         vm.stopPrank();
+        vm.prank(pricePublisher);
+        eth.updatePrice(2100e18);
 
         vm.prank(newOwner);
         vm.expectRevert(abi.encodeWithSignature("NotPublisher()"));

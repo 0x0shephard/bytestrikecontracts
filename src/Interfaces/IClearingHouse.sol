@@ -33,9 +33,11 @@ interface IClearingHouse {
         uint256 deprecatedLiquidationPenaltyOwed;
         // Absolute size (base, 1e18) the position had at its first liquidation since its owner last
         // traded it, 0 if none. Each liquidation's penalty is capped at penaltyCap * filled /
-        // liquidationSizeRef, so all the liquidations between two trades of the owner pay at most
-        // penaltyCap together, however they are split and whether or not the position recovered in
-        // between. Reset by the owner's next trade.
+        // liquidationSizeRef, with the penaltyCap in force at that call, so while the cap is unchanged
+        // all the liquidations between two trades of the owner pay at most penaltyCap together, however
+        // they are split and whether or not the position recovered in between. setRiskParams does not
+        // re-base what earlier calls paid, so after a cap change the total can exceed the new cap.
+        // Reset by the owner's next trade.
         uint256 liquidationSizeRef;
         // What the position's funding debits, rounded up to whole quote-token units, took beyond the
         // debits (under one unit, in quote value 1e18). The units are in the market's pot, and the

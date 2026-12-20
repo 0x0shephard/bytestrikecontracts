@@ -72,9 +72,12 @@ contract PositionSizeLimitsTest is BaseTest {
         clearingHouse.addMargin(ETH_PERP, 2_000 * USDC_UNIT);
         _setSizeLimits(0, 1 ether);
 
-        // Base floor leaves 9.5 ETH of room: a full close of the 10 ETH short is clamped to 9.5
+        // Base floor leaves 9.5 ETH of room: a full close of the 10 ETH short is clamped to 9.5. The
+        // index sits more than the price band below the mark, so the close cannot cross the floor
+        // (audit finding 43: a reduction crosses it only within the band around the index).
         (uint256 baseReserve,) = getReserves();
         forceMinReserves(baseReserve - 9.5 ether, 0);
+        setOraclePrice(1_900 ether);
 
         vm.prank(alice);
         clearingHouse.closePosition(ETH_PERP, ethQty(10), 0, block.timestamp);

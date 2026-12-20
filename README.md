@@ -501,12 +501,16 @@ Flow:
    penalty = min(notional * liquidationPenaltyBps / 10000, penaltyCap * filled / sizeRef)
    where sizeRef (PositionView.liquidationSizeRef) is the absolute size the position had at its
    first liquidation since its owner last traded it (openPosition or closePosition). The cap is
-   shared out over that size in proportion to what each call fills, so all the liquidations
-   between two trades of the owner pay at most penaltyCap together: a liquidation split over
+   shared out over that size in proportion to what each call fills, so while penaltyCap is
+   unchanged all the liquidations between two trades of the owner pay at most penaltyCap
+   together: a liquidation split over
    several calls pays no more than one done at once, and a position that recovers and becomes
    liquidatable again pays the share of the cap left for the size it still has, whether or not
    anyone settled it while it was healthy (no caller can change a penalty by choosing when to
-   settle). Only the owner's next trade starts a new sizeRef. The episode's running total
+   settle). Only the owner's next trade starts a new sizeRef. Each call uses the penaltyCap in
+   force when it runs, and setRiskParams does not re-base the shares earlier calls paid, so if the
+   owner lowers or sets the cap between two calls, the total for that episode can exceed the new
+   cap (the calls before the change paid their share of the old cap, or no cap). The episode's running total
    (PositionView.liquidationPenaltyCharged) is kept for reference and resets once the position is
    no longer liquidatable, at the first of: a liquidation that leaves it healthy or closed, a
    top-up (addMargin, depositMargin) that cures it, the settlement before the account opens or
@@ -1244,7 +1248,14 @@ non-privileged seed wallets (`SEED_LONG_PK`, `SEED_SHORT_PK`) from the environme
   verifier require every accepted contract and the registry/vault default admin to have no transfer
   pending and no cooldown left. Granted publishers (CuOracle publishers, and the `ORACLE_PUBLISHER`
   the cutover names on every `MultiAssetOracle` / `UpdatableETHOracle`) keep publishing through the
-  window. Each CuOracle's anchor publisher is `ORACLE_ANCHOR_PUBLISHER`, its own required variable: all three
+  window. A `MultiAssetOracle` / `UpdatableETHOracle` refuses to start a transfer while its publisher
+  is zero (`NotPublisher`) or is its owner (`PublisherIsOwner`, the deployer default), as a
+  `CuOracle` refuses to transfer from an owner holding the publisher role, and its publisher cannot
+  be changed while the transfer is pending or cooling down, so the outgoing owner cannot keep
+  publishing as the publisher either. Unlike a `CuOracle`, it lets its publisher accept ownership;
+  that owner then names another publisher before it can hand the oracle on. All three scripts stop
+  unless `ORACLE_PUBLISHER` differs from `ORACLE_ADMIN_MULTISIG` (`requireFreshKeys`), with or
+  without CuOracles. Each CuOracle's anchor publisher is `ORACLE_ANCHOR_PUBLISHER`, its own required variable: all three
   scripts stop at once unless it is set and differs from `ORACLE_ADMIN_MULTISIG` (a CuOracle cannot
   start a transfer while its owner is the anchor publisher, so the new owner could not hand the
   oracle on until another anchor publisher accepts) and from `ORACLE_PUBLISHER` (nor while the anchor publisher is its only publisher), and

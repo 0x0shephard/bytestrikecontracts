@@ -615,6 +615,8 @@ abstract contract CutoverBase is Script {
     ///      OLD_ORACLE_PUBLISHERS address, OLD_LIQUIDATOR and every OLD_LIQUIDATORS address. Otherwise
     ///      the retiring key would keep publishing, liquidating or administering after a cutover every
     ///      check reports as complete. Unset (zero) keys are left to each script's own requirements.
+    ///      ORACLE_PUBLISHER must also differ from ORACLE_ADMIN_MULTISIG: an index oracle whose owner is its
+    ///      publisher cannot start a transfer (PublisherIsOwner).
     function requireFreshKeys(Config memory c) public pure {
         address[] memory retired = new address[](c.oldOraclePublishers.length + c.oldLiquidators.length + 3);
         retired[0] = c.oldAdmin;
@@ -633,6 +635,13 @@ abstract contract CutoverBase is Script {
         _requireNotRetired(c.oraclePublisher, retired, "ORACLE_PUBLISHER");
         _requireNotRetired(c.newLiquidator, retired, "NEW_LIQUIDATOR");
         _requireNotRetired(c.allowlistManager, retired, "ALLOWLIST_MANAGER");
+        // An index oracle (MultiAssetOracle, UpdatableETHOracle) whose owner is also its publisher refuses
+        // to start a transfer (PublisherIsOwner), so the oracle admin multisig must not be named its
+        // publisher, CuOracles or not (anchorPublisherOf repeats this for the CuOracle roles).
+        require(
+            c.oraclePublisher == address(0) || c.oraclePublisher != c.oracleAdmin,
+            "ORACLE_PUBLISHER is ORACLE_ADMIN_MULTISIG"
+        );
     }
 
     function _requireNotRetired(address key, address[] memory retired, string memory name) private pure {

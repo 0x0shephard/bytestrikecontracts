@@ -233,6 +233,9 @@ abstract contract CutoverFixture is BaseTest {
         // lets a publisher become its owner.
         cuOracle.grantRole(legacyPub);
         cuOracle2.grantRole(legacyPub);
+        // Likewise an index oracle hands over only with a publisher other than its owner
+        multiOracle.setPublisher(legacyPub);
+        updatableOracle.setPublisher(legacyPub);
         // and an accepted anchor publisher other than the owner and the publisher it needs, to move the
         // band while the owner is frozen
         cuOracle.setAnchorPublisher(makeAddr("legacyAnchorPublisher"));

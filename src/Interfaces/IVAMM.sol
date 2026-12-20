@@ -27,8 +27,10 @@ interface IVAMM {
         uint256 minQuoteOut
     ) external returns (int256 baseDelta, int256 quoteDelta, uint256 avgPriceX18);
 
-    /// @notice ClearingHouse-only liquidation close: buys (`buy`) or sells `baseAmount` of base without
-    ///         the reserve floor clamp. `amountLimit` is maxQuoteIn when buying, minQuoteOut when selling.
+    /// @notice ClearingHouse-only close through the reserve floors: buys (`buy`) or sells `baseAmount` of
+    ///         base without the floor clamp, for a liquidation or a position reduction whose size
+    ///         ClearingHouse has bounded by the index band. `amountLimit` is maxQuoteIn when buying,
+    ///         minQuoteOut when selling.
     function liquidationSwap(
         bool buy,
         uint128 baseAmount,
@@ -80,6 +82,10 @@ interface IVAMM {
 
     /// @notice Get current virtual reserves
     function getReserves() external view returns (uint256 base, uint256 quote);
+    /// @notice Base reserve floor; the floored buyBase never takes the base reserve below it (0 = none).
+    function minReserveBase() external view returns (uint256);
+    /// @notice Quote reserve floor; the floored sellBase never takes the quote reserve below it (0 = none).
+    function minReserveQuote() external view returns (uint256);
 
     // ========= Admin / Keepers =========
     /// @notice Set total virtual liquidity (used if LP shares are handled externally via cuERC20).

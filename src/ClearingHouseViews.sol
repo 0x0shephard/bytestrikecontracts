@@ -445,7 +445,10 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
     ///      than the position) is filled as two swaps, the closing size first and then the rest, so
     ///      the closed position is realized at the closing swap's price and the new position entered
     ///      at the opening swap's price, as closePosition followed by openPosition would; if the
-    ///      closing swap is clamped, the opening one is skipped.
+    ///      closing swap is clamped or crosses a reserve floor, the opening one is skipped. A
+    ///      reduction (a close, or the closing swap of a flip) may cross the vAMM reserve floors as
+    ///      far as the mark stays inside the market's price band around the index (_reduceSwap); a
+    ///      trade that adds exposure never crosses them.
     ///      The caller's amountLimit bounds what the trader pays or gets all in: buying base, the
     ///      quote plus the market's trade fee may not exceed it; selling base, the quote less the
     ///      trade fee may not fall below it. The fee is the one applyTrade charges on the summed quote
@@ -462,12 +465,17 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
         int256 s0 = positions[account][marketId].size;
         uint256 absS0 = uint256(s0 >= 0 ? s0 : -s0);
         bool adds = s0 == 0 || (s0 > 0) == isLong;
-        if (adds || uint256(size) <= absS0) {
+        if (adds) {
             (baseDelta, quoteDelta, avgPriceX18) = _swap(vamm, isLong, size, 0);
+        } else if (uint256(size) <= absS0) {
+            (baseDelta, quoteDelta, avgPriceX18,) = _reduceSwap(vamm, m.oracle, marketId, isLong, size);
         } else {
-            (baseDelta, quoteDelta,) = _swap(vamm, isLong, uint128(absS0), 0);
+            bool crossed;
+            (baseDelta, quoteDelta,, crossed) = _reduceSwap(vamm, m.oracle, marketId, isLong, uint128(absS0));
             closeQuote = uint256(quoteDelta >= 0 ? quoteDelta : -quoteDelta);
-            if (uint256(baseDelta >= 0 ? baseDelta : -baseDelta) == absS0) {
+            // A closing swap that crossed a floor left the reserve below it, where the opening swap
+            // (new exposure) cannot fill: the flip ends at the close, as a clamped one does.
+            if (!crossed && uint256(baseDelta >= 0 ? baseDelta : -baseDelta) == absS0) {
                 (int256 b2, int256 q2,) = _swap(vamm, isLong, size - uint128(absS0), 0);
                 baseDelta += b2;
                 quoteDelta += q2;
@@ -493,6 +501,74 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
         returns (int256, int256, uint256)
     {
         return isLong ? vamm.buyBase(size, limit) : vamm.sellBase(size, limit);
+    }
+
+    /// @dev Swap that reduces a position by `size`; `crossed` when it traded through a reserve floor.
+    ///      A reserve on its floor must not trap a position: later trades and index moves can bring a
+    ///      reserve down to the floor with the mark at the index, so no arbitrage refills it, and the
+    ///      floored swap would then clamp every close on that side to nothing. Here B = min(size, the
+    ///      largest size after which the mark is still inside the market's price band around the
+    ///      index (_maxBandMarkBase)). If a fill of B would take a reserve below its floor, B is traded
+    ///      through the floors (vAMM.liquidationSwap), which fills more than the floored swap could;
+    ///      otherwise the floored swap of `size` fills at least B. With no floor set, or while the
+    ///      index cannot be read, or with the mark already past the band against the position, it is
+    ///      the floored swap. So a reduction leaves the reserves below a floor only as far as a mark
+    ///      inside the band: it never moves the mark out of the band (which would also hold up
+    ///      liquidations on that side, ClearingHouseLiquidation._checkLiquidationMark), and its
+    ///      average fill, between the marks before and after, is inside the band too. A larger
+    ///      position closes in band-sized parts as arbitrage brings the mark back toward the index.
+    function _reduceSwap(IVAMM vamm, address indexOracle, bytes32 marketId, bool isLong, uint128 size)
+        internal
+        returns (int256 baseDelta, int256 quoteDelta, uint256 avgPriceX18, bool crossed)
+    {
+        uint256 floor = isLong ? vamm.minReserveBase() : vamm.minReserveQuote();
+        if (floor != 0 && indexOracle != address(0)) {
+            uint256 indexX18;
+            uint256 g = gasleft();
+            try IOracle(indexOracle).getPrice() returns (uint256 p) {
+                indexX18 = p;
+            } catch {
+                _probeGas(g);
+            }
+            if (indexX18 != 0) {
+                (uint256 x, uint256 y) = vamm.getReserves();
+                uint256 b = _maxBandMarkBase(x, y, _bandBps(marketId), isLong, indexX18);
+                if (b > size) b = size;
+                // The vAMM swap fee is fixed at 0: buying b leaves x - b base; selling b pays out
+                // floor(y * b / (x + b)) quote.
+                if (b != 0 && (isLong ? x < floor + b : y - (y * b) / (x + b) < floor)) {
+                    (baseDelta, quoteDelta, avgPriceX18) = vamm.liquidationSwap(isLong, uint128(b), 0);
+                    return (baseDelta, quoteDelta, avgPriceX18, true);
+                }
+            }
+        }
+        (baseDelta, quoteDelta, avgPriceX18) = _swap(vamm, isLong, size, 0);
+    }
+
+    /// @dev Largest base amount a fee-free constant product swap on reserves (x, y) can buy (`buy`) or
+    ///      sell with the mark y / x after it no worse than index * (1 + band) buying, or
+    ///      index * (1 - band) selling: the base reserve stays at least sqrt(x * y / bound) buying, at
+    ///      most that selling, kept inside it by enough wei for the vAMM's rounding of the quote
+    ///      (two selling; ceil(1e18 / bound) + 2 buying, where the quote paid rounds up). 0 when the
+    ///      mark is already past the bound.
+    function _maxBandMarkBase(uint256 x, uint256 y, uint256 band, bool buy, uint256 indexX18)
+        internal
+        pure
+        returns (uint256)
+    {
+        if (buy) {
+            uint256 hi = Calculations.mulDiv(indexX18, BPS_DENOMINATOR + band, BPS_DENOMINATOR);
+            // The vAMM rounds the quote paid up by up to one wei, which lifts the mark after by up to
+            // 1e18 / x'; each wei the base reserve stays above the root lowers it by about
+            // 2 * hi / x', so ceil(1e18 / hi) + 2 wei cover it at any price
+            uint256 xMin = Calculations.sqrt(Calculations.mulDivRoundingUp(x, y * 1e18, hi))
+                + Calculations.mulDivRoundingUp(1e18, 1, hi) + 2;
+            return x > xMin ? x - xMin : 0;
+        }
+        uint256 lo = Calculations.mulDivRoundingUp(indexX18, BPS_DENOMINATOR - band, BPS_DENOMINATOR);
+        uint256 xMax = Calculations.sqrt(Calculations.mulDiv(x, y * 1e18, lo));
+        xMax = xMax > 2 ? xMax - 2 : 0;
+        return xMax > x ? xMax - x : 0;
     }
 
     /// @notice Removes margin from a position after ClearingHouse.removeMargin settled its funding.
