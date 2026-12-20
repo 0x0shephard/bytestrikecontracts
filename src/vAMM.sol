@@ -1036,9 +1036,11 @@ contract vAMM is Initializable, UUPSUpgradeable, HandoverOwnableUpgradeable, IVA
 	/// @notice Sets minimum reserve thresholds to prevent reserve depletion
 	/// @dev Each floor may be at most MAX_FLOOR_BPS (half) of the live reserve when it is set. Later trades
 	///      and index moves can still bring a reserve down to its floor, so closes and liquidations do not
-	///      rely on that room: both trade through the floors within an index band (liquidationSwap). The
-	///      floors only clamp trades that add exposure. A rescue sets the floors after resetReserves,
-	///      not before.
+	///      rely on that room: both can trade through the floors within an index band (liquidationSwap).
+	///      The floors always clamp trades that add exposure. A reduction still takes the floored swap,
+	///      which a floor can clamp or refuse, when its band-sized fill would not cross a floor, when the
+	///      index cannot be read, or when the mark is already past the band against the position
+	///      (ClearingHouseViews._reduceSwap). A rescue sets the floors after resetReserves, not before.
 	/// @param minBase_ Minimum base reserve (1e18 units)
 	/// @param minQuote_ Minimum quote reserve (1e18 units)
 	function setMinReserves(uint256 minBase_, uint256 minQuote_) external onlyActiveOwner {
