@@ -362,9 +362,12 @@ contract MultisigKeyCutover is CutoverBase {
     }
 
     function recordHandoverPins(Config memory c) public returns (HandoverPin[] memory pins) {
+        _requireNonZero(c.mainAdmin, "MAIN_ADMIN_MULTISIG");
+        address oracleAdmin = c.oracleAdmin == address(0) ? c.mainAdmin : c.oracleAdmin;
         Targets memory t = cutoverTargets(c);
         requireConsistent(c, t);
         pins = collectHandoverPins(c, t);
+        uint256 mainOwnableEnd = 1 + t.routers.length + t.funds.length + t.vamms.length;
         uint256 n;
         for (uint256 i = 0; i < pins.length; i++) {
             address target = pins[i].target;
@@ -372,18 +375,20 @@ contract MultisigKeyCutover is CutoverBase {
                 if (pins[i].pendingAdmin == address(0) && IDefaultAdminRules(target).defaultAdmin() == c.mainAdmin) {
                     continue;
                 }
-                require(pins[i].pendingAdmin != address(0) && pins[i].schedule != 0, "admin handover not pending");
+                require(pins[i].pendingAdmin == c.mainAdmin && pins[i].schedule != 0, "admin handover not pending");
             } else {
+                address expectedOwner = i < mainOwnableEnd ? c.mainAdmin : oracleAdmin;
                 address owner_ = IOwnableDirect(target).owner();
                 address pending = ICutoverPendingOwner(target).pendingOwner();
-                if (pending == address(0) && (owner_ == c.mainAdmin || owner_ == c.oracleAdmin)) {
+                if (pending == address(0) && owner_ == expectedOwner) {
                     continue;
                 }
                 require(pins[i].nonce != 0, "ownable handover nonce zero");
-                require(pending != address(0), "ownable handover not pending");
+                require(pending == expectedOwner, "ownable handover not pending");
             }
             pins[n++] = pins[i];
         }
+        require(n != 0, "no pending handovers");
         assembly {
             mstore(pins, n)
         }

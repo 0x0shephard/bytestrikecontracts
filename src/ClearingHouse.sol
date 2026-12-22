@@ -1247,7 +1247,7 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
     /// @notice Checkpoints funding on active markets for `quoteToken` when the vault reopens from a
     ///         wipe-out. Blocks reopening if recognized custody cannot cover all senior + junior
     ///         claims (balances + pots + surplus) or if open interest and an unfunded wipe-out hole
-    ///         coexist; rolls empty/impaired pots into a fresh epoch and books idle zero-OI excess.
+    ///         coexist; rolls empty pots into a fresh epoch and books idle zero-OI excess.
     function pokeQuoteMarkets(address quoteToken) external {
         if (msg.sender != vault) revert InvalidVault();
         bytes32[] memory ids = IMarketRegistry(marketRegistry).marketIdsForQuote(quoteToken);

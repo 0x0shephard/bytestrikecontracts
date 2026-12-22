@@ -238,6 +238,11 @@ contract AuditFixesPart2KeyCutoverTest is BaseTest {
         cuOracle.transferOwnership(deployer);
         collateralOracle.transferOwnership(deployer);
         vm.stopPrank();
+        vm.setEnv("MAIN_ADMIN_MULTISIG", vm.toString(deployer));
+        vm.setEnv("ORACLE_ADMIN_MULTISIG", vm.toString(deployer));
+        vm.setEnv("OLD_ADMIN", vm.toString(mainMs));
+        // the retiring key is now mainMs; the incoming deployer key cannot also be a retiring publisher
+        vm.setEnv("OLD_ORACLE_PUBLISHER", vm.toString(mainMs));
         // the anchor publisher is recorded in the snapshot, so it is recorded again
         string memory pinsPath = string.concat(SNAPSHOT_PATH, ".pins");
         vm.setEnv("CUTOVER_HANDOVER_PINS", pinsPath);
@@ -246,14 +251,16 @@ contract AuditFixesPart2KeyCutoverTest is BaseTest {
             cutover.writeSnapshot(cutover.stateSnapshot(cfg, cutover.cutoverTargets(cfg)), SNAPSHOT_PATH);
             cutover.recordHandoverPins(cfg);
         }
-        vm.setEnv("MAIN_ADMIN_MULTISIG", vm.toString(deployer));
-        vm.setEnv("ORACLE_ADMIN_MULTISIG", vm.toString(deployer));
-        vm.setEnv("OLD_ADMIN", vm.toString(mainMs));
-        // the retiring key is now mainMs; the incoming deployer key cannot also be a retiring publisher
-        vm.setEnv("OLD_ORACLE_PUBLISHER", vm.toString(mainMs));
         _warpPastAdminDelay();
 
         new AcceptMultisigOwnership().run();
+        // R2-2: once all transfers are accepted, re-running recordHandoverPins reverts and preserves existing pins
+        {
+            CutoverBase.Config memory cfg = cutover.loadConfig(address(0));
+            vm.expectRevert(bytes("no pending handovers"));
+            cutover.recordHandoverPins(cfg);
+            assertGt(cutover.readHandoverPins(pinsPath).length, 0, "existing pins overwritten");
+        }
         vm.removeFile(pinsPath);
 
         // Finding 87: a contract address left out of the environment stops the scripts, with no
@@ -276,5 +283,47 @@ contract AuditFixesPart2KeyCutoverTest is BaseTest {
         assertFalse(marketRegistry.hasRole(marketRegistry.MARKET_ADMIN_ROLE(), mainMs), "old market admin kept");
         assertFalse(vault.hasRole(vault.VAULT_ADMIN_ROLE(), mainMs), "old vault admin kept");
         vm.removeFile(SNAPSHOT_PATH);
+    }
+
+    /// @notice R2-1 / R2-2: recordHandoverPins requires exact per-target recipient (main vs oracle),
+    ///         omits targets already accepted by their exact recipient, and rejects wrong-multisig ownership.
+    function test_R2_recordHandoverPins_enforcesExactRecipientAndPartialAccept() public {
+        address deployer = DEFAULT_SENDER;
+        _handOver(admin, deployer);
+        _setEnv(mainMs, oracleMs, deployer);
+        string memory pinsPath = string.concat(SNAPSHOT_PATH, ".r2.pins");
+        vm.setEnv("CUTOVER_HANDOVER_PINS", pinsPath);
+
+        MultisigKeyCutover cutover = new MultisigKeyCutover();
+        cutover.nominate();
+        vm.prank(makeAddr("oracleAnchorPublisher"));
+        cuOracle.acceptAnchorPublisher();
+        cutover.run();
+
+        // Accept one oracle target early; remaining pending targets still pin cleanly
+        vm.prank(oracleMs);
+        cuOracle.acceptOwnership();
+        CutoverBase.Config memory cfg = cutover.loadConfig(address(0));
+        CutoverBase.HandoverPin[] memory pins = cutover.recordHandoverPins(cfg);
+        assertGt(pins.length, 0, "expected remaining pending pins");
+        for (uint256 i = 0; i < pins.length; i++) {
+            assertTrue(pins[i].target != address(cuOracle), "already-accepted target should be omitted");
+        }
+
+        // Swapping mainAdmin and oracleAdmin in config must fail (ClearingHouse pending to mainMs, not oracleMs)
+        CutoverBase.Config memory swapped = cutover.loadConfig(address(0));
+        swapped.mainAdmin = oracleMs;
+        swapped.oracleAdmin = mainMs;
+        vm.expectRevert(bytes("ownable handover not pending"));
+        cutover.recordHandoverPins(swapped);
+
+        // Even after ClearingHouse is accepted by mainMs (no pending transfer), wrong expected mainAdmin must fail
+        vm.prank(mainMs);
+        clearingHouse.acceptOwnership();
+        vm.expectRevert(bytes("ownable handover nonce zero"));
+        cutover.recordHandoverPins(swapped);
+
+        if (vm.exists(pinsPath)) vm.removeFile(pinsPath);
+        if (vm.exists(SNAPSHOT_PATH)) vm.removeFile(SNAPSHOT_PATH);
     }
 }

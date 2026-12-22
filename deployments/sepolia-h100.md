@@ -103,6 +103,7 @@ Required env vars (sign deployer broadcasts with `--account <keystore>` / `--led
 ```
 SEPOLIA_RPC_URL=<provider RPC>
 ETHERSCAN_API_KEY=<for verification>
+DEPLOYER_KEYSTORE=<foundry keystore name for --account>
 TREASURY_ADDR=<fee treasury>
 SEED_LONG_ADDR=<seed long address>
 SEED_SHORT_ADDR=<seed short address>
@@ -125,12 +126,12 @@ forge script script/SeedAndUnpauseH100.s.sol \
 
 ## Smoke trade for any user (HEAD ClearingHouse ABI)
 
-> Note: On the historical deployment commit (`9e6477430c98`), `openPosition` took 4 arguments (no `deadline`) and allowed `addMargin` before opening. Against current `HEAD`, `openPosition` requires a `deadline` (5 arguments) and `addMargin` requires an already-open position (`openPosition` first, optional `addMargin` after):
+> Note: On the historical deployment recorded above (commit `9e6477430c98`), `openPosition` took 4 arguments (no `deadline`) and allowed `addMargin` before opening. Against a fresh deployment of current `HEAD` (reading addresses from `deployments/sepolia.json`), `openPosition` requires a `deadline` (5 arguments) and `addMargin` requires an already-open position (`openPosition` first, optional `addMargin` after):
 
 ```bash
-USDC=0x947Cc17D8CbC0Fc1E64de138eE4947d3AF9C26EE
-VAULT=0x44345dFCD97973329A88aaE8c1432ea90525Ed13
-CH=0xDf4DDD4019097B335dD507f916984A1A53E40a0d
+USDC=$(jq -r '.usdc' deployments/sepolia.json)
+VAULT=$(jq -r '.vault' deployments/sepolia.json)
+CH=$(jq -r '.clearingHouse' deployments/sepolia.json)
 H100_PERP=0x2bc0c3f3ef82289c7da8a9335c83ea4f2b5b8bd62b67c4f4e0dba00b304c2937
 
 cast send --rpc-url $SEPOLIA_RPC_URL --account $YOUR_KEYSTORE \
