@@ -181,6 +181,7 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
         uint256 x0 = _unowedSpend[account][marketId].marginSpent;
         uint256 u0 = position.margin > x0 ? position.margin - x0 : 0;
         bool pureReduction = (s0 > 0 && s1 >= 0 && s1 < s0) || (s0 < 0 && s1 <= 0 && s1 > s0);
+        if (absS1 != 0 && !pureReduction && position.entryPriceX18 == 0) revert AmountZero();
         uint256[3] memory pre;
         if (pureReduction && !isLiquidation) {
             pre = _reductionBacking(account, m.quoteToken, marketId);
@@ -738,7 +739,7 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
                     || post[1] + pre[2] + 2 < pre[1] + post[2]
             ) revert InsufficientQuoteCollateral();
         } else {
-            if (flip && flipExcess != 0 && m.feeBps != 0) {
+            if (flip && flipExcess != 0) {
                 uint256[3] memory post = _reductionBacking(account, m.quoteToken, marketId);
                 if (post[2] > post[1]) {
                     uint256 release = post[2] - post[1];

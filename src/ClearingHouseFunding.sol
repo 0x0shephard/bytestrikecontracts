@@ -8,7 +8,6 @@ import {IVAMM} from "./Interfaces/IVAMM.sol";
 import {IOracle} from "./Interfaces/IOracle.sol";
 import {IInsuranceFund} from "./Interfaces/IInsuranceFund.sol";
 import {IFeeRouter} from "./Interfaces/IFeeRouter.sol";
-import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {Calculations} from "./Libraries/Calculations.sol";
 import {ClearingHouseLogicBase} from "./ClearingHouseLogicBase.sol";
 
@@ -84,9 +83,9 @@ contract ClearingHouseFunding is ClearingHouseLogicBase {
         // and hold booked surplus inside the vault as Step-2 junior cover while wipedOut is active.
         uint256 held = _recognizedCustody(m.quoteToken);
         uint256 senior = ICollateralVault(vault).totalBalances(m.quoteToken);
-        bytes32[] memory ids = IMarketRegistry(marketRegistry).marketIdsForQuote(m.quoteToken);
+        bytes32[] memory ids = _marketIds(m.quoteToken);
         for (uint256 i = 0; i < ids.length; i++) senior += fundingPot[ids[i]];
-        uint256 sweep = held > senior && !ICollateralVault(vault).wipedOut(m.quoteToken) ? held - senior : 0;
+        uint256 sweep = held > senior && !_wipedOut(m.quoteToken) ? held - senior : 0;
         if (sweep > amount) sweep = amount;
         if (sweep == 0) {
             emit FundingSurplusSwept(marketId, m.insuranceFund, 0);
@@ -110,6 +109,39 @@ contract ClearingHouseFunding is ClearingHouseLogicBase {
 
     function settleFundingInternal(bytes32 marketId, address account) external {
         _settleFundingInternal(marketId, account);
+    }
+
+    /// @notice Pays `account`'s carried fundingDebt in `marketId` from newly deposited balance above
+    ///         `balanceBefore` (sized via `_fitDebit` so sub-RAY burning never drops below `balanceBefore`).
+    /// @dev Delegatecall target of ClearingHouseLiquidation.lockMarginTopUp.
+    function payTopUpDebt(address account, bytes32 marketId, uint256 balanceBefore) external returns (uint256 paid) {
+        IClearingHouse.PositionView storage pos = positions[account][marketId];
+        _syncFundingEpoch(account, marketId, pos);
+        uint256 debt = pos.fundingDebt;
+        if (debt == 0) return 0;
+        address q = _quoteOf(marketId);
+        uint256 credit = pos.fundingRoundCreditX18;
+        uint256 used = credit < debt ? credit : debt;
+        uint256 netDebt = debt - used;
+        uint256 units = _pnlToQuoteUnits(netDebt, q, true);
+        uint256 bal = _vaultBalance(account, q);
+        uint256 room = bal > balanceBefore ? bal - balanceBefore : 0;
+        (paid,) = _fitDebit(account, q, units, room);
+        if (paid == 0 && used == 0) return 0;
+        if (paid != 0) ICollateralVault(vault).settlePnL(account, q, -int256(paid));
+        uint256 unpaidX18;
+        if (paid < units) {
+            uint256 paidX18 = Calculations.mulDiv(paid, 1e18, _baseUnitOf(q));
+            unpaidX18 = netDebt > paidX18 ? netDebt - paidX18 : 0;
+        }
+        uint256 surplusX18 = pos.fundingDebtSurplus;
+        uint256 payingSurplus = surplusX18 < netDebt ? surplusX18 : netDebt;
+        uint256 carried = payingSurplus < unpaidX18 ? payingSurplus : unpaidX18;
+        pos.fundingDebt = unpaidX18;
+        pos.fundingDebtSurplus = carried;
+        uint256 newCredit = credit - used + _roundingExcessX18(paid, netDebt, unpaidX18, q);
+        _setRoundCredit(marketId, pos, newCredit);
+        _bookPot(account, marketId, q, surplusX18 - carried, paid);
     }
 
     /// @notice Settles funding for `account` in its active markets and in `marketId` (skipped when 0).
@@ -305,11 +337,11 @@ contract ClearingHouseFunding is ClearingHouseLogicBase {
         if (position.size > 0) {
             currentPay = longPay;
             currentReceive = longReceive;
-            currentSurplus = vamm.cumulativeLongSurplusPerUnitX18();
+            currentSurplus = _vammUint(m.vamm, IVAMM.cumulativeLongSurplusPerUnitX18.selector);
         } else if (position.size < 0) {
             currentPay = shortPay;
             currentReceive = shortReceive;
-            currentSurplus = vamm.cumulativeShortSurplusPerUnitX18();
+            currentSurplus = _vammUint(m.vamm, IVAMM.cumulativeShortSurplusPerUnitX18.selector);
         } else {
             position.lastFundingPayIndex = 0;
             position.lastFundingReceiveIndex = 0;
@@ -559,9 +591,10 @@ contract ClearingHouseFunding is ClearingHouseLogicBase {
         if (tradeFees == 1 && liqPenalties == 1 && _vaultBalance(feeRouter, token) == 2) {
             (uint256 s1,) = _fitDebit(feeRouter, token, 1, 1);
             if (s1 == 0) {
-                uint256 vBefore = IERC20(token).balanceOf(vault);
-                (uint256 rec, uint256 deb) = ICollateralVault(vault).withdrawWithin(feeRouter, token, 2, feeRouter);
-                uint256 vAfter = IERC20(token).balanceOf(vault);
+                ICollateralVault cv = ICollateralVault(vault);
+                uint256 vBefore = cv.totalOf(token);
+                (uint256 rec, uint256 deb) = cv.withdrawWithin(feeRouter, token, 2, feeRouter);
+                uint256 vAfter = cv.totalOf(token);
                 uint256 vLoss = vBefore > vAfter ? vBefore - vAfter : 0;
                 _checkSweepLoss(vLoss > rec ? vLoss - rec : 0, 0);
                 if (rec == 2 && deb == 2 && _vaultBalance(feeRouter, token) == 0) {
@@ -640,9 +673,10 @@ contract ClearingHouseFunding is ClearingHouseLogicBase {
             _bookPending(feeRouter, token, amount, isLiquidationPenalty);
             return 0;
         }
-        uint256 vaultBefore = IERC20(token).balanceOf(vault);
-        (uint256 received,) = ICollateralVault(vault).withdrawWithin(feeRouter, token, send, feeRouter);
-        uint256 vaultAfter = IERC20(token).balanceOf(vault);
+        ICollateralVault cv = ICollateralVault(vault);
+        uint256 vaultBefore = cv.totalOf(token);
+        (uint256 received,) = cv.withdrawWithin(feeRouter, token, send, feeRouter);
+        uint256 vaultAfter = cv.totalOf(token);
         uint256 vaultLoss = vaultBefore > vaultAfter ? vaultBefore - vaultAfter : 0;
         burned = vaultLoss > received ? vaultLoss - received : 0;
         uint256 balDrop = live - _vaultBalance(feeRouter, token);

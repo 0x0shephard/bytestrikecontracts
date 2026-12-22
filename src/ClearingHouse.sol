@@ -444,7 +444,7 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
     ///      Funding is settled for every position of the account on the market's quote token first.
     /// @param marketId The ID of the market for the position.
     /// @param amount The amount of margin to add (in quote currency value, 1e18).
-    function addMargin(bytes32 marketId, uint256 amount) external override {
+    function addMargin(bytes32 marketId, uint256 amount) external override nonReentrant {
         // Every position on the market's quote token is settled first, so the sibling check and the
         // free collateral below are read on the settled margins, debts and balance.
         _settleAccountFunding(msg.sender, marketId, 1);
@@ -485,7 +485,7 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
     ///      neither does margin the position received through depositMargin (marginLocks).
     /// @param marketId The ID of the market for the position.
     /// @param amount The amount of margin to remove (in quote currency value, 1e18).
-    function removeMargin(bytes32 marketId, uint256 amount) external override {
+    function removeMargin(bytes32 marketId, uint256 amount) external override nonReentrant {
         amount;
         _settleAccountFunding(msg.sender, marketId, 1);
         _delegateTo(
@@ -634,9 +634,10 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
     }
 
     /// @dev Current block number, using Arbitrum's ArbSys(0x64).arbBlockNumber() L2 block number on
-    ///      Arbitrum One (42161) and Arbitrum Sepolia (421614), falling back to block.number elsewhere.
+    ///      Arbitrum One (42161), Arbitrum Nova (42170), and Arbitrum Sepolia (421614), falling back
+    ///      to block.number elsewhere.
     function _currentBlock() internal view returns (uint256) {
-        if (block.chainid == 42161 || block.chainid == 421614) {
+        if (block.chainid == 42161 || block.chainid == 421614 || block.chainid == 42170) {
             (bool ok, bytes memory ret) = address(0x64).staticcall(abi.encodeWithSignature("arbBlockNumber()"));
             if (ok && ret.length >= 32) return abi.decode(ret, (uint256));
         }
@@ -669,7 +670,7 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
         nonReentrant
     {
         if (block.timestamp > deadline) revert DeadlineExpired();
-        if (_lastLiquidationBlock[marketId] == _currentBlock() + 1) revert SameBlockPostLiquidationTrade();
+        if ((_lastLiquidationBlock[marketId] >> 1) == _currentBlock() + 1) revert SameBlockPostLiquidationTrade();
         _openPosition(marketId, isLong, size, amountLimit);
     }
 
@@ -792,7 +793,7 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
         nonReentrant
     {
         if (block.timestamp > deadline) revert DeadlineExpired();
-        if (_lastLiquidationBlock[marketId] == _currentBlock() + 1) revert SameBlockPostLiquidationTrade();
+        if ((_lastLiquidationBlock[marketId] >> 1) == _currentBlock() + 1) revert SameBlockPostLiquidationTrade();
         _closePosition(marketId, size, amountLimit);
     }
 
@@ -913,9 +914,12 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
     /// @param marketId The ID of the market.
     /// @param size The amount of the position to liquidate.
     function liquidate(address account, bytes32 marketId, uint128 size, uint256 amountLimit) external override nonReentrant onlyWhitelistedLiquidator {
-        (account, size, amountLimit);
+        (size, amountLimit);
+        int256 szBefore = positions[account][marketId].size;
+        uint256 tag = ((_currentBlock() + 1) << 1) | (szBefore > 0 ? 1 : 0);
+        if (szBefore != 0 && _lastLiquidationBlock[marketId] == (tag ^ 1)) revert SameBlockPostLiquidationTrade();
         _delegateTo(_liquidation, msg.data);
-        _lastLiquidationBlock[marketId] = _currentBlock() + 1;
+        _lastLiquidationBlock[marketId] = tag;
     }
 
     /// @notice Effective liquidation price band for a market, in bps.
@@ -1228,28 +1232,6 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
         if (gasleft() < g / 2) revert OracleProbeOutOfGas();
     }
 
-    function _rollEpochOnReopen(bytes32 id) internal {
-        FundingState storage fs = _fundingState[id];
-        uint256 next = fs.epoch + 1;
-        address vammAddr = IMarketRegistry(marketRegistry).getMarket(id).vamm;
-        if (vammAddr != address(0)) {
-            IVAMM v = IVAMM(vammAddr);
-            fs.snaps[next] = EpochSnap({
-                longPayX18: v.cumulativeLongPayPerUnitX18(),
-                shortPayX18: v.cumulativeShortPayPerUnitX18(),
-                longReceiveX18: v.cumulativeLongReceivePerUnitX18(),
-                shortReceiveX18: v.cumulativeShortReceivePerUnitX18(),
-                longSurplusX18: v.cumulativeLongSurplusPerUnitX18(),
-                shortSurplusX18: v.cumulativeShortSurplusPerUnitX18()
-            });
-        }
-        fs.epoch = next;
-        fs.roundCreditTotalX18 = 0;
-        fs.protectedPotUnits = 0;
-        fs.potImpaired = false;
-        fundingSurplusCarryX18[id] = 0;
-    }
-
     function _recognizedCustodyCH(address quoteToken) internal view returns (uint256) {
         ICollateralVault cv = ICollateralVault(vault);
         uint256 t = cv.totalOf(quoteToken);
@@ -1273,7 +1255,7 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
                 fundingPot[id] = 0;
             }
             if (fundingPot[id] == 0) {
-                _rollEpochOnReopen(id);
+                _delegate(abi.encodeWithSignature("rollFundingEpoch(bytes32)", id));
             }
             claims += fundingPot[id] + fundingSurplus[id];
             if (totalLongOI[id] == 0 && totalShortOI[id] == 0) continue;

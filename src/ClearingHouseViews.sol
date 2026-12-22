@@ -91,8 +91,8 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
         if (absBase == 0) return;
         IMarketRegistry.Market memory m = _readMarket(marketId);
         uint256 absQuote = uint256(quoteDelta >= 0 ? quoteDelta : -quoteDelta);
-        uint256 fillX18 =
-            closingLong && absQuote == 0 ? _markPrice(IVAMM(m.vamm)) : Calculations.mulDiv(absQuote, 1e18, absBase);
+        uint256 adjQuote = closingLong ? absQuote + 1 : (absQuote > 0 ? absQuote - 1 : 0);
+        uint256 fillX18 = Calculations.mulDiv(adjQuote, 1e18, absBase);
         uint256 indexX18 = _getRiskPrice(m);
         uint256 band = _bandBps(marketId);
         if (
@@ -819,6 +819,10 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
 
     function syncFundingEpoch(address account, bytes32 marketId) external {
         _syncFundingEpoch(account, marketId, positions[account][marketId]);
+    }
+
+    function rollFundingEpoch(bytes32 marketId) external {
+        _rollFundingEpoch(marketId);
     }
 
     function effectiveFunding(address account, bytes32 marketId)
