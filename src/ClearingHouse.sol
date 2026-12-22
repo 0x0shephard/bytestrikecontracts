@@ -234,6 +234,7 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
     error RiskParamsNotSet();
     error SizeZero();
     error TraderNotAllowed();
+    error TooManyActiveMarkets();
     error WipeoutHoleUnfunded();
     error WouldBeLiquidatable();
     error ZeroAddress();
@@ -469,7 +470,7 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
     /// @param amount The amount of margin to remove (in quote currency value, 1e18).
     function removeMargin(bytes32 marketId, uint256 amount) external override {
         amount;
-        _settleFundingInternal(marketId, msg.sender);
+        _settleAccountFunding(msg.sender, marketId, 1);
         // The checks and the margin change run in ClearingHouseViews.removeMargin.
         _delegate(msg.data);
     }
@@ -536,6 +537,17 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
     function delegateView(bytes calldata data) external returns (bytes memory) {
         if (msg.sender != address(this)) revert NotSelf();
         return _delegate(data);
+    }
+
+    function _liqView(bytes memory data) internal view returns (bytes memory) {
+        (bool ok, bytes memory ret) = address(this).staticcall(abi.encodeCall(this.delegateLiqView, (data)));
+        if (!ok) assembly { revert(add(ret, 32), mload(ret)) }
+        return abi.decode(ret, (bytes));
+    }
+
+    function delegateLiqView(bytes calldata data) external returns (bytes memory) {
+        if (msg.sender != address(this)) revert NotSelf();
+        return _delegateTo(_liquidation, data);
     }
 
     /// @dev Effective margin (margin valued at the backing collateral as settling the account's
@@ -757,8 +769,16 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
 
     function _closePosition(bytes32 marketId, uint128 size, uint256 amountLimit) internal {
         _settleAccountFunding(msg.sender, marketId, 1);
-        if (_isLiquidatable(msg.sender, marketId)) revert PositionLiquidatable();
         IMarketRegistry.Market memory m = IMarketRegistry(marketRegistry).getMarket(marketId);
+        if (_isLiquidatable(msg.sender, marketId)) {
+            PositionView storage pos = positions[msg.sender][marketId];
+            (, int256 margin) = _settledMargin(msg.sender, marketId);
+            (int256 eff, uint256 mm) = _marginAt(pos, marketId, margin, _getRiskPrice(m));
+            if (
+                !ICollateralVault(vault).wipedOut(m.quoteToken) || pos.size == 0
+                    || uint256(size) != uint256(pos.size > 0 ? pos.size : -pos.size) || eff < int256(mm)
+            ) revert PositionLiquidatable();
+        }
         // A sibling no keeper can liquidate now (its index unreadable, or its market paused) does not
         // block the close, but the close's fill is then held inside the liquidation price band.
         uint256 siblings = _hasLiquidatable(msg.sender, m.quoteToken, marketId, 2);
@@ -932,8 +952,7 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
 
     /// @notice Gets the total value of a user's account.
     function getAccountValue(address account) external view override returns (int256) {
-        uint256 collateralValue = ICollateralVault(vault).getAccountCollateralValueX18(account);
-        return int256(collateralValue) - int256(_totalReservedMargin[account]);
+        return abi.decode(_liqView(abi.encodeWithSignature("accountValue(address)", account)), (int256));
     }
 
 
@@ -986,11 +1005,6 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
                 closeQuote
             )
         );
-    }
-
-    /// @dev Forwards to ClearingHouseFunding.settleFundingInternal via delegatecall.
-    function _settleFundingInternal(bytes32 marketId, address account) internal {
-        _delegateTo(_funding, abi.encodeWithSignature("settleFundingInternal(bytes32,address)", marketId, account));
     }
 
     /// @dev Forwards to ClearingHouseFunding.settleAccountFunding via delegatecall.

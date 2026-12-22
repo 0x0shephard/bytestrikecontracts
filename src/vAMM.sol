@@ -543,8 +543,14 @@ contract vAMM is Initializable, UUPSUpgradeable, HandoverOwnableUpgradeable, IVA
 		return _cumulativeShortSurplusPerUnitX18 + d.shortSurplus;
 	}
 
-	/// @notice Returns the cached oracle index price fallback used during index outages.
+	/// @notice Returns the latest non-zero oracle index price from history, falling back to the cached price.
 	function cachedIndexPrice() external view returns (uint256) {
+		uint256 count = _indexUpdateCount();
+		uint256 steps = count < MAX_INDEX_UPDATES_PER_ACCRUAL ? count : MAX_INDEX_UPDATES_PER_ACCRUAL;
+		for (uint256 k = 0; k < steps; k++) {
+			(, uint256 p,) = _indexUpdateAt(count - 1 - k);
+			if (p != 0) return p;
+		}
 		return _cachedIndexPriceX18;
 	}
 
@@ -680,9 +686,10 @@ contract vAMM is Initializable, UUPSUpgradeable, HandoverOwnableUpgradeable, IVA
 	}
 
 	/// @dev Where the quote token's price is read: the vault oracle and symbol (`bound` false while no
-	///      quote token is bound, when every second counts).
+	///      quote token is bound, when every second counts), plus whether the quote token is wiped out.
 	struct QuoteSource {
 		bool bound;
+		bool wiped;
 		address oracle;
 		string symbol;
 	}
@@ -856,26 +863,28 @@ contract vAMM is Initializable, UUPSUpgradeable, HandoverOwnableUpgradeable, IVA
 		}
 	}
 
-	/// @dev The vault oracle and symbol that price the market's quote token.
+	/// @dev The vault oracle, symbol and wipe-out state for the market's quote token.
 	function _quoteSource() internal view returns (QuoteSource memory q) {
 		address quote = quoteToken;
 		if (quote == address(0)) return q;
 		ICollateralVault vault = ICollateralVault(IVaultHolder(clearinghouse).vault());
 		q.bound = true;
+		q.wiped = vault.wipedOut(quote);
 		q.oracle = vault.oracle();
 		q.symbol = vault.getConfig(quote).oracleSymbol;
 	}
 
 	/// @dev Seconds of (from, to] in which the vault oracle priced the quote token (all of them while
-	///      no quote token is bound yet). An oracle that keeps no history of its price's readability
-	///      (IOracleLiveTime) counts as readable throughout while it prices the token now, and
-	///      otherwise up to the moment it reports the price became unreadable (none if unknown).
+	///      no quote token is bound yet; zero while the quote token is wiped out). An oracle that keeps
+	///      no history of its price's readability (IOracleLiveTime) counts as readable throughout while
+	///      it prices the token now, and otherwise up to the moment it reports the price became
+	///      unreadable (none if unknown).
 	function _quoteLiveSeconds(QuoteSource memory q, uint256 from, uint256 to, uint256 cap)
 		internal
 		view
 		returns (uint256)
 	{
-		if (to <= from) return 0;
+		if (to <= from || q.wiped) return 0;
 		if (!q.bound) return to - from;
 		uint256 g = gasleft();
 		try IOracleLiveTime(q.oracle).priceLiveSeconds(q.symbol, from, to, cap) returns (uint256 live) {

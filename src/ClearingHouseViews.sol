@@ -172,147 +172,167 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
     ///      and only from free collateral, never forgiving any of it, which changes nothing replayed
     ///      here (ClearingHouseFunding.settleAccountFunding, mode 2).
     function settledMargin(address account, bytes32 marketId) public view returns (uint256 debtLeft, int256 margin) {
+        return _settledMarginReplay(account, marketId, false);
+    }
+
+    function settledMarginProjected(address account, bytes32 marketId) external view returns (uint256 debtLeft, int256 margin) {
+        return _settledMarginReplay(account, marketId, true);
+    }
+
+    function _settledMarginReplay(address account, bytes32 marketId, bool projectTarget)
+        internal
+        view
+        returns (uint256 debtLeft, int256 margin)
+    {
+        IClearingHouse.PositionView storage pos = positions[account][marketId];
+        if (pos.size == 0) return (0, 0);
+
         FundingReplay memory r;
-        // Every position of the account on the quote token was settled earlier in this transaction,
-        // at this timestamp, and carries neither funding debt nor a claim: nothing has accrued since
-        // and one settlement is final, so the replay would change nothing and the stored margin
-        // stands (backed as the balance backs it). A liquidation reads this right after its own
-        // settlement, so it does not replay every sibling again.
         r.quote = _quoteOf(marketId);
-        if (_isMarketActive[account][marketId] && _nothingToReplay(account, r.quote)) {
+        if (!projectTarget && _isMarketActive[account][marketId] && _nothingToReplay(account, r.quote)) {
             r.bal = ICollateralVault(vault).balanceOf(account, r.quote);
             r.reserved = _reservedMarginForToken(account, r.quote);
-            return (0, int256(_backedMargin(r, positions[account][marketId].margin)));
+            return (0, int256(_backedMargin(r, pos.margin)));
         }
-        {
-            IClearingHouse.PositionView storage pos = positions[account][marketId];
-            IMarketRegistry.Market memory own = IMarketRegistry(marketRegistry).getMarket(marketId);
-            (int256 targetFunding, uint256 targetFee) = _pendingFundingAndFee(account, marketId, own);
-            r.quote = own.quoteToken;
-            r.bal = ICollateralVault(vault).balanceOf(account, r.quote);
-            r.reserved = _reservedMarginForToken(account, r.quote);
-            // The account's only position, with nothing to settle: the stored margin stands.
-            if (
-                targetFee == 0 && targetFunding == int256(pos.fundingDebt) && pos.fundingDebtSurplus == 0
-                    && fundingClaims[account][marketId] == 0 && _pendingSurplus(account, marketId, own.vamm) == 0
-                    && _userActiveMarkets[account].length <= 1
-            ) {
-                return (0, int256(_backedMargin(r, pos.margin)));
-            }
-            // Funding is not settled while the quote oracle or the position's own index oracle is
-            // down: the carried debt stays as it is. A pending credit counts only up to the pot.
-            if (!_quoteOracleLive(r.quote) || !_indexReadable(own.oracle)) {
-                if (targetFunding > 0) {
-                    uint256 potX18 = Calculations.mulDiv(
-                        fundingPot[marketId], 1e18, _baseUnitOf(r.quote)
-                    );
-                    if (uint256(targetFunding) > potX18) targetFunding = int256(potX18);
-                }
-                return (
-                    targetFee == 0 && targetFunding - int256(pos.fundingDebt) >= 0 ? 0 : pos.fundingDebt,
-                    int256(_backedMargin(r, pos.margin)) + targetFunding - int256(targetFee) - int256(pos.fundingDebt)
-                );
-            }
+
+        r.bal = ICollateralVault(vault).balanceOf(account, r.quote);
+        r.reserved = _reservedMarginForToken(account, r.quote);
+        if (!_quoteOracleLive(r.quote)) {
+            return (pos.fundingDebt, int256(_backedMargin(r, pos.margin)) - int256(pos.fundingDebt));
         }
 
         bytes32[] memory markets = _userActiveMarkets[account];
         uint256 n = markets.length;
-        r.margin = new uint256[](n);
         r.baseUnit = _baseUnitOf(r.quote);
-        // The balance is replayed as the vault keeps it, in shares at the loss index
-        // (_replayVaultMove), so every debit and credit rounds as CollateralVault's does.
         r.idx = ICollateralVault(vault).lossIndex(r.quote);
         r.sh = ICollateralVault(vault).sharesOf(account, r.quote);
-        // Owed penalty share units are kept out of every debit, as in ClearingHouseLogicBase._chargeFunding
-        // (_unowedBacking): they are not free collateral that can pay funding.
         r.owed = _owedUnits(account, r.quote, marketId);
-        // Debt each market carries after the first pass: its unpaid funding plus its unpaid holding fee.
-        uint256[] memory debt = new uint256[](n);
-        // The funding rounding credit each market's position holds as the replay goes
-        // (ClearingHouseLogicBase._chargeToPot).
-        uint256[] memory credit = new uint256[](n);
+
+        MarketReplay[] memory q = new MarketReplay[](n);
         bool[] memory sameQuote = new bool[](n);
+        bool[] memory settle = new bool[](n);
         IMarketRegistry.Market[] memory mks = new IMarketRegistry.Market[](n);
         uint256 target;
         for (uint256 i = 0; i < n; i++) {
             IMarketRegistry.Market memory mk = IMarketRegistry(marketRegistry).getMarket(markets[i]);
             mks[i] = mk;
-            // A market whose index cannot be read is skipped by the settlement (finding 61): its margin
-            // stays in the reserved total, and neither its debt is paid nor its credit applied.
-            if (mk.quoteToken != r.quote || !_indexReadable(mk.oracle)) continue;
+            if (mk.quoteToken != r.quote) continue;
             sameQuote[i] = true;
-            r.margin[i] = positions[account][markets[i]].margin;
+            IClearingHouse.PositionView storage p = positions[account][markets[i]];
+            IClearingHouse.UnowedSpend storage us = _unowedSpend[account][markets[i]];
+            q[i] = MarketReplay({
+                margin: p.margin,
+                valSpent: us.valueSpent,
+                mSpent: us.marginSpent,
+                debt: p.fundingDebt,
+                debtSurplus: p.fundingDebtSurplus,
+                credit: p.fundingRoundCreditX18,
+                claim: fundingClaims[account][markets[i]],
+                pot: fundingPot[markets[i]],
+                carry: fundingSurplusCarryX18[markets[i]]
+            });
             if (markets[i] == marketId) target = i;
+            if (_indexReadable(mk.oracle) || (projectTarget && markets[i] == marketId)) settle[i] = true;
         }
         for (uint256 i = 0; i < n; i++) {
-            if (!sameQuote[i]) continue;
-            IClearingHouse.PositionView storage p = positions[account][markets[i]];
+            if (!settle[i]) continue;
             (int256 funding, uint256 fee) = _pendingFundingAndFee(account, markets[i], mks[i]);
             uint256 newSurplus = _pendingSurplus(account, markets[i], mks[i].vamm);
-            uint256 surplus = newSurplus + p.fundingDebtSurplus;
-            int256 x = funding + int256(newSurplus) + int256(fundingClaims[account][markets[i]])
-                - int256(p.fundingDebt) + int256(p.fundingDebtSurplus);
-            credit[i] = p.fundingRoundCreditX18;
-            if (x > 0) {
-                surplus = _replayPotPayment(r, i, uint256(x), surplus, fundingPot[markets[i]]);
-                if (surplus != 0) debt[i] = _replayCreditedDebit(r, i, surplus, credit);
-            } else if (uint256(-x) + surplus != 0) {
-                debt[i] = _replayCreditedDebit(r, i, uint256(-x) + surplus, credit);
+            if (funding != 0 || newSurplus != 0 || q[i].debt != 0 || q[i].claim != 0) {
+                _replaySettle(r, q, sameQuote, i, funding, newSurplus);
             }
-            // The fee is already net of the position's holding fee rounding credit (_holdingFeeDue).
-            if (fee != 0) debt[i] += _replayDebit(r, i, fee);
+            if (fee != 0) {
+                (, uint256 uFee) = _replayDebit(r, q, sameQuote, i, fee);
+                q[i].debt += uFee;
+                q[i].debtSurplus += uFee;
+            }
         }
-        // The retry of the markets left in debt.
-        for (uint256 i = 0; i < n; i++) {
-            if (debt[i] != 0) debt[i] = _replayCreditedDebit(r, i, debt[i], credit);
+        for (uint256 round = 0; round <= n + 1; round++) {
+            bool changed;
+            for (uint256 i = 0; i < n; i++) {
+                uint256 d = q[i].debt;
+                if (settle[i] && d != 0) {
+                    _replaySettle(r, q, sameQuote, i, 0, 0);
+                    if (q[i].debt < d) changed = true;
+                }
+            }
+            if (!changed) break;
         }
-        debtLeft = debt[target];
-        margin = int256(_backedMargin(r, r.margin[target])) - int256(debt[target]);
+        debtLeft = q[target].debt;
+        margin = int256(_backedMargin(r, q[target].margin)) - int256(q[target].debt);
     }
 
     /// @dev True if every open position of the account on `quoteToken` was settled at this timestamp
-    ///      earlier in this transaction (_settledNow) and carries no funding debt and no claim.
+    ///      earlier in this transaction (_settledNow) and carries no funding debt and no payable claim.
     function _nothingToReplay(address account, address quoteToken) internal view returns (bool) {
         bytes32[] memory markets = _userActiveMarkets[account];
         if (markets.length == 0) return false;
         for (uint256 i = 0; i < markets.length; i++) {
             bytes32 id = markets[i];
             if (_quoteOf(id) != quoteToken) continue;
-            if (!_settledNow(account, id) || positions[account][id].fundingDebt != 0 || fundingClaims[account][id] != 0) {
-                return false;
-            }
+            if (!_settledNow(account, id) || positions[account][id].fundingDebt != 0) return false;
+            uint256 claim = fundingClaims[account][id];
+            if (claim != 0 && fundingPot[id] != 0 && _pnlToQuoteUnits(claim, quoteToken, false) != 0) return false;
         }
         return true;
     }
 
-    /// @dev Replays ClearingHouseFunding._payFromPot of `dueX18` against market `i` with pot `pot`:
-    ///      returns the surplus share the payment leaves uncovered.
-    function _replayPotPayment(FundingReplay memory r, uint256 i, uint256 dueX18, uint256 surplusX18, uint256 pot)
-        internal
-        view
-        returns (uint256)
-    {
-        uint256 paid = Calculations.mulDiv(dueX18, r.baseUnit, 1e18);
-        if (paid > pot) paid = pot;
-        if (paid == 0) return surplusX18;
-        uint256 paidX18 = Calculations.mulDiv(paid, 1e18, r.baseUnit);
-        // The surplus share in whole units, rounded down; the fraction left stays uncovered.
-        uint256 toSurplus = Calculations.mulDiv(paidX18 < surplusX18 ? paidX18 : surplusX18, r.baseUnit, 1e18);
-        uint256 toSurplusX18 = Calculations.mulDiv(toSurplus, 1e18, r.baseUnit);
-        uint256 credit = paid - toSurplus;
-        if (credit != 0) {
-            // Margin is the value of what the balance grew by, as ClearingHouseLogicBase._credit measures it.
-            uint256 before = r.bal;
-            _replayVaultMove(r, credit, true);
-            uint256 v = _creditValueX18(r.quote, r.bal - before);
-            r.margin[i] += v;
-            r.reserved += v;
+    function _replaySettle(
+        FundingReplay memory r,
+        MarketReplay[] memory q,
+        bool[] memory sameQuote,
+        uint256 i,
+        int256 funding,
+        uint256 newSurplus
+    ) internal view {
+        MarketReplay memory m = q[i];
+        uint256 surplus = m.debtSurplus + newSurplus;
+        int256 net = funding + int256(m.claim) - int256(m.debt);
+        m.debt = 0;
+        m.debtSurplus = 0;
+        m.claim = 0;
+
+        uint256 debitX18 = net < 0 ? uint256(-net) : 0;
+        uint256 used = m.credit < debitX18 ? m.credit : debitX18;
+        m.credit -= used;
+        debitX18 -= used;
+        (uint256 paid, uint256 unpaidX18) = _replayDebit(r, q, sameQuote, i, debitX18);
+        if (paid != 0) {
+            uint256 paidX18 = Calculations.mulDiv(paid, 1e18, r.baseUnit);
+            uint256 settledX18 = debitX18 - unpaidX18;
+            if (paidX18 > settledX18) m.credit += paidX18 - settledX18;
         }
-        return surplusX18 - toSurplusX18;
+        uint256 payingSurplus = surplus < debitX18 ? surplus : debitX18;
+        uint256 carried = payingSurplus < unpaidX18 ? payingSurplus : unpaidX18;
+        m.debt = unpaidX18;
+        m.debtSurplus = carried;
+
+        uint256 pot = m.pot + paid;
+        uint256 s = (surplus - carried) + m.carry;
+        uint256 toSurp = Calculations.mulDiv(s, r.baseUnit, 1e18);
+        if (toSurp > pot) toSurp = pot;
+        uint256 bookedX18 = Calculations.mulDiv(toSurp, 1e18, r.baseUnit);
+        m.carry = s > bookedX18 ? s - bookedX18 : 0;
+        m.pot = pot - toSurp;
+
+        if (net > 0) {
+            uint256 dueX18 = uint256(net);
+            uint256 pUnits = Calculations.mulDiv(dueX18, r.baseUnit, 1e18);
+            if (pUnits > m.pot) pUnits = m.pot;
+            uint256 pX18 = Calculations.mulDiv(pUnits, 1e18, r.baseUnit);
+            m.claim = dueX18 - pX18;
+            if (pUnits != 0) {
+                m.pot -= pUnits;
+                uint256 before = r.bal;
+                _replayVaultMove(r, pUnits, true);
+                uint256 v = _creditValueX18(r.quote, r.bal - before);
+                m.margin += v;
+                r.reserved += v;
+            }
+        }
     }
 
-    /// @dev Funding surplus share accrued on the position since its last settlement (the surplus
-    ///      index of its side, as the next accrual would leave it), on the market's vAMM `vammAddr`.
+    /// @dev Funding surplus share accrued on the position since its last settlement.
     function _pendingSurplus(address account, bytes32 marketId, address vammAddr) internal view returns (uint256) {
         IClearingHouse.PositionView storage p = positions[account][marketId];
         if (p.size == 0) return 0;
@@ -329,15 +349,9 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
         return value < r.reserved ? Calculations.mulDiv(nominal, value, r.reserved) : nominal;
     }
 
-    /// @dev Replays CollateralVault.settlePnL of `units` for the account: a credit mints shares
-    ///      rounded down, a debit burns them rounded up (capped at the holder's), and the balance is
-    ///      the shares at the loss index rounded down, exactly as CollateralVault._credit, _debit and
-    ///      _balanceOf. Tracking the shares, not the balance, keeps a sequence of moves exact. As in
-    ///      _debit, a move of 0 changes nothing, and a debit that leaves the balance at 0 burns the
-    ///      sub-unit shares left too, so a later credit does not add onto them.
+    /// @dev Replays CollateralVault.settlePnL of `units` for the account.
     function _replayVaultMove(FundingReplay memory r, uint256 units, bool credit) internal pure {
         if (units == 0) return;
-        // At the full index (RAY) both conversions are exact, as the vault's shortcut there.
         uint256 s =
             credit ? Calculations.mulDiv(units, 1e27, r.idx) : Calculations.mulDivRoundingUp(units, 1e27, r.idx);
         r.sh = credit ? r.sh + s : (s < r.sh ? r.sh - s : 0);
@@ -345,7 +359,6 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
         if (!credit && r.bal == 0) r.sh = 0;
     }
 
-    /// @dev State of the funding settlement settledMargin replays.
     struct FundingReplay {
         address quote;
         uint256 bal;
@@ -353,16 +366,21 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
         uint256 idx;
         uint256 reserved;
         uint256 baseUnit;
-        // Penalty share units owed on the quote token (ClearingHouseLogicBase._owedUnits)
         uint256 owed;
-        // What the last uncapped replayed debit paid beyond the debit (_replayDebit)
-        uint256 excess;
-        uint256[] margin;
     }
 
-    /// @dev Pending funding of a position without the holding fee, and the holding fee: the two
-    ///      debits ClearingHouseFunding._settleFundingInternal charges separately. _pendingFunding folds
-    ///      the fee into the funding. `m` is the market's registry entry.
+    struct MarketReplay {
+        uint256 margin;
+        uint256 valSpent;
+        uint256 mSpent;
+        uint256 debt;
+        uint256 debtSurplus;
+        uint256 credit;
+        uint256 claim;
+        uint256 pot;
+        uint256 carry;
+    }
+
     function _pendingFundingAndFee(address account, bytes32 marketId, IMarketRegistry.Market memory m)
         internal
         view
@@ -371,48 +389,77 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
         IClearingHouse.PositionView storage p = positions[account][marketId];
         if (p.size == 0) return (0, 0);
         funding = _pendingFundingRaw(p, m.vamm);
-        fee = _holdingFeeDue(p, m.oracle, _holdingFeeIndex(marketId, m.vamm));
+        fee = _holdingFeeDue(p, _holdingFeeIndex(marketId, m.vamm));
     }
 
-    /// @dev Replays ClearingHouseLogicBase._chargeToPot of `debit` against market `i`: the market's
-    ///      funding rounding credit `credit[i]` is taken off the debit first, and what the debit's
-    ///      rounding up to token units takes beyond it becomes the credit. Returns the part unpaid.
-    function _replayCreditedDebit(FundingReplay memory r, uint256 i, uint256 debit, uint256[] memory credit)
-        internal
-        view
-        returns (uint256 unpaid)
-    {
-        uint256 used = credit[i] < debit ? credit[i] : debit;
-        r.excess = 0;
-        unpaid = _replayDebit(r, i, debit - used);
-        credit[i] = credit[i] - used + r.excess;
-    }
-
-    /// @dev Replays ClearingHouseLogicBase._chargeFunding of `debit` against market `i` (repeated while a
-    ///      capped debit still pays) and returns the part left unpaid: the same cap on what the balance
-    ///      keeps (_capUnits) bounds the drop, which share rounding can make a unit larger than the
-    ///      debit (Calculations.fitDebit); the debit is paid in tokens at par; the margin is cut by
-    ///      the nominal margin of the value the debit removed (_marginUsed), or wholly when the cap
-    ///      bounds the debit.
-    function _replayDebit(FundingReplay memory r, uint256 i, uint256 debit) internal view returns (uint256) {
-        uint256 balanceValue = r.bal == 0 ? 0 : _quoteValueX18(r.quote, r.bal);
-        uint256 value = _netOfOwed(r.quote, r.bal, balanceValue, r.reserved, r.owed);
-        uint256 units = Calculations.mulDivRoundingUp(debit, r.baseUnit, 1e18);
-        (uint256 paid,) = Calculations.fitDebit(
-            r.sh, r.idx, units, _capUnits(r.quote, _capX18(r.margin[i], value, r.reserved), r.bal, balanceValue, r.owed)
-        );
-        if (paid == 0) return debit;
-        _replayVaultMove(r, paid, false);
-        uint256 cut = paid < units ? r.margin[i] : _marginUsed(balanceValue, _quoteValueX18(r.quote, r.bal), r.reserved);
-        if (cut > r.margin[i]) cut = r.margin[i];
-        r.margin[i] -= cut;
-        r.reserved = r.reserved > cut ? r.reserved - cut : 0;
-        uint256 paidX18 = Calculations.mulDiv(paid, 1e18, r.baseUnit);
-        // A capped debit that paid something is charged again on the backing it left.
-        if (paid < units) return _replayDebit(r, i, debit - paidX18);
-        // The units paid beyond the debit (ClearingHouseLogicBase._roundingExcessX18)
-        r.excess = paidX18 > debit ? paidX18 - debit : 0;
-        return 0;
+    function _replayDebit(
+        FundingReplay memory r,
+        MarketReplay[] memory q,
+        bool[] memory sameQuote,
+        uint256 i,
+        uint256 debitX18
+    ) internal view returns (uint256 paid, uint256 unpaidX18) {
+        unpaidX18 = debitX18;
+        while (unpaidX18 != 0) {
+            uint256 balanceValue = r.bal == 0 ? 0 : _quoteValueX18(r.quote, r.bal);
+            uint256 resBefore = r.reserved;
+            uint256 cap;
+            uint256 net;
+            if (balanceValue != 0 && r.bal > r.owed) {
+                uint256 unowed = r.bal - r.owed;
+                net = r.owed == 0 ? balanceValue : _quoteValueX18(r.quote, unowed);
+                if (net != 0) {
+                    uint256 grossCapX18 = _capX18(q[i].margin, balanceValue, resBefore);
+                    uint256 capX18;
+                    if (r.owed == 0 || net >= resBefore) {
+                        capX18 = _capX18(q[i].margin, net, resBefore);
+                        if (capX18 > grossCapX18) capX18 = grossCapX18;
+                        q[i].valSpent = 0;
+                        q[i].mSpent = 0;
+                    } else {
+                        uint256 sVal;
+                        uint256 sM;
+                        for (uint256 k = 0; k < q.length; k++) {
+                            if (sameQuote[k]) {
+                                sVal += q[k].valSpent;
+                                sM += q[k].mSpent;
+                            }
+                        }
+                        uint256 pool = net + sVal;
+                        uint256 wSelf = q[i].margin + q[i].mSpent;
+                        uint256 wTotal = resBefore + sM;
+                        uint256 ent = pool >= wTotal
+                            ? wSelf + (pool - wTotal)
+                            : Calculations.mulDiv(wSelf, pool, wTotal);
+                        uint256 uCap = ent > q[i].valSpent ? ent - q[i].valSpent : 0;
+                        if (uCap > net) uCap = net;
+                        capX18 = uCap < grossCapX18 ? uCap : grossCapX18;
+                    }
+                    uint256 keepUnowed = _unitsWorth(r.quote, net > capX18 ? net - capX18 : 0);
+                    cap = unowed > keepUnowed ? unowed - keepUnowed : 0;
+                }
+            }
+            uint256 units = Calculations.mulDivRoundingUp(unpaidX18, r.baseUnit, 1e18);
+            (uint256 p,) = Calculations.fitDebit(r.sh, r.idx, units, cap);
+            if (p == 0) break;
+            bool capped = p < units;
+            uint256 pX18 = capped ? Calculations.mulDiv(p, 1e18, r.baseUnit) : unpaidX18;
+            _replayVaultMove(r, p, false);
+            uint256 valAfter = r.bal == 0 ? 0 : _quoteValueX18(r.quote, r.bal);
+            uint256 cut = (capped && r.owed == 0) ? q[i].margin : _marginUsed(balanceValue, valAfter, resBefore);
+            uint256 removed = cut < q[i].margin ? cut : q[i].margin;
+            q[i].margin -= removed;
+            r.reserved = resBefore > removed ? resBefore - removed : 0;
+            if (r.owed != 0 && net < resBefore) {
+                uint256 netAfter = r.bal > r.owed ? _quoteValueX18(r.quote, r.bal - r.owed) : 0;
+                uint256 d = net > netAfter ? net - netAfter : 0;
+                q[i].valSpent += d;
+                q[i].mSpent += removed;
+            }
+            paid += p;
+            unpaidX18 -= pX18;
+            if (!capped) break;
+        }
     }
 
     /// @notice Free quote value the account can spend or move into margin: the value of its balance
@@ -565,6 +612,7 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
         if (!(IMarketRegistry(marketRegistry).isActive(marketId))) revert MarketNotActive();
         IClearingHouse.PositionView storage position = positions[msg.sender][marketId];
         if (!(position.margin >= amount)) revert InsufficientMargin();
+        if (position.fundingDebt != 0) revert WouldBeLiquidatable();
         // Unrealized PnL is taken at the index only: the vAMM mark can be moved for one call by a
         // second account, so it must not decide how much margin leaves. Profit never counts towards
         // the initial margin below.
@@ -590,9 +638,7 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
                 }
             }
         }
-        // Funding debt the position carries counts against the margin left.
-        int256 debt = int256(position.fundingDebt);
-        int256 effectiveMarginAfter = int256(marginValueAfter) + unrealizedPnL - debt;
+        int256 effectiveMarginAfter = int256(marginValueAfter) + unrealizedPnL;
         if (!(effectiveMarginAfter >= int256(maintenanceMargin))) revert WouldBeLiquidatable();
 
         if (position.size != 0) {
@@ -601,7 +647,7 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
             if (rp.penaltyCap > 0 && minMargin > rp.penaltyCap) minMargin = rp.penaltyCap;
             if (!(nominalAfter >= minMargin)) revert MarginBelowPenalty();
 
-            // The margin left plus min(unrealized PnL at the index, 0), net of funding debt, must meet
+            // The margin left plus min(unrealized PnL at the index, 0) must meet
             // the initial margin of the whole position at max(mark, index), the price and rate of an
             // open or increase. Moving the mark can only raise this requirement.
             uint256 markPrice = IVAMM(m.vamm).getMarkPrice();
@@ -609,7 +655,7 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
             uint256 requiredMargin = Calculations.mulDiv(
                 Calculations.mulDiv(absSize, imrPrice, 1e18), rp.imrBps, BPS_DENOMINATOR
             );
-            int256 imrEquity = int256(marginValueAfter) + (unrealizedPnL < 0 ? unrealizedPnL : int256(0)) - debt;
+            int256 imrEquity = int256(marginValueAfter) + (unrealizedPnL < 0 ? unrealizedPnL : int256(0));
             if (!(imrEquity >= int256(requiredMargin))) revert IMRBreach();
             // Margin that came in through depositMargin stays on top of the initial margin until the
             // position is reduced or closed.
@@ -657,6 +703,15 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
             }
             rest -= fromSurplus;
             if (rest != 0) {
+                for (uint256 i = 0; i < ids.length; i++) {
+                    if (totalLongOI[ids[i]] == 0 && totalShortOI[ids[i]] == 0) continue;
+                    address vammAddr = IMarketRegistry(marketRegistry).getMarket(ids[i]).vamm;
+                    if (vammAddr == address(0)) continue;
+                    uint256 g = gasleft();
+                    try IVAMM(vammAddr).pokeFunding() {} catch {
+                        _probeGas(g);
+                    }
+                }
                 uint256 removed = ICollateralVault(vault).socializeLoss(m.quoteToken, rest);
                 // A cut that leaves less than one unit in 1e18 wipes every balance: what it removed
                 // beyond `rest` is owned by no one and is booked as the market's surplus.
@@ -673,6 +728,7 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
                     if (p == 0) continue;
                     uint256 c = rest - socialized < p ? rest - socialized : p;
                     fundingPot[ids[i]] = p - c;
+                    if (p == c) fundingSurplusCarryX18[ids[i]] = 0;
                     socialized += c;
                 }
             }
@@ -684,7 +740,14 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
         st.socialized += socialized;
         if (toPot) {
             st.unfundedFunding += uncovered;
-            fundingPot[marketId] += units - uncovered;
+            if (uncovered != 0) {
+                uint256 carry = fundingSurplusCarryX18[marketId];
+                if (carry != 0) {
+                    uint256 dropX18 = Calculations.mulDiv(uncovered, 1e18, _baseUnitOf(m.quoteToken));
+                    fundingSurplusCarryX18[marketId] = carry > dropX18 ? carry - dropX18 : 0;
+                }
+            }
+            _bookPot(account, marketId, m.quoteToken, 0, units - uncovered);
         } else {
             st.uncovered += uncovered;
         }
@@ -739,7 +802,7 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
             if (riskPrice == 0) revert OraclePriceZero();
             rateBps = BPS_DENOMINATOR;
         }
-        (, int256 equityAfter) = settledMargin(account, marketId);
+        (, int256 equityAfter) = _settledMarginReplay(account, marketId, true);
         int256 unrealizedPnL = _computeUnrealizedPnL(position, riskPrice);
         if (unrealizedPnL < 0) equityAfter += unrealizedPnL;
         uint256 absSize = uint256(position.size > 0 ? position.size : -position.size);

@@ -88,6 +88,7 @@ abstract contract ClearingHouseLogicBase {
     error InvalidFeeRoute();
     error HasLiquidatablePosition();
     error WipeoutHoleUnfunded();
+    error TooManyActiveMarkets();
 
     // =========================================================================
     // Shared helpers
@@ -291,15 +292,14 @@ abstract contract ClearingHouseLogicBase {
             : h.cumulativeX18;
     }
 
-    /// @dev Holding fee a settlement charges a position up to index `feeIndex`: _holdingFeeGross less
-    ///      the position's holding fee rounding credit (holdingFeeRoundCreditX18), which the settlement
-    ///      takes off the fee first (ClearingHouseFunding._chargeHoldingFee).
-    function _holdingFeeDue(IClearingHouse.PositionView storage position, address oracle, uint256 feeIndex)
+    /// @dev Holding fee a settlement charges a position up to index `feeIndex`: _holdingFeeAccrued
+    ///      less the position's holding fee rounding credit (holdingFeeRoundCreditX18).
+    function _holdingFeeDue(IClearingHouse.PositionView storage position, uint256 feeIndex)
         internal
         view
         returns (uint256)
     {
-        return _netOfFeeCredit(position, _holdingFeeGross(position, oracle, feeIndex));
+        return _netOfFeeCredit(position, _holdingFeeAccrued(position, feeIndex));
     }
 
     /// @dev `gross` less the position's holding fee rounding credit, floored at zero.
@@ -314,26 +314,8 @@ abstract contract ClearingHouseLogicBase {
     }
 
     /// @dev Holding fee a position owes up to index `feeIndex`: its absolute size times the index's
-    ///      growth since the position's snapshot (the index already integrates the index price over
-    ///      time), rounded up. 0 if the index price cannot be read (funding settlement is then
-    ///      skipped as well).
-    function _holdingFeeGross(IClearingHouse.PositionView storage position, address oracle, uint256 feeIndex)
-        internal
-        view
-        returns (uint256)
-    {
-        if (feeIndex == position.lastHoldingFeeIndexX18 || position.size == 0) return 0;
-        uint256 g = gasleft();
-        try IOracle(oracle).getPrice() returns (uint256 p) {
-            if (p == 0) return 0;
-        } catch {
-            _probeGas(g);
-            return 0;
-        }
-        return _holdingFeeAccrued(position, feeIndex);
-    }
-
-    /// @dev _holdingFeeGross for a position whose index price is known to be readable.
+    ///      growth since the position's snapshot (the index already integrates the live index price
+    ///      over time), rounded up.
     function _holdingFeeAccrued(IClearingHouse.PositionView storage position, uint256 feeIndex)
         internal
         view
@@ -350,22 +332,16 @@ abstract contract ClearingHouseLogicBase {
     function _pendingFunding(address account, bytes32 marketId) internal view returns (int256) {
         IClearingHouse.PositionView storage position = positions[account][marketId];
         if (position.size == 0 || _settledNow(account, marketId)) return 0;
-        return _pendingFundingOf(position, marketId, IMarketRegistry(marketRegistry).getMarket(marketId), false);
+        return _pendingFundingOf(position, marketId, IMarketRegistry(marketRegistry).getMarket(marketId));
     }
 
-    /// @dev _pendingFunding of an open position not settled at this timestamp, for market `m` as the
-    ///      caller has read it. With `indexLive` (the caller has just read a non-zero index price) the
-    ///      holding fee does not probe the index again.
+    /// @dev _pendingFunding of an open position not settled at this timestamp, for market `m`.
     function _pendingFundingOf(
         IClearingHouse.PositionView storage position,
         bytes32 marketId,
-        IMarketRegistry.Market memory m,
-        bool indexLive
+        IMarketRegistry.Market memory m
     ) internal view returns (int256) {
-        uint256 feeIndex = _holdingFeeIndex(marketId, m.vamm);
-        uint256 fee = indexLive
-            ? _netOfFeeCredit(position, _holdingFeeAccrued(position, feeIndex))
-            : _holdingFeeDue(position, m.oracle, feeIndex);
+        uint256 fee = _holdingFeeDue(position, _holdingFeeIndex(marketId, m.vamm));
         return _pendingFundingRaw(position, m.vamm) - int256(fee);
     }
 
@@ -773,6 +749,72 @@ abstract contract ClearingHouseLogicBase {
     ///      The surplus share is booked in whole units; the fraction of a unit below that stays in the
     ///      pot and is carried for the market (_bookSurplus), so repeated settlements do not move a
     ///      unit of surplus into the pot each.
+    /// @dev Cumulative common-basis un-owed debit cap (Slot 34 _unowedSpend) with gross cross-margin
+    ///      bound: ensures arbitrary debit splits under owed penalties have identical cumulative
+    ///      entitlement, never spend owed units, and never strip sibling backed margin.
+    function _debitCapUnits(
+        address account,
+        bytes32 marketId,
+        address quoteToken,
+        uint256 margin,
+        uint256 available,
+        uint256 balanceValue,
+        uint256 reserved,
+        uint256 owed
+    ) internal view returns (uint256 cap, uint256 net) {
+        if (balanceValue == 0 || available <= owed) return (0, 0);
+        uint256 unowed = available - owed;
+        net = owed == 0 ? balanceValue : _quoteValueX18(quoteToken, unowed);
+        if (net == 0) return (0, 0);
+        uint256 grossCapX18 = _capX18(margin, balanceValue, reserved);
+        uint256 capX18;
+        if (owed == 0 || net >= reserved) {
+            capX18 = _capX18(margin, net, reserved);
+            if (capX18 > grossCapX18) capX18 = grossCapX18;
+        } else {
+            uint256 sVal;
+            uint256 sM;
+            bytes32[] memory markets = _userActiveMarkets[account];
+            for (uint256 i = 0; i < markets.length; i++) {
+                if (_quoteOf(markets[i]) == quoteToken) {
+                    IClearingHouse.UnowedSpend storage us = _unowedSpend[account][markets[i]];
+                    sVal += us.valueSpent;
+                    sM += us.marginSpent;
+                }
+            }
+            IClearingHouse.UnowedSpend storage selfUs = _unowedSpend[account][marketId];
+            if (!_isMarketActive[account][marketId]) {
+                sVal += selfUs.valueSpent;
+                sM += selfUs.marginSpent;
+            }
+            uint256 pool = net + sVal;
+            uint256 wSelf = margin + selfUs.marginSpent;
+            uint256 wTotal = reserved + sM;
+            uint256 ent = pool >= wTotal ? wSelf + (pool - wTotal) : Calculations.mulDiv(wSelf, pool, wTotal);
+            uint256 unowedCapX18 = ent > selfUs.valueSpent ? ent - selfUs.valueSpent : 0;
+            if (unowedCapX18 > net) unowedCapX18 = net;
+            capX18 = unowedCapX18 < grossCapX18 ? unowedCapX18 : grossCapX18;
+        }
+        uint256 keepUnowed = _unitsWorth(quoteToken, net > capX18 ? net - capX18 : 0);
+        cap = unowed > keepUnowed ? unowed - keepUnowed : 0;
+    }
+
+    function _recordUnowedSpend(
+        address account,
+        bytes32 marketId,
+        address quoteToken,
+        uint256 owed,
+        uint256 netBefore,
+        uint256 removed
+    ) internal {
+        uint256 availAfter = ICollateralVault(vault).balanceOf(account, quoteToken);
+        uint256 netAfter = availAfter > owed ? _quoteValueX18(quoteToken, availAfter - owed) : 0;
+        uint256 d = netBefore > netAfter ? netBefore - netAfter : 0;
+        IClearingHouse.UnowedSpend storage us = _unowedSpend[account][marketId];
+        us.valueSpent += d;
+        us.marginSpent += removed;
+    }
+
     function _chargeToPot(
         address account,
         bytes32 marketId,
@@ -795,53 +837,28 @@ abstract contract ClearingHouseLogicBase {
         uint256 carried = payingSurplusX18 < unpaidX18 ? payingSurplusX18 : unpaidX18;
         position.fundingDebt += unpaidX18;
         position.fundingDebtSurplus += carried;
-        uint256 toSurplus = _bookSurplus(marketId, quoteToken, surplusX18 - carried);
-        if (toSurplus > paid) {
-            // The surplus share the credit covered comes out of the pot, which holds its units.
-            uint256 pot = fundingPot[marketId];
-            uint256 take = toSurplus - paid;
-            if (take > pot) take = pot;
-            toSurplus = paid + take;
-            if (take != 0) {
-                fundingPot[marketId] = pot - take;
-                emit IClearingHouse.FundingPotMoved(marketId, account, -int256(take), 0);
-            }
-        }
-        if (toSurplus != 0) fundingSurplus[marketId] += toSurplus;
-        if (paid > toSurplus) {
-            fundingPot[marketId] += paid - toSurplus;
-            emit IClearingHouse.FundingPotMoved(marketId, account, int256(paid - toSurplus), 0);
-        }
+        _bookPot(account, marketId, quoteToken, surplusX18 - carried, paid);
     }
 
-    /// @dev Whole token units of the market's surplus share to book for a paid share worth `shareX18`
-    ///      plus the fraction of a unit earlier bookings left (fundingSurplusCarryX18); the fraction
-    ///      this leaves is carried to the next booking. The carried fraction's units are in the pot:
-    ///      every caller puts what it paid beyond the units booked to the surplus there.
-    function _bookSurplus(bytes32 marketId, address quoteToken, uint256 shareX18) internal returns (uint256 units) {
+    /// @dev Routes `paid` units and `shareX18` of paid surplus share between fundingPot and
+    ///      fundingSurplus, clamping booked surplus units to available pot BEFORE reducing carry so
+    ///      no surplus is silently lost when pot liquidity is insufficient.
+    function _bookPot(address account, bytes32 marketId, address quoteToken, uint256 shareX18, uint256 paid) internal {
+        uint256 pot = fundingPot[marketId] + paid;
         uint256 carry = fundingSurplusCarryX18[marketId];
         uint256 s = shareX18 + carry;
-        units = _pnlToQuoteUnits(s, quoteToken, false);
-        uint256 left = s - Calculations.mulDiv(units, 1e18, _baseUnitOf(quoteToken));
+        uint256 units = _pnlToQuoteUnits(s, quoteToken, false);
+        if (units > pot) units = pot;
+        uint256 bookedX18 = Calculations.mulDiv(units, 1e18, _baseUnitOf(quoteToken));
+        uint256 left = s > bookedX18 ? s - bookedX18 : 0;
         if (left != carry) fundingSurplusCarryX18[marketId] = left;
+        if (units != 0) fundingSurplus[marketId] += units;
+        fundingPot[marketId] = pot - units;
+        if (paid != units) {
+            emit IClearingHouse.FundingPotMoved(marketId, account, int256(paid) - int256(units), 0);
+        }
     }
 
-    /// @dev Debits up to `debitX18` of funding (converted at the fixed PnL rate, rounded up) from the
-    /// account's vault balance, but never more than the backed part of the paying position's margin
-    /// plus the account's free collateral value net of the penalty share units still owed on the
-    /// quote token (_unowedBacking), so one position's funding never takes the collateral that backs
-    /// the account's other positions, nor an owed share's units (counted as units, _capUnits, also
-    /// when the balance without them is worth less than the reserved margin). The cap
-    /// bounds what the balance keeps, measured as the vault values it (_capUnits): the balance left
-    /// is worth at least its value before less the cap, so the other margins stay backed (or keep
-    /// their backing ratio) to the value-wei. The paying margin is cut by the nominal margin the
-    /// value the debit removed used (_marginUsed, on the balance's value before and after); a debit
-    /// the cap bounds uses the whole margin. The drop is what the vault's share rounding takes,
-    /// which after a socialization can be one unit more than the debit; the cap bounds the drop
-    /// (_fitDebit). A capped debit is charged again on the backing it left until it pays nothing
-    /// more, so the valuation's rounding leaves no unit that a later settlement could still pay: one
-    /// settlement is final. Returns the token units debited and the value left unpaid, which the
-    /// caller carries as funding debt.
     function _chargeFunding(
         address account,
         bytes32 marketId,
@@ -851,25 +868,33 @@ abstract contract ClearingHouseLogicBase {
     ) internal returns (uint256 paid, uint256 unpaidX18) {
         unpaidX18 = debitX18;
         while (unpaidX18 != 0) {
-            (uint256 available, uint256 balanceValue, uint256 value, uint256 reserved, uint256 owed) =
-                _debitBacking(account, quoteToken, marketId, true);
+            uint256 available = ICollateralVault(vault).balanceOf(account, quoteToken);
+            uint256 balanceValue = available == 0 ? 0 : _quoteValueX18(quoteToken, available);
+            uint256 reserved = _reservedMarginForToken(account, quoteToken);
+            uint256 owed = _owedUnits(account, quoteToken, marketId);
+            (uint256 cap, uint256 net) =
+                _debitCapUnits(account, marketId, quoteToken, position.margin, available, balanceValue, reserved, owed);
+            if (owed == 0 || net >= reserved) {
+                IClearingHouse.UnowedSpend storage us0 = _unowedSpend[account][marketId];
+                if (us0.valueSpent != 0 || us0.marginSpent != 0) delete _unowedSpend[account][marketId];
+            }
             uint256 units = _pnlToQuoteUnits(unpaidX18, quoteToken, true);
             // The cap bounds the balance drop, not the units moved: after a socialization the vault
             // burns shares rounded up, and the drop can be one unit more than the debit (_fitDebit).
-            (uint256 p,) = _fitDebit(
-                account, quoteToken, units, _capUnits(quoteToken, _capX18(position.margin, value, reserved), available, balanceValue, owed)
-            );
+            (uint256 p,) = _fitDebit(account, quoteToken, units, cap);
             if (p == 0) break;
             bool capped = p < units;
             uint256 pX18 =
                 capped ? Calculations.mulDiv(p, 1e18, _baseUnitOf(quoteToken)) : unpaidX18;
             ICollateralVault(vault).settlePnL(account, quoteToken, -int256(p));
-            _reduceMargin(
-                account,
-                marketId,
-                position,
-                capped ? position.margin : _marginUsed(balanceValue, _balanceValue(account, quoteToken), reserved)
-            );
+            uint256 cut = (capped && owed == 0)
+                ? position.margin
+                : _marginUsed(balanceValue, _balanceValue(account, quoteToken), reserved);
+            uint256 removed = cut < position.margin ? cut : position.margin;
+            _reduceMargin(account, marketId, position, cut);
+            if (owed != 0 && net < reserved) {
+                _recordUnowedSpend(account, marketId, quoteToken, owed, net, removed);
+            }
             paid += p;
             unpaidX18 -= pX18;
             if (!capped) break;

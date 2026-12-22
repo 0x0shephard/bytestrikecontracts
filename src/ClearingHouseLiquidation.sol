@@ -436,6 +436,66 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
     // Penalty episode end and fee pushes
     // =========================================================================
 
+    /// @notice Total account equity: non-active vault collateral + deduplicated par-capped active
+    ///         quote collateral net of owed penalties + open positions' uPnL, claims, pending funding
+    ///         (net of holding fee) and funding debt. Never subtracts reserved margin.
+    function accountValue(address account) external view returns (int256 v) {
+        v = int256(ICollateralVault(vault).getAccountCollateralValueX18(account));
+        bytes32[] memory ids = _userActiveMarkets[account];
+        uint256 n = ids.length;
+        address[] memory seen = new address[](n);
+        uint256 seenCount;
+        for (uint256 i = 0; i < n; i++) {
+            bytes32 id = ids[i];
+            address q = _quoteOf(id);
+            bool dup;
+            for (uint256 j = 0; j < seenCount; j++) {
+                if (seen[j] == q) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (!dup) {
+                seen[seenCount++] = q;
+                v += _quoteValueDelta(account, q, id);
+            }
+            v += _positionValueDelta(account, id);
+        }
+    }
+
+    function _quoteValueDelta(address account, address q, bytes32 id) internal view returns (int256 delta) {
+        ICollateralVault cv = ICollateralVault(vault);
+        uint256 bal = cv.balanceOf(account, q);
+        if (bal != 0 && cv.getConfig(q).enabled) {
+            uint256 g = gasleft();
+            try cv.getTokenValueX18(q, bal) returns (uint256 oldVal) {
+                delta -= int256(oldVal);
+            } catch {
+                _probeGas(g);
+            }
+        }
+        if (_quoteOracleLive(q)) {
+            uint256 owed = _owedUnits(account, q, id);
+            if (bal != 0) delta += int256(_creditValueX18(q, bal));
+            if (owed != 0) delta -= int256(_creditValueX18(q, owed));
+        }
+    }
+
+    function _positionValueDelta(address account, bytes32 id) internal view returns (int256 delta) {
+        IClearingHouse.PositionView storage p = positions[account][id];
+        if (p.size == 0) return 0;
+        IMarketRegistry.Market memory m = IMarketRegistry(marketRegistry).getMarket(id);
+        delta = int256(fundingClaims[account][id]) - int256(p.fundingDebt) + _pendingFundingOf(p, id, m);
+        if (m.oracle != address(0)) {
+            uint256 g = gasleft();
+            try IOracle(m.oracle).getPrice() returns (uint256 px) {
+                if (px > 0) delta += _computeUnrealizedPnL(p, px);
+            } catch {
+                _probeGas(g);
+            }
+        }
+    }
+
     /// @notice Ends a position's liquidation penalty episode if it is no longer liquidatable.
     /// @dev Delegatecall target of ClearingHouse.endPenaltyEpisode (self-call only, checked there) and
     ///      of ClearingHouse's own episode ends (addMargin, depositMargin); see _endPenaltyEpisode.
@@ -608,7 +668,7 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
             // A position settled at this timestamp in this transaction (as every sibling is by a
             // liquidation's own settlement) has nothing pending.
             if (!_settledNow(account, id)) {
-                int256 pending = _pendingFundingOf(p, id, mk, true);
+                int256 pending = _pendingFundingOf(p, id, mk);
                 if (pending < 0) lossX18 += uint256(-pending);
             }
             IClearingHouse.MarketRiskParams storage rp = marketRiskParams[id];

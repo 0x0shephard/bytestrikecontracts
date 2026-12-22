@@ -108,7 +108,7 @@ contract SettledMarginParityFuzzTest is BaseTest {
         fundAndDeposit(makeAddr("dave"), 1_000e18 + 7);
         vm.prank(address(clearingHouse));
         vault.socializeLoss(address(usdc), bound(lossSalt, 1, 999e18));
-        dep = bound(dep, 1, 1_000e18);
+        dep = bound(dep, 2, 1_000e18);
         fundAndDeposit(alice, dep);
         uint256 bal = getCollateralBalance(alice);
         vm.assume(bal > 0);

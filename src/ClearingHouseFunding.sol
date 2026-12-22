@@ -175,7 +175,7 @@ contract ClearingHouseFunding is ClearingHouseLogicBase {
         bool[] memory settled = new bool[](n);
         for (uint256 i = 0; i < n; i++) {
             // Each market's quote token is cached for the rest of the transaction (_quoteOf).
-            if (mode == 0 || _quoteOfCaching(markets[i]) == quote) {
+            if (_quoteOfCaching(markets[i]) == quote || mode == 0) {
                 _settleFundingInternal(markets[i], account);
                 settled[i] = true;
             }
@@ -208,7 +208,7 @@ contract ClearingHouseFunding is ClearingHouseLogicBase {
                     if (p.fundingDebt != 0) debt = true;
                 }
             }
-            if (!changed || mode == 2) break;
+            if (!changed) break;
         }
         if (mode == 2 && _isMarketActive[account][marketId]) _endPenaltyEpisodeIfOpen(account, marketId, debt ? 2 : 1);
     }
@@ -315,9 +315,8 @@ contract ClearingHouseFunding is ClearingHouseLogicBase {
 
         (uint256 longPay, uint256 longReceive, uint256 shortPay, uint256 shortReceive) = vamm.pokeFunding();
         uint256 feeIndex = _accrueHoldingFee(marketId, m.vamm);
-        if (down) return;
-
         IClearingHouse.PositionView storage position = positions[account][marketId];
+        if (down && position.size != 0) return;
 
         uint256 currentPay;
         uint256 currentReceive;
@@ -336,9 +335,9 @@ contract ClearingHouseFunding is ClearingHouseLogicBase {
             position.lastFundingSurplusIndex = 0;
             // A position opened next is charged the holding fee from now on.
             position.lastHoldingFeeIndexX18 = feeIndex;
-            // A claim left from a closed position is paid from the pot to the free balance.
+            // A claim left from a closed position is paid from the pot to the free balance (even during outages).
             uint256 claimLeft = fundingClaims[account][marketId];
-            if (claimLeft != 0) _payFromPot(account, marketId, position, m.quoteToken, claimLeft, 0);
+            if (claimLeft != 0) _payFromPot(account, marketId, position, m.quoteToken, claimLeft);
             return;
         }
 
@@ -362,32 +361,21 @@ contract ClearingHouseFunding is ClearingHouseLogicBase {
             // unpaid debt.
             uint256 newSurplusX18 = Calculations.mulDiv(currentSurplus - position.lastFundingSurplusIndex, absSize, 1e18);
             uint256 surplusX18 = position.fundingDebtSurplus + newSurplusX18;
-            // Set-off with the pot (F4): what the pot owes the position (its credit and its pending
-            // claim) less what the position owes the pot (its debit and its carried debt, each net of
-            // the surplus share). Only the net amount moves.
-            int256 net = fundingPayment + int256(newSurplusX18) + int256(claim) - int256(debt)
-                + int256(position.fundingDebtSurplus);
+            // Unified net set-off: a net receiver is never billed from margin and never holds both a
+            // claim and a funding debt simultaneously.
+            int256 net = fundingPayment + int256(claim) - int256(debt);
             position.fundingDebt = 0;
             position.fundingDebtSurplus = 0;
-            if (net > 0) {
-                // A receiver is paid only from the pot (F3); the rest stays a claim. The payment first
-                // covers the position's surplus share; what it cannot is charged as a debit below.
-                surplusX18 = _payFromPot(account, marketId, position, m.quoteToken, uint256(net), surplusX18);
-                if (surplusX18 != 0) _chargeToPot(account, marketId, position, m.quoteToken, surplusX18, surplusX18);
-            } else {
-                if (claim != 0) fundingClaims[account][marketId] = 0;
-                // A payer's debit goes into the pot (F2), the surplus share being the last part paid;
-                // what the balance cannot pay stays as funding debt, which makes it liquidatable.
-                uint256 owed = uint256(-net) + surplusX18;
-                if (owed != 0) _chargeToPot(account, marketId, position, m.quoteToken, owed, surplusX18);
-            }
+            if (claim != 0) fundingClaims[account][marketId] = 0;
+            _chargeToPot(account, marketId, position, m.quoteToken, net < 0 ? uint256(-net) : 0, surplusX18);
+            if (net > 0) _payFromPot(account, marketId, position, m.quoteToken, uint256(net));
 
             if (payDelta != 0 || receiveDelta != 0) emit FundingSettled(marketId, account, fundingPayment);
         }
 
         // The holding fee accrued since the last settlement, charged after funding (finding 26).
         {
-            uint256 feeX18 = _holdingFeeGross(position, m.oracle, feeIndex);
+            uint256 feeX18 = _holdingFeeAccrued(position, feeIndex);
             position.lastHoldingFeeIndexX18 = feeIndex;
             if (feeX18 != 0) _chargeHoldingFee(account, marketId, position, m, feeX18);
         }
@@ -399,43 +387,30 @@ contract ClearingHouseFunding is ClearingHouseLogicBase {
     }
 
     /// @dev Pays up to `dueX18` of funding owed to the account in `marketId` from the market's pot
-    ///      (rounded down to token units); the rest is kept as its claim (fundingClaims). Of the
-    ///      payment, up to `surplusX18` (the position's surplus share, owed to the insurance fund) is
-    ///      booked to fundingSurplus first; the rest is credited to the account's balance and, for an
-    ///      open position, to its margin at the haircut value of what the balance grew by (_credit). Returns the
-    ///      surplus share the payment did not cover.
+    ///      (rounded down to token units); the rest is kept as its claim (fundingClaims). Flushes any
+    ///      accumulated whole-unit surplus carry first so receivers cannot drain booked surplus.
     function _payFromPot(
         address account,
         bytes32 marketId,
         IClearingHouse.PositionView storage position,
         address quoteToken,
-        uint256 dueX18,
-        uint256 surplusX18
-    ) internal returns (uint256) {
+        uint256 dueX18
+    ) internal {
+        if (fundingSurplusCarryX18[marketId] != 0) _bookPot(account, marketId, quoteToken, 0, 0);
         uint256 pot = fundingPot[marketId];
         uint256 paid = _pnlToQuoteUnits(dueX18, quoteToken, false);
         if (paid > pot) paid = pot;
         uint256 paidX18 = Calculations.mulDiv(paid, 1e18, _baseUnitOf(quoteToken));
         fundingClaims[account][marketId] = dueX18 - paidX18;
-        if (paid == 0) return surplusX18;
+        if (paid == 0) return;
         fundingPot[marketId] = pot - paid;
-        // The surplus share is booked in whole units, rounded down; the fraction of a unit left is
-        // returned with the share not covered, which the caller charges as a debit (_chargeToPot),
-        // so its round-up is credited to the position instead of taken at every settlement.
-        uint256 toSurplus = _pnlToQuoteUnits(paidX18 < surplusX18 ? paidX18 : surplusX18, quoteToken, false);
-        uint256 toSurplusX18 = Calculations.mulDiv(toSurplus, 1e18, _baseUnitOf(quoteToken));
-        if (toSurplus != 0) fundingSurplus[marketId] += toSurplus;
-        uint256 credit = paid - toSurplus;
-        if (credit != 0) {
-            uint256 grown = _credit(account, quoteToken, credit);
-            if (position.size != 0) {
-                uint256 creditValue = _creditValueX18(quoteToken, grown);
-                position.margin += creditValue;
-                _totalReservedMargin[account] += creditValue;
-            }
+        uint256 grown = _credit(account, quoteToken, paid);
+        if (position.size != 0) {
+            uint256 creditValue = _creditValueX18(quoteToken, grown);
+            position.margin += creditValue;
+            _totalReservedMargin[account] += creditValue;
         }
         emit IClearingHouse.FundingPotMoved(marketId, account, -int256(paid), dueX18 - paidX18);
-        return surplusX18 - toSurplusX18;
     }
 
     /// @dev True when the market's index oracle is set and returns a non-zero price.
