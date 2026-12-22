@@ -144,6 +144,14 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
     /// @dev Deprecated: markets whose closed position once kept an owed protocol share. A closing
     ///      position's share is now collected or forgiven when it closes. Never read or written.
     mapping(address account => mapping(address quoteToken => bytes32[] marketIds)) internal _deprecatedClosedShareMarkets; // slot 30
+    /// @dev Last block number (+1 for block-0 safety) in which a liquidation ran on `marketId`.
+    mapping(bytes32 marketId => uint256 blockNumberPlusOne) internal _lastLiquidationBlock; // slot 31
+    /// @dev Wipe-out epoch and unfunded wipe-out hole (token units) per quote token.
+    mapping(address quoteToken => WipeoutState) internal _wipeoutState; // slot 32
+    /// @dev Wipe-out epoch at which an account's owed liquidation penalty units were booked.
+    mapping(address account => mapping(bytes32 marketId => uint128 epoch)) internal _penaltyOwedEpoch; // slot 33
+    /// @dev Cumulative un-owed collateral spent and margin consumed while owed penalties exist.
+    mapping(address account => mapping(bytes32 marketId => UnowedSpend)) internal _unowedSpend; // slot 34
 
     /// @notice Band used when a market has none set: 5%.
     uint256 public constant DEFAULT_LIQUIDATION_PRICE_BAND_BPS = 500;
@@ -226,6 +234,7 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
     error RiskParamsNotSet();
     error SizeZero();
     error TraderNotAllowed();
+    error WipeoutHoleUnfunded();
     error WouldBeLiquidatable();
     error ZeroAddress();
 
@@ -1110,12 +1119,50 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
     ///      the token's total below 1e-4 of a whole token: open positions with only that dust behind
     ///      them make the token's book a wipe-out (CollateralVault.wipedOut). Ordinary debits never
     ///      read it.
-    function hasOpenInterest(address quoteToken) external view returns (bool) {
+    function hasOpenInterest(address quoteToken) public view returns (bool) {
         bytes32[] memory ids = IMarketRegistry(marketRegistry).marketIdsForQuote(quoteToken);
         for (uint256 i = 0; i < ids.length; i++) {
             if (totalLongOI[ids[i]] != 0 || totalShortOI[ids[i]] != 0) return true;
         }
         return false;
+    }
+
+    function _probeGas(uint256 g) internal view {
+        if (gasleft() < g / 2) revert OracleProbeOutOfGas();
+    }
+
+    /// @notice Checkpoints funding on active markets for `quoteToken` when the vault reopens from a
+    ///         wipe-out. Blocks reopening while open interest and an unfunded wipe-out hole coexist,
+    ///         and clears a stale hole once no open interest remains on `quoteToken`.
+    function pokeQuoteMarkets(address quoteToken) external {
+        if (msg.sender != vault) revert InvalidVault();
+        bytes32[] memory ids = IMarketRegistry(marketRegistry).marketIdsForQuote(quoteToken);
+        bool anyOI;
+        for (uint256 i = 0; i < ids.length; i++) {
+            if (totalLongOI[ids[i]] == 0 && totalShortOI[ids[i]] == 0) continue;
+            anyOI = true;
+            if (_wipeoutState[quoteToken].hole != 0) revert WipeoutHoleUnfunded();
+            address vamm = IMarketRegistry(marketRegistry).getMarket(ids[i]).vamm;
+            if (vamm == address(0)) continue;
+            uint256 g = gasleft();
+            try IVAMM(vamm).pokeFunding() {} catch {
+                _probeGas(g);
+            }
+        }
+        if (!anyOI && _wipeoutState[quoteToken].hole != 0) {
+            _wipeoutState[quoteToken].hole = 0;
+        }
+    }
+
+    /// @notice Unfunded wipe-out hole remaining for `quoteToken`, in token units.
+    function wipeoutHole(address quoteToken) external view returns (uint256) {
+        return _wipeoutState[quoteToken].hole;
+    }
+
+    /// @notice Transfers up to `amount` of `quoteToken` from the caller into the vault to cover the
+    ///         token's unfunded wipe-out hole so deposits can be reopened while open interest remains.
+    function coverWipeoutHole(address, uint256) external nonReentrant returns (uint256 applied) {
+        return abi.decode(_delegateTo(_funding, msg.data), (uint256));
     }
 
     /// @notice Pushes trade fees and liquidation penalty shares that stayed booked in the vault to

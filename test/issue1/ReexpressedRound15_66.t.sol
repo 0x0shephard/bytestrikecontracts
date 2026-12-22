@@ -385,7 +385,7 @@ contract ReexpressedAuditFixesPart2Round15_66PayoutTest is ReexpressedRound15Sur
 /// @notice Finding 66, round 15: CollateralVault.withdrawWithin on its own, the test playing the
 ///         ClearingHouse.
 contract ReexpressedAuditFixesPart2Round15_66VaultTest is Test {
-    CollateralVault internal vault;
+    CollateralVault public vault;
     address internal router = makeAddr("router");
     address internal other = makeAddr("other");
     uint256 internal constant UNIT = 1e6;

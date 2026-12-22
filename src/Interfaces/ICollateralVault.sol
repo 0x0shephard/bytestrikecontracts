@@ -173,4 +173,9 @@ interface ICollateralVault {
     function isDepositPaused(address token) external view returns (bool);
     function isWithdrawPaused(address token) external view returns (bool);
     function isEnabled(address token) external view returns (bool);
+    function wipedOut(address token) external view returns (bool);
+
+    /// @notice Syncs `user`'s shares to the current epoch and burns sub-unit dust shares whose
+    ///         withdrawable balance rounds to 0, reclaiming phantom liability and cap headroom.
+    function burnDust(address user, address token) external;
 }

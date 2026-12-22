@@ -173,6 +173,7 @@ contract AuditFixesPart2Round33_66cTest is Test {
     address internal to = makeAddr("to");
     address internal griefer = makeAddr("griefer");
     address internal treasury = makeAddr("treasury");
+    address public vault;
 
     // ----------------------------------------------------------------- the two breaks, inverted
 
@@ -404,17 +405,18 @@ contract AuditFixesPart2Round33_66cTest is Test {
     function _checkVault(Case memory c) internal {
         if (c.mode == 4) return;
         Round33cShapeToken token = new Round33cShapeToken();
-        CollateralVault vault = new CollateralVault();
-        vault.setClearinghouse(address(this));
+        CollateralVault v = new CollateralVault();
+        vault = address(v);
+        v.setClearinghouse(address(this));
         uint256 held = c.balance + c.donation;
-        token.mint(address(vault), held);
+        token.mint(address(v), held);
         token.setShape(c.s);
         _arm(token, c, to);
         uint256 target = c.amount < held ? c.amount : held;
-        try vault.withdrawWithin(address(0), address(token), c.amount, to) returns (uint256 received, uint256 debited) {
+        try v.withdrawWithin(address(0), address(token), c.amount, to) returns (uint256 received, uint256 debited) {
             assertLe(debited, c.amount, "within the budget");
             assertLe(received, debited);
-            assertEq(held - token.balanceOf(address(vault)), debited, "debit is the vault's loss");
+            assertEq(held - token.balanceOf(address(v)), debited, "debit is the vault's loss");
             uint256 sent = c.s.recipientPays ? debited : received;
             _assertNoUnrelatedFailure(token, c, held, c.amount, target, sent, false);
         } catch {

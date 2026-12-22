@@ -20,7 +20,7 @@ interface IClearinghouseBound {
     function clearinghouse() external view returns (address);
 }
 
-interface IVaultHolder {
+interface IRegistryVaultHolder {
     function vault() external view returns (address);
 }
 
@@ -215,7 +215,7 @@ contract MarketRegistry is IMarketRegistry, IIndexPublishListener, AdminHandover
         require(clearingHouse != address(0), "CH not set");
         require(vamm.clearinghouse() == clearingHouse, "vAMM CH mismatch");
         require(
-            ICollateralVault(IVaultHolder(clearingHouse).vault()).getConfig(config.quoteToken).baseUnit > 0,
+            ICollateralVault(IRegistryVaultHolder(clearingHouse).vault()).getConfig(config.quoteToken).baseUnit > 0,
             "Quote not registered"
         );
         _storeMarket(config, market);

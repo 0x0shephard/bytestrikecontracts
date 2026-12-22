@@ -73,11 +73,13 @@ contract AuditFixesPart2Round32_66bTest is Test {
     address internal to = makeAddr("to");
     address internal alice = makeAddr("alice");
     address internal ch = makeAddr("ch");
+    address public vault;
 
-    function _vaultHolding(MockERC20 token, uint256 amount) internal returns (CollateralVault vault) {
-        vault = new CollateralVault();
-        vault.setClearinghouse(address(this));
-        vault.registerCollateral(
+    function _vaultHolding(MockERC20 token, uint256 amount) internal returns (CollateralVault v) {
+        v = new CollateralVault();
+        vault = address(v);
+        v.setClearinghouse(address(this));
+        v.registerCollateral(
             ICollateralVault.CollateralConfig({
                 token: address(token),
                 baseUnit: 1e6,
@@ -93,8 +95,8 @@ contract AuditFixesPart2Round32_66bTest is Test {
         );
         token.mint(alice, 2 * amount + 2); // room for a sender surcharge on the deposit
         vm.prank(alice);
-        token.approve(address(vault), type(uint256).max);
-        vault.deposit(address(token), amount, alice);
+        token.approve(address(v), type(uint256).max);
+        v.deposit(address(token), amount, alice);
     }
 
     /// @dev A token refusing zero transfers: the shortage of a one-unit withdrawal under a full

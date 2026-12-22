@@ -53,6 +53,10 @@ abstract contract ClearingHouseLogicBase {
     mapping(bytes32 => uint256) internal fundingSurplusCarryX18; // slot 28
     mapping(address => mapping(address => address[])) private _deprecatedDeferredKeepers; // slot 29 (never read)
     mapping(address => mapping(address => bytes32[])) private _deprecatedClosedShareMarkets; // slot 30 (never read)
+    mapping(bytes32 => uint256) internal _lastLiquidationBlock; // slot 31
+    mapping(address => IClearingHouse.WipeoutState) internal _wipeoutState; // slot 32
+    mapping(address => mapping(bytes32 => uint128)) internal _penaltyOwedEpoch; // slot 33
+    mapping(address => mapping(bytes32 => IClearingHouse.UnowedSpend)) internal _unowedSpend; // slot 34
 
     uint256 internal constant BPS_DENOMINATOR = 10_000;
     /// @dev Mirrors ClearingHouse.DEFAULT_LIQUIDATION_PRICE_BAND_BPS and MIN_LIQUIDATION_BAND_BPS.
@@ -83,6 +87,7 @@ abstract contract ClearingHouseLogicBase {
     error SweepBurnsRevenue();
     error InvalidFeeRoute();
     error HasLiquidatablePosition();
+    error WipeoutHoleUnfunded();
 
     // =========================================================================
     // Shared helpers

@@ -219,10 +219,10 @@ contract SocializeLossDustWipeOutTest is BaseTest {
     /// @dev A cut leaving at least the dust bound keeps the ledger open and the balances it leaves.
     function test_SocializeLossLeavingMoreThanDustKeepsLedgerOpen() public {
         uint256 shortfallA = _setup();
-        _liquidateAWithExtra(shortfallA, 10_000);
+        _liquidateAWithExtra(shortfallA, 1_010_000);
         assertFalse(vault.wipedOut(address(usdc6)), "wiped out above the dust bound");
         assertFalse(vault.isDepositPaused(address(usdc6)), "deposits paused above the dust bound");
-        assertGe(vault.totalBalances(address(usdc6)), 100, "liability below the bound");
+        assertGe(vault.totalBalances(address(usdc6)), 1e6, "liability below the bound");
         assertGt(vault.balanceOf(dave, address(usdc6)) + vault.balanceOf(erin, address(usdc6)), 0, "balances voided");
     }
 }

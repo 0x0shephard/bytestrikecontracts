@@ -15,6 +15,12 @@ import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol
 import {Calculations} from "./Libraries/Calculations.sol";
 import {BudgetedTransfer, IBudgetedSender} from "./Libraries/BudgetedTransfer.sol";
 
+interface IVaultClearingHouse {
+    function vault() external view returns (address);
+    function hasOpenInterest(address quoteToken) external view returns (bool);
+    function pokeQuoteMarkets(address quoteToken) external;
+}
+
 
 /// @title CollateralVault
 /// @notice Custodial multi-collateral vault for cross-margin accounts.
@@ -34,8 +40,8 @@ contract CollateralVault is ICollateralVault, IBudgetedSender, AdminHandoverRule
     /// @notice Clearinghouse contract allowed to execute outflows.
     address public clearinghouse;
     uint256 public constant BPS_DENOMINATOR = 10_000;
-    /// @notice Per-token configuration keyed by token address.
-    mapping(address token => CollateralConfig) public collateralConfigs;
+    /// @dev Per-token configuration keyed by token address (read externally via getConfig).
+    mapping(address token => CollateralConfig) internal collateralConfigs;
     /// @dev Per-user shares of each token held in the vault. A balance is shares * lossIndex / 1e27,
     ///      rounded down (balanceOf); a credit mints shares rounded down and a debit burns them rounded
     ///      up (all of them when the balance left would be 0), so no holder is ever left with shares
@@ -97,14 +103,22 @@ contract CollateralVault is ICollateralVault, IBudgetedSender, AdminHandoverRule
 
     /// @dev Allow DEFAULT_ADMIN_ROLE or VAULT_ADMIN_ROLE.
     modifier onlyAllowed() {
-        require(_isActiveAdmin(msg.sender) || hasRole(VAULT_ADMIN_ROLE, msg.sender), "CV: not allowed");
-        _;  
+        _checkAllowed();
+        _;
     }
 
     /// @dev Restrict to the wired Clearinghouse.
     modifier onlyClearingHouse() {
-        require(msg.sender == clearinghouse, "CV: not clearinghouse");
+        _checkCH();
         _;
+    }
+
+    function _checkAllowed() internal view {
+        require(_isActiveAdmin(msg.sender) || hasRole(VAULT_ADMIN_ROLE, msg.sender), "CV: not allowed");
+    }
+
+    function _checkCH() internal view {
+        require(msg.sender == clearinghouse, "CV: not clearinghouse");
     }
 
     /// @notice Delay before a scheduled DEFAULT_ADMIN_ROLE transfer can be accepted.
@@ -189,14 +203,12 @@ contract CollateralVault is ICollateralVault, IBudgetedSender, AdminHandoverRule
     /// @param _oracle Oracle address implementing getPrice(symbol) returning 1e18 price.
     function setOracle(address _oracle) external onlyAllowed override {
         require(_oracle != address(0), "CV: oracle=0");
-        address[] memory tokens = registeredTokens;
-        for (uint256 i = 0; i < tokens.length; i++) {
-            if (_liability(tokens[i]) == 0) continue;
-            try Oracle(_oracle).getPrice(collateralConfigs[tokens[i]].oracleSymbol) returns (uint256 pxX18) {
-                require(pxX18 > 0, "CV: oracle price 0");
-            } catch {
-                revert("CV: oracle cannot price");
-            }
+        require(_oracle.code.length > 0, "CV: oracle cannot price");
+        uint256 n = registeredTokens.length;
+        for (uint256 i = 0; i < n; i++) {
+            address t = registeredTokens[i];
+            if (_liability(t) == 0) continue;
+            _requirePrice(_oracle, collateralConfigs[t].oracleSymbol);
         }
         oracle = _oracle;
         emit OracleSet(_oracle);
@@ -204,9 +216,10 @@ contract CollateralVault is ICollateralVault, IBudgetedSender, AdminHandoverRule
 
     /// @notice Wire the Clearinghouse that can initiate outflows. Can only be called once.
     /// @param _clearinghouse Clearinghouse proxy address (UUPS — address never changes).
-    function setClearinghouse(address _clearinghouse) external onlyAllowed override {
+    function setClearinghouse(address _clearinghouse) external onlyRole(DEFAULT_ADMIN_ROLE) override {
         require(clearinghouse == address(0), "CV: CH already set");
         require(_clearinghouse != address(0), "CV: CH=0");
+        require(IVaultClearingHouse(_clearinghouse).vault() == address(this), "CV: CH vault mismatch");
         clearinghouse = _clearinghouse;
         emit ClearinghouseSet(_clearinghouse);
     }
@@ -218,18 +231,18 @@ contract CollateralVault is ICollateralVault, IBudgetedSender, AdminHandoverRule
     /// Be mindful that changing oracleSymbol affects valuation.
     function registerCollateral(CollateralConfig calldata cfg) external onlyAllowed override {
         require(cfg.token != address(0), "CV: token=0");
-        CollateralConfig memory stored = _storeConfig(cfg);
+        (bool dp, bool wp) = _storeConfig(cfg);
         emit CollateralRegistered(
             cfg.token,
-            stored.baseUnit,
-            stored.haircutBps,
-            stored.liqIncentiveBps,
-            stored.cap,
-            stored.accountCap,
-            stored.enabled,
-            stored.depositPaused,
-            stored.withdrawPaused,
-            stored.oracleSymbol
+            cfg.baseUnit,
+            cfg.haircutBps,
+            cfg.liqIncentiveBps,
+            cfg.cap,
+            cfg.accountCap,
+            cfg.enabled,
+            dp,
+            wp,
+            cfg.oracleSymbol
         );
     }
 
@@ -239,18 +252,19 @@ contract CollateralVault is ICollateralVault, IBudgetedSender, AdminHandoverRule
     /// @param cfg New configuration values.
     function setCollateralParams(address token, CollateralConfig calldata cfg) external onlyAllowed override {
         require(cfg.token == token, "CV: token mismatch");
-        CollateralConfig memory stored = _storeConfig(cfg);
+        _registered(token);
+        (bool dp, bool wp) = _storeConfig(cfg);
         emit CollateralParamsUpdated(
             token,
-            stored.baseUnit,
-            stored.haircutBps,
-            stored.liqIncentiveBps,
-            stored.cap,
-            stored.accountCap,
-            stored.enabled,
-            stored.depositPaused,
-            stored.withdrawPaused,
-            stored.oracleSymbol
+            cfg.baseUnit,
+            cfg.haircutBps,
+            cfg.liqIncentiveBps,
+            cfg.cap,
+            cfg.accountCap,
+            cfg.enabled,
+            dp,
+            wp,
+            cfg.oracleSymbol
         );
     }
 
@@ -258,27 +272,49 @@ contract CollateralVault is ICollateralVault, IBudgetedSender, AdminHandoverRule
     ///      registeredTokens and takes the supplied pause flags. An already registered token keeps
     ///      its stored depositPaused and withdrawPaused: only setPause changes them (and a wipe-out
     ///      sets depositPaused), so a parameter update composed before an emergency pause cannot
-    ///      lift it. Returns the config as stored.
-    function _storeConfig(CollateralConfig calldata cfg) internal returns (CollateralConfig memory stored) {
+    ///      lift it.
+    function _storeConfig(CollateralConfig calldata cfg) internal returns (bool dp, bool wp) {
         _validateConfig(cfg);
-        stored = cfg;
         CollateralConfig storage slot = collateralConfigs[cfg.token];
         if (slot.token == address(0)) {
             registeredTokens.push(cfg.token);
+            dp = cfg.depositPaused;
+            wp = cfg.withdrawPaused;
         } else {
-            stored.depositPaused = slot.depositPaused;
-            stored.withdrawPaused = slot.withdrawPaused;
+            dp = slot.depositPaused;
+            wp = slot.withdrawPaused;
         }
-        collateralConfigs[cfg.token] = stored;
+        slot.token = cfg.token;
+        slot.baseUnit = cfg.baseUnit;
+        slot.haircutBps = cfg.haircutBps;
+        slot.liqIncentiveBps = cfg.liqIncentiveBps;
+        slot.cap = cfg.cap;
+        slot.accountCap = cfg.accountCap;
+        slot.enabled = cfg.enabled;
+        slot.depositPaused = dp;
+        slot.withdrawPaused = wp;
+        slot.oracleSymbol = cfg.oracleSymbol;
     }
 
     /// @notice Update per-token deposit/withdraw pause flags.
     function setPause(address token, bool depositsPaused, bool withdrawalsPaused) external onlyAllowed override {
-        CollateralConfig storage cfg = collateralConfigs[token];
+        CollateralConfig storage cfg = _registered(token);
+        if (!depositsPaused && wipedOut[token]) {
+            require(IERC20(token).balanceOf(address(this)) >= _liability(token), "CV: underbacked");
+            if (clearinghouse != address(0)) IVaultClearingHouse(clearinghouse).pokeQuoteMarkets(token);
+            wipedOut[token] = false;
+        }
         cfg.depositPaused = depositsPaused;
         cfg.withdrawPaused = withdrawalsPaused;
-        if (!depositsPaused) wipedOut[token] = false;
         emit PauseUpdated(token, depositsPaused, withdrawalsPaused);
+    }
+
+    function _pull(address token, uint256 amount, address from) internal returns (uint256 received) {
+        require(amount > 0, "CV: amount=0");
+        require(from != address(0), "CV: zero address");
+        uint256 beforeBal = IERC20(token).balanceOf(address(this));
+        IERC20(token).safeTransferFrom(from, address(this), amount);
+        received = IERC20(token).balanceOf(address(this)) - beforeBal;
     }
 
     /// @notice Deposit collateral into the vault for a user.
@@ -291,31 +327,20 @@ contract CollateralVault is ICollateralVault, IBudgetedSender, AdminHandoverRule
     /// @param onBehalfOf Account whose internal balance increases.
     /// @return received Actual amount credited after transfer fees, if any.
     function deposit(address token, uint256 amount, address onBehalfOf) external onlyClearingHouse override returns (uint256 received) {
-        CollateralConfig memory cfg = collateralConfigs[token];
+        CollateralConfig storage cfg = collateralConfigs[token];
         require(cfg.enabled, "CV: token disabled");
         // After a wipe-out only setPause reopens deposits (setCollateralParams does not clear wipedOut).
         require(!cfg.depositPaused && !wipedOut[token], "CV: deposits paused");
-        require(amount > 0, "CV: amount=0");
-        require(onBehalfOf != address(0), "CV: zero address");
-        
-        // Pull tokens and compute the exact received by checking the balance delta.
-        uint256 beforeBal = IERC20(token).balanceOf(address(this));
-        IERC20(token).safeTransferFrom(onBehalfOf, address(this), amount);
-        received = IERC20(token).balanceOf(address(this)) - beforeBal;
-        // Enforce caps (0 means unlimited) using the credited amount.
+        received = _pull(token, amount, onBehalfOf);
         if (cfg.accountCap != 0) {
             require(_balanceOf(onBehalfOf, token) + received <= cfg.accountCap, "CV: account cap");
         }
         _credit(onBehalfOf, token, received);
-        // The token cap bounds the deposits the vault has credited (its liability, totalBalances),
-        // not its raw token balance: tokens sent to the vault outside deposit belong to no holder and
-        // must not use up deposit capacity.
+        if (received > 0) require(_balanceOf(onBehalfOf, token) > 0, "CV: dust deposit");
         if (cfg.cap != 0) {
             require(_liability(token) <= cfg.cap, "CV: token cap");
         }
         emit Deposit(msg.sender, token, amount, onBehalfOf, received);
-        return received;
-
     }
 
     /// @notice Deposit collateral that ClearingHouse adds to an open position's margin. CH only.
@@ -328,23 +353,19 @@ contract CollateralVault is ICollateralVault, IBudgetedSender, AdminHandoverRule
     /// @param onBehalfOf Account whose internal balance increases.
     /// @return received Actual amount credited after transfer fees, if any.
     function depositForMargin(address token, uint256 amount, address onBehalfOf) external onlyClearingHouse override returns (uint256 received) {
-        require(amount > 0, "CV: amount=0");
-        require(onBehalfOf != address(0), "CV: zero address");
         require(!wipedOut[token], "CV: deposits paused");
-
-        uint256 beforeBal = IERC20(token).balanceOf(address(this));
-        IERC20(token).safeTransferFrom(onBehalfOf, address(this), amount);
-        received = IERC20(token).balanceOf(address(this)) - beforeBal;
+        received = _pull(token, amount, onBehalfOf);
         _credit(onBehalfOf, token, received);
+        if (received > 0) require(_balanceOf(onBehalfOf, token) > 0, "CV: dust deposit");
         emit Deposit(msg.sender, token, amount, onBehalfOf, received);
     }
 
     /// @notice Withdraw collateral on behalf of a user to a destination address. CH only.
     /// @dev Uses balance deltas on both sides. `received` is what the destination actually got (less
     /// than `amount` for a recipient-side transfer fee). If the token takes more than `amount` from
-    /// the vault (a sender-side surcharge), the extra is debited from the same user's balance too, so
-    /// the vault never holds less than the remaining claims; the withdrawal reverts when the user's
-    /// balance cannot cover it (withdraw less, leaving room for the surcharge).
+    /// the vault (a sender-side surcharge), the extra is debited from the same user's balance too in
+    /// one share-burning pass, so the vault never holds less than the remaining claims and a surcharge
+    /// is never double-rounded; the withdrawal reverts when the user's balance cannot cover it.
     /// @param user Account whose balance is decreased.
     /// @param token ERC20 token to withdraw.
     /// @param amount Amount to transfer out of the vault.
@@ -355,7 +376,8 @@ contract CollateralVault is ICollateralVault, IBudgetedSender, AdminHandoverRule
         require(amount > 0, "CV: amount=0");
         require(user != address(0), "CV: zero address");
         require(to != address(0), "CV: to zero address");
-        _debit(user, token, amount);
+        uint256 balBefore = _balanceOf(user, token);
+        require(balBefore >= amount, "CV: insufficient balance");
 
         // Balance deltas: what the destination received and what the vault actually lost
         uint256 balanceBefore = IERC20(token).balanceOf(to);
@@ -364,13 +386,14 @@ contract CollateralVault is ICollateralVault, IBudgetedSender, AdminHandoverRule
         received = IERC20(token).balanceOf(to) - balanceBefore;
         uint256 vaultAfter = IERC20(token).balanceOf(address(this));
 
-        // Sender-side surcharge: the vault lost more than `amount`; the withdrawing account pays it
-        if (vaultAfter + amount < vaultBefore) {
-            uint256 surcharge = vaultBefore - vaultAfter - amount;
-            require(_balanceOf(user, token) >= surcharge, "CV: surcharge exceeds balance");
-            _debit(user, token, surcharge);
-            emit WithdrawSurcharge(user, token, surcharge);
+        // Sender-side surcharge: debit amount + surcharge in one pass
+        uint256 loss = vaultBefore > vaultAfter ? vaultBefore - vaultAfter : 0;
+        uint256 totalDebit = loss > amount ? loss : amount;
+        if (totalDebit > amount) {
+            require(balBefore >= totalDebit, "CV: surcharge exceeds balance");
+            emit WithdrawSurcharge(user, token, totalDebit - amount);
         }
+        _debit(user, token, totalDebit);
 
         emit Withdraw(msg.sender, user, token, amount, to, received);
     }
@@ -393,8 +416,17 @@ contract CollateralVault is ICollateralVault, IBudgetedSender, AdminHandoverRule
         require(budget > 0, "CV: amount=0");
         require(to != address(0), "CV: to zero address");
         // `user` 0 sends tokens the vault holds for no account (a market's funding surplus, which the
-        // clearing house books): no balance is checked or debited, and the caller keeps the booking.
-        if (user != address(0)) require(_balanceOf(user, token) >= budget, "CV: insufficient balance");
+        // clearing house books): capped to vault holdings above credited liabilities so depositor
+        // custody is never touched.
+        if (user != address(0)) {
+            require(_balanceOf(user, token) >= budget, "CV: insufficient balance");
+        } else {
+            uint256 held = IERC20(token).balanceOf(address(this));
+            uint256 liab = _liability(token);
+            uint256 free = held > liab ? held - liab : 0;
+            if (free == 0) return (0, 0);
+            if (budget > free) budget = free;
+        }
 
         uint256 balanceBefore = IERC20(token).balanceOf(to);
         // A token without a surcharge goes out whole in one transfer; with one, less is sent so the
@@ -467,13 +499,14 @@ contract CollateralVault is ICollateralVault, IBudgetedSender, AdminHandoverRule
         uint256 left = total - removed;
         uint256 newIndex = left == 0 ? 0 : Calculations.mulDiv(_index(token), left, total);
         if (newIndex != 0) {
-            uint256 dust = collateralConfigs[token].baseUnit / 1e4;
-            if (dust == 0) dust = 1;
+            uint256 bu = collateralConfigs[token].baseUnit;
+            uint256 dust = bu / 1e4;
+            if (dust < 1e6) dust = bu < 1e6 ? bu : 1e6;
             // The liability the cut leaves (the shares valued at the new index, as _liability reads
             // them after either branch below).
             if (
                 Calculations.mulDiv(totalShares[token] + _stale[token].value, newIndex, RAY) < dust
-                    && _openInterest(token)
+                    && IVaultClearingHouse(clearinghouse).hasOpenInterest(token)
             ) newIndex = 0;
         }
         if (newIndex == 0) {
@@ -533,10 +566,13 @@ contract CollateralVault is ICollateralVault, IBudgetedSender, AdminHandoverRule
         return _liability(token);
     }
 
+    /// @inheritdoc ICollateralVault
+    function burnDust(address user, address token) external override {
+        _debit(user, token, 0);
+    }
+
     function _liability(address token) internal view returns (uint256) {
-        uint256 sh = totalShares[token] + _stale[token].value;
-        uint256 idx = _index(token);
-        return idx == RAY ? sh : Calculations.mulDiv(sh, idx, RAY);
+        return Calculations.mulDiv(totalShares[token] + _stale[token].value, _index(token), RAY);
     }
 
     /// @dev The token's share index (RAY until the first socialization of the epoch).
@@ -579,61 +615,69 @@ contract CollateralVault is ICollateralVault, IBudgetedSender, AdminHandoverRule
 
     function _balanceOf(address user, address token) internal view returns (uint256) {
         uint256 sh = _sharesOf(user, token);
-        if (sh == 0) return 0;
-        uint256 idx = _index(token);
-        return idx == RAY ? sh : Calculations.mulDiv(sh, idx, RAY);
-    }
-
-    /// @dev Whether the clearing house reports an open position on a market quoted in `token`
-    ///      (ClearingHouse.hasOpenInterest). Asked only by socializeLoss, once a liquidation shortfall
-    ///      would leave the liability below 1e-4 of a whole token: the shortfall shows the book is
-    ///      insolvent, and that dust cannot back what is still open, so the ledger is wiped out. A
-    ///      clearing house that does not answer (no code, or no such function) counts as no open
-    ///      position.
-    function _openInterest(address token) internal view returns (bool) {
-        (bool ok, bytes memory ret) =
-            clearinghouse.staticcall(abi.encodeWithSignature("hasOpenInterest(address)", token));
-        return ok && ret.length >= 32 && abi.decode(ret, (bool));
+        return sh == 0 ? 0 : Calculations.mulDiv(sh, _index(token), RAY);
     }
 
     /// @dev Credits `amount` to the holder: shares minted rounded down, and added to totalShares.
     function _credit(address user, address token, uint256 amount) internal {
         if (amount == 0) return;
         _syncShares(user, token);
-        uint256 idx = _index(token);
-        uint256 minted = idx == RAY ? amount : Calculations.mulDiv(amount, RAY, idx);
+        uint256 minted = Calculations.mulDiv(amount, RAY, _index(token));
         _shares[user][token] += minted;
         totalShares[token] += minted;
     }
 
     /// @dev Debits `amount` from the holder: shares burned rounded up, and every share when the
-    ///      balance left would be 0, so a holder emptied by a debit holds no share; totalShares falls
-    ///      by the shares burned. Reverts if the balance is smaller.
+    ///      balance left would be 0, so a holder emptied by a debit (or synced via burnDust with
+    ///      amount == 0) holds no dust share; totalShares falls by the shares burned.
     function _debit(address user, address token, uint256 amount) internal {
-        if (amount == 0) return;
         require(_balanceOf(user, token) >= amount, "CV: insufficient balance");
         _syncShares(user, token);
         uint256 idx = _index(token);
         uint256 sh = _shares[user][token];
-        uint256 rest;
-        if (idx == RAY) {
-            rest = sh - amount;
-        } else {
-            uint256 burn = Calculations.mulDivRoundingUp(amount, RAY, idx);
-            rest = burn < sh ? sh - burn : 0;
-            if (Calculations.mulDiv(rest, idx, RAY) == 0) rest = 0;
-        }
+        uint256 burn = Calculations.mulDivRoundingUp(amount, RAY, idx);
+        uint256 rest = burn < sh ? sh - burn : 0;
+        if (Calculations.mulDiv(rest, idx, RAY) == 0) rest = 0;
         _shares[user][token] = rest;
         totalShares[token] -= sh - rest;
+    }
+
+    function _registered(address token) internal view returns (CollateralConfig storage cfg) {
+        cfg = collateralConfigs[token];
+        require(cfg.token != address(0), "CV: not registered");
+    }
+
+    function _tryPrice(address _oracle, string memory symbol) internal view returns (bool ok, uint256 pxX18) {
+        if (_oracle == address(0) || _oracle.code.length == 0) return (false, 0);
+        try Oracle(_oracle).getPrice(symbol) returns (uint256 px) {
+            return (true, px);
+        } catch {
+            return (false, 0);
+        }
+    }
+
+    function _requirePrice(address _oracle, string memory symbol) internal view {
+        (bool ok, uint256 pxX18) = _tryPrice(_oracle, symbol);
+        require(ok, "CV: oracle cannot price");
+        require(pxX18 > 0, "CV: oracle price 0");
+    }
+
+    function _value(CollateralConfig storage cfg, uint256 pxX18, uint256 amount) internal view returns (uint256 usdX18) {
+        usdX18 = Calculations.mulDiv(pxX18, amount, cfg.baseUnit);
+        if (cfg.haircutBps != 0) {
+            usdX18 = Calculations.mulDiv(usdX18, BPS_DENOMINATOR - cfg.haircutBps, BPS_DENOMINATOR);
+        }
     }
 
     /// @dev Validate collateral config parameters to prevent division-by-zero
     /// and underflow in valuation helpers.
     function _validateConfig(CollateralConfig calldata cfg) internal view {
         require(cfg.baseUnit > 0, "CV: baseUnit zero");
+        require(bytes(cfg.oracleSymbol).length > 0, "CV: oracle cannot price");
         // The unit every raw balance is read in: set from the token's decimals at first registration
         // and fixed from then on, so live balances are never reinterpreted.
-        uint256 registeredUnit = collateralConfigs[cfg.token].baseUnit;
+        CollateralConfig storage existing = collateralConfigs[cfg.token];
+        uint256 registeredUnit = existing.baseUnit;
         if (registeredUnit == 0) {
             require(cfg.baseUnit == 10 ** uint256(IERC20Metadata(cfg.token).decimals()), "CV: baseUnit != decimals");
         } else {
@@ -642,6 +686,12 @@ contract CollateralVault is ICollateralVault, IBudgetedSender, AdminHandoverRule
         // A 100% haircut would value every balance at 0 and freeze positions quoted in the token
         require(cfg.haircutBps < BPS_DENOMINATOR, "CV: haircutBps exceeds max");
         require(cfg.liqIncentiveBps <= BPS_DENOMINATOR, "CV: liqIncentiveBps exceeds max");
+        if (
+            oracle != address(0)
+                && (registeredUnit == 0 || keccak256(bytes(existing.oracleSymbol)) != keccak256(bytes(cfg.oracleSymbol)))
+        ) {
+            _requirePrice(oracle, cfg.oracleSymbol);
+        }
     }
 
     /////////////////////////////////////////////
@@ -674,17 +724,13 @@ contract CollateralVault is ICollateralVault, IBudgetedSender, AdminHandoverRule
     ///      it can still be managed and wound down. Reverts if the oracle call reverts (e.g. stale
     ///      round or sequencer down); callers must handle that.
     function getTokenValueX18(address token, uint256 amount) external view override returns (uint256 usdX18) {
-        CollateralConfig memory cfg = collateralConfigs[token];
+        CollateralConfig storage cfg = collateralConfigs[token];
         if (cfg.baseUnit == 0 || amount == 0) return 0;
 
         uint256 pxX18 = Oracle(oracle).getPrice(cfg.oracleSymbol);
         if (pxX18 == 0) return 0;
 
-        // Normalize by base unit and apply haircut (mulDiv avoids uint256 overflow)
-        usdX18 = Calculations.mulDiv(pxX18, amount, cfg.baseUnit);
-        if (cfg.haircutBps != 0) {
-            usdX18 = Calculations.mulDiv(usdX18, BPS_DENOMINATOR - cfg.haircutBps, BPS_DENOMINATOR);
-        }
+        usdX18 = _value(cfg, pxX18, amount);
     }
 
     /// @notice Sum haircut-adjusted USD value across all enabled collaterals for a user.
@@ -693,26 +739,19 @@ contract CollateralVault is ICollateralVault, IBudgetedSender, AdminHandoverRule
     ///      out the balance held in that token. Use getTokenValueX18 for a per-token value that
     ///      reverts on a failed feed.
     function getAccountCollateralValueX18(address user) external view override returns (uint256 usdX18) {
-        address[] memory tokens = registeredTokens;
-        for (uint256 i = 0; i < tokens.length; i++) {
-            CollateralConfig memory cfg = collateralConfigs[tokens[i]];
+        address _oracle = oracle;
+        uint256 n = registeredTokens.length;
+        for (uint256 i = 0; i < n; i++) {
+            address t = registeredTokens[i];
+            CollateralConfig storage cfg = collateralConfigs[t];
             if (!cfg.enabled) continue;
-            uint256 bal = _balanceOf(user, tokens[i]);
+            uint256 bal = _balanceOf(user, t);
             if (bal == 0) continue;
 
-            uint256 pxX18;
-            try Oracle(oracle).getPrice(cfg.oracleSymbol) returns (uint256 px) {
-                pxX18 = px;
-            } catch {
-                continue;
-            }
-            if (pxX18 == 0) continue;
+            (bool ok, uint256 pxX18) = _tryPrice(_oracle, cfg.oracleSymbol);
+            if (!ok || pxX18 == 0) continue;
 
-            uint256 v = Calculations.mulDiv(pxX18, bal, cfg.baseUnit);
-            if (cfg.haircutBps != 0) {
-                v = Calculations.mulDiv(v, BPS_DENOMINATOR - cfg.haircutBps, BPS_DENOMINATOR);
-            }
-            usdX18 += v;
+            usdX18 += _value(cfg, pxX18, bal);
         }
         return usdX18;
     }

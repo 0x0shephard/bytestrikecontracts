@@ -138,6 +138,7 @@ contract AuditFixesPart2Round33_66bTest is Test {
     address internal to = makeAddr("to");
     address internal donor = makeAddr("donor");
     address internal treasury = makeAddr("treasury");
+    address public vault;
 
     // ----------------------------------------------------------------- the four breaks, inverted
 
@@ -207,19 +208,20 @@ contract AuditFixesPart2Round33_66bTest is Test {
     ///      amount (100 for 300): a balance below the amount is no longer a shortage on its own.
     function test_PauseRevertsEvenWithTheBalanceBelowTheAmount() public {
         Round33bPausableToken token = new Round33bPausableToken();
-        CollateralVault vault = new CollateralVault();
-        vault.setClearinghouse(address(this));
-        token.mint(address(vault), 100);
+        CollateralVault v = new CollateralVault();
+        vault = address(v);
+        v.setClearinghouse(address(this));
+        token.mint(address(v), 100);
         token.setPaused(true);
 
         vm.expectRevert(Round33bPausableToken.Paused.selector);
-        vault.withdrawWithin(address(0), address(token), 300, treasury);
+        v.withdrawWithin(address(0), address(token), 300, treasury);
         vm.expectRevert(Round33bPausableToken.Paused.selector);
-        vault.withdrawWithin(address(0), address(token), 100, treasury);
+        v.withdrawWithin(address(0), address(token), 100, treasury);
 
         // unpaused, a balance below the amount is a shortage the probes show: the 100 held go out
         token.setPaused(false);
-        (uint256 received, uint256 debited) = vault.withdrawWithin(address(0), address(token), 300, treasury);
+        (uint256 received, uint256 debited) = v.withdrawWithin(address(0), address(token), 300, treasury);
         assertEq(debited, 100);
         assertEq(received, 100);
     }
@@ -321,15 +323,16 @@ contract AuditFixesPart2Round33_66bTest is Test {
     function _checkVault(Case memory c) internal {
         if (c.mode == 4) return;
         Round33bShapeToken token = new Round33bShapeToken();
-        CollateralVault vault = new CollateralVault();
-        vault.setClearinghouse(address(this));
-        token.mint(address(vault), c.balance);
+        CollateralVault v = new CollateralVault();
+        vault = address(v);
+        v.setClearinghouse(address(this));
+        token.mint(address(v), c.balance);
         token.setShape(c.s);
         _arm(token, c, to);
-        try vault.withdrawWithin(address(0), address(token), c.amount, to) returns (uint256 received, uint256 debited) {
+        try v.withdrawWithin(address(0), address(token), c.amount, to) returns (uint256 received, uint256 debited) {
             assertLe(debited, c.amount, "within the budget");
             assertLe(received, debited);
-            assertEq(c.balance - token.balanceOf(address(vault)), debited, "debit is the vault's loss");
+            assertEq(c.balance - token.balanceOf(address(v)), debited, "debit is the vault's loss");
             uint256 target = c.amount < c.balance ? c.amount : c.balance;
             _assertNoUnrelatedFailure(token, c, target, c.amount, c.s.recipientPays ? debited : received);
         } catch {

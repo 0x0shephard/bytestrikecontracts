@@ -19,7 +19,7 @@ contract SenderSurchargeToken is MockERC20 {
 /// @notice Finding 66: a withdrawal debits what the vault actually lost, so a token that takes a
 /// sender-side surcharge cannot leave the remaining claims underbacked.
 contract AuditFixesPart2Rescan66Test is Test {
-    CollateralVault internal vault;
+    CollateralVault public vault;
     SenderSurchargeToken internal token;
     address internal alice = makeAddr("alice");
     address internal bob = makeAddr("bob");

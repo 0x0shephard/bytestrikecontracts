@@ -9,6 +9,7 @@ import {IOracle} from "./Interfaces/IOracle.sol";
 import {IInsuranceFund} from "./Interfaces/IInsuranceFund.sol";
 import {IFeeRouter} from "./Interfaces/IFeeRouter.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
+import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
 import {Calculations} from "./Libraries/Calculations.sol";
 import {ClearingHouseLogicBase} from "./ClearingHouseLogicBase.sol";
 
@@ -26,6 +27,7 @@ interface IClearingHouseSelfCalls {
 ///      and ClearingHouseLiquidation, i.e. always in ClearingHouse's storage context. Storage layout
 ///      comes from ClearingHouseLogicBase (script/check-storage-layout.sh).
 contract ClearingHouseFunding is ClearingHouseLogicBase {
+    using SafeERC20 for IERC20;
     /// @dev Same signature as ClearingHouse.FeesSwept.
     event FeesSwept(address indexed feeRouter, address indexed token, uint256 tradeFees, uint256 liqPenalties);
     /// @dev Same signature as ClearingHouse.FeeSweepFailed.
@@ -78,7 +80,19 @@ contract ClearingHouseFunding is ClearingHouseLogicBase {
         uint256 amount = fundingSurplus[marketId];
         if (amount == 0) revert AmountZero();
         if (m.insuranceFund == address(0)) revert ZeroAddress();
-        fundingSurplus[marketId] = 0;
+
+        // Senior custody guard: never sweep tokens needed to back vault liabilities or funding pots.
+        uint256 held = IERC20(m.quoteToken).balanceOf(vault);
+        uint256 senior = ICollateralVault(vault).totalBalances(m.quoteToken);
+        bytes32[] memory ids = IMarketRegistry(marketRegistry).marketIdsForQuote(m.quoteToken);
+        for (uint256 i = 0; i < ids.length; i++) senior += fundingPot[ids[i]];
+        uint256 sweep = held > senior ? held - senior : 0;
+        if (sweep > amount) sweep = amount;
+        if (sweep == 0) {
+            emit FundingSurplusSwept(marketId, m.insuranceFund, 0);
+            return;
+        }
+        fundingSurplus[marketId] = amount - sweep;
 
         // The payers' excess debits sit in the vault with no owner: they are sent straight to the
         // fund (withdrawWithin with no account, so no share balance rounds them), which books what
@@ -86,12 +100,33 @@ contract ClearingHouseFunding is ClearingHouseLogicBase {
         // token that takes a surcharge from the sender less is sent, and what the vault did not lose
         // stays booked as surplus.
         (uint256 received, uint256 debited) =
-            ICollateralVault(vault).withdrawWithin(address(0), m.quoteToken, amount, m.insuranceFund);
+            ICollateralVault(vault).withdrawWithin(address(0), m.quoteToken, sweep, m.insuranceFund);
         _checkSweepLoss(debited, received);
-        fundingSurplus[marketId] = amount - debited;
+        if (debited < sweep) fundingSurplus[marketId] += sweep - debited;
         // The fund must book all of it: one that cannot (it holds another token) is not paid.
         if (IInsuranceFund(m.insuranceFund).onSurplusReceived(received) != received) revert SurplusNotBooked();
         emit FundingSurplusSwept(marketId, m.insuranceFund, received);
+    }
+
+    /// @notice Transfers up to `amount` of `quoteToken` into the vault to cover an unfunded wipe-out hole.
+    /// @dev Delegatecall target of ClearingHouse.coverWipeoutHole (which holds the reentrancy guard).
+    function coverWipeoutHole(address quoteToken, uint256 amount) external returns (uint256 applied) {
+        if (amount == 0) revert AmountZero();
+        uint256 hole = _wipeoutState[quoteToken].hole;
+        if (hole == 0) revert AmountZero();
+        uint256 take = amount < hole ? amount : hole;
+        uint256 beforeBal = IERC20(quoteToken).balanceOf(vault);
+        IERC20(quoteToken).safeTransferFrom(msg.sender, vault, take);
+        uint256 received = IERC20(quoteToken).balanceOf(vault) - beforeBal;
+        if (received == 0) revert AmountZero();
+        applied = received < hole ? received : hole;
+        uint256 remaining = hole - applied;
+        _wipeoutState[quoteToken].hole = uint128(remaining);
+        IClearingHouse.ShortfallStats storage st = shortfallStats[quoteToken];
+        uint256 absorb = applied < st.uncovered ? applied : st.uncovered;
+        st.uncovered -= absorb;
+        st.socialized += absorb;
+        emit IClearingHouse.WipeoutHoleCovered(quoteToken, msg.sender, applied, remaining);
     }
 
     function settleFundingInternal(bytes32 marketId, address account) external {

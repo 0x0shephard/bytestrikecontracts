@@ -28,7 +28,7 @@ contract Round32FlatRecipientFeeToken is MockERC20 {
 }
 
 contract Round32Finding8DustLedgerTest is Test {
-    CollateralVault internal vault;
+    CollateralVault public vault;
     Round32FlatRecipientFeeToken internal token;
     InsuranceFund internal fund;
     FeeRouter internal router;

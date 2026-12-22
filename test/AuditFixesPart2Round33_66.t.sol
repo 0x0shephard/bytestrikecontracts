@@ -110,6 +110,7 @@ contract AuditFixesPart2Round33_66Test is Test {
     address internal ch = makeAddr("ch");
     address internal to = makeAddr("to");
     address internal donor = makeAddr("donor");
+    address public vault;
 
     /// @dev The first review PoC inverted: the fund holds exactly what it tracks (2 units) under a flat
     ///      2-unit sender surcharge; draws of 2 and of 1 pay nothing instead of reverting.
@@ -197,14 +198,15 @@ contract AuditFixesPart2Round33_66Test is Test {
         // CollateralVault.withdrawWithin (tokens held for no account, as for the funding surplus)
         {
             Round33ShapeToken token = new Round33ShapeToken();
-            CollateralVault vault = new CollateralVault();
-            vault.setClearinghouse(address(this));
-            token.mint(address(vault), balance);
+            CollateralVault v = new CollateralVault();
+            vault = address(v);
+            v.setClearinghouse(address(this));
+            token.mint(address(v), balance);
             token.setShape(s);
-            (uint256 received, uint256 debited) = vault.withdrawWithin(address(0), address(token), amount, to);
+            (uint256 received, uint256 debited) = v.withdrawWithin(address(0), address(token), amount, to);
             assertLe(debited, amount, "within the budget");
             assertLe(received, debited);
-            assertEq(balance - token.balanceOf(address(vault)), debited, "debit is the vault's loss");
+            assertEq(balance - token.balanceOf(address(v)), debited, "debit is the vault's loss");
         }
         // FeeRouter.onTradeFee / onLiquidationPenalty
         {
@@ -250,14 +252,15 @@ contract AuditFixesPart2Round33_66Test is Test {
         }
         {
             Round33ShapeToken token = new Round33ShapeToken();
-            CollateralVault vault = new CollateralVault();
-            vault.setClearinghouse(address(this));
-            token.mint(address(vault), balance);
+            CollateralVault v = new CollateralVault();
+            vault = address(v);
+            v.setClearinghouse(address(this));
+            token.mint(address(v), balance);
             token.setShape(s);
             if (pause) token.setPaused(true);
             else token.setBlocked(to);
             vm.expectRevert();
-            vault.withdrawWithin(address(0), address(token), amount, to);
+            v.withdrawWithin(address(0), address(token), amount, to);
         }
         {
             (Round33ShapeToken token, InsuranceFund fund, FeeRouter router) = _router(s, balance, 10_000);

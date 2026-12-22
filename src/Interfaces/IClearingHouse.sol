@@ -110,7 +110,22 @@ interface IClearingHouse {
         uint256 unfundedFunding;
     }
 
+    /// @notice Wipe-out epoch and unfunded wipe-out hole (token units) per quote token.
+    struct WipeoutState {
+        uint128 epoch;
+        uint128 hole;
+    }
+
+    /// @notice Cumulative un-owed collateral value spent and margin consumed while a position
+    ///         coexists with an owed protocol penalty on the same quote token.
+    struct UnowedSpend {
+        uint256 valueSpent;
+        uint256 marginSpent;
+    }
+
     // ===== Events =====
+    event WipeoutHoleCovered(address indexed quoteToken, address indexed payer, uint256 applied, uint256 remainingHole);
+    event ProfitHaircut(address indexed account, bytes32 indexed marketId, address indexed quoteToken, uint256 haircut);
     /// @notice One liquidation shortfall and how the waterfall covered it, in quote-token units:
     ///         shortfall == fromInsurance + fromSurplus + socialized + uncovered. `toPot` marks a
     ///         payer's unpaid funding, whose covered part was added to the market's funding pot.
