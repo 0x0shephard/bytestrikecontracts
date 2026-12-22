@@ -231,6 +231,7 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
     error RemainingBelowMinCloseFull();
     error RemainingBelowMinLiquidateFull();
     error RiskParamsNotSet();
+    error SameBlockPostLiquidationTrade();
     error SizeZero();
     error TraderNotAllowed();
     error TooManyActiveMarkets();
@@ -632,6 +633,16 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
         _delegateTo(_funding, msg.data);
     }
 
+    /// @dev Current block number, using Arbitrum's ArbSys(0x64).arbBlockNumber() L2 block number on
+    ///      Arbitrum One (42161) and Arbitrum Sepolia (421614), falling back to block.number elsewhere.
+    function _currentBlock() internal view returns (uint256) {
+        if (block.chainid == 42161 || block.chainid == 421614) {
+            (bool ok, bytes memory ret) = address(0x64).staticcall(abi.encodeWithSignature("arbBlockNumber()"));
+            if (ok && ret.length >= 32) return abi.decode(ret, (uint256));
+        }
+        return block.number;
+    }
+
     /// @notice True if the position kept its side (or closed) and did not grow.
     function _isPureReduction(int256 sizeBefore, int256 sizeAfter) internal pure returns (bool) {
         if (sizeBefore > 0) return sizeAfter >= 0 && sizeAfter <= sizeBefore;
@@ -658,6 +669,7 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
         nonReentrant
     {
         if (block.timestamp > deadline) revert DeadlineExpired();
+        if (_lastLiquidationBlock[marketId] == _currentBlock() + 1) revert SameBlockPostLiquidationTrade();
         _openPosition(marketId, isLong, size, amountLimit);
     }
 
@@ -780,6 +792,7 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
         nonReentrant
     {
         if (block.timestamp > deadline) revert DeadlineExpired();
+        if (_lastLiquidationBlock[marketId] == _currentBlock() + 1) revert SameBlockPostLiquidationTrade();
         _closePosition(marketId, size, amountLimit);
     }
 
@@ -893,8 +906,9 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
     /// @param marketId The ID of the market.
     /// @param size The amount of the position to liquidate.
     function liquidate(address account, bytes32 marketId, uint128 size, uint256 amountLimit) external override nonReentrant onlyWhitelistedLiquidator {
-        (account, marketId, size, amountLimit);
+        (account, size, amountLimit);
         _delegateTo(_liquidation, msg.data);
+        _lastLiquidationBlock[marketId] = _currentBlock() + 1;
     }
 
     /// @notice Effective liquidation price band for a market, in bps.

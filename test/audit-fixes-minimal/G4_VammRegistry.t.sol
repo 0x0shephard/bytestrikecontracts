@@ -123,6 +123,7 @@ contract G4VammRegistryTest is BaseTest {
         // Capped liquidation pushes mark below band while reserveBase stays < minReserveBase
         vm.prank(liquidator);
         clearingHouse.liquidate(alice, MKT_FLOOR, 25e18, 0);
+        vm.roll(block.number + 1);
         uint128 aliceRem = uint128(uint256(clearingHouse.getPosition(alice, MKT_FLOOR).size));
         assertGt(aliceRem, 0);
         uint256 floorPx = (462e18 * 9700) / 10_000;

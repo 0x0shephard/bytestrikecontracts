@@ -208,6 +208,7 @@ contract ProtocolPenaltyRespectsOpenLossesTest is BaseTest {
 
         vm.prank(liquidator);
         clearingHouse.liquidate(alice, ETH_PERP, SIZE_A / 4, 0);
+        vm.roll(block.number + 1);
         assertTrue(clearingHouse.isLiquidatable(alice, ETH_PERP), "A no longer liquidatable");
         assertGt(clearingHouse.liquidationPenaltyOwedUnits(alice, ETH_PERP), 0, "nothing owed");
 

@@ -78,6 +78,7 @@ contract AuditFixesPart2Review4Test is BaseTest {
         _openAndGap(alice);
         (, uint256 first) = _liquidateAndSumPenalties(alice, restorer);
         assertEq(first, CAP);
+        vm.roll(block.number + 1);
 
         // a fresh position of the same account starts a new episode with a full cap
         _openAndGapTo(alice, 1_840e18);

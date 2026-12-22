@@ -113,6 +113,7 @@ contract Round34Finding4Test is BaseTest {
         _moveMarkTo(vamm, ETH_PERP, p);
         vm.prank(liquidator);
         clearingHouse.liquidate(alice, ETH_PERP, SIZE_A, 0);
+        vm.roll(block.number + 1);
         uint256 rem = uint256(clearingHouse.getPosition(alice, ETH_PERP).size);
         uint256 owed1 = clearingHouse.liquidationPenaltyOwedUnits(alice, ETH_PERP);
         assertGt(rem, 0, "A closed in Call 1");
@@ -195,6 +196,7 @@ contract Round34Finding4DeficitDrawTest is Round34Finding1Base {
         _moveMarkTo(vammB, MARKET_B, pB);
         vm.prank(liquidator);
         clearingHouse.liquidate(alice, MARKET_B, 6e18, 0);
+        vm.roll(block.number + 1);
         owedB = clearingHouse.liquidationPenaltyOwedUnits(alice, MARKET_B);
         assertGt(owedB, 0, "B owes no share");
         oracleB.setPrice(3_000e18);
@@ -332,6 +334,7 @@ contract Round34Finding4ClosingGasTest is Round34Finding1Base {
             }
         }
         assertTrue(booked, "no owed share");
+        vm.roll(block.number + 1);
         rest = uint128(uint256(clearingHouse.getPosition(alice, ETH_PERP).size));
     }
 

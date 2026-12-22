@@ -71,6 +71,7 @@ abstract contract Round34Finding1Base is BaseTest {
     }
 
     function _moveMarkTo(vAMM amm, bytes32 marketId, uint256 target) internal {
+        vm.roll(block.number + 1);
         (uint256 x, uint256 y) = amm.getReserves();
         uint256 xTarget = _sqrtBase((x * y / target) * 1e18);
         if (xTarget == x) return;
@@ -129,6 +130,7 @@ contract Round34Finding1SurplusDrawTest is Round34Finding1Base {
         _moveMarkTo(vammB, MARKET_B, pB);
         vm.prank(liquidator);
         clearingHouse.liquidate(alice, MARKET_B, 6e18, 0);
+        vm.roll(block.number + 1);
         owedB = clearingHouse.liquidationPenaltyOwedUnits(alice, MARKET_B);
         assertGt(owedB, 0, "B owes no share");
         oracleB.setPrice(3_000e18);
@@ -202,6 +204,7 @@ contract Round34Finding1SurplusDrawTest is Round34Finding1Base {
         _moveMarkTo(vamm, ETH_PERP, pA);
         vm.prank(liquidator);
         clearingHouse.liquidate(alice, ETH_PERP, 1e18, 0);
+        vm.roll(block.number + 1);
         uint256 owedA = clearingHouse.liquidationPenaltyOwedUnits(alice, ETH_PERP);
         assertGt(owedA, 0, "A owes no share");
         assertGt(clearingHouse.getPosition(alice, ETH_PERP).size, 0, "A closed");
@@ -291,6 +294,7 @@ contract Round34Finding1MinSizeTest is Round34Finding1Base {
         _moveMarkTo(vamm, ETH_PERP, p);
         vm.prank(liquidator);
         clearingHouse.liquidate(alice, ETH_PERP, 1e18, 0);
+        vm.roll(block.number + 1);
         assertEq(clearingHouse.getPosition(alice, ETH_PERP).size, int256(uint256(MIN_SIZE)), "remaining != min");
         owed = clearingHouse.liquidationPenaltyOwedUnits(alice, ETH_PERP);
         assertGt(owed, 0, "no owed share");

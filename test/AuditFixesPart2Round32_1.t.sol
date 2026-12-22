@@ -70,6 +70,7 @@ contract Round32Finding1Base is BaseTest {
     }
 
     function _moveMarkTo(vAMM amm, bytes32 marketId, uint256 target) internal {
+        vm.roll(block.number + 1);
         (uint256 x, uint256 y) = amm.getReserves();
         uint256 xTarget = _sqrtBase((x * y / target) * 1e18);
         if (xTarget == x) return;
@@ -186,6 +187,7 @@ contract Round32Finding1SiblingOutageTest is Round32Finding1Base {
         _staleB();
         vm.prank(liquidator);
         clearingHouse.liquidate(alice, ETH_PERP, 5e18, 0);
+        vm.roll(block.number + 1);
         owed = clearingHouse.liquidationPenaltyOwedUnits(alice, ETH_PERP);
         assertGt(owed, 0, "no owed share");
         fundAndDeposit(alice, 5_000e18);
@@ -542,6 +544,7 @@ contract Round32Finding1SweepOrderingTest is BaseTest {
         setOraclePrice(1_900e18);
         vm.prank(liquidator);
         clearingHouse.liquidate(alice, ETH_PERP, 10e18, 0);
+        vm.roll(block.number + 1);
         uint256 p = clearingHouse.pendingLiqPenalties(address(feeRouter), address(usdc));
         uint256 t0 = clearingHouse.pendingTradeFees(address(feeRouter), address(usdc));
         assertGt(p, 0, "no parked penalty");

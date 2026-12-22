@@ -180,6 +180,7 @@ contract ReexpressedInsuranceTest is BaseTest {
 
         vm.prank(liquidator);
         clearingHouse.liquidate(alice, ETH_PERP, ALICE_SIZE, 0);
+        vm.roll(block.number + 1);
         assertEq(getCollateralBalance(alice), 0, "alice's balance is used up");
 
         uint256 drawn = usdc.balanceOf(address(vault)) - vaultTokensBefore;

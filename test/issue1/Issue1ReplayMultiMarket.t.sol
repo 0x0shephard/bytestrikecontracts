@@ -108,6 +108,7 @@ contract Issue1ReplayMultiMarketTest is Issue1LedgerBase {
         uint256 fundA0 = _tracked(insuranceFund);
         uint256 fundC0 = _tracked(fundC);
         liquidateFully(dave, ETH_PERP, restorer);
+        vm.roll(block.number + 1);
         _ledger("A liquidated");
         uint256 drawnA = fundA0 - _tracked(insuranceFund);
         assertEq(_tracked(fundC), fundC0, "C's fund paid A's shortfall");
@@ -131,6 +132,7 @@ contract Issue1ReplayMultiMarketTest is Issue1LedgerBase {
         // dave keeps trading: C is closed or liquidated, A reopened and closed, deposits and withdrawals
         if (clearingHouse.isLiquidatable(dave, MARKET_C)) {
             liquidateFully(dave, MARKET_C, restorer);
+            vm.roll(block.number + 1);
             c = usdc.balanceOf(address(fundC));
         } else {
             _closeAll(dave, MARKET_C);

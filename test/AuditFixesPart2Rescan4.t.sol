@@ -123,6 +123,7 @@ contract AuditFixesPart2Rescan4Test is BaseTest {
         assertTrue(clearingHouse.isLiquidatable(alice, ETH_PERP));
         vm.prank(liquidator);
         clearingHouse.liquidate(alice, ETH_PERP, 50e18, 0);
+        vm.roll(block.number + 1);
         IClearingHouse.PositionView memory a = clearingHouse.getPosition(alice, ETH_PERP);
         IClearingHouse.PositionView memory b = clearingHouse.getPosition(alice, B_PERP);
         emit log_named_uint("owed", clearingHouse.liquidationPenaltyOwedUnits(alice, ETH_PERP));

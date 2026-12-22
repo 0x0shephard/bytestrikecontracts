@@ -62,6 +62,7 @@ contract EmptyLedgerReopenAfterCappedFillTest is BaseTest {
         setOraclePrice(2_180e18);
         vm.prank(liquidator);
         clearingHouse.liquidate(alice, ETH_PERP, 60e18, 0);
+        vm.roll(block.number + 1);
         rem = getPosition(alice).size;
         assertGt(rem, 0, "not capped");
         assertFalse(vault.wipedOut(address(usdc)), "wiped out without a shortfall");

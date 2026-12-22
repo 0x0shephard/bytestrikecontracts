@@ -138,6 +138,7 @@ contract Round36Finding4Test is BaseTest {
         _moveMarkTo(vammB, MARKET_B, p);
         vm.prank(liquidator);
         clearingHouse.liquidate(alice, MARKET_B, SIZE_B / 4, 0);
+        vm.roll(block.number + 1);
 
         oracleB.setPrice(3_000e18);
         _moveMarkTo(vammB, MARKET_B, 3_000e18);
@@ -151,6 +152,7 @@ contract Round36Finding4Test is BaseTest {
         _moveMarkTo(vamm, ETH_PERP, p);
         vm.prank(liquidator);
         clearingHouse.liquidate(alice, ETH_PERP, SIZE_A / 10, 0);
+        vm.roll(block.number + 1);
 
         owedA = clearingHouse.liquidationPenaltyOwedUnits(alice, ETH_PERP);
         owedB = clearingHouse.liquidationPenaltyOwedUnits(alice, MARKET_B);

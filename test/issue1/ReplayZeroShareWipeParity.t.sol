@@ -128,6 +128,7 @@ contract ReplayZeroShareWipeParityTest is BaseTest {
         clearingHouse.openPosition(MARKET_A, false, 150e18, 0, block.timestamp);
 
         liquidateFully(alice, MARKET_A, bob);
+        vm.roll(block.number + 1);
         idx = vault.lossIndex(address(usdc6));
         assertLt(idx, 1e27, "lossIndex did not drop below RAY");
 

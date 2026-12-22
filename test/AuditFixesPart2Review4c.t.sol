@@ -69,6 +69,7 @@ contract AuditFixesPart2Review4cTest is BaseTest {
 
     /// @dev Trades the mark back to the index with the market fee at 0, as an arbitrageur would.
     function _restoreMark() internal {
+        vm.roll(block.number + 1);
         (uint256 x, uint256 y) = getReserves();
         uint256 xTarget = _sqrtBase((x * y / oracle.getPrice()) * 1e18);
         IMarketRegistry.Market memory m = marketRegistry.getMarket(ETH_PERP);

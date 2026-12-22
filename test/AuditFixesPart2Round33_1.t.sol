@@ -80,6 +80,7 @@ contract Round33Finding1Base is BaseTest {
     }
 
     function _moveMarkTo(vAMM amm, bytes32 marketId, uint256 target) internal {
+        vm.roll(block.number + 1);
         (uint256 x, uint256 y) = amm.getReserves();
         uint256 xTarget = _sqrtBase((x * y / target) * 1e18);
         if (xTarget == x) return;
@@ -144,6 +145,7 @@ contract Round33Finding1Base is BaseTest {
         _staleB();
         vm.prank(liquidator);
         clearingHouse.liquidate(alice, ETH_PERP, 5e18, 0);
+        vm.roll(block.number + 1);
         owed = clearingHouse.liquidationPenaltyOwedUnits(alice, ETH_PERP);
         assertGt(owed, 0, "no owed share");
         fundAndDeposit(alice, 5_000e18);

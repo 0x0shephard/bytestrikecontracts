@@ -126,6 +126,7 @@ contract Round31Mode0EpisodeFixpointTest is BaseTest {
         clearingHouse.liquidate(victim, ETH_PERP, 10e18, 0);
         clearingHouse.liquidate(victim, MARKET_B, 10e18, 0);
         vm.stopPrank();
+        vm.roll(block.number + 1);
 
         owedA = clearingHouse.liquidationPenaltyOwedUnits(victim, ETH_PERP);
         owedB = clearingHouse.liquidationPenaltyOwedUnits(victim, MARKET_B);
@@ -446,6 +447,7 @@ contract Round31SubRayCreditKeepsSiblingBackedTest is BaseTest {
         clearingHouse.openPosition(MARKET_A, false, 150e18, 0, block.timestamp);
         vm.prank(liquidator);
         clearingHouse.liquidate(bankrupt, MARKET_A, 15e18, 0);
+        vm.roll(block.number + 1);
         idx = vault.lossIndex(address(usdc6));
         assertLt(idx, RAY, "lossIndex not below RAY after socialization");
     }

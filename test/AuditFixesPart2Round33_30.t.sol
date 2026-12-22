@@ -223,6 +223,7 @@ contract AuditFixesPart2Round33_30Test is CutoverFixture {
             liquidations++;
             vm.prank(keeper);
             clearingHouse.liquidate(eve, ETH_PERP, uint128(uint256(s)) / 4, 0);
+            vm.roll(block.number + 1);
         }
         oracle.setPrice(price);
 

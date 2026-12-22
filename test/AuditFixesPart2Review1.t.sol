@@ -124,6 +124,7 @@ contract AuditFixesPart2Review1Test is BaseTest {
         uint256 extraBadDebt = clearingHouse.totalBadDebt() - badDebtBefore - recordedWithoutFee;
         assertGe(extraBadDebt, feeOnPayouts);
 
+        vm.roll(block.number + 1);
         _closeAll(bob);
         _closeAll(restorer);
 

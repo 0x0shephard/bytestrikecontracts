@@ -496,7 +496,10 @@ Flow:
    other positions on the same side) can lag behind the index for as long as the mark is not
    restored, and that delay can add bad debt. Operators should run a mark-restoring arbitrage
    bot next to the liquidation keepers, with collateral to trade the mark back after each
-   capped call.
+   capped call. After a liquidation executes on a market, `openPosition` and `closePosition`
+   on that market are blocked until the next block (next L2 block on Arbitrum via
+   `ArbSys.arbBlockNumber()`), preventing same-block atomic liquidation sandwiches;
+   mark-restoring arbitrage bots should submit on the following block.
 4. Calculate liquidation penalty:
    penalty = min(notional * liquidationPenaltyBps / 10000, penaltyCap * filled / sizeRef)
    where sizeRef (PositionView.liquidationSizeRef) is the absolute size the position had at its

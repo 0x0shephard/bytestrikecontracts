@@ -98,6 +98,7 @@ contract AuditFixesPart2Round32_4Test is BaseTest {
     /// @dev The owner's next trade starts a new reference size.
     function test_OwnerTradeResetsTheReferenceSize() public {
         _firstCall();
+        vm.roll(block.number + 1);
         setOraclePrice(INITIAL_ETH_PRICE);
         fundAndDeposit(alice, 2_000e18);
         vm.prank(alice);

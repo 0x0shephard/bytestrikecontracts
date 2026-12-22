@@ -117,6 +117,7 @@ contract AuditFixesPart2LiquidationTest is BaseTest {
         (uint256 x0, uint256 y0) = getReserves();
         vm.prank(liquidator);
         clearingHouse.liquidate(alice, ETH_PERP, size, 0);
+        vm.roll(block.number + 1);
         (uint256 x1, uint256 y1) = getReserves();
         assertGt(getPosition(alice).size, 0, "first call capped");
         uint256 d = MMR_BPS - LIQUIDATION_PENALTY_BPS;
@@ -165,6 +166,7 @@ contract AuditFixesPart2LiquidationTest is BaseTest {
 
         vm.prank(liquidator);
         clearingHouse.liquidate(alice, ETH_PERP, 5 ether, 0);
+        vm.roll(block.number + 1);
 
         (int256 effAfter, uint256 sizeAfter) = _effAndSize(alice);
         assertEq(sizeAfter, 5 ether);
