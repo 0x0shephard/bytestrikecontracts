@@ -391,11 +391,13 @@ contract Round32Finding1FeeSweepTest is BaseTest {
         address newRouter = _newRouter();
         vm.prank(admin);
         clearingHouse.reroutePendingFees(address(feeRouter), newRouter, address(usdc));
-        uint256 tLive = live * t / (t + p);
+        // the vault's share rounding after the cut can leave the moved balance one unit short;
+        // destination ledgers are scaled to actual balance grown (#1 SW-16) so they never exceed vault balance.
+        uint256 dest = vault.balanceOf(newRouter, address(usdc));
+        assertApproxEqAbs(dest, live, 1);
+        uint256 tLive = dest * t / (t + p);
         assertEq(clearingHouse.pendingTradeFees(newRouter, address(usdc)), tLive);
-        assertEq(clearingHouse.pendingLiqPenalties(newRouter, address(usdc)), live - tLive);
-        // the vault's share rounding after the cut can leave the moved balance one unit short
-        assertApproxEqAbs(vault.balanceOf(newRouter, address(usdc)), live, 1);
+        assertEq(clearingHouse.pendingLiqPenalties(newRouter, address(usdc)), dest - tLive);
     }
 
     function _newRouter() internal returns (address r) {

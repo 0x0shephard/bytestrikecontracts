@@ -1517,6 +1517,13 @@ non-privileged seed wallets (`SEED_LONG_PK`, `SEED_SHORT_PK`) from the environme
   it cannot prove, so a per-block cap or a cooldown makes an insurance payout revert, never pay less
   or 0 while the fund holds what it tracks; liveness for the edge cases listed above is only claimed
   for supported tokens.
+- **Quote-token valuation and stablecoin depeg policy (`_parValueX18`, Issue #7 SW-04b).** Realized PnL,
+  funding, trade fees, and liquidation penalties settle at 1:1 quote-token par (`_pnlToQuoteUnits`), so
+  non-USD quote tokens (such as WETH) retain full fee and penalty precision when markets publish
+  quote-denominated indices (`Base/Quote`). Margin collateral valuation retains the protocol's par-capped
+  USD discount policy (`min(oraclePrice, 1e18) * (1 - haircutBps / 10000)`): stablecoin quote tokens
+  trading below $1 are conservatively discounted for margin backing while PnL/funding remain in native
+  quote units (operators should quote indices in the market's quote token during sustained depegs).
 - **Versions that go together.** The ClearingHouse calls `CollateralVault.withdrawWithin`,
   `InsuranceFund.onSurplusReceived` (the funding surplus is paid from the vault straight into the
   fund) and reads the amount `InsuranceFund.payout` returns. Run a ClearingHouse implementation of

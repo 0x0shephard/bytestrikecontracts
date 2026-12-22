@@ -54,7 +54,7 @@ contract AuditFixesPart2SeizeHaircutTest is BaseTest {
         );
         // IMR equal to MMR: a fresh position on B sits at its maintenance margin and holds no surplus
         // margin a liquidation elsewhere could draw.
-        clearingHouse.setRiskParams(MARKET_B, 500, 500, 400, PENALTY_CAP, 0, 0);
+        clearingHouse.setRiskParams(MARKET_B, 600, 500, 400, PENALTY_CAP, 0, 0);
         vm.stopPrank();
     }
 

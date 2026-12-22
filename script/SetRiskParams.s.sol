@@ -21,7 +21,7 @@ contract SetRiskParams is Script {
 
     // Risk Parameters - TESTNET ONLY: Minimal values to bypass margin checks
     // WARNING: DO NOT USE ON MAINNET - Allows about 99x leverage
-    uint256 constant IMR_BPS = 101;               // 1.01% initial margin requirement (must be >= MMR)
+    uint256 constant IMR_BPS = 200;               // 2.00% initial margin requirement (must be > MMR)
     uint256 constant MMR_BPS = 101;               // 1.01%: lowest MMR allowed with a 1 bps penalty
                                                   // (MMR - penalty >= MIN_LIQUIDATION_BAND_BPS = 1%)
     uint256 constant LIQUIDATION_PENALTY_BPS = 1; // 0.01% liquidation penalty

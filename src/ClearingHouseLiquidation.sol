@@ -34,6 +34,7 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
     error NotLiquidatable();
     error RemainingBelowMinLiquidateFull();
     error PenaltyShareNotCovered();
+    error ExceedsMarginTopUp();
 
     constructor(address logic, address funding) {
         _logic = logic;
@@ -128,42 +129,17 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
             filled = uint256(baseDelta >= 0 ? baseDelta : -baseDelta);
         }
 
-        // Penalty on the filled size at the pre-trade risk price, capped at the filled share of
-        // penaltyCap (PositionView.liquidationSizeRef). Free collateral pays first, then surplus margin on the account's other
-        // positions; only the part neither covers is taken from the margin of the size that stays open.
-        // Both shares come back in token units: the capped penalty is converted to units once and
-        // then divided, and each share is paid at most its units, so the two never collect more.
-        (uint256 notional, uint256 penalty, uint256 liqIncentiveInQuote, uint256 routeUnits) =
-            _chargeLiquidationPenalty(account, marketId, m.quoteToken, m.feeRouter, filled, riskPrice, absSizeBefore);
-        // The protocol's share in value, for the event only (_quoteValueX18 of its units).
-        uint256 routeAmount = _quoteValueX18(m.quoteToken, routeUnits);
-        // The keeper's share is paid only from what the account has left after the loss and the
-        // funding; what it cannot pay is not owed and the insurance fund does not top it up.
-        uint256 liqIncentive = penalty - routeAmount;
-        // The keeper is paid now or never: only from the balance left above what the account's open
-        // positions on the token would lose at their liquidation fill bound, plus their funding debt
-        // (in token units at par, as a liquidation realizes them), so a keeper splitting a bankrupt
-        // position into capped parts, or liquidating one position of an account whose sibling is
-        // bankrupt, is never paid out of collateral those losses need, which the waterfall would
-        // otherwise make good. While a same-quote sibling's loss cannot be measured (its index is
-        // down), nothing bounds what it may need, so there is no room and the keeper is paid
-        // nothing. What the room cannot pay is forgiven: nothing is booked for later. The
-        // protocol's share is capped the same way when the episode ends, from the same reading
-        // (_lossRoom, read once per liquidation).
-        // The protocol share units the account's open episodes still owe stay in the balance until
-        // paid: the keeper is paid only from free collateral above them. This call's own protocol
-        // share is booked on the position only while size stays open.
+        // Hoist _lossRoom above _chargeLiquidationPenalty so penalty margin releases are room-bounded.
         LossRoom memory room = _lossRoom(account, m.quoteToken);
-        // A call that closes a position whose earlier calls booked a share ends the episode before
-        // the keeper is paid (both may need the same surplus margin of the siblings): the booked
-        // share is collected first, then this call's own share, in one collection, so the keeper
-        // never takes what the booked share needed and the close then forgives.
-        bool early = position.size == 0 && liquidationPenaltyOwedUnits[account][marketId] != 0;
+
+        (uint256 notional, uint256 penalty, uint256 liqIncentiveInQuote, uint256 routeUnits) = _chargeLiquidationPenalty(
+            account, marketId, m.quoteToken, m.feeRouter, filled, riskPrice, absSizeBefore, room.need
+        );
+        uint256 routeAmount = _quoteValueX18(m.quoteToken, routeUnits);
+        uint256 liqIncentive = penalty > routeAmount ? penalty - routeAmount : 0;
+
+        bool early = position.size == 0 && _owedOf(account, marketId, m.quoteToken) != 0;
         if (early) _endPenaltyEpisode(account, marketId, 0, m, room, routeUnits);
-        // What free collateral above the owed units cannot pay is released from the surplus margin
-        // of any open position on the quote token, this one included (_collectQuote); on an
-        // underbacked account the release can exceed what the keeper receives, and stays in the
-        // balance as free collateral.
         if (liqIncentiveInQuote != 0) {
             _collectQuote(
                 account,
@@ -171,7 +147,8 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
                 m.quoteToken,
                 liqIncentiveInQuote,
                 _owedUnits(account, m.quoteToken, marketId) - (position.size != 0 ? routeUnits : 0),
-                room.need
+                room.need,
+                position.size != 0 ? marketId : bytes32(0)
             );
         }
 
@@ -188,19 +165,13 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
             }
         }
 
-        // The episode ends once the position is healthy again (or closed): the protocol's owed share is
-        // collected as far as the room allows (from free collateral only, the rest staying owed, while
-        // size stays open) and liquidationPenaltyCharged is reset (the cap remains scaled to
-        // liquidationSizeRef until a voluntary trade clears it). A call that closes the position passes
-        // its own share's units here instead of booking them (_chargeLiquidationPenalty); what cannot be
-        // collected now is forgiven with the position (_endPenaltyEpisode).
         if (!early) _endPenaltyEpisode(account, marketId, 0, m, room, position.size != 0 ? 0 : routeUnits);
 
         emit IClearingHouse.LiquidationExecuted(
             marketId,
             msg.sender,
             account,
-            size,
+            uint128(filled),
             notional,
             penalty,
             liqIncentive,
@@ -277,7 +248,13 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
     /// @dev Step of liquidate. Each time is probed with a low-level
     ///      staticcall: a failed call or short return data (an oracle without the function) reads as
     ///      0, which leaves liquidation open. A call that fails for lack of gas reverts instead.
+    /// @notice External entry point for ClearingHouse.openPosition and removeMargin reaction-window checks.
+    function checkLiquidationWindow(address quoteToken) external view {
+        _checkLiquidationWindow(quoteToken);
+    }
+
     function _checkLiquidationWindow(address quoteToken) internal view {
+        if (!_quoteOracleLive(quoteToken)) revert QuoteOracleUnavailable();
         address quoteOracle = ICollateralVault(vault).oracle();
         uint256 opensAt = _probeTime(quoteOracle, abi.encodeWithSignature("sequencerGraceEndsAt()"));
         uint256 resumedAt = _probeTime(
@@ -321,7 +298,8 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
         address feeRouter,
         uint256 filled,
         uint256 riskPrice,
-        uint256 absSizeBefore
+        uint256 absSizeBefore,
+        uint256 need
     ) internal returns (uint256 notional, uint256 penalty, uint256 keeperUnits, uint256 routeUnits) {
         notional = Calculations.mulDivRoundingUp(filled, riskPrice, 1e18);
         IClearingHouse.MarketRiskParams storage rp = marketRiskParams[marketId];
@@ -329,86 +307,139 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
         IClearingHouse.PositionView storage position = positions[account][marketId];
         uint256 charged = position.liquidationPenaltyCharged;
         if (rp.penaltyCap > 0) {
-            // penaltyCap is shared out over the size the position had at its first liquidation since
-            // its owner last traded it, in proportion to the size each call fills: while penaltyCap is
-            // unchanged, the liquidations between two trades of the owner pay at most penaltyCap
-            // together, however a keeper splits them and whether or not the position became healthy in
-            // between unobserved. Each call applies the cap in force when it runs and setRiskParams
-            // does not re-base the shares already paid, so a cap changed between calls bounds only the
-            // calls after the change (their share of the new cap), and the total can exceed the new cap.
             uint256 ref = position.liquidationSizeRef;
             if (ref == 0) {
                 ref = absSizeBefore;
-                // A call that closes the position leaves no later call to share the cap with.
                 if (position.size != 0) position.liquidationSizeRef = ref;
             }
-            // The cap's share of the size closed since the reference, before and after this call, so
-            // the shares of all the calls sum to exactly penaltyCap once the whole size is closed.
             uint256 absSizeAfter = absSizeBefore - filled;
             uint256 left = Calculations.mulDiv(rp.penaltyCap, ref - absSizeAfter, ref)
                 - Calculations.mulDiv(rp.penaltyCap, ref - absSizeBefore, ref);
             if (penalty > left) penalty = left;
         }
-        // A call that closes the position ends its episode in the same call, which resets the total.
         if (position.size != 0) position.liquidationPenaltyCharged = charged + penalty;
-        // The capped penalty is converted to token units once, as the growth of the episode's running
-        // total in units, so the calls of an episode sum to the units of its total. Those units are
-        // then divided between the keeper and the protocol.
-        uint256 units =
-            _notionalToQuoteUnits(charged + penalty, quoteToken) - _notionalToQuoteUnits(charged, quoteToken);
-        keeperUnits = units;
-        if (feeRouter != address(0)) {
-            keeperUnits = units - units / 2;
-            // Owed in token units only: every check that keeps it out of free collateral values the
-            // balance without them (_netOfOwed), and the episode end collects exactly these units.
-            routeUnits = units / 2;
-        }
-        // The penalty share units the account already owes stay in the balance until paid, so the
-        // penalty is covered when the balance without them is worth the reserved margin and the
-        // penalty. What it is short of that is released from the siblings' surplus margin.
-        if (penalty != 0) {
+        // Par conversion (#7 SW-04a) and cumulative 50/50 split (#74 SW-11).
+        uint256 beforeUnits = _pnlToQuoteUnits(charged, quoteToken, true);
+        uint256 totalUnits = _pnlToQuoteUnits(charged + penalty, quoteToken, true);
+        uint256 units = totalUnits - beforeUnits;
+        routeUnits = feeRouter == address(0) ? 0 : totalUnits / 2 - beforeUnits / 2;
+        keeperUnits = units - routeUnits;
+        // On a full close (position.size == 0), release 0 margin here (_collectQuote draws room-bounded
+        // sibling surplus). On a partial liquidation, release only for room-bounded payable units.
+        if (position.size != 0 && units != 0) {
             uint256 balance = ICollateralVault(vault).balanceOf(account, quoteToken);
-            uint256 value = balance == 0 ? 0 : _quoteValueX18(quoteToken, balance);
-            uint256 reserved = _reservedMarginForToken(account, quoteToken);
-            uint256 shortX18 = penalty + reserved;
-            uint256 net = _netOfOwed(quoteToken, balance, value, 0, _owedUnits(account, quoteToken, marketId));
-            if (shortX18 > net) {
-                shortX18 -= net;
-                // _drawSurplusMargin takes token units of the live balance and releases margin for
-                // them: their haircut, par-capped value (value / balance per unit) while the balance
-                // covers the reserved margin, and reserved / balance of nominal margin per unit while
-                // it does not. The units are sized at that rate, not at the quote price, so the draw
-                // is not short under a haircut or with the quote token above par.
-                // While size stays open the whole shortfall is released, which includes what the
-                // balance is worth less than the reserved margin: only then does the free value reach
-                // the penalty and the remainder keep its margin. A full close has no remainder to
-                // protect and draws the penalty's value, as before.
-                bool open = position.size != 0;
-                if (!open && shortX18 > penalty) shortX18 = penalty;
-                uint256 perBalance = open && reserved > value ? reserved : value;
-                if (perBalance != 0) {
-                    _drawSurplusMargin(
-                        account, quoteToken, Calculations.mulDivRoundingUp(shortX18, balance, perBalance), balance, marketId
-                    );
+            uint256 owed = _owedUnits(account, quoteToken, marketId);
+            uint256 roomAbove = balance > need ? balance - need : 0;
+            roomAbove = roomAbove > owed ? roomAbove - owed : 0;
+            uint256 pay = keeperUnits + routeUnits;
+            if (pay > roomAbove) pay = roomAbove;
+            if (pay != 0) {
+                _releaseReserved(account, quoteToken, balance, owed + pay, marketId);
+                if (_unowedFreeUnits(account, quoteToken, owed) < pay) {
+                    uint256 freeAfter = _unowedFreeValue(account, quoteToken, marketId);
+                    uint256 ownCap = _creditValueX18(quoteToken, pay) + 1;
+                    if (ownCap > freeAfter) {
+                        _reduceMargin(account, marketId, position, ownCap - freeAfter);
+                    }
                 }
-                uint256 freeValue = _unowedFreeValue(account, quoteToken, marketId);
-                if (penalty > freeValue) _reduceMargin(account, marketId, position, penalty - freeValue);
             }
         }
-        // The protocol's share stays owed until the episode ends (_endPenaltyEpisode), so
-        // while size stays open the account's collateral first covers the loss of the later calls. A
-        // call that closes the position ends the episode itself and passes the share there.
-        if (position.size != 0 && routeUnits != 0) liquidationPenaltyOwedUnits[account][marketId] += routeUnits;
+        if (position.size != 0 && routeUnits != 0) {
+            _setOwed(account, marketId, quoteToken, _owedOf(account, marketId, quoteToken) + routeUnits);
+        }
     }
 
-    /// @dev The position's backed margin as settling the account's funding now would leave it, net of
-    ///      the funding debt left, and that debt (ClearingHouseViews.settledMargin, a view reached
-    ///      through ClearingHouseLogic's fallback).
     function _settledMargin(address account, bytes32 marketId) internal returns (uint256, int256) {
         return abi.decode(
             _delegateTo(_logic, abi.encodeWithSignature("settledMargin(address,bytes32)", account, marketId)),
             (uint256, int256)
         );
+    }
+
+    function _settledMarginProjected(address account, bytes32 marketId) internal returns (uint256, int256) {
+        return abi.decode(
+            _delegateTo(_logic, abi.encodeWithSignature("settledMarginProjected(address,bytes32)", account, marketId)),
+            (uint256, int256)
+        );
+    }
+
+    /// @notice Adds a depositMargin top-up to the position's margin, rebasing underbacked par margins,
+    ///         enforcing the IMR or debt-cure bound, and locking the top-up against removeMargin.
+    function lockMarginTopUp(address account, bytes32 marketId, uint256 balanceBefore)
+        external
+        returns (uint256 valueX18)
+    {
+        IClearingHouse.PositionView storage position = positions[account][marketId];
+        IMarketRegistry.Market memory m = IMarketRegistry(marketRegistry).getMarket(marketId);
+        uint256 balAfter = ICollateralVault(vault).balanceOf(account, m.quoteToken);
+        uint256 grown = balAfter > balanceBefore ? balAfter - balanceBefore : 0;
+        _rebaseMargins(account, m.quoteToken, balanceBefore);
+        valueX18 = _quoteValueX18(m.quoteToken, grown);
+        position.margin += valueX18;
+        _totalReservedMargin[account] += valueX18;
+
+        uint256 riskPrice;
+        uint256 rateBps = marketRiskParams[marketId].imrBps;
+        if (m.oracle != address(0)) {
+            uint256 g = gasleft();
+            try IOracle(m.oracle).getPrice() returns (uint256 p) {
+                riskPrice = p;
+            } catch {
+                _probeGas(g);
+            }
+        }
+        if (riskPrice == 0) {
+            riskPrice = IVAMM(m.vamm).cachedIndexPrice();
+            if (riskPrice == 0) revert OraclePriceZero();
+            rateBps = BPS_DENOMINATOR;
+        }
+        (, int256 equityAfter) = _settledMarginProjected(account, marketId);
+        int256 unrealizedPnL = _computeUnrealizedPnL(position, riskPrice);
+        if (unrealizedPnL < 0) equityAfter += unrealizedPnL;
+        uint256 absSize = uint256(position.size > 0 ? position.size : -position.size);
+        uint256 imrMargin =
+            Calculations.mulDiv(Calculations.mulDiv(absSize, riskPrice, 1e18), rateBps, BPS_DENOMINATOR);
+        if (equityAfter > int256(imrMargin)) {
+            uint256 debt = position.fundingDebt;
+            uint256 credit = position.fundingRoundCreditX18;
+            uint256 netDebt = debt > credit ? debt - credit : 0;
+            uint256 cure = _pnlToQuoteUnits(netDebt, m.quoteToken, true);
+            uint256 owed = _owedUnits(account, m.quoteToken, marketId);
+            uint256 owedGap = owed > balanceBefore ? owed - balanceBefore : 0;
+            uint256 slack = ICollateralVault(vault).lossIndex(m.quoteToken) < 1e27 ? 1 : 0;
+            if (cure == 0 || grown > cure + slack + owedGap) revert ExceedsMarginTopUp();
+        }
+        IClearingHouse.MarginLock storage lock = marginLocks[account][marketId];
+        lock.amount += valueX18;
+        lock.size = absSize;
+    }
+
+    function _rebaseMargins(address account, address quoteToken, uint256 balanceBefore) internal {
+        uint256 reserved = _reservedMarginForToken(account, quoteToken);
+        if (reserved == 0) return;
+        ICollateralVault.CollateralConfig memory cfg = ICollateralVault(vault).getConfig(quoteToken);
+        uint256 parValue = Calculations.mulDiv(
+            Calculations.mulDiv(balanceBefore, 1e18, cfg.baseUnit), BPS_DENOMINATOR - cfg.haircutBps, BPS_DENOMINATOR
+        );
+        if (parValue >= reserved) return;
+        bytes32[] memory markets = _userActiveMarkets[account];
+        uint256 newReserved;
+        for (uint256 i = 0; i < markets.length; i++) {
+            bytes32 id = markets[i];
+            if (_quoteOf(id) != quoteToken) continue;
+            IClearingHouse.PositionView storage p = positions[account][id];
+            uint256 oldM = p.margin;
+            if (oldM == 0) continue;
+            uint256 newM = Calculations.mulDiv(oldM, parValue, reserved);
+            p.margin = newM;
+            newReserved += newM;
+            IClearingHouse.MarginLock storage lk = marginLocks[account][id];
+            if (lk.amount != 0) {
+                uint256 newLk = Calculations.mulDivRoundingUp(lk.amount, parValue, reserved);
+                lk.amount = newLk > newM ? newM : newLk;
+            }
+        }
+        _totalReservedMargin[account] -= reserved - newReserved;
     }
 
     /// @dev Effective margin (`margin` plus unrealized PnL at `riskPrice`) and maintenance margin
@@ -561,7 +592,8 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
         uint256 extraUnits
     ) internal {
         IClearingHouse.PositionView storage position = positions[account][marketId];
-        uint256 booked = liquidationPenaltyOwedUnits[account][marketId];
+        address q = m.quoteToken == address(0) ? _quoteOf(marketId) : m.quoteToken;
+        uint256 booked = _owedOf(account, marketId, q);
         uint256 owed = booked + extraUnits;
         bool closing = kind == 3 || position.size == 0;
         if (!closing) {
@@ -586,9 +618,6 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
             if (!room.known) room = _lossRoom(account, m.quoteToken);
             if (room.need != type(uint256).max && (_quoteOracleLive(m.quoteToken) || (kind == 3 && !mustPay))) {
                 units = owed;
-                // A position that stays open (and any public settlement) pays only from free
-                // collateral net of the other owed shares, so no margin is released for it, not even
-                // from the position itself (a curing top-up keeps its margin); the rest stays owed.
                 if (kind == 1 || !closing) {
                     uint256 free = _unowedFreeUnits(
                         account, m.quoteToken, _owedUnits(account, m.quoteToken, marketId) - booked
@@ -601,18 +630,14 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
                 return;
             }
         }
-        // An open position keeps what is not collected (only the absence of a fee router forgives).
         bool keep = !closing && m.feeRouter != address(0);
         if (keep && units == 0) return;
-        // Cleared before the collection, which keeps every other owed unit in the balance.
-        if (booked != 0) liquidationPenaltyOwedUnits[account][marketId] = 0;
-        uint256 paid = _routeLiqPenalty(account, marketId, units, room.need, m);
-        if (keep && paid < owed) liquidationPenaltyOwedUnits[account][marketId] = owed - paid;
-        // After a socialization a seize may be cut by the one unit its share burn rounds up
-        // (_collectQuote); that unit is the only shortfall a close beside an open position may leave.
+        if (booked != 0) _setOwed(account, marketId, m.quoteToken, 0);
+        uint256 drop = _routeLiqPenalty(account, marketId, units, room.need, m);
+        if (keep && drop < owed) _setOwed(account, marketId, m.quoteToken, owed - drop);
         if (
-            mustPay && paid < owed
-                && (owed - paid > 1 || ICollateralVault(vault).lossIndex(m.quoteToken) >= 1e27)
+            mustPay && drop < owed
+                && (owed - drop > 1 || ICollateralVault(vault).lossIndex(m.quoteToken) >= 1e27)
         ) revert PenaltyShareNotCovered();
     }
 
@@ -687,66 +712,69 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
     ///      penalty share units the account still owes elsewhere, which stay in the balance until
     ///      paid). Returns what was received and what is left of `amount`. Free collateral beyond
     ///      `keepUnits` pays first, then surplus margin, within the same cap.
+    function _releaseReserved(
+        address account,
+        address quoteToken,
+        uint256 balance,
+        uint256 reserveUnits,
+        bytes32 skipMarket
+    ) internal {
+        uint256 target = balance > reserveUnits ? _quoteValueX18(quoteToken, balance - reserveUnits) : 0;
+        for (uint256 pass = 0; pass < 3; pass++) {
+            uint256 reserved = _reservedMarginForToken(account, quoteToken);
+            if (reserved <= target) break;
+            uint256 value = _quoteValueX18(quoteToken, balance);
+            if (value == 0) break;
+            uint256 needMargin = reserved - target;
+            uint256 backed = value < reserved ? value : reserved;
+            uint256 x = Calculations.mulDivRoundingUp(needMargin, backed, reserved);
+            if (x > value) x = value;
+            uint256 keepUnits = _unitsWorth(quoteToken, value > x ? value - x : 0);
+            uint256 reqUnits = balance > keepUnits ? balance - keepUnits + pass : pass;
+            if (reqUnits > balance) reqUnits = balance;
+            if (reqUnits == 0) reqUnits = 1;
+            uint256 drawn = _drawSurplusMargin(account, quoteToken, reqUnits, balance, skipMarket);
+            if (drawn == 0 && _reservedMarginForToken(account, quoteToken) == reserved) break;
+        }
+    }
+
     function _collectQuote(
         address account,
         address recipient,
         address quoteToken,
         uint256 amount,
         uint256 keepUnits,
-        uint256 need
-    ) internal returns (uint256 actualReceived, uint256 shortfall) {
+        uint256 need,
+        bytes32 skipMarket
+    ) internal returns (uint256 seized, uint256 drop) {
         uint256 balance = ICollateralVault(vault).balanceOf(account, quoteToken);
-        // Capped above both the open losses (`need`) and the owed units (`keepUnits`), so neither the
-        // free collateral nor the surplus margin drawn below can pay out units another share is owed.
         uint256 cap = balance > need ? balance - need : 0;
         cap = cap > keepUnits ? cap - keepUnits : 0;
         uint256 want = amount < cap ? amount : cap;
-        if (want == 0) return (0, amount);
-        uint256 reserved = _reservedMarginForToken(account, quoteToken);
-        uint256 free = _freeUnitsAbove(balance, quoteToken, reserved);
-        uint256 available = free > keepUnits ? free - keepUnits : 0;
-        uint256 seized = want <= available ? want : available;
+        if (want == 0) return (0, 0);
+        uint256 free = _freeUnitsAbove(balance, quoteToken, _reservedMarginForToken(account, quoteToken));
+        uint256 avail = free > keepUnits ? free - keepUnits : 0;
+        seized = want <= avail ? want : avail;
+        uint256 room = cap;
         if (seized < want) {
             if (keepUnits == 0) {
-                seized += _drawSurplusMargin(account, quoteToken, want - seized, balance - seized, bytes32(0));
+                seized += _drawSurplusMargin(account, quoteToken, want - seized, balance - seized, skipMarket);
+                if (seized < room) room = seized;
             } else {
-                // The owed units must be free collateral after the seize, not only in the balance: the
-                // reserved margin is lowered to what balance - want - keepUnits is worth, so want and
-                // keepUnits both sit above the units still worth it (_freeUnitsAbove inverts
-                // _quoteValueX18). The draw releases reserved / max(reserved, value) of margin per unit
-                // of the balance left, which also covers what an underbacked balance is worth less
-                // than the reserved margin. The seize is then read from the margin actually left, so
-                // no unit is paid out unless keepUnits stay free.
-                uint256 left = balance - seized;
-                uint256 value = _quoteValueX18(quoteToken, left);
-                uint256 target = _quoteValueX18(quoteToken, balance - want - keepUnits);
-                if (reserved > target) {
-                    _drawSurplusMargin(
-                        account,
-                        quoteToken,
-                        Calculations.mulDivRoundingUp(reserved - target, left, reserved > value ? reserved : value),
-                        left,
-                        bytes32(0)
-                    );
-                }
+                _releaseReserved(account, quoteToken, balance, want + keepUnits, skipMarket);
                 free = _freeUnitsAbove(balance, quoteToken, _reservedMarginForToken(account, quoteToken));
-                available = free > keepUnits ? free - keepUnits : 0;
-                seized = want <= available ? want : available;
+                avail = free > keepUnits ? free - keepUnits : 0;
+                seized = want <= avail ? want : avail;
+                if (avail < room) room = avail;
             }
+        } else if (avail < room) {
+            room = avail;
         }
-        // After a socialization the vault burns shares rounded up, so a seize can lower the balance by
-        // one unit more than it moves; it is cut by that unit, so the account never loses more than
-        // the recipient receives and the reserved margin and open losses keep their backing.
         if (seized > 0) {
-            uint256 idx = ICollateralVault(vault).lossIndex(quoteToken);
-            if (idx < 1e27) {
-                (seized,) =
-                    Calculations.fitDebit(ICollateralVault(vault).sharesOf(account, quoteToken), idx, seized, seized);
-            }
+            if (room < seized) room = seized;
+            (seized, drop) = _fitDebit(account, quoteToken, seized, room);
             if (seized > 0) ICollateralVault(vault).seize(account, recipient, quoteToken, seized);
         }
-        actualReceived = seized;
-        shortfall = amount - seized;
     }
 
     /// @dev Token units of the account's balance in `quoteToken` above the fewest units still worth
@@ -794,22 +822,21 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
         uint256 penaltyInQuoteDecimals,
         uint256 need,
         IMarketRegistry.Market memory m
-    ) internal returns (uint256 seized) {
+    ) internal returns (uint256 drop) {
         if (penaltyInQuoteDecimals == 0) return 0;
 
-        // The units the account still owes as other shares stay in the balance for their own payment;
-        // capped at the balance above `need` (the open losses, _lossRoom).
-        (seized,) = _collectQuote(
-            account, m.feeRouter, m.quoteToken, penaltyInQuoteDecimals, _owedUnits(account, m.quoteToken, marketId), need
+        uint256 shBefore = ICollateralVault(vault).sharesOf(m.feeRouter, m.quoteToken);
+        uint256 balBefore = ICollateralVault(vault).balanceOf(m.feeRouter, m.quoteToken);
+        uint256 seized;
+        (seized, drop) = _collectQuote(
+            account,
+            m.feeRouter,
+            m.quoteToken,
+            penaltyInQuoteDecimals,
+            _owedUnits(account, m.quoteToken, marketId),
+            need,
+            marketId
         );
-
-        // Booked to the router's vault balance; pushed and split in one self-call, or left booked
-        // for sweepFees if that fails, so the caller never reverts on the push.
-        if (seized > 0) {
-            (bool ok,) = address(this).call(
-                abi.encodeWithSignature("pushFee(address,address,uint256,bool)", m.feeRouter, m.quoteToken, seized, true)
-            );
-            if (!ok) _bookPending(m.feeRouter, m.quoteToken, seized, true);
-        }
+        if (seized > 0) _pushOrBook(m.feeRouter, m.quoteToken, shBefore, balBefore, true);
     }
 }

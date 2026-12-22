@@ -203,6 +203,7 @@ contract G5FeeInsuranceTest is Test {
 
         G5FlatSurchargeToken vaultToken = new G5FlatSurchargeToken(surcharge, 77);
         CollateralVault vault = new CollateralVault();
+        vm.mockCall(chAddr, abi.encodeWithSignature("vault()"), abi.encode(address(vault)));
         vault.setClearinghouse(chAddr);
         vault.registerCollateral(
             ICollateralVault.CollateralConfig({

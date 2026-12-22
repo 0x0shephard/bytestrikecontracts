@@ -156,6 +156,19 @@ library Calculations {
     }
 
     /**
+     * @notice Signed PnL in 1e18 quote units for `qty` base units between `entryX18` and `pxX18`,
+     *         computed via unsigned full-precision mulDiv with overflow check into int256.
+     */
+    function pnlX18(uint256 entryX18, uint256 pxX18, uint256 qty, bool isLong) internal pure returns (int256) {
+        if (entryX18 == 0 || pxX18 == 0 || qty == 0) return 0;
+        bool pos = isLong ? pxX18 >= entryX18 : entryX18 >= pxX18;
+        uint256 diff = pxX18 >= entryX18 ? pxX18 - entryX18 : entryX18 - pxX18;
+        uint256 mag = mulDiv(diff, qty, WAD);
+        require(mag <= uint256(type(int256).max), "Calculations: pnl overflow");
+        return pos ? int256(mag) : -int256(mag);
+    }
+
+    /**
      * @notice Integer square root via Newton-Raphson, rounds down.
      */
     function sqrt(uint256 x) internal pure returns (uint256 r) {

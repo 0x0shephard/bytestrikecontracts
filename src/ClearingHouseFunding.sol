@@ -45,6 +45,7 @@ contract ClearingHouseFunding is ClearingHouseLogicBase {
 
     // Errors of the admin setters: same signatures as ClearingHouse's.
     error IMRBelowMMR();
+    error InvalidRiskParams();
     error MMRZero();
     error MinExceedsMax();
     error InvalidLiquidationPriceBand();
@@ -217,11 +218,12 @@ contract ClearingHouseFunding is ClearingHouseLogicBase {
     ///      (anything charged or owed). True if the episode's owed share was settled.
     function _endPenaltyEpisodeIfOpen(address account, bytes32 marketId, uint256 kind) internal returns (bool) {
         IClearingHouse.PositionView storage position = positions[account][marketId];
-        uint256 owed = liquidationPenaltyOwedUnits[account][marketId];
+        address q = _quoteOf(marketId);
+        uint256 owed = _owedOf(account, marketId, q);
         if (position.liquidationPenaltyCharged != 0 || owed != 0) {
             IClearingHouseSelfCalls(address(this)).endPenaltyEpisode(account, marketId, kind);
         }
-        return owed != 0 && liquidationPenaltyOwedUnits[account][marketId] == 0;
+        return owed != 0 && _owedOf(account, marketId, q) == 0;
     }
 
     /// @dev Brings the market's holding fee index up to the vAMM's funding clock: the current rate is
@@ -283,8 +285,8 @@ contract ClearingHouseFunding is ClearingHouseLogicBase {
         if (m.feeRouter == address(0)) {
             fundingSurplus[marketId] += units;
         } else {
-            ICollateralVault(vault).settlePnL(m.feeRouter, m.quoteToken, int256(units));
-            _bookPending(m.feeRouter, m.quoteToken, units, false);
+            uint256 grown = _credit(m.feeRouter, m.quoteToken, units);
+            _bookPending(m.feeRouter, m.quoteToken, grown, false);
         }
     }
 
@@ -441,8 +443,9 @@ contract ClearingHouseFunding is ClearingHouseLogicBase {
         uint256 minPositionSize
     ) external {
         if (!(IMarketRegistry(marketRegistry).getMarket(marketId).vamm != address(0))) revert MarketNotFound();
-        if (!(imrBps >= mmrBps)) revert IMRBelowMMR();
+        if (!(imrBps > mmrBps)) revert IMRBelowMMR();
         if (!(mmrBps > 0)) revert MMRZero();
+        if (imrBps > BPS_DENOMINATOR || mmrBps > BPS_DENOMINATOR / 2) revert InvalidRiskParams();
         // The liquidation fill bound is index * (1 -/+ (mmr - penalty)): the gap must stay below 100%
         // for the long-side floor price to be positive (liquidationFill divides by it).
         if (!(mmrBps < BPS_DENOMINATOR + liquidationPenaltyBps)) revert InvalidLiquidationPriceBand();
@@ -518,16 +521,25 @@ contract ClearingHouseFunding is ClearingHouseLogicBase {
         // A socialized shortfall may have cut the router's balance below what is booked: only what is
         // left moves, shared by the two ledgers pro rata (each booking already charged earlier cuts
         // to the ledgers present then), and the rest of the booking is dropped.
-        if (pendingTradeFees[fromRouter][token] + pendingLiqPenalties[fromRouter][token] == 0) revert AmountZero();
+        uint256 rawTrade = pendingTradeFees[fromRouter][token];
+        uint256 rawTotal = rawTrade + pendingLiqPenalties[fromRouter][token];
+        if (rawTotal == 0) revert AmountZero();
         (uint256 tradeFees, uint256 liqPenalties,) = _livePending(fromRouter, token, 0);
         delete pendingTradeFees[fromRouter][token];
         delete pendingLiqPenalties[fromRouter][token];
+        uint256 destBefore = ICollateralVault(vault).balanceOf(toRouter, token);
+        uint256 movedTotal = tradeFees + liqPenalties;
+        if (movedTotal != 0) ICollateralVault(vault).seize(fromRouter, toRouter, token, movedTotal);
+        uint256 destGrown = ICollateralVault(vault).balanceOf(toRouter, token) - destBefore;
+        if (destGrown < movedTotal) {
+            tradeFees = Calculations.mulDiv(destGrown, rawTrade, rawTotal);
+            liqPenalties = destGrown - tradeFees;
+        }
         // The new router's own ledgers take the cuts made to them so far before the moved amounts
         // join them.
-        _syncPending(toRouter, token, 0);
+        _syncPending(toRouter, token, destGrown);
         pendingTradeFees[toRouter][token] += tradeFees;
         pendingLiqPenalties[toRouter][token] += liqPenalties;
-        if (tradeFees + liqPenalties != 0) ICollateralVault(vault).seize(fromRouter, toRouter, token, tradeFees + liqPenalties);
         emit IClearingHouse.PendingFeesRerouted(fromRouter, toRouter, token, tradeFees, liqPenalties);
     }
 

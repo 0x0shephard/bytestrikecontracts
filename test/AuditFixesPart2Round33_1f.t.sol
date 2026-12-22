@@ -96,7 +96,7 @@ contract Round33Finding1fBase is Round33Finding1Base {
             if (logs[i].topics[0] == tradeSig && logs[i].topics[1] == bytes32(uint256(uint160(alice)))) {
                 (,,,,,, uint256 fee) =
                     abi.decode(logs[i].data, (int256, int256, uint256, int256, uint256, int256, uint256));
-                if (fee != 0) fees += Calculations.mulDivRoundingUp(fee, 1e18, px);
+                if (fee != 0) fees += fee;
             }
         }
         seized -= fees;

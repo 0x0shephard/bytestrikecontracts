@@ -294,8 +294,11 @@ contract EmptyLedgerShortfallPausesDepositsTest is BaseTest {
         clearingHouse.deposit(address(usdc), 1_000e18);
         assertEq(getCollateralBalance(carol), 1_000e18, "deposit refused after the admin reopened");
 
+        uint256 debtBefore = getPosition(alice).fundingDebt;
         vm.prank(alice);
         clearingHouse.depositMargin(ETH_PERP, 1_000e18);
-        assertEq(getCollateralBalance(alice), 1_000e18, "top-up refused after the admin reopened");
+        // #24 BCB-L14: depositMargin immediately runs funding settlement, so Alice's top-up cures her funding debt
+        uint256 debtPaid = debtBefore - getPosition(alice).fundingDebt;
+        assertEq(getCollateralBalance(alice) + debtPaid, 1_000e18, "top-up refused after the admin reopened");
     }
 }

@@ -131,11 +131,9 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
     /// @dev Deprecated: the value of the deferred keeper shares, kept when they were booked at a value.
     ///      Never read or written.
     mapping(address account => mapping(address quoteToken => uint256 valueX18)) internal _deprecatedDeferredKeeperTotal; // slot 26
-    /// @notice Token units of the protocol's liquidation penalty share each open position still owes:
-    ///         collected as far as the loss room allows when each penalty episode ends, from free
-    ///         collateral only while the position stays open (the rest stays owed), and settled at
-    ///         the latest when the position closes. The only record of an owed penalty share.
-    mapping(address account => mapping(bytes32 marketId => uint256 units)) public liquidationPenaltyOwedUnits; // slot 27
+    /// @dev Raw stored units of protocol liquidation penalty owed; read externally through the
+    ///      wipe-out-epoch-scoped liquidationPenaltyOwedUnits(account, marketId) getter.
+    mapping(address account => mapping(bytes32 marketId => uint256 units)) internal _owedPenaltyRaw; // slot 27
     /// @dev Fraction of a token unit of each market's funding surplus share paid but not yet booked to
     ///      fundingSurplus (it is booked in whole units); held in the pot until it adds up to a unit.
     mapping(bytes32 marketId => uint256 valueX18) internal fundingSurplusCarryX18; // slot 28
@@ -204,6 +202,7 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
     error SweepBurnsRevenue();
     error InvalidOpenInterestCaps();
     error InvalidRegistry();
+    error InvalidRiskParams();
     error InvalidSize();
     error InvalidVault();
     error LiquidationPriceOutOfBand(uint256 markPriceX18, uint256 indexPriceX18);
@@ -337,12 +336,28 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
     /// @dev While the allowlist is enforced, an unlisted wallet can deposit only if it has an open
     ///      position, so a holder removed from the allowlist can still top up its margin.
     function deposit(address token, uint256 amount) external override nonReentrant {
-        if (allowlistEnforced && !allowedTraders[msg.sender] && _userActiveMarkets[msg.sender].length == 0) {
+        if (allowlistEnforced && !allowedTraders[msg.sender] && !_hasActiveMarketOnQuote(msg.sender, token)) {
             revert TraderNotAllowed();
         }
         if (!(amount > 0)) revert AmountZero();
         uint256 received = ICollateralVault(vault).deposit(token, amount, msg.sender);
         emit CollateralDeposited(msg.sender, token, received);
+    }
+
+    function _hasActiveMarketOnQuote(address account, address token) internal view returns (bool) {
+        bytes32[] memory markets = _userActiveMarkets[account];
+        for (uint256 i = 0; i < markets.length; i++) {
+            if (IMarketRegistry(marketRegistry).getMarket(markets[i]).quoteToken == token) return true;
+        }
+        return false;
+    }
+
+    /// @notice Wipe-out-epoch-scoped protocol liquidation penalty share owed by `account` on `marketId`.
+    function liquidationPenaltyOwedUnits(address account, bytes32 marketId) external view returns (uint256) {
+        uint256 u = _owedPenaltyRaw[account][marketId];
+        if (u == 0) return 0;
+        address q = IMarketRegistry(marketRegistry).getMarket(marketId).quoteToken;
+        return _penaltyOwedEpoch[account][marketId] == _wipeoutState[q].epoch ? u : 0;
     }
 
     /// @notice Deposits quote tokens and adds them to an open position's margin in one call.
@@ -375,12 +390,13 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
         // shortfall from its initial margin at the index and locks it against removeMargin
         // (ClearingHouseViews.lockMarginTopUp).
         uint256 valueX18 = abi.decode(
-            _delegate(
+            _delegateTo(
+                _liquidation,
                 abi.encodeWithSignature("lockMarginTopUp(address,bytes32,uint256)", msg.sender, marketId, balance)
             ),
             (uint256)
         );
-        _endPenaltyEpisode(msg.sender, marketId, 0);
+        _settleAccountFunding(msg.sender, marketId, 1);
         emit CollateralDeposited(msg.sender, m.quoteToken, received);
         emit MarginAdded(msg.sender, marketId, valueX18);
     }
@@ -471,6 +487,12 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
     function removeMargin(bytes32 marketId, uint256 amount) external override {
         amount;
         _settleAccountFunding(msg.sender, marketId, 1);
+        _delegateTo(
+            _liquidation,
+            abi.encodeWithSignature(
+                "checkLiquidationWindow(address)", IMarketRegistry(marketRegistry).getMarket(marketId).quoteToken
+            )
+        );
         // The checks and the margin change run in ClearingHouseViews.removeMargin.
         _delegate(msg.data);
     }
@@ -593,19 +615,8 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
     /// @notice Shared helper to compute unrealized PnL from a provided price.
     function _computeUnrealizedPnL(PositionView storage position, uint256 priceX18) internal view returns (int256) {
         int256 size = position.size;
-        uint256 entryPrice = position.entryPriceX18;
-        if (priceX18 == 0 || size == 0 || entryPrice == 0) {
-            return 0;
-        }
-
-        uint256 absSize = uint256(size > 0 ? size : -size);
-        if (size > 0) {
-            // Long position: PnL = (price - entry) * size
-            return (int256(priceX18) - int256(entryPrice)) * int256(absSize) / 1e18;
-        } else {
-            // Short position: PnL = (entry - price) * size
-            return (int256(entryPrice) - int256(priceX18)) * int256(absSize) / 1e18;
-        }
+        if (size == 0) return 0;
+        return Calculations.pnlX18(position.entryPriceX18, priceX18, uint256(size > 0 ? size : -size), size > 0);
     }
 
 
@@ -688,11 +699,16 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
             ),
             (int256, int256, uint256, uint256)
         );
-        _applyTrade(msg.sender, marketId, baseDelta, quoteDelta, false, closeQuote);
+        uint256 effFee = _applyTrade(msg.sender, marketId, baseDelta, quoteDelta, false, closeQuote);
 
         // A trade that only shrinks the trader's position (no flip) is exempt from the OI caps and
         // maxPositionSize, matching closePosition. A flip is checked in full.
         bool pureReduction = _isPureReduction(sizeBefore, positions[msg.sender][marketId].size);
+        if (!pureReduction) {
+            _delegateTo(_liquidation, abi.encodeWithSignature("checkLiquidationWindow(address)", m.quoteToken));
+        } else if (amountLimit != 0 && ICollateralVault(vault).wipedOut(m.quoteToken)) {
+            _checkDeferredSlippage(isLong, baseDelta, quoteDelta, effFee, amountLimit, size);
+        }
         if (oiCapped && !pureReduction) {
             _delegate(
                 abi.encodeWithSignature(
@@ -800,7 +816,9 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
         {
             uint256 remainingSize = absSize - uint256(size);
             uint256 minSize = marketRiskParams[marketId].minPositionSize;
-            if (minSize > 0 && remainingSize > 0 && liquidationPenaltyOwedUnits[msg.sender][marketId] == 0) {
+            bool hasOwed = _owedPenaltyRaw[msg.sender][marketId] != 0
+                && _penaltyOwedEpoch[msg.sender][marketId] == _wipeoutState[m.quoteToken].epoch;
+            if (minSize > 0 && remainingSize > 0 && !hasOwed) {
                 if (!(remainingSize >= minSize)) revert RemainingBelowMinCloseFull();
             }
         }
@@ -819,7 +837,10 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
 
         // Store realized PnL before applying trade
         int256 oldRealizedPnL = position.realizedPnL;
-        _applyTrade(msg.sender, marketId, baseDelta, quoteDelta, false, 0);
+        uint256 effFee = _applyTrade(msg.sender, marketId, baseDelta, quoteDelta, false, 0);
+        if (amountLimit != 0 && ICollateralVault(vault).wipedOut(m.quoteToken)) {
+            _checkDeferredSlippage(!closingLong, baseDelta, quoteDelta, effFee, amountLimit, size);
+        }
         // A close that skipped a sibling no keeper can liquidate must have filled inside the
         // liquidation price band (ClearingHouseViews.checkCloseFill).
         if (siblings == 2) {
@@ -986,6 +1007,24 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
     /// @dev Forwards to ClearingHouseLogic.applyTrade via delegatecall.
     ///      The logic contract shares this contract's storage, msg.sender, and address(this).
     ///      `closeQuote` is the closing swap's quote for a flip filled as two swaps, else 0.
+    function _checkDeferredSlippage(
+        bool buy,
+        int256 baseDelta,
+        int256 quoteDelta,
+        uint256 effFee,
+        uint256 amountLimit,
+        uint128 size
+    ) internal pure {
+        uint256 filled = uint256(baseDelta >= 0 ? baseDelta : -baseDelta);
+        uint256 totalQuote = uint256(quoteDelta >= 0 ? quoteDelta : -quoteDelta);
+        require(
+            buy
+                ? totalQuote + effFee <= Calculations.mulDiv(amountLimit, filled, size)
+                : totalQuote >= effFee && totalQuote - effFee >= Calculations.mulDivRoundingUp(amountLimit, filled, size),
+            "slippage"
+        );
+    }
+
     function _applyTrade(
         address account,
         bytes32 marketId,
@@ -993,17 +1032,20 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
         int256 quoteDelta,
         bool isLiquidation,
         uint256 closeQuote
-    ) internal {
-        _delegate(
-            abi.encodeWithSignature(
-                "applyTrade(address,bytes32,int256,int256,bool,uint256)",
-                account,
-                marketId,
-                baseDelta,
-                quoteDelta,
-                isLiquidation,
-                closeQuote
-            )
+    ) internal returns (uint256 tradeFee) {
+        return abi.decode(
+            _delegate(
+                abi.encodeWithSignature(
+                    "applyTrade(address,bytes32,int256,int256,bool,uint256)",
+                    account,
+                    marketId,
+                    baseDelta,
+                    quoteDelta,
+                    isLiquidation,
+                    closeQuote
+                )
+            ),
+            (uint256)
         );
     }
 

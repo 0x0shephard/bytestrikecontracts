@@ -49,7 +49,7 @@ abstract contract ClearingHouseLogicBase {
     mapping(bytes32 => uint256) internal holdingFeeIndexSecondsAt; // slot 24
     mapping(address => mapping(address => mapping(address => IClearingHouse.KeeperShare))) private _deprecatedDeferredKeeperShares; // slot 25 (never read)
     mapping(address => mapping(address => uint256)) private _deprecatedDeferredKeeperTotal; // slot 26 (never read)
-    mapping(address => mapping(bytes32 => uint256)) internal liquidationPenaltyOwedUnits; // slot 27
+    mapping(address => mapping(bytes32 => uint256)) internal _owedPenaltyRaw; // slot 27
     mapping(bytes32 => uint256) internal fundingSurplusCarryX18; // slot 28
     mapping(address => mapping(address => address[])) private _deprecatedDeferredKeepers; // slot 29 (never read)
     mapping(address => mapping(address => bytes32[])) private _deprecatedClosedShareMarkets; // slot 30 (never read)
@@ -413,6 +413,10 @@ abstract contract ClearingHouseLogicBase {
         return _parValueX18(quoteToken, amount, false);
     }
 
+    /// @dev Par-capped USD valuation of quote collateral (accepted stablecoin depeg discount policy, #7 SW-04b):
+    ///      margin collateral is valued at min(oraclePrice, 1e18) * (1 - haircutBps/10000), while realized PnL,
+    ///      funding, trade fees, and liquidation penalties settle at 1:1 quote-token par (_pnlToQuoteUnits).
+    ///      Markets using non-USD quote tokens (e.g. WETH) should publish quote-denominated indices.
     function _parValueX18(address quoteToken, uint256 amount, bool strict) private view returns (uint256) {
         if (amount == 0) return 0;
         (bool hit, uint256 bu, uint256 h, uint256 px) = _cachedQuote(quoteToken);
@@ -462,23 +466,6 @@ abstract contract ClearingHouseLogicBase {
         );
     }
 
-    /// @dev Token units of a balance of `available` worth `balanceValue` that may leave so that what
-    ///      stays is still worth balanceValue - capX18 (_unitsWorth stays): the backing the cap
-    ///      protects is measured on the balance left, not at the balance's average rate. Never more
-    ///      than the units beyond the `owed` penalty share units (_owedUnits), counted as units: the
-    ///      value cap can count them as backing of the reserved margin (_netOfOwed floors there),
-    ///      this bound never lets them leave.
-    function _capUnits(address quoteToken, uint256 capX18, uint256 available, uint256 balanceValue, uint256 owed)
-        internal
-        view
-        returns (uint256)
-    {
-        if (balanceValue == 0 || available <= owed) return 0;
-        uint256 keep = _unitsWorth(quoteToken, balanceValue > capX18 ? balanceValue - capX18 : 0);
-        if (keep < owed) keep = owed;
-        return available > keep ? available - keep : 0;
-    }
-
     /// @dev Nominal margin a debit used that lowered the balance's value from `balanceValue` (> 0) to
     ///      `valueAfter`, rounded up: the value it removed while the balance covers the reserved margin
     ///      R, otherwise that value's share of R (removed * R / balanceValue), so the other margins
@@ -504,31 +491,41 @@ abstract contract ClearingHouseLogicBase {
 
     // Moved from ClearingHouseLogic for size: shared by Logic and Views.
 
-    /// @dev Token units the account still owes as penalty shares on `quoteToken`: the protocol shares
-    ///      its open positions still owe (liquidationPenaltyOwedUnits), collected as far as the loss
-    ///      room allows when an episode ends (from free collateral only while the position stays
-    ///      open) and settled at the latest when the position closes
-    ///      (ClearingHouseLiquidation._endPenaltyEpisode). They stay in the
-    ///      balance until then, and every check that keeps them out of free collateral values the
-    ///      balance without these units (_netOfOwed), so it reserves exactly what they take from the
-    ///      balance's value when they leave, at the quote price, haircut and par cap of the moment.
-    ///      `marketId`'s share is counted even when the position has just left the active markets.
+    /// @dev Wipe-out-epoch-scoped protocol liquidation penalty units owed by `account` on `marketId`.
+    function _owedOf(address account, bytes32 marketId, address quoteToken) internal view returns (uint256 u) {
+        u = _owedPenaltyRaw[account][marketId];
+        if (u != 0 && _penaltyOwedEpoch[account][marketId] != _wipeoutState[quoteToken].epoch) return 0;
+    }
+
+    /// @dev Writes epoch-scoped protocol liquidation penalty units owed; resets same-quote _unowedSpend
+    ///      when a brand-new penalty episode starts from zero total owed units on `quoteToken`.
+    function _setOwed(address account, bytes32 marketId, address quoteToken, uint256 units) internal {
+        uint256 beforeAll = units != 0 ? _owedUnits(account, quoteToken, marketId) : 0;
+        _owedPenaltyRaw[account][marketId] = units;
+        if (units != 0) {
+            _penaltyOwedEpoch[account][marketId] = _wipeoutState[quoteToken].epoch;
+            if (beforeAll == 0) {
+                bytes32[] memory markets = _userActiveMarkets[account];
+                for (uint256 i = 0; i < markets.length; i++) {
+                    if (_quoteOf(markets[i]) == quoteToken) delete _unowedSpend[account][markets[i]];
+                }
+            }
+        }
+    }
+
+    /// @dev Token units the account still owes as penalty shares on `quoteToken` in the current wipe-out epoch.
     function _owedUnits(address account, address quoteToken, bytes32 marketId) internal view returns (uint256 owed) {
-        owed = liquidationPenaltyOwedUnits[account][marketId];
+        owed = _owedOf(account, marketId, quoteToken);
         bytes32[] memory markets = _userActiveMarkets[account];
         for (uint256 i = 0; i < markets.length; i++) {
-            if (markets[i] != marketId) {
-                uint256 o = liquidationPenaltyOwedUnits[account][markets[i]];
-                if (o != 0 && _quoteOf(markets[i]) == quoteToken) owed += o;
+            if (markets[i] != marketId && _quoteOf(markets[i]) == quoteToken) {
+                owed += _owedOf(account, markets[i], quoteToken);
             }
         }
     }
 
     /// @dev Units of a `balance` of `quoteToken` that a trade fee may spend: those beyond the penalty
-    ///      share units the account owes on the token (_owedUnits), counted as units, so no quote
-    ///      price, haircut or reserved margin can make an owed unit spendable. Losses and funding or
-    ///      holding-fee debits are bounded the same way (_capUnits), withdrawals by the same unit
-    ///      count (ClearingHouseViews.hasLiquidatable, mode 3).
+    ///      share units the account owes on the token (_owedUnits).
     function _spendableUnits(address account, address quoteToken, bytes32 marketId, uint256 balance)
         internal
         view
@@ -536,36 +533,6 @@ abstract contract ClearingHouseLogicBase {
     {
         uint256 owed = _owedUnits(account, quoteToken, marketId);
         return balance > owed ? balance - owed : 0;
-    }
-
-    /// @dev The value a debit or loss may spend of a balance of `balance` units worth `balanceValue`
-    ///      with `reserved` margin on it, when `owed` of its units are owed penalty shares
-    ///      (_owedUnits): the value of the balance without those units, as the balance is valued
-    ///      (_quoteValueX18), but never below the reserved margin. Below the reserved margin nothing is
-    ///      cut, so a margin's backing ratio is measured as before; the units the debit may move are
-    ///      then bounded separately, as units, to the balance beyond the owed units (_capUnits), so no
-    ///      voluntary loss, funding or holding-fee debit ever spends them. Paying an owed unit
-    ///      therefore never changes this value.
-    function _netOfOwed(address quoteToken, uint256 balance, uint256 balanceValue, uint256 reserved, uint256 owed)
-        internal
-        view
-        returns (uint256 value)
-    {
-        value = balanceValue;
-        if (owed != 0 && value > reserved) {
-            uint256 net = balance > owed ? _quoteValueX18(quoteToken, balance - owed) : 0;
-            value = net > reserved ? net : reserved;
-        }
-    }
-
-    /// @dev _quoteBacking with the balance valued without the penalty shares still owed on the quote
-    ///      token (_owedUnits, _netOfOwed, floored at the reserved margin).
-    function _unowedBacking(address account, address quoteToken, bytes32 marketId)
-        internal
-        view
-        returns (uint256 value, uint256 reserved)
-    {
-        (, value,, reserved,) = _debitBacking(account, quoteToken, marketId, true);
     }
 
     /// @dev Value of the account's quote-token balance and the margin reserved on that token.
@@ -623,26 +590,10 @@ abstract contract ClearingHouseLogicBase {
         return Calculations.fitDebit(ICollateralVault(vault).sharesOf(account, token), idx, units, room);
     }
 
-    function _notionalToQuoteUnits(uint256 notionalX18, address quoteToken) internal view returns (uint256) {
-        if (notionalX18 == 0) return 0;
-        (uint256 bu,, uint256 priceX18) = _quoteParams(quoteToken);
-        if (!(priceX18 > 0)) revert QuoteOracleUnavailable();
-        return Calculations.mulDivRoundingUp(notionalX18, bu, priceX18);
-    }
-
     function _computeUnrealizedPnL(IClearingHouse.PositionView storage position, uint256 priceX18) internal view returns (int256) {
         int256 size = position.size;
-        uint256 entryPrice = position.entryPriceX18;
-        if (priceX18 == 0 || size == 0 || entryPrice == 0) {
-            return 0;
-        }
-
-        uint256 absSize = uint256(size > 0 ? size : -size);
-        if (size > 0) {
-            return (int256(priceX18) - int256(entryPrice)) * int256(absSize) / 1e18;
-        } else {
-            return (int256(entryPrice) - int256(priceX18)) * int256(absSize) / 1e18;
-        }
+        if (size == 0) return 0;
+        return Calculations.pnlX18(position.entryPriceX18, priceX18, uint256(size > 0 ? size : -size), size > 0);
     }
 
     /// @dev Takes up to `need` token units from margin the account's open positions in `quoteToken` hold
@@ -915,21 +866,49 @@ abstract contract ClearingHouseLogicBase {
         return paidX18 > settledX18 ? paidX18 - settledX18 : 0;
     }
 
-    /// @dev The account's quote-token balance, its value (_quoteValueX18) and the backing a debit
-    ///      may spend (as _unowedBacking: the value of the balance without the owed penalty share units,
-    ///      not below the reserved margin, when `netOwed`, and the reserved margin), read before the
-    ///      debit. Without `netOwed` `value` only tells whether the balance covers the reserved margin,
-    ///      which the owed shares never change.
+    /// @dev The account's quote-token balance, its gross value, reserved margin, and (when `netOwed`)
+    ///      epoch-scoped owed penalty share units.
     function _debitBacking(address account, address quoteToken, bytes32 marketId, bool netOwed)
         internal
         view
-        returns (uint256 available, uint256 balanceValue, uint256 value, uint256 reserved, uint256 owed)
+        returns (uint256 available, uint256 balanceValue, uint256 reserved, uint256 owed)
     {
         available = ICollateralVault(vault).balanceOf(account, quoteToken);
         balanceValue = available == 0 ? 0 : _quoteValueX18(quoteToken, available);
         reserved = _reservedMarginForToken(account, quoteToken);
         if (netOwed) owed = _owedUnits(account, quoteToken, marketId);
-        value = netOwed ? _netOfOwed(quoteToken, available, balanceValue, reserved, owed) : balanceValue;
+    }
+
+    /// @dev Routes a fee just seized into `router` (which held `shBefore` shares / `balBefore` balance),
+    ///      syncing pre-existing ledgers first, bounding sub-RAY pushFee to newly minted shares so existing
+    ///      pending fees are never eroded, and booking any unpushed growth cleanly.
+    function _pushOrBook(address router, address token, uint256 shBefore, uint256 balBefore, bool isPenalty) internal {
+        uint256 balAfter = ICollateralVault(vault).balanceOf(router, token);
+        uint256 grown = balAfter > balBefore ? balAfter - balBefore : 0;
+        if (grown == 0) return;
+        _syncPending(router, token, grown);
+        uint256 pushAmt = grown;
+        uint256 idx = ICollateralVault(vault).lossIndex(token);
+        if (idx < 1e27) {
+            uint256 shAfter = ICollateralVault(vault).sharesOf(router, token);
+            uint256 minted = shAfter > shBefore ? shAfter - shBefore : 0;
+            uint256 safePush = Calculations.mulDiv(minted, idx, 1e27);
+            if (safePush < pushAmt) pushAmt = safePush;
+        }
+        bool pushed;
+        if (pushAmt != 0) {
+            (pushed,) = address(this).call(
+                abi.encodeWithSignature("pushFee(address,address,uint256,bool)", router, token, pushAmt, isPenalty)
+            );
+        }
+        if (!pushed) {
+            _bookPending(router, token, grown, isPenalty);
+        } else if (grown > pushAmt) {
+            uint256 balNow = ICollateralVault(vault).balanceOf(router, token);
+            uint256 rem = balNow > balBefore ? balNow - balBefore : 0;
+            uint256 extra = grown - pushAmt;
+            _bookPending(router, token, extra < rem ? extra : rem, isPenalty);
+        }
     }
 
     /// @dev Value of the account's balance in `quoteToken` now (after a debit).

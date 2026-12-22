@@ -21,7 +21,6 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
     error WouldBeLiquidatable();
     error MarginBelowPenalty();
     error MarginTopUpLocked();
-    error ExceedsMarginTopUp();
 
     /// @notice 1 if a position of the account on `quoteToken`, other than the one in `skip`, is
     ///         liquidatable (ClearingHouse.isLiquidatable); otherwise 2 if `mode` skipped a position,
@@ -527,13 +526,14 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
         require(!adds || opened != 0, "no out");
         uint256 filled = uint256(baseDelta >= 0 ? baseDelta : -baseDelta);
         uint256 totalQuote = uint256(quoteDelta >= 0 ? quoteDelta : -quoteDelta);
-        if (amountLimit != 0) {
+        bool executedReduction = !adds && filled <= absS0;
+        if (amountLimit != 0 && !(executedReduction && ICollateralVault(vault).wipedOut(m.quoteToken))) {
             // The trade fee ClearingHouseLogic._applyTrade charges on this quote.
             uint256 fee = Calculations.mulDivRoundingUp(totalQuote, m.feeBps, BPS_DENOMINATOR);
             require(
                 isLong
                     ? totalQuote + fee <= Calculations.mulDiv(amountLimit, filled, size)
-                    : totalQuote > fee && totalQuote - fee >= Calculations.mulDivRoundingUp(amountLimit, filled, size),
+                    : totalQuote >= fee && totalQuote - fee >= Calculations.mulDivRoundingUp(amountLimit, filled, size),
                 "slippage"
             );
         }
@@ -626,6 +626,7 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
         // Use real-time collateral value for the margin component
         uint256 nominalAfter = position.margin - amount;
         uint256 marginValueAfter = nominalAfter;
+        uint256 locked = marginLocks[msg.sender][marketId].amount;
         {
             // Value the post-removal state: `amount` leaves the reserved sum together with the margin.
             uint256 reserved = _reservedMarginForToken(msg.sender, m.quoteToken);
@@ -635,6 +636,7 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
                 uint256 vaultValX18 = _quoteValueX18(m.quoteToken, vaultBal);
                 if (vaultValX18 < reserved) {
                     marginValueAfter = Calculations.mulDiv(nominalAfter, vaultValX18, reserved);
+                    if (locked != 0) locked = Calculations.mulDivRoundingUp(locked, vaultValX18, reserved);
                 }
             }
         }
@@ -658,8 +660,8 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
             int256 imrEquity = int256(marginValueAfter) + (unrealizedPnL < 0 ? unrealizedPnL : int256(0));
             if (!(imrEquity >= int256(requiredMargin))) revert IMRBreach();
             // Margin that came in through depositMargin stays on top of the initial margin until the
-            // position is reduced or closed.
-            if (!(imrEquity - int256(marginLocks[msg.sender][marketId].amount) >= int256(requiredMargin))) {
+            // position is reduced or closed (scaled with backing ratio when underbacked).
+            if (!(imrEquity - int256(locked) >= int256(requiredMargin))) {
                 revert MarginTopUpLocked();
             }
         }
@@ -713,6 +715,12 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
                     }
                 }
                 uint256 removed = ICollateralVault(vault).socializeLoss(m.quoteToken, rest);
+                if (
+                    ICollateralVault(vault).totalBalances(m.quoteToken) == 0
+                        && ICollateralVault(vault).wipedOut(m.quoteToken)
+                ) {
+                    _wipeoutState[m.quoteToken].epoch += 1;
+                }
                 // A cut that leaves less than one unit in 1e18 wipes every balance: what it removed
                 // beyond `rest` is owned by no one and is booked as the market's surplus.
                 if (removed > rest) {
@@ -750,67 +758,14 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
             _bookPot(account, marketId, m.quoteToken, 0, units - uncovered);
         } else {
             st.uncovered += uncovered;
+            if (uncovered > 0) {
+                uint256 nextHole = uint256(_wipeoutState[m.quoteToken].hole) + uncovered;
+                _wipeoutState[m.quoteToken].hole = nextHole > type(uint128).max ? type(uint128).max : uint128(nextHole);
+            }
         }
         totalBadDebt += socialized + uncovered;
         emit IClearingHouse.ShortfallCovered(
             marketId, account, units, fromInsurance, fromSurplus, socialized, uncovered, toPot
         );
-    }
-
-    /// @notice Adds a depositMargin top-up to the position's margin, then bounds and locks it. Returns
-    ///         the margin added.
-    /// @dev Delegatecall target of ClearingHouse.depositMargin, after the vault credited the deposit;
-    ///      `balanceBefore` is the account's balance in the quote token before it. The margin added is
-    ///      the value of what the balance grew by: after a socialization (index below RAY) the vault
-    ///      mints the deposit's shares rounded down, so the balance can grow by one unit less than it
-    ///      received, and reserving the received amount would leave the other margins short of
-    ///      backing. The position's equity after the top-up
-    ///      (margin as funding settlement leaves it, plus min(unrealized PnL at the index, 0)) may not
-    ///      exceed its initial margin at the index. The index is used alone: the vAMM mark can be
-    ///      pushed up for one block by a second account, which would enlarge the shortfall of every
-    ///      holder and let them deposit past the vault's pause and caps. While the index cannot be
-    ///      read, the vAMM's cached index at a 100% rate bounds it instead. The amount is then added to
-    ///      the position's MarginLock, which every later reduction of the position scales down with
-    ///      its size (ClearingHouseLogic._applyTrade), and which any margin the position loses without
-    ///      a size change spends first (ClearingHouseLogicBase._spendMarginLock).
-    function lockMarginTopUp(address account, bytes32 marketId, uint256 balanceBefore)
-        external
-        returns (uint256 valueX18)
-    {
-        IClearingHouse.PositionView storage position = positions[account][marketId];
-        IMarketRegistry.Market memory m = IMarketRegistry(marketRegistry).getMarket(marketId);
-        valueX18 = _quoteValueX18(m.quoteToken, ICollateralVault(vault).balanceOf(account, m.quoteToken) - balanceBefore);
-        position.margin += valueX18;
-        _totalReservedMargin[account] += valueX18;
-        // While the position's own index cannot be read (no oracle, a revert or a zero price) the
-        // top-up stays open, as addMargin does: the position cannot be liquidated until the index is
-        // back, and the trader must be able to defend it before then. The bound then uses the last
-        // index the vAMM cached (not the mark, which a second account can push) at a 100% rate, so
-        // the position can be fully collateralized against a move of unknown size, and no further.
-        uint256 riskPrice;
-        uint256 rateBps = marketRiskParams[marketId].imrBps;
-        if (m.oracle != address(0)) {
-            uint256 g = gasleft();
-            try IOracle(m.oracle).getPrice() returns (uint256 p) {
-                riskPrice = p;
-            } catch {
-                _probeGas(g);
-            }
-        }
-        if (riskPrice == 0) {
-            riskPrice = IVAMM(m.vamm).cachedIndexPrice();
-            if (riskPrice == 0) revert OraclePriceZero();
-            rateBps = BPS_DENOMINATOR;
-        }
-        (, int256 equityAfter) = _settledMarginReplay(account, marketId, true);
-        int256 unrealizedPnL = _computeUnrealizedPnL(position, riskPrice);
-        if (unrealizedPnL < 0) equityAfter += unrealizedPnL;
-        uint256 absSize = uint256(position.size > 0 ? position.size : -position.size);
-        uint256 imrMargin =
-            Calculations.mulDiv(Calculations.mulDiv(absSize, riskPrice, 1e18), rateBps, BPS_DENOMINATOR);
-        if (equityAfter > int256(imrMargin)) revert ExceedsMarginTopUp();
-        IClearingHouse.MarginLock storage lock = marginLocks[account][marketId];
-        lock.amount += valueX18;
-        lock.size = absSize;
     }
 }

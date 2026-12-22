@@ -215,6 +215,10 @@ contract Round36Finding4bTest is Round36Finding4bBase {
     function test_UnderbackedFullCloseRevertsUntilTheAccountDeposits() public {
         _cureAt(0.8e18);
         assertEq(routed, 0, "underbacked top-up collected a share");
+        // #4 BCB-L18 multi-pass _releaseReserved now releases all genuine surplus on B instead of
+        // halting on phantom unbacked margin; move A's exit mark down so closing A genuinely leaves
+        // insufficient surplus above B's maintenance to cover owedA + owedB until Alice deposits.
+        _moveMarkTo(vamm, ETH_PERP, indexA - 120e18);
         uint128 size = uint128(uint256(clearingHouse.getPosition(alice, ETH_PERP).size));
         vm.prank(alice);
         vm.expectRevert(NOT_COVERED);

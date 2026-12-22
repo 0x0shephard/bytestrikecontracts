@@ -80,11 +80,11 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
         int256 quoteDelta,
         bool isLiquidation,
         uint256 closeQuote
-    ) external {
+    ) external returns (uint256 tradeFee) {
         if (positions[account][marketId].size != 0 && !_settledNow(account, marketId)) {
             revert QuoteOracleUnavailable();
         }
-        _applyTrade(account, marketId, baseDelta, quoteDelta, isLiquidation, closeQuote);
+        return _applyTrade(account, marketId, baseDelta, quoteDelta, isLiquidation, closeQuote);
     }
 
     // =========================================================================
@@ -101,7 +101,7 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
         int256 quoteDelta,
         bool isLiquidation,
         uint256 closeQuote
-    ) internal {
+    ) internal returns (uint256 tradeFee) {
         IClearingHouse.PositionView storage position = positions[account][marketId];
         int256 s0 = position.size;
         int256 s1 = s0 + baseDelta;
@@ -109,7 +109,6 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
         uint256 absS0 = uint256(s0 >= 0 ? s0 : -s0);
         uint256 absS1 = uint256(s1 >= 0 ? s1 : -s1);
         uint256 absQuote = uint256(quoteDelta >= 0 ? quoteDelta : -quoteDelta);
-        uint256 tradeFee = 0;
 
         uint256 execPxX18 = Calculations.mulDiv(absQuote, 1e18, absBaseDelta);
 
@@ -134,11 +133,7 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
             bool flips = (s0 > 0 && s1 < 0) || (s0 < 0 && s1 > 0);
             // A flip filled as two swaps prices each leg at its own fill (even when leg-1 quote is 0).
             uint256 closePxX18 = flips ? Calculations.mulDiv(closeQuote, 1e18, absS0) : execPxX18;
-            if (s0 > 0) {
-                realized = (int256(closePxX18) - int256(position.entryPriceX18)) * int256(reduceAmt) / 1e18;
-            } else {
-                realized = (int256(position.entryPriceX18) - int256(closePxX18)) * int256(reduceAmt) / 1e18;
-            }
+            realized = Calculations.pnlX18(position.entryPriceX18, closePxX18, reduceAmt, s0 > 0);
             // The entry and close prices are each rounded by under one value-wei per unit of base
             // (some in the trader's favour), and the division above truncates toward zero. Realized
             // PnL is lowered by that bound so the trader is never booked more than the curve's quote
@@ -168,30 +163,21 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
         uint256 lossValue;
         uint256 lossReserved;
         uint256 lossNet;
-        uint256 backingValue;
-        uint256 backingReserved;
         if (realized < 0) {
-            uint256 value;
             uint256 owed;
-            (lossAvailable, lossValue, value, lossReserved, owed) =
+            (lossAvailable, lossValue, lossReserved, owed) =
                 _debitBacking(account, m.quoteToken, marketId, !isLiquidation);
             lossUnits = _pnlToQuoteUnits(uint256(-realized), m.quoteToken, true);
             if (!isLiquidation) {
-                (backingValue, backingReserved) = (value, lossReserved);
                 (lossCapUnits, lossNet) = _debitCapUnits(
                     account, marketId, m.quoteToken, position.margin, lossAvailable, lossValue, lossReserved, owed
                 );
             }
         }
-        // Pre-trade backing of a voluntary pure reduction, for its fee check below: the value of the
-        // balance without the owed penalty share units, not floored at the reserved margin
-        // (_reductionBacking), so a reduction whose owed units already leave the margins short is
-        // checked on its ratio and is never refused for that shortfall.
         bool pureReduction = (s0 > 0 && s1 >= 0 && s1 < s0) || (s0 < 0 && s1 <= 0 && s1 > s0);
-        uint256 reduceValue = backingValue;
-        uint256 reduceReserved = backingReserved;
+        uint256[3] memory pre;
         if (pureReduction && !isLiquidation) {
-            (reduceValue, reduceReserved) = _reductionBacking(account, m.quoteToken, marketId);
+            pre = _reductionBacking(account, m.quoteToken, marketId);
         }
 
         position.size = s1;
@@ -235,11 +221,18 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
         // A realized profit backs margin at the haircut value of what the balance actually grew by, as
         // the margin checks value the balance, so the credit never leaves reserved margin unbacked.
         uint256 creditValue;
+        uint256 haircut;
         if (realized != 0) {
             // Only a liquidation may realize a loss beyond the account's vault balance or the cap above.
-            uint256 moved = _settleTradePnL(account, marketId, m.quoteToken, realized, lossCapUnits);
+            uint256 moved;
+            (moved, haircut) = _settleTradePnL(account, marketId, m.quoteToken, realized, lossCapUnits);
             if (realized > 0) {
                 creditValue = _creditValueX18(m.quoteToken, moved);
+            } else if (pureReduction && !isLiquidation && pre[1] < pre[2]) {
+                uint256 netAfter = _reductionBacking(account, m.quoteToken, marketId)[1];
+                lossMargin = moved >= lossUnits && pre[1] != 0
+                    ? _marginUsed(pre[1], netAfter, pre[2])
+                    : uint256(-realized);
             } else {
                 // A liquidation's shortfall drops the balance by less than the loss: the loss stands,
                 // at the rate of the balance it empties.
@@ -261,7 +254,7 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
         uint256 sliceMargin;
         if (reducing && !flip) {
             uint256 reduceAmt = absBaseDelta <= absS0 ? absBaseDelta : absS0;
-            sliceMargin = (position.margin * reduceAmt) / absS0;
+            sliceMargin = Calculations.mulDiv(position.margin, reduceAmt, absS0);
         }
         // The depositMargin lock follows the position down: a reduction releases the same share of
         // the locked top-up as of the margin, so the stored lock is scaled to the size that stays
@@ -309,6 +302,7 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
             }
         }
 
+        uint256 flipExcess;
         if (s0 == 0 || ((s0 > 0 && baseDelta > 0) || (s0 < 0 && baseDelta < 0))) {
             uint256 oraclePrice = _getRiskPrice(m);
             uint256 imrPrice = _imrPrice(m.vamm, oraclePrice);
@@ -344,7 +338,7 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
                 marginRelease = sliceMargin + creditValue;
             } else {
                 uint256 reduceAmt = absBaseDelta <= absS0 ? absBaseDelta : absS0;
-                marginRelease = (position.margin * reduceAmt) / absS0;
+                marginRelease = Calculations.mulDiv(position.margin, reduceAmt, absS0);
             }
             position.margin -= marginRelease;
             _totalReservedMargin[account] -= marginRelease;
@@ -366,64 +360,29 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
                 uint256 oraclePrice = _getRiskPrice(m);
                 uint256 imrPrice = markPrice > oraclePrice ? markPrice : oraclePrice;
                 uint256 openNotional = Calculations.mulDivRoundingUp(openAmt, imrPrice, 1e18);
-                uint256 marginRequired = Calculations.mulDivRoundingUp(openNotional, rp.imrBps, BPS_DENOMINATOR)
+                uint256 newReq = Calculations.mulDivRoundingUp(openNotional, rp.imrBps, BPS_DENOMINATOR)
                     + _sliceLoss(s1 > 0, position.entryPriceX18, openAmt, oraclePrice);
                 // Only what the kept margin is short of the new position's requirement is reserved.
-                marginRequired = marginRequired > position.margin ? marginRequired - position.margin : 0;
-                if (!isLiquidation && marginRequired > 0) {
-                    _ensureAvailableCollateral(account, marginRequired, m.quoteToken, marketId);
+                if (newReq > position.margin) {
+                    uint256 marginRequired = newReq - position.margin;
+                    if (!isLiquidation) _ensureAvailableCollateral(account, marginRequired, m.quoteToken, marketId);
+                    position.margin += marginRequired;
+                    _totalReservedMargin[account] += marginRequired;
+                } else {
+                    flipExcess = position.margin - newReq;
                 }
-                position.margin += marginRequired;
-                _totalReservedMargin[account] += marginRequired;
             }
         }
 
-        // While the account's quote value is below its reserved margin, a voluntary trade that realizes
-        // a loss may not lower value / reserved margin, so it cannot strip the backing of the account's
-        // other positions. The loss is charged to the closing position's own margin at reserved /
-        // balance per token (lossMargin), which keeps the ratio; this check is the backstop.
-        if (backingValue < backingReserved) {
+        // While the account's gross quote value is below its reserved margin, a voluntary trade that
+        // realizes a loss may not lower value / reserved margin.
+        if (!isLiquidation && realized < 0 && lossValue < lossReserved) {
             (uint256 valueAfter, uint256 reservedAfter) = _quoteBacking(account, m.quoteToken);
-            if (valueAfter * backingReserved < backingValue * reservedAfter) revert BackingRatioLowered();
+            if (valueAfter * lossReserved < lossValue * reservedAfter) revert BackingRatioLowered();
         }
 
         if (!isLiquidation && absBaseDelta > 0) {
-            if (m.feeBps > 0) {
-                // On the quote the vAMM actually exchanged: a notional rebuilt from the truncated
-                // execution price can be smaller.
-                tradeFee = Calculations.mulDivRoundingUp(absQuote, m.feeBps, BPS_DENOMINATOR);
-            }
-            // Every voluntary trade that opens, increases or flips must leave the quote collateral
-            // value at or above reserved margin plus fee, even on a zero-fee market. A pure
-            // reduction checks only its fee, so de-risking is not blocked; on a zero-fee market it
-            // must still leave the protocol penalty shares the account owes on the token covered,
-            // as the fee check does elsewhere, so a fill cannot give their backing away.
-            // An account whose quote value without its owed penalty share units was already below
-            // its reserved margin (after a socialized loss or a quote dip) cannot meet that check, so
-            // its reduction instead may not lower that value / reserved margin once the fee is paid:
-            // de-risking stays open exactly when it matters, it never strips the backing of the
-            // account's other positions, and the fee never comes out of the owed units.
-            if (pureReduction && reduceValue < reduceReserved) {
-                (uint256 valueAfter, uint256 reservedAfter) = _reductionBacking(account, m.quoteToken, marketId);
-                if (valueAfter < tradeFee || (valueAfter - tradeFee) * reduceReserved < reduceValue * reservedAfter) {
-                    revert InsufficientQuoteCollateral();
-                }
-            } else if (
-                tradeFee > 0 || !pureReduction
-                    || (m.feeBps == 0 && _owedUnits(account, m.quoteToken, marketId) != 0)
-            ) {
-                _ensureAvailableCollateral(account, tradeFee, m.quoteToken, marketId);
-            }
-            if (tradeFee > 0) {
-                bool fromBalance = pureReduction && reduceValue < reduceReserved;
-                _routeTradeFee(account, marketId, tradeFee, m, fromBalance);
-                // Checked again on the balance the seize left, which share rounding can make a unit
-                // smaller than the fee alone.
-                if (fromBalance) {
-                    (uint256 valueAfter, uint256 reservedAfter) = _reductionBacking(account, m.quoteToken, marketId);
-                    if (valueAfter * reduceReserved < reduceValue * reservedAfter) revert InsufficientQuoteCollateral();
-                }
-            }
+            tradeFee = _chargeAndCheckTradeFee(account, marketId, m, position, absQuote, pureReduction, flip, flipExcess, haircut, pre);
         }
 
         if (!isLiquidation && absS1 > 0) {
@@ -473,7 +432,7 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
         // the share must be collected in full (PenaltyShareNotCovered otherwise); the account's last
         // such position pays what its whole balance holds and only the rest is forgiven
         // (ClearingHouseLiquidation._endPenaltyEpisode). The share never outlives the position.
-        if (s1 == 0 && !isLiquidation && liquidationPenaltyOwedUnits[account][marketId] != 0) {
+        if (s1 == 0 && !isLiquidation && _owedOf(account, marketId, m.quoteToken) != 0) {
             (bool ok, bytes memory ret) = address(this).call(
                 abi.encodeWithSignature("endPenaltyEpisode(address,bytes32,uint256)", account, marketId, uint256(3))
             );
@@ -568,7 +527,7 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
                     unpaidX18 = debt > paidX18 ? debt - paidX18 : 0;
                 }
             } else {
-                (uint256 available, uint256 balanceValue,, uint256 reserved, uint256 owedUnits) =
+                (uint256 available, uint256 balanceValue, uint256 reserved, uint256 owedUnits) =
                     _debitBacking(account, quoteToken, marketId, true);
                 (uint256 cap,) = _debitCapUnits(
                     account, marketId, quoteToken, position.margin, available, balanceValue, reserved, owedUnits
@@ -596,9 +555,33 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
         address quoteToken,
         int256 realized,
         uint256 maxLossUnits
-    ) internal returns (uint256 moved) {
+    ) internal returns (uint256 moved, uint256 haircut) {
         if (realized > 0) {
-            moved = _credit(account, quoteToken, _pnlToQuoteUnits(uint256(realized), quoteToken, false));
+            uint256 want = _pnlToQuoteUnits(uint256(realized), quoteToken, false);
+            if (want != 0 && ICollateralVault(vault).wipedOut(quoteToken)) {
+                uint256 hole = _wipeoutState[quoteToken].hole;
+                if (hole != 0) {
+                    uint256 held = ICollateralVault(vault).totalOf(quoteToken);
+                    uint256 claims = ICollateralVault(vault).totalBalances(quoteToken);
+                    bytes32[] memory ids = IMarketRegistry(marketRegistry).marketIdsForQuote(quoteToken);
+                    for (uint256 i = 0; i < ids.length; i++) {
+                        claims += fundingPot[ids[i]] + fundingSurplus[ids[i]];
+                    }
+                    uint256 avail = held > claims ? held - claims : 0;
+                    haircut = want > avail ? want - avail : 0;
+                    if (haircut > hole) haircut = hole;
+                    if (haircut != 0) {
+                        want -= haircut;
+                        _wipeoutState[quoteToken].hole = uint128(hole - haircut);
+                        IClearingHouse.ShortfallStats storage st = shortfallStats[quoteToken];
+                        uint256 absorb = haircut < st.uncovered ? haircut : st.uncovered;
+                        st.uncovered -= absorb;
+                        st.socialized += absorb;
+                        emit IClearingHouse.ProfitHaircut(account, marketId, quoteToken, haircut);
+                    }
+                }
+            }
+            moved = _credit(account, quoteToken, want);
         } else {
             moved = _debitOrCover(account, marketId, quoteToken, _pnlToQuoteUnits(uint256(-realized), quoteToken, true), maxLossUnits);
         }
@@ -639,55 +622,83 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
         if (!ok) assembly ("memory-safe") { revert(add(ret, 32), mload(ret)) }
     }
 
-    /// @dev With `fromBalance` (an underbacked account's reduction, whose backing ratio the caller has
-    ///      checked with the fee) the fee is taken from the balance itself, as no free collateral exists.
-    function _routeTradeFee(address account, bytes32 marketId, uint256 fee, IMarketRegistry.Market memory m, bool fromBalance)
-        internal
-    {
-        if (fee == 0 || m.feeRouter == address(0)) return;
-
-        uint256 feeInQuoteDecimals = _notionalToQuoteUnits(fee, m.quoteToken);
-        if (feeInQuoteDecimals == 0) return;
-        // The fee never spends the owed penalty share units (_spendableUnits): its balance drop, which
-        // share rounding can make a unit larger, stays within the units beyond them, or it reverts.
-        uint256 spendable = _spendableUnits(account, m.quoteToken, marketId, ICollateralVault(vault).balanceOf(account, m.quoteToken));
-        if (fromBalance) {
-            (uint256 take,) = _fitDebit(account, m.quoteToken, feeInQuoteDecimals, spendable);
-            if (take < feeInQuoteDecimals) revert InsufficientQuoteCollateral();
-            ICollateralVault(vault).seize(account, m.feeRouter, m.quoteToken, feeInQuoteDecimals);
-            (bool pushed,) = address(this).call(
-                abi.encodeWithSignature(
-                    "pushFee(address,address,uint256,bool)", m.feeRouter, m.quoteToken, feeInQuoteDecimals, false
-                )
-            );
-            if (!pushed) _bookPending(m.feeRouter, m.quoteToken, feeInQuoteDecimals, false);
-            return;
+    function _chargeAndCheckTradeFee(
+        address account,
+        bytes32 marketId,
+        IMarketRegistry.Market memory m,
+        IClearingHouse.PositionView storage position,
+        uint256 absQuote,
+        bool pureReduction,
+        bool flip,
+        uint256 flipExcess,
+        uint256 haircut,
+        uint256[3] memory pre
+    ) internal returns (uint256 tradeFee) {
+        if (m.feeBps > 0) {
+            tradeFee = Calculations.mulDivRoundingUp(absQuote, m.feeBps, BPS_DENOMINATOR);
         }
-
-        // The fee is booked to the router's vault balance first. Withdrawing it to the router and
-        // splitting it run as one self-call (ClearingHouse.pushFee); if that fails (withdrawals or
-        // the token paused, a blacklisted router or fund) the fee stays booked for sweepFees, so the
-        // trade itself never reverts on the push.
-        (uint256 seized, uint256 shortfall) =
-            _collectQuote(account, m.feeRouter, m.quoteToken, feeInQuoteDecimals, spendable);
-        if (!(shortfall == 0)) revert InsufficientQuoteForFee();
-        (bool ok,) = address(this).call(
-            abi.encodeWithSignature("pushFee(address,address,uint256,bool)", m.feeRouter, m.quoteToken, seized, false)
-        );
-        if (!ok) _bookPending(m.feeRouter, m.quoteToken, seized, false);
+        bool short = pureReduction && pre[1] < pre[2];
+        uint256 feeShBefore;
+        uint256 feeBalBefore;
+        bool feeSeized;
+        if (tradeFee > 0 && m.feeRouter != address(0)) {
+            uint256 feeUnits = _pnlToQuoteUnits(tradeFee, m.quoteToken, true);
+            if (feeUnits > 0) {
+                uint256 spendable = _spendableUnits(
+                    account, m.quoteToken, marketId, ICollateralVault(vault).balanceOf(account, m.quoteToken)
+                );
+                if (pureReduction && haircut != 0 && spendable < feeUnits) {
+                    tradeFee = 0;
+                } else {
+                    (uint256 take,) = _fitDebit(account, m.quoteToken, feeUnits, spendable);
+                    if (take < feeUnits) {
+                        if (short) revert InsufficientQuoteCollateral();
+                        revert InsufficientQuoteForFee();
+                    }
+                    feeShBefore = ICollateralVault(vault).sharesOf(m.feeRouter, m.quoteToken);
+                    feeBalBefore = ICollateralVault(vault).balanceOf(m.feeRouter, m.quoteToken);
+                    ICollateralVault(vault).seize(account, m.feeRouter, m.quoteToken, feeUnits);
+                    feeSeized = true;
+                }
+            }
+        }
+        if (short) {
+            uint256[3] memory post = _reductionBacking(account, m.quoteToken, marketId);
+            if (
+                (pre[0] < pre[2] && post[0] < Calculations.mulDiv(pre[0], post[2], pre[2]))
+                    || post[1] + pre[2] + 2 < pre[1] + post[2]
+            ) revert InsufficientQuoteCollateral();
+        } else {
+            if (flip && flipExcess != 0 && m.feeBps != 0) {
+                uint256[3] memory post = _reductionBacking(account, m.quoteToken, marketId);
+                if (post[2] > post[1]) {
+                    uint256 release = post[2] - post[1];
+                    if (release > flipExcess) release = flipExcess;
+                    position.margin -= release;
+                    _totalReservedMargin[account] -= release;
+                }
+            }
+            if (
+                tradeFee > 0 || !pureReduction
+                    || (m.feeBps == 0 && _owedUnits(account, m.quoteToken, marketId) != 0)
+            ) {
+                _ensureAvailableCollateral(account, 0, m.quoteToken, marketId);
+            }
+        }
+        if (feeSeized) _pushOrBook(m.feeRouter, m.quoteToken, feeShBefore, feeBalBefore, false);
     }
 
-    /// @dev Value of the account's quote balance without the penalty share units it owes on the token
-    ///      (_owedUnits), not floored at the reserved margin, and the reserved margin.
+    /// @dev [grossValue, unowedNetValue, reservedMargin] for an account on `quoteToken`.
     function _reductionBacking(address account, address quoteToken, bytes32 marketId)
         internal
         view
-        returns (uint256 value, uint256 reserved)
+        returns (uint256[3] memory b)
     {
         uint256 balance = ICollateralVault(vault).balanceOf(account, quoteToken);
         uint256 owed = _owedUnits(account, quoteToken, marketId);
-        value = balance > owed ? _quoteValueX18(quoteToken, balance - owed) : 0;
-        reserved = _reservedMarginForToken(account, quoteToken);
+        b[0] = balance == 0 ? 0 : _quoteValueX18(quoteToken, balance);
+        b[1] = balance > owed ? _quoteValueX18(quoteToken, balance - owed) : 0;
+        b[2] = _reservedMarginForToken(account, quoteToken);
     }
 
     /// @dev Requires the quote balance, without the penalty share units still owed on the quote token
@@ -705,47 +716,6 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
         ) {
             revert InsufficientQuoteCollateral();
         }
-    }
-
-    // =========================================================================
-    // Helpers — duplicated from ClearingHouse (also needed there for liquidate)
-    // =========================================================================
-
-    function _collectQuote(
-        address account,
-        address recipient,
-        address quoteToken,
-        uint256 amount,
-        uint256 spendable
-    ) internal returns (uint256 actualReceived, uint256 shortfall) {
-        if (amount == 0) {
-            return (0, 0);
-        }
-
-        uint256 balance = ICollateralVault(vault).balanceOf(account, quoteToken);
-        uint256 available = balance;
-        {
-            // Free is what the balance holds beyond the fewest units still worth the reserved margin
-            // (_unitsWorth), as the margin, withdrawal and health checks value the balance.
-            uint256 reservedForToken = _reservedMarginForToken(account, quoteToken);
-            if (reservedForToken != 0) {
-                uint256 keep = _unitsWorth(quoteToken, reservedForToken);
-                available = balance > keep ? balance - keep : 0;
-            }
-            // Nor the owed penalty share units (balance - spendable, _spendableUnits), taken off the
-            // free units as units, as _unowedFreeUnits does.
-            uint256 owed = balance > spendable ? balance - spendable : 0;
-            available = available > owed ? available - owed : 0;
-        }
-        // The balance drop, which share rounding can make a unit larger than the seize, stays within
-        // the free collateral (_fitDebit), so the fee never takes reserved margin's backing.
-        (uint256 seized,) = _fitDebit(account, quoteToken, amount, available);
-        actualReceived = seized;
-
-        if (seized > 0) {
-            ICollateralVault(vault).seize(account, recipient, quoteToken, seized);
-        }
-        shortfall = amount - seized;
     }
 
     /// @dev Price the initial margin of a trade is taken at: the higher of mark and index.
