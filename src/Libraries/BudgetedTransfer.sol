@@ -160,9 +160,16 @@ library BudgetedTransfer {
         internal
         returns (uint256 sent, uint256 loss)
     {
+        (sent, loss,) = sendWithinEx(token, to, amount, budget);
+    }
+
+    function sendWithinEx(IERC20 token, address to, uint256 amount, uint256 budget)
+        internal
+        returns (uint256 sent, uint256 loss, bool budgetExhausted)
+    {
         if (budget == PROBE) budget = PROBE - 1;
         if (amount > budget) amount = budget;
-        if (amount == 0) return (0, 0);
+        if (amount == 0) return (0, 0, false);
         bytes memory reason; // the whole's failure, bubbled unless the whole is shown not to fit
         bool shown; // the whole was shown not to fit, and no part stopped short of a refusal
         bool settled; // a final part was sent: the rest is best effort
@@ -171,8 +178,8 @@ library BudgetedTransfer {
         uint256[2] memory floor_;
         for (uint256 part = 0; part < MAX_PARTS; part++) {
             (Outcome o, uint256 l, bytes memory r) = _attempt(token, to, amount - sent, budget - loss);
-            if (o == Outcome.Sent) return (amount, loss + l);
-            if (o == Outcome.Nothing) return (sent, loss);
+            if (o == Outcome.Sent) return (amount, loss + l, false);
+            if (o == Outcome.Nothing) return (sent, loss, false);
             if (part == 0) reason = r;
             (uint256 p, bool over, bool refused, bool open) =
                 _size(token, to, amount - sent, budget - loss, o, l, r, floor_);
@@ -181,12 +188,12 @@ library BudgetedTransfer {
             if (open) shown = false;
             bool final_ = shown && over && !refused;
             if (p == 0) {
-                if (settled || final_) return (sent, loss);
+                if (settled || final_) return (sent, loss, sent == 0 && final_);
                 break;
             }
             (o, l,) = _attempt(token, to, p, budget - loss);
             if (o != Outcome.Sent) {
-                if (settled) return (sent, loss);
+                if (settled) return (sent, loss, false);
                 break;
             }
             sent += p;
@@ -410,9 +417,11 @@ library BudgetedTransfer {
         private
         returns (Outcome, uint256, bytes memory)
     {
+        uint256 g = gasleft();
         try IBudgetedSender(address(this)).budgetedSend(address(token), to, amount, maxLoss) returns (uint256 l) {
             return (Outcome.Sent, l, "");
         } catch (bytes memory reason) {
+            if (reason.length == 0 && gasleft() < g / 2) revert();
             if (reason.length == 36) {
                 bytes4 sel = bytes4(reason);
                 if (sel == OverBudget.selector) return (Outcome.OverBudget, _word(reason), reason);

@@ -13,7 +13,7 @@ import {ClearingHouseLogicBase} from "./ClearingHouseLogicBase.sol";
 
 interface IClearingHouseSelfCalls {
     function endPenaltyEpisode(address account, bytes32 marketId, uint256 kind) external;
-    function owner() external view returns (address);
+    function activeOwner() external view returns (address);
 }
 
 /// @notice Funding settlement of ClearingHouse (per market and per account), the holding fee rate
@@ -642,7 +642,7 @@ contract ClearingHouseFunding is ClearingHouseLogicBase {
     }
 
     function _checkSweepLoss(uint256 lost, uint256 received) private view {
-        if (lost > received && msg.sender != IClearingHouseSelfCalls(address(this)).owner()) {
+        if (lost > received && msg.sender != IClearingHouseSelfCalls(address(this)).activeOwner()) {
             revert SweepBurnsRevenue();
         }
     }
@@ -656,6 +656,16 @@ contract ClearingHouseFunding is ClearingHouseLogicBase {
         returns (uint256 burned)
     {
         return _sendFee(feeRouter, token, amount, isLiquidationPenalty);
+    }
+
+    /// @notice Eager fee push during trade/liquidation: reverts SweepBurnsRevenue if transit burn
+    ///         exceeds 10% of `amount`, keeping the fee booked for explicit sweepFees.
+    function pushFeeEager(address feeRouter, address token, uint256 amount, bool isLiquidationPenalty)
+        external
+        returns (uint256 burned)
+    {
+        burned = _sendFee(feeRouter, token, amount, isLiquidationPenalty);
+        if (burned > amount / 10) revert SweepBurnsRevenue();
     }
 
     /// @dev Withdraws `amount` booked on the router's vault balance within that amount, measuring actual

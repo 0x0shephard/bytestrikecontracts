@@ -7,6 +7,7 @@ import {IMarketRegistry} from "./Interfaces/IMarketRegistry.sol";
 import {IVAMM} from "./Interfaces/IVAMM.sol";
 import {IOracle} from "./Interfaces/IOracle.sol";
 import {Calculations} from "./Libraries/Calculations.sol";
+import {SafeCast} from "@openzeppelin/contracts/utils/math/SafeCast.sol";
 import {ClearingHouseLogicBase} from "./ClearingHouseLogicBase.sol";
 
 /// @notice Liquidation of ClearingHouse positions (liquidate and the penalty episode end), moved out of ClearingHouse, ClearingHouseLogic and
@@ -558,11 +559,12 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
     // Penalty episode end and fee pushes
     // =========================================================================
 
-    /// @notice Total account equity: non-active vault collateral + deduplicated par-capped active
-    ///         quote collateral net of owed penalties + open positions' uPnL, claims, pending funding
-    ///         (net of holding fee) and funding debt. Never subtracts reserved margin.
+    /// @notice Total account equity in true USD (1e18): vault collateral net of owed penalties + open
+    ///         positions' uPnL, claims, pending funding (net of holding fee) and funding debt converted
+    ///         at the uncapped quote oracle price. Reverts QuoteOracleUnavailable if a nonzero position
+    ///         delta cannot be priced in USD. Never subtracts reserved margin.
     function accountValue(address account) external view returns (int256 v) {
-        v = int256(ICollateralVault(vault).getAccountCollateralValueX18(account));
+        v = SafeCast.toInt256(ICollateralVault(vault).getAccountCollateralValueX18(account));
         bytes32[] memory ids = _userActiveMarkets[account];
         uint256 n = ids.length;
         address[] memory seen = new address[](n);
@@ -591,15 +593,16 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
         if (bal != 0 && cv.getConfig(q).enabled) {
             uint256 g = gasleft();
             try cv.getTokenValueX18(q, bal) returns (uint256 oldVal) {
-                delta -= int256(oldVal);
+                delta -= SafeCast.toInt256(oldVal);
             } catch {
                 _probeGas(g);
             }
         }
         if (_quoteOracleLive(q)) {
             uint256 owed = _owedUnits(account, q, id);
-            if (bal != 0) delta += int256(_creditValueX18(q, bal));
-            if (owed != 0) delta -= int256(_creditValueX18(q, owed));
+            if (owed > bal) owed = bal;
+            uint256 net = bal - owed;
+            if (net != 0) delta += SafeCast.toInt256(cv.getTokenValueX18(q, net));
         }
     }
 
@@ -608,15 +611,22 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
         if (p.size == 0) return 0;
         IMarketRegistry.Market memory m = _readMarket(id);
         EffectivePos memory ep = _effectivePosition(account, id, p);
-        delta = int256(ep.claim) - int256(ep.debt) + _pendingFundingOf(account, p, id, m);
+        int256 quoteDelta =
+            SafeCast.toInt256(ep.claim) - SafeCast.toInt256(ep.debt) + _pendingFundingOf(account, p, id, m);
         if (m.oracle != address(0)) {
             uint256 g = gasleft();
             try IOracle(m.oracle).getPrice() returns (uint256 px) {
-                if (px > 0) delta += _computeUnrealizedPnL(p, px);
+                if (px > 0) quoteDelta += _computeUnrealizedPnL(p, px);
             } catch {
                 _probeGas(g);
             }
         }
+        if (quoteDelta == 0) return 0;
+        if (!_quoteOracleLive(m.quoteToken)) revert QuoteOracleUnavailable();
+        (,, uint256 quotePx) = _quoteParams(m.quoteToken);
+        uint256 absDelta = uint256(quoteDelta > 0 ? quoteDelta : -quoteDelta);
+        uint256 usdDelta = Calculations.mulDiv(absDelta, quotePx, 1e18);
+        delta = quoteDelta > 0 ? SafeCast.toInt256(usdDelta) : -SafeCast.toInt256(usdDelta);
     }
 
     /// @notice Ends a position's liquidation penalty episode if it is no longer liquidatable.

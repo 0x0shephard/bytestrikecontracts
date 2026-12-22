@@ -1103,7 +1103,7 @@ abstract contract ClearingHouseLogicBase {
         bool pushed;
         if (pushAmt != 0) {
             (pushed,) = address(this).call(
-                abi.encodeWithSignature("pushFee(address,address,uint256,bool)", router, token, pushAmt, isPenalty)
+                abi.encodeWithSignature("pushFeeEager(address,address,uint256,bool)", router, token, pushAmt, isPenalty)
             );
         }
         if (!pushed) {

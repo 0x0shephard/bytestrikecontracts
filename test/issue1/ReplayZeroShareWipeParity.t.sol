@@ -186,12 +186,12 @@ contract ReplayZeroShareWipeParityTest is BaseTest {
         usdc6.mint(victim, 100);
         vm.prank(victim);
         usdc6.approve(address(vault), 100);
-        for (uint256 i; i < 100; ++i) {
+        for (uint256 i; i < 50; ++i) {
             uint256 bal = vault.balanceOf(victim, address(usdc6));
             uint256 sh = vault.sharesOf(victim, address(usdc6));
             if (bal > 0 && sh > (bal * 1e27 + idx - 1) / idx) break;
             vm.prank(victim);
-            clearingHouse.deposit(address(usdc6), 1);
+            clearingHouse.deposit(address(usdc6), 2);
         }
         uint256 finalBal = vault.balanceOf(victim, address(usdc6));
         uint256 finalSh = vault.sharesOf(victim, address(usdc6));

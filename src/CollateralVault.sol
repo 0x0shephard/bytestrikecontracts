@@ -323,6 +323,7 @@ contract CollateralVault is ICollateralVault, IBudgetedSender, AdminHandoverRule
         uint256 beforeBal = BudgetedTransfer.tokenBalance(token, address(this));
         IERC20(token).safeTransferFrom(from, address(this), amount);
         received = BudgetedTransfer.tokenBalance(token, address(this)) - beforeBal;
+        require(received > 0, "CV: received=0");
         accounted[token] += received;
     }
 
@@ -332,8 +333,9 @@ contract CollateralVault is ICollateralVault, IBudgetedSender, AdminHandoverRule
     }
 
     function _creditDeposit(address onBehalfOf, address token, uint256 received) internal {
+        uint256 balBefore = _balanceOf(onBehalfOf, token);
         _credit(onBehalfOf, token, received);
-        if (received > 0) require(_balanceOf(onBehalfOf, token) > 0, "CV: dust deposit");
+        require(_balanceOf(onBehalfOf, token) > balBefore, "CV: dust deposit");
     }
 
     /// @notice Deposit collateral into the vault for a user.
@@ -391,8 +393,16 @@ contract CollateralVault is ICollateralVault, IBudgetedSender, AdminHandoverRule
     function withdrawFor(address user, address token, uint256 amount, address to) external onlyClearingHouse override returns (uint256 received) {
         _checkWithdraw(token, amount, to);
         require(user != address(0), "CV: zero address");
-        uint256 balBefore = _balanceOf(user, token);
+        _syncShares(user, token);
+        uint256 idx = _index(token);
+        uint256 sh0 = _shares[user][token];
+        uint256 balBefore = sh0 == 0 ? 0 : Math.mulDiv(sh0, idx, RAY);
         require(balBefore >= amount, "CV: insufficient balance");
+
+        // Strict CEI: debit `amount` and decrement accounted custody before the external transfer.
+        _writeDebit(user, token, sh0, amount, idx);
+        uint256 acc = accounted[token];
+        accounted[token] = acc > amount ? acc - amount : 0;
 
         // Balance deltas: what the destination received and what the vault actually lost
         uint256 balanceBefore = BudgetedTransfer.tokenBalance(token, to);
@@ -401,18 +411,27 @@ contract CollateralVault is ICollateralVault, IBudgetedSender, AdminHandoverRule
         received = BudgetedTransfer.tokenBalance(token, to) - balanceBefore;
         uint256 vaultAfter = BudgetedTransfer.tokenBalance(token, address(this));
 
-        // Sender-side surcharge: debit amount + surcharge in one pass
+        // Sender-side surcharge: update share burn cumulatively from `sh0` in a single pass.
         uint256 loss = vaultBefore > vaultAfter ? vaultBefore - vaultAfter : 0;
-        uint256 totalDebit = loss > amount ? loss : amount;
-        if (totalDebit > amount) {
-            require(balBefore >= totalDebit, "CV: surcharge exceeds balance");
-            emit WithdrawSurcharge(user, token, totalDebit - amount);
+        if (loss > amount) {
+            require(balBefore >= loss, "CV: surcharge exceeds balance");
+            _writeDebit(user, token, sh0, loss, idx);
+            uint256 extra = loss - amount;
+            uint256 accNow = accounted[token];
+            accounted[token] = accNow > extra ? accNow - extra : 0;
+            emit WithdrawSurcharge(user, token, extra);
         }
-        _debit(user, token, totalDebit);
-        uint256 acc = accounted[token];
-        accounted[token] = acc > totalDebit ? acc - totalDebit : 0;
 
         emit Withdraw(msg.sender, user, token, amount, to, received);
+    }
+
+    function _writeDebit(address user, address token, uint256 sh0, uint256 cumulative, uint256 idx) internal {
+        uint256 cur = _shares[user][token];
+        uint256 burn = Math.mulDiv(cumulative, RAY, idx, Math.Rounding.Ceil);
+        uint256 rest = burn < sh0 ? sh0 - burn : 0;
+        if (Math.mulDiv(rest, idx, RAY) == 0) rest = 0;
+        _shares[user][token] = rest;
+        totalShares[token] = totalShares[token] - cur + rest;
     }
 
     /// @inheritdoc ICollateralVault
@@ -666,10 +685,13 @@ contract CollateralVault is ICollateralVault, IBudgetedSender, AdminHandoverRule
 
     function _tryPrice(address _oracle, string memory symbol) internal view returns (bool ok, uint256 pxX18) {
         if (_oracle.code.length == 0) return (false, 0);
-        try Oracle(_oracle).getPrice(symbol) returns (uint256 px) {
-            return (true, px);
-        } catch {
-            return (false, 0);
+        bytes memory data = abi.encodeWithSignature("getPrice(string)", symbol);
+        assembly ("memory-safe") {
+            let success := staticcall(gas(), _oracle, add(data, 32), mload(data), 0x00, 0x20)
+            if and(success, iszero(lt(returndatasize(), 0x20))) {
+                ok := 1
+                pxX18 := mload(0x00)
+            }
         }
     }
 

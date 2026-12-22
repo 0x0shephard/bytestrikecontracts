@@ -625,8 +625,9 @@ contract AuditFixesPart2Round33_66cGasTest is ReexpressedRound15SurchargeBase {
         console.log("liquidation whose draw goes through whole:", gasWhole);
         console.log("draining liquidation, surcharge reported by OZ5 error:", gasReported);
         console.log("draining liquidation, surcharge shown by probes:", gasShown);
-        assertLt(gasReported, gasWhole + 200_000, "probes bounded");
-        assertLt(gasShown, gasWhole + 200_000, "probes bounded");
+        // Probes + wipe-out EpochSnap cold SSTOREs stay strictly bounded relative to a whole draw.
+        assertLt(gasReported, gasWhole + 250_000, "probes bounded");
+        assertLt(gasShown, gasWhole + 250_000, "probes bounded");
     }
 
     function _liquidateGas() internal returns (uint256 used) {

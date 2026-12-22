@@ -1328,10 +1328,22 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
         _delegateTo(_funding, msg.data);
     }
 
+    /// @notice Active owner address, or address(0) while ownership handover is pending/cooling down.
+    function activeOwner() external view returns (address) {
+        return _handoverFrozen() ? address(0) : owner();
+    }
+
     /// @notice Withdraws a fee booked on a fee router's vault balance to the router and runs its split.
     /// @dev Self-call only, so a failing withdrawal or split reverts both and the fee stays booked.
     ///      Runs in ClearingHouseFunding.pushFee.
     function pushFee(address, address, uint256, bool) external returns (uint256 burned) {
+        if (msg.sender != address(this)) revert NotSelf();
+        return abi.decode(_delegateTo(_funding, msg.data), (uint256));
+    }
+
+    /// @notice Eager fee push during trade/liquidation execution: aborts and leaves booked if transit
+    ///         burn exceeds 10% of the pushed amount. Self-call only.
+    function pushFeeEager(address, address, uint256, bool) external returns (uint256 burned) {
         if (msg.sender != address(this)) revert NotSelf();
         return abi.decode(_delegateTo(_funding, msg.data), (uint256));
     }

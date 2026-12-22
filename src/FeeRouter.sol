@@ -10,9 +10,11 @@ import {Calculations} from "./Libraries/Calculations.sol";
 import {Ownable} from "@openzeppelin/contracts/access/Ownable2Step.sol";
 import {HandoverOwnable} from "./Libraries/HandoverOwnable.sol";
 
-/// @dev The ClearingHouse's registry getter.
+/// @dev The ClearingHouse getters read by FeeRouter.
 interface IRouterClearingHouse {
 	function marketRegistry() external view returns (address);
+	function pendingTradeFees(address feeRouter, address token) external view returns (uint256);
+	function pendingLiqPenalties(address feeRouter, address token) external view returns (uint256);
 }
 
 /// @dev MarketRegistry's count of markets routing through a router.
@@ -41,6 +43,8 @@ contract FeeRouter is IFeeRouter, IBudgetedSender, HandoverOwnable {
 	uint16 public liqToFundBps;             // out of 10000
 	uint16 private _tradeFundRemainder;     // sub-unit numerator carry (< BPS_DENOMINATOR), packed
 	uint16 private _liqFundRemainder;       // sub-unit numerator carry (< BPS_DENOMINATOR), packed
+	uint256 public tradeFundOwed;           // deferred fund share from budget-exhausted routes
+	uint256 public liqFundOwed;             // deferred fund share from budget-exhausted routes
 
 	modifier onlyCH() {
 		require(msg.sender == clearinghouse, "FR: not CH");
@@ -101,7 +105,7 @@ contract FeeRouter is IFeeRouter, IBudgetedSender, HandoverOwnable {
 	///      Emits actual balance increase (`actualAmount - loss`) as `toTreasury`.
 	function _route(uint256 amount, bool isLiq) internal {
 		IERC20 token = IERC20(quoteToken);
-		uint256 actualBalance = token.balanceOf(address(this));
+		uint256 actualBalance = BudgetedTransfer.tokenBalance(quoteToken, address(this));
 		uint256 actualAmount = actualBalance < amount ? actualBalance : amount;
 
 		if (actualAmount == 0) {
@@ -111,14 +115,32 @@ contract FeeRouter is IFeeRouter, IBudgetedSender, HandoverOwnable {
 		}
 
 		uint256 bps = isLiq ? liqToFundBps : tradeToFundBps;
-		uint256 rem = mulmod(actualAmount, bps, BPS_DENOMINATOR)
-			+ uint256(isLiq ? _liqFundRemainder : _tradeFundRemainder);
-		uint256 share = Calculations.mulDiv(actualAmount, bps, BPS_DENOMINATOR) + rem / BPS_DENOMINATOR;
-		if (isLiq) _liqFundRemainder = uint16(rem % BPS_DENOMINATOR);
-		else _tradeFundRemainder = uint16(rem % BPS_DENOMINATOR);
+		uint256 toFund;
+		uint256 loss;
+		if (bps != 0) {
+			uint256 rem = mulmod(actualAmount, bps, BPS_DENOMINATOR)
+				+ uint256(isLiq ? _liqFundRemainder : _tradeFundRemainder);
+			uint256 share = Calculations.mulDiv(actualAmount, bps, BPS_DENOMINATOR) + rem / BPS_DENOMINATOR;
+			if (isLiq) _liqFundRemainder = uint16(rem % BPS_DENOMINATOR);
+			else _tradeFundRemainder = uint16(rem % BPS_DENOMINATOR);
 
-		(uint256 toFund, uint256 loss) = BudgetedTransfer.sendWithin(token, insuranceFund, share, actualAmount);
-		uint256 toTreasury = actualAmount - loss;
+			uint256 owed = isLiq ? liqFundOwed : tradeFundOwed;
+			uint256 target = share + owed;
+			uint256 budget = actualBalance < actualAmount + owed ? actualBalance : actualAmount + owed;
+			bool budgetExhausted;
+			(toFund, loss, budgetExhausted) = BudgetedTransfer.sendWithinEx(token, insuranceFund, target, budget);
+			if (toFund == 0 && budgetExhausted && share > 0) {
+				owed += share;
+			} else if (toFund != 0) {
+				uint256 extraFund = toFund > share ? toFund - share : 0;
+				uint256 extraLoss = loss > actualAmount ? loss - actualAmount : 0;
+				uint256 drop = extraFund > extraLoss ? extraFund : extraLoss;
+				owed = owed > drop ? owed - drop : 0;
+			}
+			if (isLiq) liqFundOwed = owed;
+			else tradeFundOwed = owed;
+		}
+		uint256 toTreasury = actualAmount > loss ? actualAmount - loss : 0;
 
 		if (isLiq) emit LiquidationPenaltyRouted(actualAmount, toFund, toTreasury);
 		else emit TradeFeeRouted(actualAmount, toFund, toTreasury);
@@ -169,8 +191,18 @@ contract FeeRouter is IFeeRouter, IBudgetedSender, HandoverOwnable {
 		require(fund != address(0), "FR: fund=0");
 		require(liveMarketCount() == 0, "FR: router in use");
 		require(IInsuranceFund(fund).quoteToken() == quoteToken, "FR: fund quote mismatch");
+		require(IInsuranceFund(fund).clearinghouse() == clearinghouse, "FR: fund CH mismatch");
+		if (clearinghouse.code.length != 0) {
+			require(
+				IRouterClearingHouse(clearinghouse).pendingTradeFees(address(this), quoteToken) == 0
+					&& IRouterClearingHouse(clearinghouse).pendingLiqPenalties(address(this), quoteToken) == 0,
+				"FR: pending fees"
+			);
+		}
 		_requireFundAcceptsRouter(fund, tradeToFundBps, liqToFundBps);
 		insuranceFund = fund;
+		tradeFundOwed = 0;
+		liqFundOwed = 0;
 		emit InsuranceFundSet(fund);
 	}
 
@@ -187,6 +219,10 @@ contract FeeRouter is IFeeRouter, IBudgetedSender, HandoverOwnable {
 		require(to != address(0), "FR: to=0");
 		require(amount > 0, "FR: amount=0");
 		IERC20(quoteToken).safeTransfer(to, amount);
+		require(
+			BudgetedTransfer.tokenBalance(quoteToken, address(this)) >= tradeFundOwed + liqFundOwed,
+			"FR: owed to fund"
+		);
 		emit TreasuryWithdrawn(to, amount);
 	}
 
@@ -197,6 +233,8 @@ contract FeeRouter is IFeeRouter, IBudgetedSender, HandoverOwnable {
 		_requireFundAcceptsRouter(insuranceFund, _tradeToFundBps, _liqToFundBps);
 		tradeToFundBps = _tradeToFundBps;
 		liqToFundBps = _liqToFundBps;
+		if (_tradeToFundBps == 0) tradeFundOwed = 0;
+		if (_liqToFundBps == 0) liqFundOwed = 0;
 		emit SplitsSet(_tradeToFundBps, _liqToFundBps);
 	}
 

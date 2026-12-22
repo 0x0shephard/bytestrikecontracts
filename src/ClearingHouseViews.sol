@@ -207,7 +207,21 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
         r.reserved = _reservedMarginForToken(account, r.quote);
         if (!_quoteOracleLive(r.quote)) {
             EffectivePos memory ep0 = _effectivePosition(account, marketId, pos);
-            return (ep0.debt, int256(_backedMargin(r, pos.margin)) - int256(ep0.debt));
+            if (r.bal > 0 && r.reserved > 0) {
+                return (ep0.debt, int256(_backedMargin(r, pos.margin)) - int256(ep0.debt));
+            }
+            int256 pending;
+            if (!_settledNow(account, marketId)) {
+                pending = _pendingFundingOf(account, pos, marketId, _readMarket(marketId));
+            }
+            int256 net = pending + int256(ep0.claim) - int256(ep0.debt);
+            if (net > 0) {
+                uint256 payCap = Calculations.mulDiv(_payablePotUnits(marketId, r.quote), 1e18, _baseUnitOf(r.quote));
+                if (uint256(net) > payCap) net = int256(payCap);
+                return (0, int256(_backedMargin(r, pos.margin)) + net);
+            }
+            uint256 debtOut = uint256(-net);
+            return (debtOut, int256(_backedMargin(r, pos.margin)) - int256(debtOut));
         }
 
         bytes32[] memory markets = _userActiveMarkets[account];

@@ -95,7 +95,7 @@ contract SubRayCreditBackingFuzzTest is BaseTest {
         assertLt(vault.lossIndex(address(q)), 1e27, "index not below RAY");
         _dep(whale, 100_000e6);
         _dep(alice, 1_000e6);
-        for (uint256 i; i < dust % 4; ++i) _dep(alice, 1);
+        for (uint256 i; i < dust % 4; ++i) _dep(alice, 2);
         vm.prank(whale);
         clearingHouse.openPosition(MARKET_A, false, 10e18, 0, block.timestamp);
         vm.startPrank(alice);
@@ -138,7 +138,7 @@ contract SubRayCreditBackingFuzzTest is BaseTest {
     function testFuzz_SubRayDepositMarginKeepsBacking(uint256 lossSalt, uint256 dust, uint256 amount) public {
         _setup(lossSalt, dust, MARKET_B);
         oracleA.setPrice(1_900e18);
-        amount = bound(amount, 1, 10e6);
+        amount = bound(amount, 2, 10e6);
         q.mint(alice, amount);
         uint256 bal = vault.balanceOf(alice, address(q));
         uint256 marginA = clearingHouse.getPosition(alice, MARKET_A).margin;
