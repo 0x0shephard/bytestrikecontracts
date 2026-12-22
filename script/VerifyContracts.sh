@@ -3,7 +3,7 @@
 # ByteStrike Contract Verification Script
 # Run this after Etherscan API cooldown (1-2 hours)
 
-ETHERSCAN_API_KEY="YKRZ535CPBDTH4Q4142K66DCXQK3W2VNW93"
+ETHERSCAN_API_KEY="${ETHERSCAN_API_KEY:?ETHERSCAN_API_KEY not set}"
 CHAIN_ID=11155111
 
 echo "Starting contract verification..."

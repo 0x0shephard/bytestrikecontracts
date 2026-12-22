@@ -20,7 +20,7 @@ import {Ownable2Step} from "@openzeppelin/contracts/access/Ownable2Step.sol";
 ///      Contracts with a price or publishing role keep it outside these levers, so a handover never
 ///      stops prices.
 abstract contract HandoverOwnable is Ownable2Step {
-    /// @notice How long a started transfer keeps the owner levers frozen (and cannot be redirected)
+    /// @notice How long after a transfer cancellation the owner levers stay frozen (direct redirects are always refused).
     uint256 public constant HANDOVER_CANCEL_DELAY = 7 days;
 
     /// @notice When the pending transfer started (0: none pending)

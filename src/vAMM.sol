@@ -242,8 +242,10 @@ contract vAMM is Initializable, UUPSUpgradeable, HandoverOwnableUpgradeable, IVA
 	///      mmrBps - liquidationPenaltyBps of the index. A position reduction (closePosition, or the
 	///      closing swap of a flip) only uses it when a fill that leaves the mark inside the market's
 	///      price band around the index (never wider than that) would cross a floor, capped to that
-	///      size (ClearingHouseViews._maxBandMarkBase), which bounds how far the reserves can move. The
-	///      floors still clamp every trade that adds exposure.
+	///      size (ClearingHouseViews._maxBandMarkBase), which bounds how far the reserves can move.
+	///      Exposure-adding trades are clamped at the floors when reserves are above floor, and may only
+	///      trade through an already-breached floor to restore the mark toward the index
+	///      (ClearingHouseViews._bandSwap).
 	/// @param amountLimit maxQuoteIn when buying, minQuoteOut when selling; 0 = no limit.
 	function liquidationSwap(
 		bool buy,
@@ -772,8 +774,8 @@ contract vAMM is Initializable, UUPSUpgradeable, HandoverOwnableUpgradeable, IVA
 	///      clamp. The stretches are taken oldest first, and one that continues the run before it (same
 	///      _runKeyOf) is booked as the run's funding over its whole length less what the run booked
 	///      already, so the rounding and the clamp of a stretch do not depend on how accruals split it.
-	///      Past one MAX_FUNDING_ELAPSED budget the oldest seconds are left out, and the run restarts
-	///      after them.
+	///      When the collected segments' sum `total` exceeds MAX_FUNDING_ELAPSED (`drop > 0`), the
+	///      oldest excess seconds are omitted and the funding run restarts (`base = 0`).
 	function _fundingDeltas(IndexSegment[] memory segs)
 		internal
 		view
@@ -1052,10 +1054,11 @@ contract vAMM is Initializable, UUPSUpgradeable, HandoverOwnableUpgradeable, IVA
 	/// @dev Each floor may be at most MAX_FLOOR_BPS (half) of the live reserve when it is set. Later trades
 	///      and index moves can still bring a reserve down to its floor, so closes and liquidations do not
 	///      rely on that room: both can trade through the floors within an index band (liquidationSwap).
-	///      The floors always clamp trades that add exposure. A reduction still takes the floored swap,
-	///      which a floor can clamp or refuse, when its band-sized fill would not cross a floor, when the
+	///      Exposure-adding trades are clamped at the floors while reserves are above floor, and may
+	///      only trade through an already-breached floor to restore the mark strictly toward the index.
+	///      A reduction takes the floored swap when its band-sized fill would not cross a floor, when the
 	///      index cannot be read, or when the mark is already past the band against the position
-	///      (ClearingHouseViews._reduceSwap). A rescue sets the floors after resetReserves, not before.
+	///      (ClearingHouseViews._bandSwap). A rescue sets the floors after resetReserves, not before.
 	/// @param minBase_ Minimum base reserve (1e18 units)
 	/// @param minQuote_ Minimum quote reserve (1e18 units)
 	function setMinReserves(uint256 minBase_, uint256 minQuote_) external onlyActiveOwner {

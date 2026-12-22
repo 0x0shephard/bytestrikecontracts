@@ -168,10 +168,13 @@ contract G6OraclesHandoverTest is BaseTest {
         o.setBaseUnit("USDC", 1e6);
         assertEq(o.getUnderlyingPrice("USDC"), 1e30);
 
-        // Huge baseUnit that truncates underlying price to 0 reverts ChainlinkOracle_ZeroPrice
+        // Non-power-of-10 or >1e18 baseUnit is rejected at setter time (DR-L032)
+        vm.expectRevert(Oracle_IncompatibleFeed.selector);
         o.setBaseUnit("USDC", type(uint256).max);
-        vm.expectRevert(ChainlinkOracle_ZeroPrice.selector);
-        o.getUnderlyingPrice("USDC");
+        vm.expectRevert(Oracle_IncompatibleFeed.selector);
+        o.setBaseUnit("USDC", 123);
+        vm.expectRevert(Oracle_IncompatibleFeed.selector);
+        o.setBaseUnit("USDC", 0);
     }
 
     // -------------------------------------------------------------------------
@@ -312,24 +315,24 @@ contract G6OraclesHandoverTest is BaseTest {
         _cuReveal(cu, anchor, 120e18, 4);
         assertEq(cu.getLatestPrice(ASSET).price, 120e18);
 
-        // Cross-slot isolation during handover: pubNew commits at t0, anchor refreshes at t1 > t0;
-        // pubNew's pending commit MUST STILL LAND (anchor refresh cannot DoS honest publisher!),
-        // while latestPrices.lastUpdatedAt remains monotonic (>= t1).
+        // Cross-slot isolation during handover (CL-55): pubNew commits $119 at t0, anchor refreshes
+        // $120 at t1 > t0; pubNew's stale reveal clears its slot without reverting, while leaving
+        // latestPrices, history, and anchor timestamp completely untouched.
         vm.warp(block.timestamp + 2);
         bytes32 pubNonce = bytes32(uint256(5));
         vm.prank(pubNew);
-        cu.commitPrice(ASSET, keccak256(abi.encodePacked(uint256(120e18), pubNonce)));
+        cu.commitPrice(ASSET, keccak256(abi.encodePacked(uint256(119e18), pubNonce)));
 
         vm.warp(block.timestamp + 100);
         _cuReveal(cu, anchor, 120e18, 6);
         uint256 anchorTs = cu.getLatestPrice(ASSET).lastUpdatedAt;
+        uint256 countBefore = cu.priceUpdateCount(ASSET);
 
         vm.prank(pubNew);
-        cu.updatePrices(ASSET, 120e18, pubNonce);
-        assertEq(cu.getLatestPrice(ASSET).lastUpdatedAt, anchorTs, "lastUpdatedAt must stay monotonic");
-        // Live timestamp and history stampedAt must agree after cross-slot overlap
-        (,, uint256 histStamped) = cu.priceUpdateAt(ASSET, cu.priceUpdateCount(ASSET) - 1);
-        assertEq(histStamped, anchorTs, "history stampedAt must match lastUpdatedAt");
+        cu.updatePrices(ASSET, 119e18, pubNonce);
+        assertEq(cu.getLatestPrice(ASSET).price, 120e18, "stale cross-slot reveal must not overwrite price");
+        assertEq(cu.getLatestPrice(ASSET).lastUpdatedAt, anchorTs, "lastUpdatedAt must stay untouched");
+        assertEq(cu.priceUpdateCount(ASSET), countBefore, "stale reveal must not append history");
 
         // Cancel & restart within the same continuous handoverWindow must NOT expire an in-window commit
         vm.warp(block.timestamp + 2);

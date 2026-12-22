@@ -44,6 +44,8 @@ contract Oracle is HandoverOwnable {
     ///         A feed that prints more rounds than this inside the caller's window needs
     ///         recordPriceResume to be called for the recovery to stay reported.
     uint256 public constant RESUME_LOOKBACK_ROUNDS = 256;
+    /// @notice Maximum allowed per-symbol price staleness period (30 days).
+    uint256 public constant MAX_STALE_PERIOD = 30 days;
     /// @notice How far back a recovery is still looked for when it is recorded in storage (by
     ///         recordPriceResume and by the owner setters). Callers of priceResumedAt may ask for any
     ///         window up to this.
@@ -88,6 +90,10 @@ contract Oracle is HandoverOwnable {
     /// @notice Last acknowledged Chainlink aggregator phase per token symbol. Any proxy phase upgrade
     ///         holds the reaction window open until permissionless recordPriceResume(symbol) runs.
     mapping(string => uint16) public feedPhase;
+    /// @notice Highest observed Chainlink aggregator phase per feed address (initialized on setPriceFeed).
+    mapping(address => uint16) public feedMaxObservedPhase;
+    /// @notice Timestamp at which a same-feed phase upgrade was first observed (bounds pre-upgrade history).
+    mapping(address => mapping(uint16 => uint256)) public feedPhaseObservedAt;
 
     // --- Events ---
     event PriceFeedSet(string indexed tokenSymbol, address indexed priceFeedAddress);
@@ -164,7 +170,23 @@ contract Oracle is HandoverOwnable {
     function recordPriceResume(string memory _tokenSymbol) external {
         _recordRestored(_tokenSymbol, _resumeTime(_tokenSymbol, RESUME_RETENTION));
         if (_priceReadable(_tokenSymbol)) {
-            feedPhase[_tokenSymbol] = _latestPhase(priceFeeds[_tokenSymbol]);
+            AggregatorV3Interface feed = priceFeeds[_tokenSymbol];
+            uint16 phase = _latestPhase(feed);
+            feedPhase[_tokenSymbol] = phase;
+            _observePhase(address(feed), phase);
+        }
+    }
+
+    function _observePhase(address feed, uint16 phase) internal {
+        if (feed == address(0) || phase == 0) return;
+        uint16 maxP = feedMaxObservedPhase[feed];
+        if (maxP == 0) {
+            feedMaxObservedPhase[feed] = phase;
+        } else if (phase > maxP) {
+            feedMaxObservedPhase[feed] = phase;
+            if (feedPhaseObservedAt[feed][phase] == 0) {
+                feedPhaseObservedAt[feed][phase] = block.timestamp;
+            }
         }
     }
 
@@ -345,7 +367,9 @@ contract Oracle is HandoverOwnable {
         AggregatorV3Interface feed = priceFeeds[_tokenSymbol];
         uint256 stalePeriod = priceStalePeriods[_tokenSymbol];
         if (stalePeriod != 0 && address(feed) != address(0)) priceConfigured[_tokenSymbol] = true;
-        feedPhase[_tokenSymbol] = _latestPhase(feed);
+        uint16 curPhase = _latestPhase(feed);
+        feedPhase[_tokenSymbol] = curPhase;
+        _observePhase(address(feed), curPhase);
         FeedEpoch[] storage epochs = feedEpochs[_tokenSymbol];
         uint256 n = epochs.length;
         // Several changes in one block leave one entry: only the last settings are ever read with
@@ -547,6 +571,14 @@ contract Oracle is HandoverOwnable {
 
         (Round memory round, bool ok) = _loadInitialRound(feed, epoch.endRoundId);
         if (!ok) return (0, 0, false);
+        uint16 rPhase = uint16(round.id >> 64);
+        uint16 maxObs = feedMaxObservedPhase[address(feed)];
+        if (maxObs != 0 && rPhase > maxObs) return (0, 0, false);
+        uint256 obsAt = feedPhaseObservedAt[address(feed)][rPhase];
+        if (obsAt != 0) {
+            if (obsAt >= hi) return (0, 0, false);
+            if (obsAt > lo) lo = obsAt;
+        }
 
         // (cursor, hi] is classified; `readable` is the readability of the oldest round seen and
         // `noEarlier` tells that the walk ended because the round before it cannot be had
@@ -723,6 +755,9 @@ contract Oracle is HandoverOwnable {
             _requireGas(g12);
             revert Oracle_IncompatibleFeed();
         }
+        (bool bounded, int256 minAnswer, int256 maxAnswer, bool broken) =
+            _answerBounds(AggregatorV3Interface(_priceFeedAddress));
+        if (broken) revert Oracle_IncompatibleFeed();
         uint256 g13 = gasleft();
         try AggregatorV3Interface(_priceFeedAddress).latestRoundData() returns (
             uint80 roundId, int256 answer, uint256 startedAt, uint256 updatedAt, uint80 answeredInRound
@@ -731,8 +766,9 @@ contract Oracle is HandoverOwnable {
             if (
                 stalePeriod != 0
                     && (
-                        answer <= 0 || startedAt == 0 || startedAt > block.timestamp || answeredInRound < roundId
-                            || updatedAt > block.timestamp || block.timestamp - updatedAt > stalePeriod
+                        !_roundReadable(roundId, answer, startedAt, answeredInRound, bounded, minAnswer, maxAnswer)
+                            || startedAt > block.timestamp || updatedAt == 0 || updatedAt > block.timestamp
+                            || block.timestamp - updatedAt > stalePeriod
                     )
             ) revert Oracle_IncompatibleFeed();
         } catch {
@@ -745,11 +781,17 @@ contract Oracle is HandoverOwnable {
 
     /**
      * @notice Sets the base unit for a token, used in price calculations.
-     * @dev The base unit is the token's value with its native decimals (e.g., 1e18 for ETH, 1e6 for USDC).
+     * @dev Must be a power of 10 in [1, 1e18] (e.g., 1e18 for ETH, 1e6 for USDC).
      * @param _tokenSymbol The symbol of the token (e.g., "ETH").
      * @param _baseUnit The base unit of the token.
      */
     function setBaseUnit(string memory _tokenSymbol, uint256 _baseUnit) external onlyActiveOwner {
+        if (_baseUnit == 0 || _baseUnit > 1e18) revert Oracle_IncompatibleFeed();
+        uint256 tmp = _baseUnit;
+        while (tmp > 1) {
+            if (tmp % 10 != 0) revert Oracle_IncompatibleFeed();
+            tmp /= 10;
+        }
         baseUnits[_tokenSymbol] = _baseUnit;
         emit BaseUnitSet(_tokenSymbol, _baseUnit);
     }
@@ -760,13 +802,18 @@ contract Oracle is HandoverOwnable {
      * @param _uptimeFeedAddress The address of the uptime feed contract.
      */
     function setSequencerUptimeFeed(address _uptimeFeedAddress) external onlyActiveOwner {
-        // Zero disables the check; any other address must be a contract that answers latestRoundData.
+        // Zero disables the check; any other address must be a contract that answers latestRoundData
+        // with a valid Chainlink sequencer status (0 = UP, 1 = DOWN) and non-future startedAt.
         if (_uptimeFeedAddress != address(0)) {
             if (_uptimeFeedAddress.code.length == 0) revert Oracle_InvalidAddress();
             uint256 g14 = gasleft();
             try AggregatorV3Interface(_uptimeFeedAddress).latestRoundData() returns (
-                uint80, int256, uint256, uint256, uint80
-            ) {} catch {
+                uint80, int256 answer, uint256 startedAt, uint256, uint80
+            ) {
+                if ((answer != 0 && answer != 1) || startedAt == 0 || startedAt > block.timestamp) {
+                    revert Oracle_IncompatibleFeed();
+                }
+            } catch {
                 _requireGas(g14);
                 revert Oracle_IncompatibleFeed();
             }
@@ -808,6 +855,7 @@ contract Oracle is HandoverOwnable {
         onlyActiveOwner
         keepsPriceRecovery(_tokenSymbol)
     {
+        if (_stalePeriod > MAX_STALE_PERIOD) revert Oracle_IncompatibleFeed();
         priceStalePeriods[_tokenSymbol] = _stalePeriod;
         emit PriceStalePeriodSetForToken(_tokenSymbol, _stalePeriod);
     }
@@ -847,7 +895,7 @@ contract Oracle is HandoverOwnable {
 
                 // FIX #2: Grace period check after sequencer comes back online
                 // Prices may be stale/manipulated right after sequencer restarts
-                if (sequencerStartedAt == 0) revert PriceIsStale();
+                if (sequencerStartedAt == 0 || sequencerStartedAt > block.timestamp) revert PriceIsStale();
                 uint256 timeSinceUp = block.timestamp - sequencerStartedAt;
                 if (timeSinceUp <= SEQUENCER_GRACE_PERIOD) {
                     revert GracePeriodNotOver();
@@ -869,6 +917,7 @@ contract Oracle is HandoverOwnable {
         ) {
             if (price <= 0) revert ChainlinkOracle_ZeroPrice();
             if (startedAt == 0 || block.timestamp < startedAt) revert PriceIsStale();
+            if (updatedAt == 0 || updatedAt > block.timestamp) revert PriceIsStale();
             if (answeredInRound < roundID) revert PriceIsStale();
             if (block.timestamp - updatedAt > stalePeriod) revert PriceIsStale();
 

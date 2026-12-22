@@ -263,9 +263,12 @@ contract DeployBytestrike_BattleChain is BCScript {
         marketRegistry.grantRole(marketRegistry.MARKET_ADMIN_ROLE(), deployer);
         console.log("MarketRegistry roles granted to deployer");
 
-        // ===== 16. Whitelist deployer as liquidator =====
-        clearingHouse.setWhitelistedLiquidator(deployer, true);
-        console.log("Deployer whitelisted as liquidator");
+        // ===== 16. Whitelist liquidator (must not be ClearingHouse owner; CL-62) =====
+        address liqBot = vm.envOr("LIQUIDATOR_ADDRESS", address(0));
+        if (liqBot != address(0) && liqBot != deployer) {
+            clearingHouse.setWhitelistedLiquidator(liqBot, true);
+            console.log("Liquidator whitelisted:", liqBot);
+        }
 
         // ===== 17. Safe Harbor agreement =====
         // Scope: core protocol contracts only. Mock tokens and oracles are test

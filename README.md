@@ -151,7 +151,7 @@ struct MarketRiskParams {
 **Key State**:
 ```solidity
 mapping(address user => mapping(address token => uint256 shares)) internal _shares; // balances are shares of totalBalances
-mapping(address token => CollateralConfig) public collateralConfigs;
+mapping(address token => CollateralConfig) internal collateralConfigs; // read externally via getConfig(token)
 address public clearinghouse;  // Only caller of deposits, withdrawals and ledger changes (set once)
 address public oracle;         // For collateral price lookup
 ```
@@ -177,12 +177,14 @@ destination received and debits any extra amount the token took from the vault (
 from the withdrawing account:
 ```solidity
 function withdrawFor(...) external returns (uint256 received) {
-    _debit(user, token, amount);
+    // Strict CEI: debit `amount` from user's pre-transfer shares before external transfer, then
+    // update cumulatively from original shares in one pass if a sender-side surcharge increases loss.
+    _writeDebit(user, token, sh0, amount, idx);
     uint256 balanceBefore = IERC20(token).balanceOf(to);
     uint256 vaultBefore = IERC20(token).balanceOf(address(this));
     IERC20(token).safeTransfer(to, amount);
     received = IERC20(token).balanceOf(to) - balanceBefore;
-    // vault lost more than `amount`: the account pays the surcharge too (reverts if it cannot)
+    // vault lost more than `amount`: the account pays the surcharge too in one pass (reverts if it cannot)
 }
 ```
 
@@ -212,7 +214,7 @@ bytes32[] public marketIds;   // every registered id, in registration order (mar
 
 **Access Control** (`AccessControlDefaultAdminRules` + `AccessControlEnumerable`):
 - `addMarket`, `setOracle`, unpausing: `MARKET_ADMIN_ROLE` or `DEFAULT_ADMIN_ROLE`
-- `setMarketParams` (fee, fee router, insurance fund): `PARAM_ADMIN_ROLE` only
+- `setMarketParams`: `PARAM_ADMIN_ROLE` for `feeBps` updates; changing `feeRouter` or `insuranceFund` requires `DEFAULT_ADMIN_ROLE`
 - pausing: `PAUSE_GUARDIAN_ROLE` or `DEFAULT_ADMIN_ROLE`
 - `setClearingHouse` (once) and role administration: `DEFAULT_ADMIN_ROLE` (single holder, delayed two-step transfer)
 
@@ -330,7 +332,7 @@ function authorizedAt(uint256 index) external view returns (address);
 - Receive fees from FeeRouter (`onFeeReceived`) and donations (`donate`); fund it with `donate`, not a plain transfer (owner `sync()` books plain transfers)
 - Receive each market's funding surplus: `ClearingHouse.sweepFundingSurplus` pays it from the vault straight into the fund and books it with `onSurplusReceived`
 - Cover liquidation shortfalls: when a liquidation realizes a loss (or settles funding debt) beyond the account's whole vault balance in the quote token, ClearingHouse pays the uncovered part from the market's fund into the CollateralVault (only what the vault receives counts). It is the only payout the fund makes for losses: there are no funding advances, no liquidation debt and the fund never pays a liquidator
-- Track `totalReceived` / `totalPaid`; payouts are limited to the tracked balance `totalReceived - totalPaid`. `totalPaid` counts what the fund lost (a payout plus any surcharge the token takes from the sender), and `payout` returns the amount it sent, which is less than asked when the surcharge has to fit the balance too
+- Track `totalReceived` / `totalPaid`; payouts are limited to the modular tracked balance `unchecked { totalReceived - totalPaid }`. `totalPaid` counts what the fund lost (a payout plus any surcharge the token takes from the sender), and `payout` returns the amount it sent, which is less than asked when the surcharge has to fit the balance too
 
 **Graceful Degradation**: ClearingHouse sizes every payout by the fund's tracked balance, so an underfunded fund pays what it can rather than reverting. What it cannot pay goes down the shortfall waterfall (see "Liquidation shortfalls"): the unswept funding surplus of the quote token's markets, then a pro-rata cut of every vault balance in the token, then its funding pots once every balance is gone, and only what exceeds all of them is recorded as uncovered. A payout pays less than asked (possibly nothing) only on proof that the payout and its surcharge do not fit what the fund may spend, its tracked balance capped at what it holds (see "Sender-surcharge collateral" for the proofs); tokens sent to the fund directly (a plain transfer, without `donate`, `onFeeReceived` or `onSurplusReceived`) are not part of that and cannot change it until the owner books them with `sync`. A payout whose token transfer fails for any other reason reverts the liquidation rather than socializing what the fund holds, whatever order the token checks things in: the quote token paused, the fund or the vault deny-listed, the vault missing from a permissioned token's allowlist, a minimum transfer, a cooldown or rate limit (transfers or outflow per block), or a per-transfer limit. A limit is crossed in up to three transfers when they can deliver the payout (or, once the payout is shown not to fit, everything that fits); otherwise it reverts, so it never silently cuts what the fund pays. The fund keeps no record of how the token failed before and reads no failure as a shortage except OpenZeppelin 5's `ERC20InsufficientBalance` naming the fund, so no earlier inflow, payout, pause, freeze, cap or zero-transfer behaviour can make a later payout pay less: a plain token pays the whole (or, when the fund holds less than it tracks, everything it holds) or the payout reverts. A balance too small to send anything out of under a sender surcharge (dust: e.g. 1 unit under a flat surcharge of 2, however it arose) pays 0 when the token names the fund short with `ERC20InsufficientBalance` (or when a transfer that goes through, such as a zero move charged a flat surcharge, shows that nothing fits), and the liquidation goes on down the waterfall; otherwise, under any other surcharge token or below a minimum transfer, such a balance reverts the liquidation until anyone donates what it lacks, which is safe and never socializes what the fund holds (see "Sender-surcharge collateral" and "Supported quote tokens"). `totalBadDebt` is a statistic of socialized plus uncovered amounts. A voluntary trade whose realized loss exceeds the trader's vault balance reverts instead of creating a shortfall.
 
@@ -445,8 +447,11 @@ clearingHouse.addMargin(marketId, amount)
 // Deposit quote tokens straight into a position's margin (top-up)
 clearingHouse.depositMargin(marketId, tokenAmount)
 // Works while vault deposits are paused, the caps are full or the quote token is disabled
-// (being retired); reverts if the position's equity after it
-// (margin + min(unrealizedPnL at the index, 0) - funding debt) exceeds IMR * size * index.
+// (being retired); reverts while `wipedOut[token]` is set until reopened. Carried funding debt
+// is paid first from the newly deposited tokens (`payTopUpDebt`); any remaining growth is added to
+// margin and reverts if the position's equity after it (margin + min(unrealizedPnL at the index, 0)
+// - funding debt) exceeds IMR * size * index (unless the top-up solely cured carried funding debt,
+// within at most 1 unit of sub-RAY rounding slack).
 // The index alone bounds it: a mark pushed up for one block cannot enlarge the top-up.
 // While the position's own index cannot be read the top-up stays open (the position cannot be
 // liquidated until the index is back): the bound is then the full notional (100% rate) at the
@@ -580,7 +585,7 @@ Flow:
    again, or closing them first, does.
    The owed units stay in the balance meanwhile, counted as units: no voluntary trade's realized
    loss or fee, no withdrawal and no funding or holding-fee debit ever moves more than the units
-   of the balance beyond them (`_capUnits`, `_spendableUnits`, the withdrawal's unit check), also
+   of the balance beyond them (`_debitCapUnits`, `_spendableUnits`, the withdrawal's unit check), also
    when the balance without them is worth less than the reserved margin (a quote below par, a
    haircut, a socialized cut). A trade whose loss or fee would need them reverts with
    `InsufficientQuoteCollateral` (reduce in smaller steps, or deposit first); funding the bound
@@ -614,10 +619,9 @@ Flow:
    spend: a later penalty (the keeper's share of a later call included), addMargin, a voluntary trade's realized loss, fee or margin
    reservation, a withdrawal, and a funding or holding-fee debit (including the funding debt a
    voluntary close settles) on any position on the same quote token use only the balance without
-   the owed units: the value caps value the balance without them (floored at the reserved margin,
-   so a margin's backing ratio is measured as before), and the units any of these may move are
-   bounded, as units, by the balance less the owed units, so the floor never makes an owed unit
-   spendable. A liquidation's own funding settlement and the debt a partial liquidation pays
+   the owed units: when the un-owed balance value is below reserved margin, per-position un-owed
+   caps are allocated from state-free consumed weights (`_unowedSpend`), bounded by the gross
+   cross-margin cap and by the un-owed balance units, so owed penalty units never become spendable. A liquidation's own funding settlement and the debt a partial liquidation pays
    are held to the same cap. Funding the cap leaves unpaid stays on the position as funding
    debt; only a liquidation that closes the position's side may pay that debt from the owed
    shares (a partial liquidation that would need them reverts with `MustLiquidateMore`, so the
@@ -731,7 +735,7 @@ position.lastFundingReceiveIndex = receiveIndex
 **Paying at par from a balance valued below par.** Funding, the holding fee, funding debt and realized losses are paid in tokens at par, while the balance backs margin at its own rate, min(price, 1) * (1 - haircut). Every value cap on such a debit (the paying position's backed margin plus free collateral) is converted to tokens at that rate, and the margin a debit uses is the nominal margin of the tokens it took: their value at that rate while the balance covers the reserved margin, or tokens * reserved / balance while it does not (so the other positions keep their backing ratio). A debit the cap bounds uses the whole paying margin. Below par or under a haircut a debit therefore lowers the paying margin by less than its par amount, exactly as much as it lowers the balance's value, and a healthy position is not pushed below maintenance by its own funding. The health views replay the same rule.
 
 **Funding pots and claims.** Funding moves through a per-market pot (`fundingPot(marketId)`, in quote token units), never from the insurance fund:
-- A payer's settled debit goes into the pot (its surplus share, owed to the insurance fund, to `fundingSurplus`). A debit rounded up to whole token units credits what it took beyond the debit to the position (`fundingRoundCreditX18`, held in the pot), and the position's next debit, a close or flip paying its funding debt included, is reduced by that credit first. The surplus share is booked in whole units; the fraction of a unit left over stays in the pot and is carried for the market until it adds up to a unit, so settling a position often moves no surplus into the pot.
+- A payer's settled debit goes into the pot (its surplus share, owed to the insurance fund, to `fundingSurplus`). A debit rounded up to whole token units credits what it took beyond the debit to the position (`fundingRoundCreditX18`, held in the pot and tracked in aggregate `roundCreditTotalX18`), and the position's next debit, a close or flip paying its funding debt included, is reduced by that credit first. The surplus share is booked in whole units only from unprotected pot capacity above aggregate rounding credits (`_bookPot`); any unbooked remainder stays carried in `fundingSurplusCarryX18` (and is cancelled when displaced by socialized protected pot inflows).
 - A receiver is paid only from the pot, rounded down to token units; what the pot cannot pay stays the receiver's claim (`fundingClaims(account, marketId)`, quote value 1e18) and is paid at its next settlement (any settlement of the position, a close, or `settleFunding` after the position closed). Payment from a short pot is first come, first served.
 - A position that both owes and is owed (a reversal, or a claim next to new debt) is netted first; only the net amount moves, and netting never credits anyone without tokens.
 - The health views (`isLiquidatable`, `getMarginRatio`) replay the settlement exactly, the pot included, so a pending credit counts only as far as the pot can pay it. The balance is replayed as the vault holds it, in shares at the token's loss index: after a socialized loss every debit burns shares rounded up and every credit mints them rounded down, and the balance is read rounded down, so the views agree with `liquidate` to the unit.
@@ -908,10 +912,11 @@ of the shortest adapter (below). In that window the anchor publisher is bounded:
   from `minTimeInterval` (its reveals are limited by the step interval and the drift cap below, and its
   commitments reach no one else); the commit-reveal delay and expiry still apply;
 - each of its reveals must be within `maxPriceMoveBps` of the current anchor and of the last price
-  (a price revealed by a publisher suspended in the window does not count: the last price revealed by
-  anyone else is used instead, and none if that revealer is suspended too), and, while a publisher
-  revealed within `HANDOVER_PUBLISHER_PRICE_TTL` (1 hour), within half of `maxPriceMoveBps` of the
-  latest non-suspended publisher price;
+  (a price revealed by a publisher that is suspended in the window or has since had its role revoked
+  does not count — checked via `_boundsAnchorStep`: the last price revealed by an active non-suspended
+  publisher is used instead, and none if that revealer is also revoked or suspended), and, while an
+  active non-suspended publisher revealed within `HANDOVER_PUBLISHER_PRICE_TTL` (1 hour), within half
+  of `maxPriceMoveBps` of the latest non-suspended publisher price;
 - the anchor moves at most once per `HANDOVER_ANCHOR_STEP_INTERVAL` (10 minutes, `anchorMovedAt`). A
   reveal at exactly the current anchor (a refresh) does not move it, so it is not a step: it is exempt
   from the interval and does not restart it (only reveals that change the anchor count), so it never
@@ -1537,13 +1542,29 @@ non-privileged seed wallets (`SEED_LONG_PK`, `SEED_SHORT_PK`) from the environme
   trading below $1 are conservatively discounted for margin backing while PnL/funding remain in native
   quote units (operators should quote indices in the market's quote token during sustained depegs).
 - **Versions that go together.** The ClearingHouse calls `CollateralVault.withdrawWithin`,
+  `CollateralVault.accounted`, `CollateralVault.recordIn`, `CollateralVault.quoteOracleRestoredAt`,
   `InsuranceFund.onSurplusReceived` (the funding surplus is paid from the vault straight into the
   fund) and reads the amount `InsuranceFund.payout` returns. Run a ClearingHouse implementation of
-  this revision only against a vault and insurance funds of this revision: against older ones fee
-  pushes stay booked and surplus sweeps revert. The CollateralVault of this revision (share
-  index, `totalBalances`, `socializeLoss`) is a new deployment: its storage differs from the
-  previous vault's. Each fund
+  this revision only against a vault and insurance funds of this revision (`UpgradeClearingHouse.s.sol`
+  preflights vault compatibility): against older ones fee pushes stay booked, wipeout/reopen custody
+  checks revert, and surplus sweeps revert. The CollateralVault of this revision (share
+  index, `totalBalances`, `socializeLoss`, `accounted`, `quoteOracleRestoredAt`) is a fresh deployment:
+  its storage differs from the previous vault's. Each fund
   must authorize the ClearingHouse (constructing the fund with the proxy does it).
+
+### Known Design Trade-Offs & Acknowledged Behaviors
+
+The following edge-case trade-offs were explicitly analyzed during security review and accepted/documented by design:
+
+1. **Post-wipeout FIFO profit haircut ordering (`CL-03`):** During an active quote-token wipeout (`wipedOut[token] == true`), closing winners' realized profits are capped strictly to available recognized vault custody above all liabilities, funding pots, and surplus (`_settleTradePnL`), preserving vault solvency (`T >= L + P + S`) unconditionally. Winners who close earlier receive available liquidity first-come, first-served (FIFO) until custody is exhausted or recapitalized via `coverWipeoutHole`.
+2. **Pre-liquidation vAMM out-of-band spot push & atomic keeper restore (`DR-L033`):** Because `liquidate()` enforces `_checkLiquidationMark` (preventing liquidations at a manipulated off-band mark), a counterparty can temporarily delay a liquidation by pushing the vAMM mark outside the band at market cost, and a whitelisted keeper/arbitrageur can restore the mark toward the index and liquidate. Operators should run automated mark-restoring arbitrage bots alongside whitelisted liquidation keepers.
+3. **Operational governance bound on `CuOracle.updateMaxPriceMoveBps` (`DR-L026`):** `CuOracle` is intentionally decoupled from per-market `liquidationPenaltyBps` (since multiple markets with different risk parameters may read one asset). Operators should keep `maxPriceMoveBps` conservative relative to market `mmrBps - liquidationPenaltyBps` (default 200 bps = 2%).
+4. **Seamless Chainlink aggregator phase upgrade operational workflow (`DR-L028`):** When a Chainlink proxy upgrades its underlying aggregator phase, `Oracle.priceResumedAt` holds the 30-minute liquidation reaction window open and `Oracle.priceLiveSeconds` pauses funding accrual on the unacknowledged phase until anyone calls permissionless `Oracle.recordPriceResume(symbol)` (starting one 30-minute reaction window and resuming funding accrual from observation time). Monitoring/keepers should watch for `LiquidationReactionWindow()` and invoke `recordPriceResume(symbol)`.
+5. **Sub-unit holding-fee precision discard (`CL-27`):** `ClearingHouseLogicBase._holdingFeeGrowth` uses integer floor division over `(rateBpsPerYear * 1e14) * (live - at) / (365 days * 1e18)`. Any sub-wei truncation across sparse updates is bounded below `~3.15e-7` quote units/year per base unit and is accepted as negligible dust.
+
+### Deferred Hardenings Under Ethereum's EIP-170 Contract Size Limit (Glamsterdam / EIP-7907 Outlook)
+
+Core ClearingHouse delegatecall modules (`ClearingHouse`, `ClearingHouseLogic`, `ClearingHouseViews`, `ClearingHouseFunding`, `ClearingHouseLiquidation`) and `CollateralVault` operate close to Ethereum's 24,576-byte runtime bytecode limit (`EIP-170`) and 49,152-byte initcode limit (`EIP-3860`). All Critical, High, and non-acknowledged Medium/Low security invariants are enforced on-chain within those bounds. Lower-severity UX or defensive hardenings that would require additional bytecode or extra module splits — such as pro-rata post-wipeout winner socialization (replacing FIFO `CL-03`), on-chain cross-contract `maxPriceMoveBps` vs `liquidationPenaltyBps` coupling (`DR-L026`), automated on-chain phase-upgrade indexing without a keeper `recordPriceResume` call (`DR-L028`), or higher-precision holding-fee remainder carry (`CL-27`) — are intentionally deferred rather than over-architecting the module layout. Once Ethereum's maximum contract size limit is raised (expected in the upcoming **Glamsterdam** upgrade via **EIP-7907**), these lower-severity enhancements can be incorporated cleanly without additional proxy/delegatecall indirection.
 
 ---
 

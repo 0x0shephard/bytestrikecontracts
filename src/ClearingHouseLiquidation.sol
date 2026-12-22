@@ -291,6 +291,8 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
             )
         );
         if (resumedAt > opensAt) opensAt = resumedAt;
+        uint256 vaultRestored = _probeTime(vault, abi.encodeWithSignature("quoteOracleRestoredAt(address)", quoteToken));
+        if (vaultRestored > opensAt) opensAt = vaultRestored;
         if (opensAt != 0 && block.timestamp < opensAt + LIQUIDATION_REACTION_WINDOW) {
             revert LiquidationReactionWindow();
         }

@@ -96,7 +96,7 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
 
     /// @notice Margin each position received through depositMargin and may not take out again with
     ///         removeMargin (IClearingHouse.MarginLock).
-    /// @dev Mirrored in ClearingHouseLogicBase; written by ClearingHouseViews.lockMarginTopUp.
+    /// @dev Mirrored in ClearingHouseLogicBase; written by ClearingHouseLiquidation.lockMarginTopUp.
     mapping(address account => mapping(bytes32 marketId => MarginLock)) public marginLocks; // slot 20
 
     /// @notice Funding pot per market, in quote-token units: funding actually collected from payers
@@ -131,8 +131,8 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
     /// @dev Raw stored units of protocol liquidation penalty owed; read externally through the
     ///      wipe-out-epoch-scoped liquidationPenaltyOwedUnits(account, marketId) getter.
     mapping(address account => mapping(bytes32 marketId => uint256 units)) internal _owedPenaltyRaw; // slot 27
-    /// @dev Fraction of a token unit of each market's funding surplus share paid but not yet booked to
-    ///      fundingSurplus (it is booked in whole units); held in the pot until it adds up to a unit.
+    /// @dev Unbooked funding surplus carry (1e18 quote value) held in the pot when sub-unit fractions
+    ///      or protected/rounding-credit reserves defer conversion to whole units of fundingSurplus.
     mapping(bytes32 marketId => uint256 valueX18) internal fundingSurplusCarryX18; // slot 28
     /// @dev Deprecated: the keepers holding a deferred share. Never read or written.
     mapping(address account => mapping(address quoteToken => address[] keepers)) internal _deprecatedDeferredKeepers; // slot 29
@@ -263,9 +263,11 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
         if (_handoverFrozen()) revert OwnershipHandoverPending();
     }
 
-    /// @notice Modifier to restrict access to whitelisted liquidators.
+    /// @notice Modifier to restrict access to whitelisted liquidators (blocks frozen outgoing owner).
     modifier onlyWhitelistedLiquidator() {
-        if (!(whitelistedLiquidators[msg.sender])) revert NotWhitelistedLiquidator();
+        if (!whitelistedLiquidators[msg.sender] || (msg.sender == owner() && _handoverFrozen())) {
+            revert NotWhitelistedLiquidator();
+        }
         _;
     }
 
@@ -309,8 +311,8 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
     /// @param _marketRegistry The address of the MarketRegistry contract.
     /// @param admin The address that will receive the default admin role.
     function initialize(address _vault, address _marketRegistry, address admin) external initializer {
-        if (!(_vault != address(0))) revert InvalidVault();
-        if (!(_marketRegistry != address(0))) revert InvalidRegistry();
+        if (_vault == address(0) || _vault.code.length == 0) revert InvalidVault();
+        if (_marketRegistry == address(0) || _marketRegistry.code.length == 0) revert InvalidRegistry();
         if (!(admin != address(0))) revert InvalidAdmin();
 
         __Ownable_init(admin);
@@ -363,16 +365,16 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
     /// @notice Deposits quote tokens and adds them to an open position's margin in one call.
     /// @dev Stays open while ordinary vault deposit pauses, caps, or enabled flag apply, so a fully allocated
     ///      trader can still defend a position (reverts while `wipedOut[token]` is set until reopened).
-    ///      trader can always defend a position. Bounded: the position's equity after the top-up (margin
-    ///      valued at the backing collateral, plus min(unrealized PnL at the index, 0), minus funding
-    ///      debt, as removeMargin measures it) may not exceed its initial margin at the index, so a
-    ///      top-up only restores what the position needs and a mark pushed up for one block cannot
-    ///      enlarge it. While the position's own index cannot be read the top-up stays open, bounded by
-    ///      the full notional at the vAMM's last cached index instead. Profit does not count, so a position in profit but carrying funding debt it
-    ///      cannot pay can still be cured. The amount stays locked in the position (marginLocks):
-    ///      removeMargin does not count it towards the initial margin it must leave, so it is released
-    ///      only as the position is reduced or closed, or spent as the position's margin falls
-    ///      without a size change (funding, fees, a penalty or a surplus draw spend it first).
+    ///      Carried funding debt is paid first from the newly deposited tokens (`payTopUpDebt`); any
+    ///      remaining growth is added to margin and bounded so equity after the top-up (margin valued at
+    ///      the backing collateral, plus min(unrealized PnL at the index, 0), minus funding debt, as
+    ///      removeMargin measures it) does not exceed initial margin at the index (or 100% notional at
+    ///      the vAMM's cached index during an index outage), except when the top-up solely cured
+    ///      carried funding debt (with at most 1 unit sub-RAY rounding slack). The amount stays locked
+    ///      in the position (marginLocks): removeMargin does not count it towards the initial margin it
+    ///      must leave, so it is released only as the position is reduced or closed, or spent as the
+    ///      position's margin falls without a size change (funding, fees, a penalty or a surplus draw
+    ///      spend it first).
     /// @param marketId The market of the position.
     /// @param amount The amount of the market's quote token to deposit, in token units.
     function depositMargin(bytes32 marketId, uint256 amount) external override nonReentrant {
@@ -388,7 +390,7 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
         uint256 received = ICollateralVault(vault).depositForMargin(m.quoteToken, amount, msg.sender);
         // Adds the value of what the balance grew by to the margin, bounds the top-up by the position's
         // shortfall from its initial margin at the index and locks it against removeMargin
-        // (ClearingHouseViews.lockMarginTopUp).
+        // (ClearingHouseLiquidation.lockMarginTopUp).
         uint256 valueX18 = abi.decode(
             _delegateTo(
                 _liquidation,
@@ -1038,9 +1040,10 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
     }
 
     /// @notice Moves a market's booked funding surplus out of the vault to the market's insurance fund.
-    /// @dev Callable by anyone: the amount can only go to the insurance fund, and only surplus that
-    ///      payers have already paid into the vault is booked. Reverts while withdrawals are paused.
-    ///      Runs in ClearingHouseFunding.
+    /// @dev Callable by anyone on lossless quote tokens (reverts `SweepBurnsRevenue()` for non-activeOwner
+    ///      callers on sender-surcharge / fee-burning quote tokens that burn revenue in transit); the
+    ///      amount can only go to the insurance fund, and only surplus payers already paid into the vault
+    ///      is booked. Reverts while withdrawals are paused. Runs in ClearingHouseFunding.
     function sweepFundingSurplus(bytes32 marketId) external nonReentrant {
         _delegateTo(_funding, abi.encodeWithSignature("sweepFundingSurplus(bytes32)", marketId));
     }
@@ -1141,6 +1144,7 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
 
     /// @notice Whitelists an address, allowing it to call liquidation functions.
     function setWhitelistedLiquidator(address liquidator, bool isWhitelisted) external onlyAdmin {
+        if (isWhitelisted && liquidator == owner()) revert InvalidAdmin();
         whitelistedLiquidators[liquidator] = isWhitelisted;
         if (isWhitelisted) _liquidatorRoster().add(liquidator);
         else _liquidatorRoster().remove(liquidator);
@@ -1181,10 +1185,11 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
     }
 
     function _requireHandoverReady() internal view override {
-        if (allowlistManager == owner()) revert InvalidAdmin();
+        if (allowlistManager == owner() || whitelistedLiquidators[owner()]) revert InvalidAdmin();
     }
 
-    /// @notice Turns allowlist enforcement on or off for all trader functions.
+    /// @notice Turns allowlist enforcement on or off for risk-increasing trader entries (`openPosition`
+    ///         and non-exempt `deposit`; exits and margin management stay open).
     function setAllowlistEnforced(bool enforced) external onlyAdmin {
         allowlistEnforced = enforced;
         emit AllowlistEnforcementUpdated(enforced);
@@ -1308,7 +1313,8 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
 
     /// @notice Pushes trade fees and liquidation penalty shares that stayed booked in the vault to
     ///         their fee router, which splits them.
-    /// @dev Callable by anyone: the amounts can only go to the router. Each ledger is pushed on its
+    /// @dev Callable by anyone on lossless quote tokens; on sender-surcharge / fee-burning quote tokens
+    ///      that burn revenue in transit, non-activeOwner callers revert with `SweepBurnsRevenue()`.
     ///      own, so one that fails (kept booked, FeeSweepFailed) cannot hold back the other; reverts,
     ///      keeping both booked, when nothing moved and a push failed (e.g. withdrawals of the token
     ///      paused). With a quote token

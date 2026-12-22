@@ -44,9 +44,8 @@ contract CollateralVault is ICollateralVault, IBudgetedSender, AdminHandoverRule
     mapping(address token => CollateralConfig) internal collateralConfigs;
     /// @dev Per-user shares of each token held in the vault. A balance is shares * lossIndex / 1e27,
     ///      rounded down (balanceOf); a credit mints shares rounded down and a debit burns them rounded
-    ///      up (all of them when the balance left would be 0), so no holder is ever left with shares
-    ///      share-index reductions or sub-RAY credits can leave dust shares that round to 0 balance
-    ///      (clearable via burnDust).
+    ///      up (all of them when the balance left would be 0); share-index reductions or sub-RAY credits
+    ///      can leave dust shares that round to 0 balance (clearable via burnDust).
     mapping(address user => mapping(address token => uint256 shares)) internal _shares;
     /// @notice List of registered collateral token addresses for iteration in views.
     address[] public registeredTokens;
@@ -102,6 +101,9 @@ contract CollateralVault is ICollateralVault, IBudgetedSender, AdminHandoverRule
     bytes32 public constant VAULT_ADMIN_ROLE = keccak256("VAULT_ADMIN_ROLE");
     /// @notice Accounted custody per token (tracks deposits, CH-recorded inflows, and withdrawals; excludes raw transfers).
     mapping(address token => uint256 amount) public accounted;
+    /// @notice Latest timestamp at which a token's quote price transitioned from unreadable to readable
+    ///         via setOracle or registerCollateral/setCollateralParams (probed by ClearingHouse liquidation window).
+    mapping(address token => uint256 restoredAt) public quoteOracleRestoredAt;
 
     /// @dev Allow DEFAULT_ADMIN_ROLE or VAULT_ADMIN_ROLE.
     modifier onlyAllowed() {
@@ -206,11 +208,19 @@ contract CollateralVault is ICollateralVault, IBudgetedSender, AdminHandoverRule
     function setOracle(address _oracle) external onlyAllowed override {
         require(_oracle != address(0), "CV: oracle=0");
         require(_oracle.code.length > 0, "CV: oracle cannot price");
+        address oldOracle = oracle;
         uint256 n = registeredTokens.length;
         for (uint256 i = 0; i < n; i++) {
             address t = registeredTokens[i];
-            if (_liability(t) == 0) continue;
-            _requirePrice(_oracle, collateralConfigs[t].oracleSymbol);
+            string memory sym = collateralConfigs[t].oracleSymbol;
+            if (_liability(t) != 0) _requirePrice(_oracle, sym);
+            if (oldOracle != address(0)) {
+                (bool oldOk, uint256 oldPx) = _tryPrice(oldOracle, sym);
+                if (!oldOk || oldPx == 0) {
+                    (bool newOk, uint256 newPx) = _tryPrice(_oracle, sym);
+                    if (newOk && newPx > 0) quoteOracleRestoredAt[t] = block.timestamp;
+                }
+            }
         }
         oracle = _oracle;
         emit OracleSet(_oracle);
@@ -285,6 +295,16 @@ contract CollateralVault is ICollateralVault, IBudgetedSender, AdminHandoverRule
         } else {
             dp = slot.depositPaused;
             wp = slot.withdrawPaused;
+            if (
+                oracle != address(0)
+                    && keccak256(bytes(slot.oracleSymbol)) != keccak256(bytes(cfg.oracleSymbol))
+            ) {
+                (bool oldOk, uint256 oldPx) = _tryPrice(oracle, slot.oracleSymbol);
+                if (!oldOk || oldPx == 0) {
+                    (bool newOk, uint256 newPx) = _tryPrice(oracle, cfg.oracleSymbol);
+                    if (newOk && newPx > 0) quoteOracleRestoredAt[cfg.token] = block.timestamp;
+                }
+            }
         }
         slot.token = cfg.token;
         slot.baseUnit = cfg.baseUnit;

@@ -77,8 +77,8 @@ interface IInsuranceFund {
     function isAuthorized(address caller) external view returns (bool);
 
     /// @notice Raw quote token balance held by the fund.
-    /// @dev Can exceed the payable amount (`totalReceived() - totalPaid()`) after a plain transfer;
-    /// size payouts by the tracked balance, not by this value.
+    /// @dev Can exceed the payable tracked balance (computed via modular `unchecked { totalReceived() - totalPaid() }`)
+    ///      after a plain transfer; size payouts by that modular tracked balance, not by raw balance().
     function balance() external view returns (uint256);
 
     /// @notice Cumulative accounting: total fees and donations received.

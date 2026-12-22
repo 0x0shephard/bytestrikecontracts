@@ -164,7 +164,8 @@ contract ClearingHouseFunding is ClearingHouseLogicBase {
     ///      pays no debt (a further round needs an episode ended or a debt paid in the round before,
     ///      bounded by the active markets), so no healthy position the mode covers is left with its
     ///      episode open. A public settlement (mode 2) must change nothing
-    ///      ClearingHouseViews.settledMargin does not replay: one retry, no episode ended before it.
+    ///      ClearingHouseViews.settledMargin does not replay: up to `n + 2` fixpoint debt-retry rounds,
+    ///      with no episode ended before them.
     ///      It always resets a healthy `marketId`'s running penalty total (the view never reads it),
     ///      but collects the owed share only once no market on the quote token carries funding debt,
     ///      and only from free collateral, up to what the loss room allows
@@ -467,6 +468,7 @@ contract ClearingHouseFunding is ClearingHouseLogicBase {
         // The liquidation fill bound is index * (1 -/+ (mmr - penalty)): the gap must stay below 100%
         // for the long-side floor price to be positive (liquidationFill divides by it).
         if (!(mmrBps < BPS_DENOMINATOR + liquidationPenaltyBps)) revert InvalidLiquidationPriceBand();
+        if (minPositionSize > type(uint128).max) revert InvalidRiskParams();
         if (!(minPositionSize <= maxPositionSize || maxPositionSize == 0)) revert MinExceedsMax();
         // A liquidation inside the band must leave a position at the maintenance threshold enough
         // margin to fund the penalty: band + penalty <= mmr. An unset band is capped by the getter
@@ -502,8 +504,8 @@ contract ClearingHouseFunding is ClearingHouseLogicBase {
     ///      Delegatecall target of ClearingHouse.setOpenInterestCaps (owner only).
     function setOpenInterestCaps(bytes32 marketId, uint128 maxGrossOI, uint128 maxNetOI) external {
         if (!(_readMarket(marketId).vamm != address(0))) revert MarketNotFound();
-        // Net OI can be pushed past its cap by building both sides and then closing one, so the
-        // gross cap is the hard bound and a net cap is only accepted alongside one.
+        // Net OI can be pushed past its cap by building both sides and then closing one, so net OI
+        // caps pair with a non-zero gross OI cap (which still permits toward-index arbitrage trades).
         if (maxNetOI != 0 && (maxGrossOI == 0 || maxNetOI > maxGrossOI)) revert InvalidOpenInterestCaps();
 
         openInterestCaps[marketId] = IClearingHouse.OpenInterestCaps({maxGrossOI: maxGrossOI, maxNetOI: maxNetOI});
@@ -567,7 +569,9 @@ contract ClearingHouseFunding is ClearingHouseLogicBase {
 
     /// @notice Pushes trade fees and liquidation penalty shares that stayed booked in the vault to
     ///         their fee router, which splits them.
-    /// @dev Delegatecall target of ClearingHouse.sweepFees (which holds the reentrancy guard). Callable
+    /// @dev Delegatecall target of ClearingHouse.sweepFees (which holds the reentrancy guard).
+    ///      Permissionless on lossless quote tokens; non-activeOwner callers revert `SweepBurnsRevenue()`
+    ///      when transit loss exceeds received tokens on sender-surcharge / fee-burning tokens. Callable
     ///      by anyone: the amounts can only go to the router. A socialized cut of the router's vault
     ///      balance is shared pro rata by the ledgers it cut (_livePending, _bookPending). With a quote
     ///      token that takes a surcharge from the sender, the part of the booked amount the surcharge

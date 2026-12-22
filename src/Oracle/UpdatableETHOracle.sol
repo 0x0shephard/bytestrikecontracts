@@ -165,8 +165,8 @@ contract UpdatableETHOracle is IOracle, IOracleHistory, IIndexSource, HandoverOw
         return (u.at, u.price, u.readableUntil);
     }
 
-    /// @dev Lists a price. A second one in the same second replaces the first, which no reader could
-    ///      see, so each listed price was current from its own second on.
+    /// @dev Lists a price. A second update in the same second replaces the history entry for
+    ///      subsequent funding intervals (live `getPrice()` serves whichever price was current for each tx).
     function _recordPriceUpdate(uint256 price) internal {
         uint64 until = uint64(block.timestamp + maxAge);
         uint256 n = _priceUpdates.length;

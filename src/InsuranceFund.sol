@@ -78,6 +78,7 @@ contract InsuranceFund is IInsuranceFund, IBudgetedSender, HandoverOwnable, Reen
     /// @dev Uses pull-pattern: verifies actual token balance increase to prevent spoofed accounting.
     function onFeeReceived(uint256 amount) external override nonReentrant {
         require(_routers[msg.sender], "IF: not router");
+        require(!(msg.sender == owner() && _handoverFrozen()), "IF: handover pending");
         require(amount > 0, "IF: amount=0");
         
         // Pull-pattern: verify tokens were actually transferred by checking balance delta
@@ -112,6 +113,7 @@ contract InsuranceFund is IInsuranceFund, IBudgetedSender, HandoverOwnable, Reen
     ///      until the fund is topped up (see the README's supported quote tokens).
     function payout(address to, uint256 amount) external override nonReentrant returns (uint256 paid) {
         require(_authorized.contains(msg.sender), "IF: not authorized");
+        require(!(msg.sender == owner() && _handoverFrozen()), "IF: handover pending");
         require(to != address(0), "IF: to=0");
         require(amount > 0, "IF: amount=0");
         uint256 budget = _tracked();
@@ -197,6 +199,7 @@ contract InsuranceFund is IInsuranceFund, IBudgetedSender, HandoverOwnable, Reen
     ///      `amount`: other plain transfers stay untracked until the owner's `sync`.
     function onSurplusReceived(uint256 amount) external override nonReentrant returns (uint256 booked) {
         require(_authorized.contains(msg.sender), "IF: not authorized");
+        require(!(msg.sender == owner() && _handoverFrozen()), "IF: handover pending");
         uint256 tokenBalance = IERC20(_quoteToken).balanceOf(address(this));
         uint256 tracked = _tracked();
         if (amount > 0 && tokenBalance > tracked) {
@@ -297,6 +300,11 @@ contract InsuranceFund is IInsuranceFund, IBudgetedSender, HandoverOwnable, Reen
     /// @inheritdoc IInsuranceFund
     function totalPaid() external view override returns (uint256) {
         return _totalPaid;
+    }
+
+    function _requireHandoverReady() internal view override {
+        address currentOwner = owner();
+        require(!_authorized.contains(currentOwner) && !_routers[currentOwner], "IF: owner has role");
     }
 
     /// @notice Disabled: renouncing would permanently remove authorization and fee-router authority.

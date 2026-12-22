@@ -239,9 +239,12 @@ contract AuditFixesPart2KeyCutoverTest is BaseTest {
         collateralOracle.transferOwnership(deployer);
         vm.stopPrank();
         // the anchor publisher is recorded in the snapshot, so it is recorded again
+        string memory pinsPath = string.concat(SNAPSHOT_PATH, ".pins");
+        vm.setEnv("CUTOVER_HANDOVER_PINS", pinsPath);
         {
             CutoverBase.Config memory cfg = cutover.loadConfig(address(0));
             cutover.writeSnapshot(cutover.stateSnapshot(cfg, cutover.cutoverTargets(cfg)), SNAPSHOT_PATH);
+            cutover.recordHandoverPins(cfg);
         }
         vm.setEnv("MAIN_ADMIN_MULTISIG", vm.toString(deployer));
         vm.setEnv("ORACLE_ADMIN_MULTISIG", vm.toString(deployer));
@@ -251,6 +254,7 @@ contract AuditFixesPart2KeyCutoverTest is BaseTest {
         _warpPastAdminDelay();
 
         new AcceptMultisigOwnership().run();
+        vm.removeFile(pinsPath);
 
         // Finding 87: a contract address left out of the environment stops the scripts, with no
         // fallback address on another chain, and so does a missing OLD_ADMIN for the verifier

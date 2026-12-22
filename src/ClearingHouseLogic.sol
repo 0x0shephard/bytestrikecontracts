@@ -34,7 +34,7 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
     }
 
     /// @dev Forwards the functions that live in ClearingHouseViews (the views, fillOpen, removeMargin,
-    ///      lockMarginTopUp and the open-interest and close-fill checks). Reached only through ClearingHouse's delegatecall, so the second
+    ///      and the open-interest and close-fill checks). Reached only through ClearingHouse's delegatecall, so the second
     ///      delegatecall keeps ClearingHouse's storage, msg.sender and address(this).
     fallback() external {
         address target = _views;
@@ -150,10 +150,10 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
         // A voluntary trade's realized loss is paid only up to the position's margin plus the account's
         // free collateral, the same cap as a funding debit, so it never takes the collateral that
         // backs the account's other positions, and never more than the balance's units beyond the
-        // protocol penalty share units still owed on the quote token (_capUnits), which stay in the
+        // protocol penalty share units still owed on the quote token (_debitCapUnits), which stay in the
         // balance until their episode ends; a larger loss reverts. Taken before the position changes
         // (a full close drops the market from the reserved total, which would count its margin twice). The cap bounds what the balance keeps
-        // (_capUnits), as in _chargeFunding. The realized loss uses the nominal margin of the value
+        // (_debitCapUnits), as in _chargeFunding. The realized loss uses the nominal margin of the value
         // the debit removed from the balance (_marginUsed), not its par amount.
         uint256 lossCapUnits = type(uint256).max;
         uint256 lossMargin;
@@ -513,12 +513,12 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
     /// from the account's whole balance in the quote token, and the part the balance cannot pay,
     /// less the surplus share (dropped), goes through the shortfall waterfall into the market's
     /// pot (_coverShortfall with toPot). What is paid goes into the pot, the surplus share last.
-    /// The voluntary cap bounds what the balance keeps (_capUnits), as in _chargeFunding, and never
+    /// The voluntary cap bounds what the balance keeps (_debitCapUnits), as in _chargeFunding, and never
     /// lets the owed penalty share units leave; only a liquidation's settlement may spend them.
     /// As in _chargeToPot, the position's funding rounding credit is taken off the debt first (the
     /// surplus share it covers is booked out of the pot, which holds the credit's units), what the
-    /// debt's rounding up takes beyond it becomes the credit, and the surplus share's fraction of a
-    /// unit is carried for the market (_bookSurplus).
+    /// debt's rounding up takes beyond it becomes the credit, and unbooked surplus is carried for
+    /// the market (_bookPot).
     /// Returns the nominal margin a voluntary close or flip used to pay the debt (_marginUsed, on the
     /// value the debit removed), which a flip cuts from the margin it keeps.
     function _settleFundingDebt(

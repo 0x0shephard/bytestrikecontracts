@@ -47,10 +47,11 @@ contract FundInsuranceFund is Script {
         uint256 ifBalance = IERC20(MOCK_USDC).balanceOf(INSURANCE_FUND);
         console.log("");
         console.log("InsuranceFund balance:", ifBalance);
-        console.log(
-            "InsuranceFund tracked balance:",
-            IInsuranceFund(INSURANCE_FUND).totalReceived() - IInsuranceFund(INSURANCE_FUND).totalPaid()
-        );
+        uint256 tracked;
+        unchecked {
+            tracked = IInsuranceFund(INSURANCE_FUND).totalReceived() - IInsuranceFund(INSURANCE_FUND).totalPaid();
+        }
+        console.log("InsuranceFund tracked balance:", tracked);
         console.log("");
         console.log("=========================================");
         console.log("  FUNDING COMPLETE");

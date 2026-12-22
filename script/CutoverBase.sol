@@ -440,7 +440,9 @@ abstract contract CutoverBase is Script {
         c.snapshotPath = vm.envOr(
             "CUTOVER_SNAPSHOT", string.concat("deployments/cutover-snapshot-", vm.toString(block.chainid), ".json")
         );
-        c.handoverPinsPath = vm.envOr("CUTOVER_HANDOVER_PINS", string(""));
+        c.handoverPinsPath = vm.envOr(
+            "CUTOVER_HANDOVER_PINS", string.concat("deployments/cutover-pins-", vm.toString(block.chainid), ".json")
+        );
         // Read as optional so a missing pin is reported by name (_requireExpectedImplementations)
         ImplementationPins memory p = c.pins;
         p.chImpl = vm.envOr("EXPECT_CH_IMPL", address(0));
@@ -1185,11 +1187,21 @@ abstract contract CutoverBase is Script {
                 n,
                 string.concat("Index oracle ", vm.toString(t.oracles[i])),
                 keccak256(
-                    abi.encode(_registryOf(t.oracles[i]), indexPublisherOf(t.oracles[i]), _registeredFlags(t.oracles[i], assets))
+                    abi.encode(
+                        _registryOf(t.oracles[i]),
+                        indexPublisherOf(t.oracles[i]),
+                        _registeredFlags(t.oracles[i], assets),
+                        _maxAgeOf(t.oracles[i])
+                    )
                 )
             );
         }
         return n;
+    }
+
+    function _maxAgeOf(address target) private view returns (uint256) {
+        (bool ok, bytes memory ret) = target.staticcall(abi.encodeWithSignature("maxAge()"));
+        return ok && ret.length >= 32 ? abi.decode(ret, (uint256)) : 0;
     }
 
     function _cuOracleHash(address cuOracle, address publisher, bytes32[] memory assets)
@@ -1420,9 +1432,7 @@ abstract contract CutoverBase is Script {
 
     function _ownablePin(address target) private view returns (HandoverPin memory p) {
         p.target = target;
-        try ICutoverHandover(target).handoverNonce() returns (uint96 nonce) {
-            p.nonce = nonce;
-        } catch {}
+        p.nonce = ICutoverHandover(target).handoverNonce();
     }
 
     function _adminPin(address target) private view returns (HandoverPin memory p) {
@@ -1475,6 +1485,7 @@ abstract contract CutoverBase is Script {
         );
         pins = new HandoverPin[](n);
         for (uint256 i = 0; i < n; i++) {
+            require(nonces[i] <= type(uint96).max && schedules[i] <= type(uint48).max, "handover pin overflow");
             pins[i] = HandoverPin({
                 target: targets[i],
                 isAdmin: isAdmins[i],

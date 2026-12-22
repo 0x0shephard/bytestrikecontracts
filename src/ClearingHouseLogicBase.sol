@@ -878,9 +878,8 @@ abstract contract ClearingHouseLogicBase {
     ///      debit's rounding takes beyond it becomes the credit (_roundingExcessX18). The surplus share
     ///      the credit covers is booked to fundingSurplus out of the pot. So repeated settlements of a
     ///      position take the round-up once in total, and no caller can charge it once per call.
-    ///      The surplus share is booked in whole units; the fraction of a unit below that stays in the
-    ///      pot and is carried for the market (_bookSurplus), so repeated settlements do not move a
-    ///      unit of surplus into the pot each.
+    ///      The surplus share is booked in whole units from unprotected pot capacity above aggregate
+    ///      rounding credits; unbooked surplus stays carried for the market (_bookPot).
     /// @dev State-free consumed-weight un-owed debit cap (Slot 34 _unowedSpend.marginSpent = x_i)
     ///      with gross cross-margin bound: u_i = max(m_i - x_i, 0) references nothing external, so
     ///      owed increases, lossIndex cuts, depegs, or sibling closes can never make it stale.
@@ -1132,10 +1131,10 @@ abstract contract ClearingHouseLogicBase {
         return _vaultBalance(account, quoteToken) - before;
     }
 
-    /// @dev Converts realized PnL or funding (1e18 quote value) to quote-token units at a fixed
-    /// rate of one whole token (`baseUnit`, i.e. 10**decimals) per 1e18 of quote value, independent
-    /// of the live quote-token oracle. Profits round down, losses round up.
-    /// Fees and penalties keep using the live oracle price; margin valuation uses it capped at par.
+    /// @dev Converts realized PnL, funding, trade fees, and liquidation penalties (1e18 quote value)
+    ///      to quote-token units at a fixed rate of one whole token (`baseUnit`, i.e. 10**decimals) per
+    ///      1e18 of quote value, independent of the live quote-token oracle. Profits round down, losses,
+    ///      fees, and penalties round up. Margin valuation uses the live oracle price capped at par.
     function _pnlToQuoteUnits(uint256 amountX18, address quoteToken, bool roundUp) internal view returns (uint256) {
         if (amountX18 == 0) return 0;
         uint256 baseUnit = _baseUnitOf(quoteToken);
@@ -1247,7 +1246,7 @@ abstract contract ClearingHouseLogicBase {
 
     /// @dev Value of the account's balance in `quoteToken` without the penalty share units it still
     ///      owes on the token (_owedUnits), above the margin reserved on it
-    ///      (ClearingHouseViews.unowedFreeValue).
+    ///      (ClearingHouseLiquidation.unowedFreeValue).
     function _unowedFreeValue(address account, address quoteToken, bytes32 marketId) internal view returns (uint256) {
         uint256 balance = _vaultBalance(account, quoteToken);
         uint256 owed = _owedUnits(account, quoteToken, marketId);

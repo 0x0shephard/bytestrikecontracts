@@ -116,7 +116,8 @@ contract AcceptMultisigOwnership is CutoverBase {
         Config memory c = loadConfig(address(0));
         if (c.oracleAdmin == address(0)) c.oracleAdmin = c.mainAdmin;
         c.snapshot = readSnapshot(c.snapshotPath);
-        if (bytes(c.handoverPinsPath).length != 0) c.handoverPins = readHandoverPins(c.handoverPinsPath);
+        require(bytes(c.handoverPinsPath).length != 0, "CUTOVER_HANDOVER_PINS required");
+        c.handoverPins = readHandoverPins(c.handoverPinsPath);
         execute(c);
     }
 

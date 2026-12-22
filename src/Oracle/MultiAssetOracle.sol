@@ -212,8 +212,9 @@ contract MultiAssetOracle is HandoverOwnable {
         }
     }
 
-    /// @dev Lists a price. A second one in the same second (also within one batch) replaces the
-    ///      first, which no reader could see, so each listed price was current from its own second on.
+    /// @dev Lists a price. A second update in the same second (also within one batch) replaces the
+    ///      history entry for subsequent funding intervals (live `getPrice()` serves whichever price was
+    ///      current for each tx).
     function _recordPriceUpdate(bytes32 assetId, uint256 price) internal {
         PriceUpdate[] storage list = _priceUpdates[assetId];
         uint256 n = list.length;

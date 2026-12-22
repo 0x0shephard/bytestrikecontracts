@@ -191,7 +191,7 @@ contract CuOracle is HandoverOwnable {
     uint256 public constant HANDOVER_ANCHOR_STEP_INTERVAL = 10 minutes;
     /// @notice Default maxHandoverDriftBps: 50% either way over one handover window, far beyond a realistic
     ///         weekly move of GPU rental rates. A window runs until the acceptance plus any cooldown (7 days
-    ///         from a cancelled transfer's start); an owner in a cooldown can start and cancel another
+    ///         from the latest cancellation); an owner in a cooldown can start and cancel another
     ///         transfer, which extends it, but the window keeps its index, so the cap still counts from the
     ///         original window-start anchor and the extension never widens the anchor publisher's range.
     uint256 public constant DEFAULT_MAX_HANDOVER_DRIFT_BPS = 5_000;
@@ -528,19 +528,23 @@ contract CuOracle is HandoverOwnable {
             revert InvalidPrice();
         }
 
-        // A publisher can only reach this point with its own commitment, so the anchor moves only on a
-        // price an anchor setter itself chose to publish (its own commitment, or, outside a handover
-        // window, a publisher's it reveals). In a handover window the anchor setter is the anchor
-        // publisher alone, revealing from its own slot, and _checkHandoverAnchorStep bounds it.
+        // Only publish if this commit is at least as recent as the latest published commit; a stale
+        // cross-slot reveal (commitTime < prevTime) still clears its slot (and updates publisher
+        // half-band state on a non-suspended publisher reveal) without overwriting live price,
+        // reference price, history, or handover anchor step state.
+        bool publish = commitTime >= prevTime;
         if (anchorSlot) {
-            _checkHandoverAnchorStep(_assetId, _price);
+            if (publish) _checkHandoverAnchorStep(_assetId, _price);
             delete _anchorCommits[_assetId].commit;
             delete _anchorCommits[_assetId].committedAt;
+            if (commitTime > _lastAnchorCommitTime[_assetId]) _lastAnchorCommitTime[_assetId] = commitTime;
         } else {
             if (senderSetsAnchor) {
-                ownerAnchorPrices[_assetId] = _price;
-                anchorMovedAt[_assetId] = block.timestamp;
-                delete _lastPublisherPrices[_assetId];
+                if (publish) {
+                    ownerAnchorPrices[_assetId] = _price;
+                    anchorMovedAt[_assetId] = block.timestamp;
+                    delete _lastPublisherPrices[_assetId];
+                }
             } else {
                 _checkPriceMove(latestPrices[_assetId].price, _price, maxPriceMoveBps);
                 _checkPriceMove(ownerAnchorPrices[_assetId], _price, maxPriceMoveBps);
@@ -553,30 +557,24 @@ contract CuOracle is HandoverOwnable {
             delete commitOwners[_assetId];
             delete commitTimestamps[_assetId];
             delete slotTimestamps[_assetId];
-        }
-
-        // The markets reading the asset accrue funding up to now at the price being replaced, before
-        // the new one becomes visible. Record the same monotonic updatedAt in both history and live state
-        // so adapter readability and priceUpdateAt().readableUntil always agree.
-        uint256 updatedAt = commitTime > prevTime ? commitTime : prevTime;
-        _notifyPublish(_assetId);
-        _recordPriceUpdate(_assetId, _price, updatedAt);
-        _priceFromAnchorSlot[_assetId] = anchorSlot;
-        if (!_suspendedInWindow(msg.sender)) _referencePrices[_assetId] = ReferencePrice(_price, msg.sender);
-
-        if (anchorSlot) {
-            if (commitTime > _lastAnchorCommitTime[_assetId]) _lastAnchorCommitTime[_assetId] = commitTime;
-        } else {
             if (commitTime > _lastPublisherCommitTime[_assetId]) _lastPublisherCommitTime[_assetId] = commitTime;
         }
 
-        // Update the price using monotonic commit time (when price was observed, never moving backwards)
+        if (!publish) return;
+
+        // The markets reading the asset accrue funding up to now at the price being replaced, before
+        // the new one becomes visible.
+        _notifyPublish(_assetId);
+        _recordPriceUpdate(_assetId, _price, commitTime);
+        _priceFromAnchorSlot[_assetId] = anchorSlot;
+        if (!_suspendedInWindow(msg.sender)) _referencePrices[_assetId] = ReferencePrice(_price, msg.sender);
+
         latestPrices[_assetId] = PriceData({
             price: _price,
-            lastUpdatedAt: updatedAt
+            lastUpdatedAt: commitTime
         });
 
-        emit PriceUpdated(_assetId, _price, updatedAt);
+        emit PriceUpdated(_assetId, _price, commitTime);
     }
 
     /**
@@ -837,8 +835,8 @@ contract CuOracle is HandoverOwnable {
     }
 
     /**
-     * @dev Lists a reveal. A second reveal in the same second replaces the first, which no reader
-     * could see, so each listed price was current for readers from its own second on.
+     * @dev Lists a reveal. A second reveal in the same second replaces the history entry for subsequent
+     *      funding intervals (live `getPrice()` serves whichever price was current for each tx).
      */
     function _recordPriceUpdate(bytes32 _assetId, uint256 _price, uint256 _stampedAt) internal {
         PriceUpdate[] storage list = _priceUpdates[_assetId];
@@ -879,8 +877,9 @@ contract CuOracle is HandoverOwnable {
     /**
      * @dev Bounds an anchor publisher reveal in a handover window, then moves the anchor:
      * - within maxPriceMoveBps of the current anchor and of the last price (the publishers' band), where a
-     *   price revealed by a publisher suspended in the window does not count: the last price revealed by
-     *   anyone else is used, and none if its revealer is suspended too;
+     *   price revealed by a publisher suspended in the window or whose role was revoked does not count:
+     *   the last price revealed by an active non-suspended publisher is used (checked via `_boundsAnchorStep`),
+     *   and none if that revealer is also revoked or suspended;
      * - while a publisher revealed within HANDOVER_PUBLISHER_PRICE_TTL, within half of maxPriceMoveBps of
      *   the latest publisher price. A publisher reveals within the band of the anchor, so the anchor
      *   publisher can still follow the publishers' price in full steps of maxPriceMoveBps (one per
@@ -896,9 +895,9 @@ contract CuOracle is HandoverOwnable {
      *   delay, the handoverPriceBound() commitment age, the last-price band and the half-band rule above;
      * - within maxHandoverDriftBps of the anchor at the start of the window, which caps what the anchor
      *   publisher can do with no publisher revealing at all.
-     * A price revealed by a publisher suspended in the window (suspendPublisher) counts neither as the last
-     * price nor for the half-band rule (and does not replace an earlier publisher price there): the anchor
-     * publisher is then bounded as with a silent publisher, so it can step a full band per interval.
+     * A price revealed by a publisher that is suspended in the window (suspendPublisher) or has since had
+     * its role revoked (`!allowedRoles[p]`) counts neither as the last price nor for the half-band rule:
+     * the anchor publisher is then bounded as with a silent publisher, so it can step a full band per interval.
      */
     function _boundsAnchorStep(address p) internal view returns (bool) {
         return allowedRoles[p] && !_suspendedInWindow(p);

@@ -2,7 +2,7 @@
 pragma solidity 0.8.28;
 
 import {console} from "forge-std/console.sol";
-import {CutoverBase, ICutoverIndexPublisher} from "./CutoverBase.sol";
+import {CutoverBase, ICutoverIndexPublisher, ICutoverPendingOwner} from "./CutoverBase.sol";
 
 interface IAccessControlled {
     function DEFAULT_ADMIN_ROLE() external view returns (bytes32);
@@ -365,6 +365,14 @@ contract MultisigKeyCutover is CutoverBase {
         Targets memory t = cutoverTargets(c);
         requireConsistent(c, t);
         pins = collectHandoverPins(c, t);
+        for (uint256 i = 0; i < pins.length; i++) {
+            if (pins[i].isAdmin) {
+                require(pins[i].pendingAdmin != address(0) && pins[i].schedule != 0, "admin handover not pending");
+            } else {
+                require(pins[i].nonce != 0, "ownable handover nonce zero");
+                require(ICutoverPendingOwner(pins[i].target).pendingOwner() != address(0), "ownable handover not pending");
+            }
+        }
         if (bytes(c.handoverPinsPath).length != 0) {
             writeHandoverPins(pins, c.handoverPinsPath);
         }

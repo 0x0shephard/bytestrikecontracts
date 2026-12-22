@@ -157,21 +157,19 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
     ///      ClearingHouse.delegateView). `margin` is the margin valued at the backing collateral
     ///      (margin * value / reserved when the quote balance is worth less than the reserved margin),
     ///      minus the funding debt left (finding 59).
-    ///      When the position has nothing to settle and is the account's only one, or its funding
-    ///      cannot be settled now (quote or own index oracle down), nothing is replayed: `margin` is
-    ///      the backed margin plus pending funding (a credit counted only up to the market's pot, net
-    ///      of the holding fee) minus carried debt, and debt is left only if the position carries
-    ///      debt that cannot be settled.
+    ///      When the quote oracle is down, a position with nonzero balance and reserved margin fails
+    ///      closed (reverting via `_backedMargin` valuation); with zero balance or zero reserved margin
+    ///      it returns backed margin plus unsettled pending funding (capped by `_payablePotUnits` on
+    ///      credit, net of holding fee) minus carried debt.
     ///      Otherwise replays settleAccountFunding over the account's markets on the same quote token,
     ///      in the same order and with the same rules (ClearingHouseFunding._settleFundingInternal),
     ///      leaving out the markets whose index oracle cannot be read, which the settlement skips
     ///      (finding 61). For each market, the set-off with its pot: what the pot owes the position
     ///      (pending credit plus claim) less what it owes the pot (pending debit and carried debt,
-    ///      net of the surplus share). A net credit is paid only up to the market's pot, the surplus
-    ///      share first, and adds the tokens to the balance and their value to that market's margin;
-    ///      a surplus share the payment does not cover, or a net debit plus the surplus share, is
-    ///      paid up to the backed part of the paying market's margin plus the free collateral value
-    ///      net of the penalty share units still owed on the quote token (_unowedBacking), the
+    ///      net of the surplus share). A net credit is paid only up to the market's payable pot, and
+    ///      adds the tokens to the balance and their value to that market's margin;
+    ///      a net debit is paid up to the position's remaining un-owed weight plus free collateral
+    ///      net of the penalty share units still owed on the quote token (`_unowedSpend`), the
     ///      rest staying as debt. Then that market's holding fee, as a separate debit under the same
     ///      rules (finding 26). Then markets left in debt are retried. Pending funding, surplus and
     ///      the holding fee are read from the vAMMs' current indices. The owed shares are held as
@@ -509,7 +507,6 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
         }
     }
 
-    /// @notice Free quote value the account can spend or move into margin: the value of its balance
     // Trade and margin steps moved from ClearingHouse and ClearingHouseLogic for size.
 
     /// @notice Fills an openPosition or closePosition trade on the vAMM; ClearingHouse then applies it
@@ -521,8 +518,9 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
     ///      at the opening swap's price, as closePosition followed by openPosition would; if the
     ///      closing swap is clamped or crosses a reserve floor, the opening one is skipped. A
     ///      reduction (a close, or the closing swap of a flip) may cross the vAMM reserve floors as
-    ///      far as the mark stays inside the market's price band around the index (_reduceSwap); a
-    ///      trade that adds exposure never crosses them.
+    ///      far as the mark stays inside the market's price band around the index (_bandSwap); a
+    ///      trade that adds exposure never crosses a floor from above, and may only trade through an
+    ///      already-breached floor to restore the mark toward the index.
     ///      The caller's amountLimit bounds what the trader pays or gets all in: buying base, the
     ///      quote plus the market's trade fee may not exceed it; selling base, the quote less the
     ///      trade fee may not fall below it. The fee is the one applyTrade charges on the summed quote

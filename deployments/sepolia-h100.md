@@ -98,17 +98,14 @@ Scripts:
 - `script/DeploySepoliaH100.s.sol` — Phases 1–4 (tokens, oracles, core, market, commit).
 - `script/SeedAndUnpauseH100.s.sol` — Phase 5 (reveal + seed long/short + unpause).
 
-Required env vars (kept in `.env`):
+Required env vars (sign with `--account <keystore>` / `--ledger` rather than storing a raw deployer private key in `.env`):
 
 ```
-PRIVATE_KEY=<deployer EOA>
 SEPOLIA_RPC_URL=<provider RPC>
 ETHERSCAN_API_KEY=<for verification>
 TREASURY_ADDR=<fee treasury>
 SEED_LONG_ADDR=<seed long address>
 SEED_SHORT_ADDR=<seed short address>
-SEED_LONG_PK=<seed long private key>
-SEED_SHORT_PK=<seed short private key>
 H100_NONCE=<openssl rand -hex 32, prefixed 0x>
 ```
 
@@ -144,7 +141,7 @@ cast send --rpc-url $SEPOLIA_RPC_URL --private-key $YOUR_PK \
 cast send --rpc-url $SEPOLIA_RPC_URL --private-key $YOUR_PK \
   $CH "addMargin(bytes32,uint256)" $H100_PERP 100000000000000000000   # $100 in WAD
 
-cast send --rpc-url $SEPOLIA_RPC_URL --private-key $YOUR_PK \
-  $CH "openPosition(bytes32,bool,uint128,uint256)" \
-  $H100_PERP true 10000000000000000000 50000000000000000000   # 10 H100-hr long, max $50 spend
+cast send --rpc-url $SEPOLIA_RPC_URL --account $YOUR_KEYSTORE \
+  $CH "openPosition(bytes32,bool,uint128,uint256,uint256)" \
+  $H100_PERP true 10000000000000000000 50000000000000000000 $(($(date +%s) + 300))   # 10 H100-hr long, max $50 spend, 5m deadline
 ```

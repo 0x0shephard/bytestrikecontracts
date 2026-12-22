@@ -598,12 +598,24 @@ contract AuditFixesPart2Round15_45Test is Round15FundingClockBase {
     }
 
     function test_FeedWithUnreadableBoundsCanBeReplaced() public {
-        // a symbol whose feed names an aggregator that does not answer its bounds cannot be read
+        // setPriceFeed rejects a feed whose aggregator bounds are already broken (CL-54)
         Round15BrokenBoundsFeed broken = new Round15BrokenBoundsFeed();
-        vm.startPrank(admin);
+        vm.prank(admin);
+        vm.expectRevert(abi.encodeWithSignature("Oracle_IncompatibleFeed()"));
         quoteOracle.setPriceFeed("EURC", address(broken));
+
+        // A valid feed whose aggregator bounds later become unreadable can still be replaced
+        Round15RoundFeed initiallyGood = new Round15RoundFeed();
+        initiallyGood.push(1e8);
+        vm.startPrank(admin);
+        quoteOracle.setPriceFeed("EURC", address(initiallyGood));
         quoteOracle.setPriceStalePeriodForToken("EURC", 600);
         vm.stopPrank();
+        vm.mockCall(
+            address(initiallyGood),
+            abi.encodeWithSignature("aggregator()"),
+            abi.encode(address(broken))
+        );
         vm.expectRevert();
         quoteOracle.getPrice("EURC");
 

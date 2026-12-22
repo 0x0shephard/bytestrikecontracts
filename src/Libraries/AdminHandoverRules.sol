@@ -20,9 +20,10 @@ import {AccessControlDefaultAdminRules} from "@openzeppelin/contracts/access/ext
 ///      transfer straight to another admin is always refused (cancel first).
 ///      Naming the pending admin again changes nothing.
 abstract contract AdminHandoverRules is AccessControlDefaultAdminRules {
-    /// @notice How long after a transfer's schedule the default admin powers stay frozen (and the
-    ///         transfer cannot be redirected)
+    /// @notice How long after a transfer cancellation the default admin powers stay frozen (direct redirects are always refused).
     uint256 public constant HANDOVER_CANCEL_DELAY = 7 days;
+    /// @notice Maximum allowed default admin transfer delay (prevents multi-year delay lockouts).
+    uint48 public constant MAX_ADMIN_DELAY = 30 days;
 
     /// @notice Until when the default admin powers stay frozen after a transfer was cancelled
     uint256 public adminHandoverCooldownUntil;
@@ -47,10 +48,20 @@ abstract contract AdminHandoverRules is AccessControlDefaultAdminRules {
         _requireDefaultAdminForHandover();
         (address pending, uint48 schedule) = pendingDefaultAdmin();
         if (pending != address(0) && newAdmin == pending) return;
-        if (pending != address(0) || schedule != 0 || newAdmin == address(0) || _holdsOperationalRole(msg.sender)) {
+        (, uint48 delaySchedule) = pendingDefaultAdminDelay();
+        if (
+            pending != address(0) || schedule != 0 || delaySchedule != 0 || newAdmin == address(0)
+                || newAdmin == msg.sender || _holdsOperationalRole(msg.sender)
+        ) {
             revert HandoverNotCancellable();
         }
         _beginDefaultAdminTransfer(newAdmin);
+    }
+
+    /// @notice Schedules a change to the default admin transfer delay, bounded by MAX_ADMIN_DELAY.
+    function changeDefaultAdminDelay(uint48 newDelay) public virtual override {
+        if (newDelay > MAX_ADMIN_DELAY) revert HandoverNotCancellable();
+        super.changeDefaultAdminDelay(newDelay);
     }
 
     /// @notice Cancels a pending default admin transfer. The default admin powers stay frozen for

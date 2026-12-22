@@ -247,7 +247,9 @@ interface IClearingHouse {
     function addMargin(bytes32 marketId, uint256 amount) external;
 
     /// @notice Deposit quote tokens and add them to an open position's margin in one call. Ignores the
-    ///         vault's deposit pause and caps; the margin after it may not exceed the initial margin.
+    ///         vault's deposit pause and caps (reverts while wipedOut). Bounded by initial margin at
+    ///         the index, except during an index outage (bounded by 100% notional at cachedIndexPrice)
+    ///         or when curing carried funding debt (which pays debt first before applying the IMR cap).
     function depositMargin(bytes32 marketId, uint256 amount) external;
 
     /// @notice Remove margin from a specific position.

@@ -22,6 +22,10 @@ contract Rescan70Feed {
         updatedAt = t;
     }
 
+    function setAnswer(int256 a) external {
+        answer = a;
+    }
+
     function decimals() external pure returns (uint8) {
         return 8;
     }
@@ -134,6 +138,10 @@ contract AuditFixesPart2Rescan70Test is BaseTest {
         vm.expectRevert(Oracle_IncompatibleFeed.selector);
         o.setSequencerUptimeFeed(address(notAFeed));
         Rescan70Feed feed = new Rescan70Feed();
+        // A price feed returning answer = 1e8 (neither 0=UP nor 1=DOWN) is rejected as uptime feed (CL-54)
+        vm.expectRevert(Oracle_IncompatibleFeed.selector);
+        o.setSequencerUptimeFeed(address(feed));
+        feed.setAnswer(0);
         o.setSequencerUptimeFeed(address(feed));
         // zero still disables the check
         o.setSequencerUptimeFeed(address(0));

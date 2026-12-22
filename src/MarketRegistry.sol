@@ -255,7 +255,7 @@ contract MarketRegistry is IMarketRegistry, IIndexPublishListener, AdminHandover
     /// @dev Checks that the market's fund can actually be used by the pair being set, then moves the
     ///      market's dependency record from the old pair (none on addMarket) to the new one:
     ///      - the fund names this registry's ClearingHouse and authorizes it for payouts, so uncovered
-    ///        losses and keeper incentives can be drawn from its reserves;
+    ///        losses can be drawn from its reserves (keeper incentives come solely from liquidated collateral);
     ///      - the router's own fund is the market's fund, so the fees a market pays build the same
     ///        reserve its losses are drawn from;
     ///      - while the router sends a share of fees to the fund, the fund accepts pushes from it.

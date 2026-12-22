@@ -62,6 +62,16 @@ contract UpgradeClearingHouse is Script {
         bytes32[] memory marketIds = vm.envBytes32("MARKET_IDS", ",");
         ClearingHouse proxy = ClearingHouse(proxyAddr);
         address registry = proxy.marketRegistry();
+        address vaultAddr = proxy.vault();
+        {
+            (bool okAcc, bytes memory retAcc) = vaultAddr.staticcall(abi.encodeWithSignature("accounted(address)", address(0)));
+            (bool okRes, bytes memory retRes) =
+                vaultAddr.staticcall(abi.encodeWithSignature("quoteOracleRestoredAt(address)", address(0)));
+            require(
+                okAcc && retAcc.length >= 32 && okRes && retRes.length >= 32,
+                "CollateralVault incompatible: deploy updated CollateralVault with accounted/quoteOracleRestoredAt"
+            );
+        }
         require(IMarketCount(registry).marketCount() == marketIds.length, "MARKET_IDS must list every market");
 
         console.log("Proxy:", proxyAddr);

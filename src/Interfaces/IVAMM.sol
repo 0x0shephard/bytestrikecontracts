@@ -38,14 +38,14 @@ interface IVAMM {
     ) external returns (int256 baseDelta, int256 quoteDelta, uint256 avgPriceX18);
 
     // ========= Views =========
-    /// @notice Current mark price derived from sqrtPrice (1e18-scaled quote per base).
+    /// @notice Current mark price derived from virtual reserves (`reserveQuote * 1e18 / reserveBase`).
     function getMarkPrice() external view returns (uint256);
 
     /// @notice Current sqrt price (Q96) and tick for diagnostics.
     function getSqrtPriceX96() external view returns (uint160);
     function getTick() external view returns (int24);
 
-    /// @notice Active virtual liquidity used for price impact and slippage.
+    /// @notice Virtual liquidity scalar used solely for LP fee-growth accounting (does not affect swap pricing).
     function getLiquidity() external view returns (uint128);
 
     /// @notice Global fee growth index per unit liquidity in Q128 (for LP accounting).

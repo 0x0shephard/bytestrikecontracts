@@ -8,16 +8,16 @@ import {Ownable2StepUpgradeable} from "@openzeppelin/contracts-upgradeable/acces
 ///         freezes while an ownership transfer is pending.
 /// @dev Same rules as HandoverOwnable: between transferOwnership and acceptOwnership every function
 ///      gated by onlyActiveOwner (and _authorizeUpgrade) reverts, so what the new owner accepts is what
-///      was configured, and running, when the transfer started. A mistyped transfer can be taken back at
-///      once (to zero or the current owner), but the levers then stay frozen until
-///      HANDOVER_CANCEL_DELAY after its start, whoever owns the proxy by then, unless the address that
-///      accepts is the one whose transfer was taken back (then the cooldown ends); redirecting a pending
-///      transfer to another address is refused for that delay. The new owner may accept at any time
-///      (Ownable2Step has no delay), which ends the freeze of an uncancelled transfer.
+///      A mistyped transfer can be taken back at once (to zero or the current owner), but the levers
+///      then stay frozen for HANDOVER_CANCEL_DELAY from the cancellation, whoever owns the proxy by
+///      then, unless the address that accepts is the one whose transfer was taken back (then the
+///      cooldown ends); redirecting a pending transfer directly to another address is always refused
+///      (cancel first). The new owner may accept at any time (Ownable2Step has no delay), which ends
+///      the freeze of an uncancelled transfer.
 ///      The handover state lives in an ERC-7201 namespaced slot, like OpenZeppelin's own owner and
 ///      pending owner, so the proxy's sequential storage layout does not move.
 abstract contract HandoverOwnableUpgradeable is Ownable2StepUpgradeable {
-    /// @notice How long a started transfer keeps the owner levers frozen (and cannot be redirected)
+    /// @notice How long after a transfer cancellation the owner levers stay frozen (direct redirects are always refused).
     uint256 public constant HANDOVER_CANCEL_DELAY = 7 days;
 
     /// @custom:storage-location erc7201:bytestrike.storage.HandoverOwnable
