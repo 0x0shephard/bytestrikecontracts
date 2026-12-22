@@ -112,7 +112,7 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
 
         uint256 execPxX18 = Calculations.mulDiv(absQuote, 1e18, absBaseDelta);
 
-        IMarketRegistry.Market memory m = IMarketRegistry(marketRegistry).getMarket(marketId);
+        IMarketRegistry.Market memory m = _readMarket(marketId);
         IClearingHouse.MarketRiskParams memory rp = marketRiskParams[marketId];
 
         int256 realized = 0;
@@ -356,7 +356,7 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
 
             if (flip) {
                 uint256 openAmt = absBaseDelta - absS0;
-                uint256 markPrice = IVAMM(m.vamm).getMarkPrice();
+                uint256 markPrice = _markPrice(IVAMM(m.vamm));
                 uint256 oraclePrice = _getRiskPrice(m);
                 uint256 imrPrice = markPrice > oraclePrice ? markPrice : oraclePrice;
                 uint256 openNotional = Calculations.mulDivRoundingUp(openAmt, imrPrice, 1e18);
@@ -395,7 +395,7 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
             {
                 uint256 reserved = _reservedMarginForToken(account, m.quoteToken);
                 if (reserved > 0) {
-                    uint256 vaultBal = ICollateralVault(vault).balanceOf(account, m.quoteToken);
+                    uint256 vaultBal = _vaultBalance(account, m.quoteToken);
                     uint256 vaultValX18 = _quoteValueX18(m.quoteToken, vaultBal);
                     if (vaultValX18 < reserved) {
                         marginValue = Calculations.mulDiv(position.margin, vaultValX18, reserved);
@@ -520,7 +520,7 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
         uint256 unpaidX18;
         if (owed != 0) {
             if (isLiquidation) {
-                (paid,) = _fitDebit(account, quoteToken, owed, ICollateralVault(vault).balanceOf(account, quoteToken));
+                (paid,) = _fitDebit(account, quoteToken, owed, _vaultBalance(account, quoteToken));
                 if (paid != 0) ICollateralVault(vault).settlePnL(account, quoteToken, -int256(paid));
                 if (paid < owed) {
                     uint256 paidX18 = Calculations.mulDiv(paid, 1e18, _baseUnitOf(quoteToken));
@@ -594,7 +594,7 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
         uint256 owed,
         uint256 maxUnits
     ) internal returns (uint256 drop) {
-        uint256 room = ICollateralVault(vault).balanceOf(account, quoteToken);
+        uint256 room = _vaultBalance(account, quoteToken);
         if (room > maxUnits) room = maxUnits;
         uint256 take;
         (take, drop) = _fitDebit(account, quoteToken, owed, room);
@@ -645,7 +645,7 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
             uint256 feeUnits = _pnlToQuoteUnits(tradeFee, m.quoteToken, true);
             if (feeUnits > 0) {
                 uint256 spendable = _spendableUnits(
-                    account, m.quoteToken, marketId, ICollateralVault(vault).balanceOf(account, m.quoteToken)
+                    account, m.quoteToken, marketId, _vaultBalance(account, m.quoteToken)
                 );
                 if (pureReduction && haircut != 0 && spendable < feeUnits) {
                     tradeFee = 0;
@@ -655,8 +655,8 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
                         if (short) revert InsufficientQuoteCollateral();
                         revert InsufficientQuoteForFee();
                     }
-                    feeShBefore = ICollateralVault(vault).sharesOf(m.feeRouter, m.quoteToken);
-                    feeBalBefore = ICollateralVault(vault).balanceOf(m.feeRouter, m.quoteToken);
+                    feeShBefore = _vaultShares(m.feeRouter, m.quoteToken);
+                    feeBalBefore = _vaultBalance(m.feeRouter, m.quoteToken);
                     ICollateralVault(vault).seize(account, m.feeRouter, m.quoteToken, feeUnits);
                     feeSeized = true;
                 }
@@ -694,7 +694,7 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
         view
         returns (uint256[3] memory b)
     {
-        uint256 balance = ICollateralVault(vault).balanceOf(account, quoteToken);
+        uint256 balance = _vaultBalance(account, quoteToken);
         uint256 owed = _owedUnits(account, quoteToken, marketId);
         b[0] = balance == 0 ? 0 : _quoteValueX18(quoteToken, balance);
         b[1] = balance > owed ? _quoteValueX18(quoteToken, balance - owed) : 0;
@@ -708,7 +708,7 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
         internal
         view
     {
-        uint256 quoteBalance = ICollateralVault(vault).balanceOf(account, quoteToken);
+        uint256 quoteBalance = _vaultBalance(account, quoteToken);
         uint256 owed = _owedUnits(account, quoteToken, marketId);
         if (
             quoteBalance < owed
@@ -720,7 +720,7 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
 
     /// @dev Price the initial margin of a trade is taken at: the higher of mark and index.
     function _imrPrice(address vamm, uint256 oraclePrice) internal view returns (uint256) {
-        uint256 markPrice = IVAMM(vamm).getMarkPrice();
+        uint256 markPrice = _markPrice(IVAMM(vamm));
         return markPrice > oraclePrice ? markPrice : oraclePrice;
     }
 

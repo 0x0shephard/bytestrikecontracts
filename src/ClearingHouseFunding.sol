@@ -64,7 +64,7 @@ contract ClearingHouseFunding is ClearingHouseLogicBase {
         // brought to the vAMM's clock (just poked by the settlement) before a rate applies, so the
         // new rate is never charged for the time the market had none.
         if (h.rateBpsPerYear == 0) {
-            IMarketRegistry.Market memory m = IMarketRegistry(marketRegistry).getMarket(marketId);
+            IMarketRegistry.Market memory m = _readMarket(marketId);
             (bool ok, uint256 live) = _liveIndexSeconds(m.vamm, false);
             if (ok && live > holdingFeeIndexSecondsAt[marketId]) holdingFeeIndexSecondsAt[marketId] = live;
             h.updatedAt = block.timestamp;
@@ -76,7 +76,7 @@ contract ClearingHouseFunding is ClearingHouseLogicBase {
     /// @notice Moves a market's booked funding surplus out of the vault to the market's insurance fund.
     /// @dev Delegatecall target of ClearingHouse.sweepFundingSurplus (which holds the reentrancy guard).
     function sweepFundingSurplus(bytes32 marketId) external {
-        IMarketRegistry.Market memory m = IMarketRegistry(marketRegistry).getMarket(marketId);
+        IMarketRegistry.Market memory m = _readMarket(marketId);
         if (!(m.vamm != address(0))) revert MarketNotFound();
         uint256 amount = fundingSurplus[marketId];
         if (amount == 0) revert AmountZero();
@@ -291,7 +291,7 @@ contract ClearingHouseFunding is ClearingHouseLogicBase {
     }
 
     function _settleFundingInternal(bytes32 marketId, address account) internal {
-        IMarketRegistry.Market memory m = IMarketRegistry(marketRegistry).getMarket(marketId);
+        IMarketRegistry.Market memory m = _readMarket(marketId);
         if (!(m.vamm != address(0))) revert MarketNotFound();
 
         IVAMM vamm = IVAMM(m.vamm);
@@ -299,7 +299,7 @@ contract ClearingHouseFunding is ClearingHouseLogicBase {
         // No funding accrues while the market is not active (traders cannot open/close, though margin top-ups remain open).
         // What the pause flushed (debit or credit) is still settled below, so a liquidation's own
         // settlement books a paused sibling's flushed funding; the paused time itself stays uncharged.
-        if (!IMarketRegistry(marketRegistry).isActive(marketId)) {
+        if (!_marketActive(marketId)) {
             vamm.skipFunding(0);
             _accrueHoldingFee(marketId, m.vamm);
         }
@@ -442,7 +442,7 @@ contract ClearingHouseFunding is ClearingHouseLogicBase {
         uint256 maxPositionSize,
         uint256 minPositionSize
     ) external {
-        if (!(IMarketRegistry(marketRegistry).getMarket(marketId).vamm != address(0))) revert MarketNotFound();
+        if (!(_readMarket(marketId).vamm != address(0))) revert MarketNotFound();
         if (!(imrBps > mmrBps)) revert IMRBelowMMR();
         if (!(mmrBps > 0)) revert MMRZero();
         if (imrBps > BPS_DENOMINATOR || mmrBps > BPS_DENOMINATOR / 2) revert InvalidRiskParams();
@@ -483,7 +483,7 @@ contract ClearingHouseFunding is ClearingHouseLogicBase {
     ///        closes can still leave net OI above it. Requires a non-zero maxGrossOI.
     ///      Delegatecall target of ClearingHouse.setOpenInterestCaps (owner only).
     function setOpenInterestCaps(bytes32 marketId, uint128 maxGrossOI, uint128 maxNetOI) external {
-        if (!(IMarketRegistry(marketRegistry).getMarket(marketId).vamm != address(0))) revert MarketNotFound();
+        if (!(_readMarket(marketId).vamm != address(0))) revert MarketNotFound();
         // Net OI can be pushed past its cap by building both sides and then closing one, so the
         // gross cap is the hard bound and a net cap is only accepted alongside one.
         if (maxNetOI != 0 && (maxGrossOI == 0 || maxNetOI > maxGrossOI)) revert InvalidOpenInterestCaps();
@@ -498,7 +498,7 @@ contract ClearingHouseFunding is ClearingHouseLogicBase {
     ///        must not exceed mmrBps, so the market's risk parameters must be set first.
     ///        Delegatecall target of ClearingHouse.setLiquidationPriceBand (owner only).
     function setLiquidationPriceBand(bytes32 marketId, uint256 bandBps) external {
-        if (!(IMarketRegistry(marketRegistry).getMarket(marketId).vamm != address(0))) revert MarketNotFound();
+        if (!(_readMarket(marketId).vamm != address(0))) revert MarketNotFound();
         IClearingHouse.MarketRiskParams storage rp = marketRiskParams[marketId];
         if (bandBps != 0 && (bandBps < MIN_LIQUIDATION_BAND_BPS || bandBps + rp.liquidationPenaltyBps > rp.mmrBps)) {
             revert InvalidLiquidationPriceBand();
@@ -527,10 +527,10 @@ contract ClearingHouseFunding is ClearingHouseLogicBase {
         (uint256 tradeFees, uint256 liqPenalties,) = _livePending(fromRouter, token, 0);
         delete pendingTradeFees[fromRouter][token];
         delete pendingLiqPenalties[fromRouter][token];
-        uint256 destBefore = ICollateralVault(vault).balanceOf(toRouter, token);
+        uint256 destBefore = _vaultBalance(toRouter, token);
         uint256 movedTotal = tradeFees + liqPenalties;
         if (movedTotal != 0) ICollateralVault(vault).seize(fromRouter, toRouter, token, movedTotal);
-        uint256 destGrown = ICollateralVault(vault).balanceOf(toRouter, token) - destBefore;
+        uint256 destGrown = _vaultBalance(toRouter, token) - destBefore;
         if (destGrown < movedTotal) {
             tradeFees = Calculations.mulDiv(destGrown, rawTrade, rawTotal);
             liqPenalties = destGrown - tradeFees;
@@ -589,14 +589,14 @@ contract ClearingHouseFunding is ClearingHouseLogicBase {
         returns (uint256 debited, bool failed, bytes memory err)
     {
         if (amount == 0) return (0, false, err);
-        uint256 before = ICollateralVault(vault).balanceOf(feeRouter, token);
+        uint256 before = _vaultBalance(feeRouter, token);
         bool ok;
         (ok, err) = address(this).call(
             abi.encodeWithSignature("pushFee(address,address,uint256,bool)", feeRouter, token, amount, isLiquidationPenalty)
         );
         if (ok) {
             _checkSweepLoss(abi.decode(err, (uint256)), 0);
-            return (before - ICollateralVault(vault).balanceOf(feeRouter, token), false, err);
+            return (before - _vaultBalance(feeRouter, token), false, err);
         }
         _bookPending(feeRouter, token, amount, isLiquidationPenalty);
         emit FeeSweepFailed(feeRouter, token, isLiquidationPenalty, amount, err);
@@ -627,7 +627,7 @@ contract ClearingHouseFunding is ClearingHouseLogicBase {
         internal
         returns (uint256 burned)
     {
-        uint256 live = ICollateralVault(vault).balanceOf(feeRouter, token);
+        uint256 live = _vaultBalance(feeRouter, token);
         if (amount > live) amount = live;
         if (amount == 0) return 0;
         (uint256 send,) = _fitDebit(feeRouter, token, amount, amount);
@@ -640,7 +640,7 @@ contract ClearingHouseFunding is ClearingHouseLogicBase {
         uint256 vaultAfter = IERC20(token).balanceOf(vault);
         uint256 vaultLoss = vaultBefore > vaultAfter ? vaultBefore - vaultAfter : 0;
         burned = vaultLoss > received ? vaultLoss - received : 0;
-        uint256 balDrop = live - ICollateralVault(vault).balanceOf(feeRouter, token);
+        uint256 balDrop = live - _vaultBalance(feeRouter, token);
         if (balDrop < amount) _bookPending(feeRouter, token, amount - balDrop, isLiquidationPenalty);
         if (received == 0) return burned;
         if (isLiquidationPenalty) IFeeRouter(feeRouter).onLiquidationPenalty(received);

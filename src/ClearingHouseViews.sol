@@ -45,7 +45,7 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
             uint256 reserved = _reservedMarginForToken(account, quoteToken);
             uint256 owed = _owedUnits(account, quoteToken, skip);
             if (reserved != 0 || owed != 0) {
-                uint256 balance = ICollateralVault(vault).balanceOf(account, quoteToken);
+                uint256 balance = _vaultBalance(account, quoteToken);
                 if (balance < owed || (reserved != 0 && _quoteValueX18(quoteToken, balance - owed) < reserved)) {
                     revert InsufficientQuoteCollateral();
                 }
@@ -55,12 +55,12 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
         bytes32[] memory markets = _userActiveMarkets[account];
         for (uint256 i = 0; i < markets.length; i++) {
             if (markets[i] == skip || _quoteOf(markets[i]) != quoteToken) continue;
-            if (mode != 0 && !_indexReadable(IMarketRegistry(marketRegistry).getMarket(markets[i]).oracle)) {
+            if (mode != 0 && !_indexReadable(_readMarket(markets[i]).oracle)) {
                 result = 2;
                 continue;
             }
             if (IClearingHouse(address(this)).isLiquidatable(account, markets[i])) {
-                if (mode == 2 && !IMarketRegistry(marketRegistry).isActive(markets[i])) {
+                if (mode == 2 && !_marketActive(markets[i])) {
                     result = 2;
                     continue;
                 }
@@ -81,10 +81,10 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
     function checkCloseFill(bytes32 marketId, bool closingLong, int256 baseDelta, int256 quoteDelta) external view {
         uint256 absBase = uint256(baseDelta >= 0 ? baseDelta : -baseDelta);
         if (absBase == 0) return;
-        IMarketRegistry.Market memory m = IMarketRegistry(marketRegistry).getMarket(marketId);
+        IMarketRegistry.Market memory m = _readMarket(marketId);
         uint256 absQuote = uint256(quoteDelta >= 0 ? quoteDelta : -quoteDelta);
         uint256 fillX18 =
-            closingLong && absQuote == 0 ? IVAMM(m.vamm).getMarkPrice() : Calculations.mulDiv(absQuote, 1e18, absBase);
+            closingLong && absQuote == 0 ? _markPrice(IVAMM(m.vamm)) : Calculations.mulDiv(absQuote, 1e18, absBase);
         uint256 indexX18 = _getRiskPrice(m);
         uint256 band = _bandBps(marketId);
         if (
@@ -122,8 +122,8 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
         uint256 shortOIAfter = totalShortOI[marketId];
 
         if (oiCaps.maxGrossOI != 0 && longOIAfter + shortOIAfter > oiCaps.maxGrossOI) {
-            IMarketRegistry.Market memory m = IMarketRegistry(marketRegistry).getMarket(marketId);
-            if (!_towardIndex(markBefore, IVAMM(m.vamm).getMarkPrice(), _getRiskPrice(m))) {
+            IMarketRegistry.Market memory m = _readMarket(marketId);
+            if (!_towardIndex(markBefore, _markPrice(IVAMM(m.vamm)), _getRiskPrice(m))) {
                 revert ExceedsMaxGrossOI();
             }
         }
@@ -171,30 +171,31 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
     ///      and only from free collateral, never forgiving any of it, which changes nothing replayed
     ///      here (ClearingHouseFunding.settleAccountFunding, mode 2).
     function settledMargin(address account, bytes32 marketId) external view returns (uint256 debtLeft, int256 margin) {
-        return _settledMarginReplay(account, marketId, false);
+        return _settledMarginReplay(account, marketId);
     }
 
     function settledMarginProjected(address account, bytes32 marketId) external view returns (uint256 debtLeft, int256 margin) {
-        return _settledMarginReplay(account, marketId, true);
+        return _settledMarginReplay(account, marketId);
     }
 
-    function _settledMarginReplay(address account, bytes32 marketId, bool projectTarget)
+    function _settledMarginReplay(address account, bytes32 marketId)
         internal
         view
         returns (uint256 debtLeft, int256 margin)
     {
+        bool projectTarget = msg.sig == this.settledMarginProjected.selector;
         IClearingHouse.PositionView storage pos = positions[account][marketId];
         if (pos.size == 0) return (0, 0);
 
         FundingReplay memory r;
         r.quote = _quoteOf(marketId);
         if (!projectTarget && _isMarketActive[account][marketId] && _nothingToReplay(account, r.quote)) {
-            r.bal = ICollateralVault(vault).balanceOf(account, r.quote);
+            r.bal = _vaultBalance(account, r.quote);
             r.reserved = _reservedMarginForToken(account, r.quote);
             return (0, int256(_backedMargin(r, pos.margin)));
         }
 
-        r.bal = ICollateralVault(vault).balanceOf(account, r.quote);
+        r.bal = _vaultBalance(account, r.quote);
         r.reserved = _reservedMarginForToken(account, r.quote);
         if (!_quoteOracleLive(r.quote)) {
             return (pos.fundingDebt, int256(_backedMargin(r, pos.margin)) - int256(pos.fundingDebt));
@@ -203,8 +204,8 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
         bytes32[] memory markets = _userActiveMarkets[account];
         uint256 n = markets.length;
         r.baseUnit = _baseUnitOf(r.quote);
-        r.idx = ICollateralVault(vault).lossIndex(r.quote);
-        r.sh = ICollateralVault(vault).sharesOf(account, r.quote);
+        r.idx = _vaultIndex(r.quote);
+        r.sh = _vaultShares(account, r.quote);
         r.owed = _owedUnits(account, r.quote, marketId);
 
         MarketReplay[] memory q = new MarketReplay[](n);
@@ -213,7 +214,7 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
         IMarketRegistry.Market[] memory mks = new IMarketRegistry.Market[](n);
         uint256 target;
         for (uint256 i = 0; i < n; i++) {
-            IMarketRegistry.Market memory mk = IMarketRegistry(marketRegistry).getMarket(markets[i]);
+            IMarketRegistry.Market memory mk = _readMarket(markets[i]);
             mks[i] = mk;
             if (mk.quoteToken != r.quote) continue;
             sameQuote[i] = true;
@@ -492,7 +493,7 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
         external
         returns (int256 baseDelta, int256 quoteDelta, uint256 closeQuote, uint256 avgPriceX18)
     {
-        IMarketRegistry.Market memory m = IMarketRegistry(marketRegistry).getMarket(marketId);
+        IMarketRegistry.Market memory m = _readMarket(marketId);
         IVAMM vamm = IVAMM(m.vamm);
         int256 s0 = positions[account][marketId].size;
         uint256 absS0 = uint256(s0 >= 0 ? s0 : -s0);
@@ -561,7 +562,7 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
                     if (b != 0 && (adds || (isLong ? x < floor + b : y - (y * b) / (x + b) < floor))) {
                         uint256 markBefore = adds ? Calculations.mulDiv(y, 1e18, x) : 0;
                         (baseDelta, quoteDelta,) = vamm.liquidationSwap(isLong, uint128(b), 0);
-                        if (adds) require(_towardIndex(markBefore, vamm.getMarkPrice(), indexX18), "no restore");
+                        if (adds) require(_towardIndex(markBefore, _markPrice(vamm), indexX18), "no restore");
                         return (baseDelta, quoteDelta, true);
                     }
                 }
@@ -600,14 +601,14 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
     /// @dev Delegatecall target of ClearingHouse.removeMargin (msg.sender is the trader).
     function removeMargin(bytes32 marketId, uint256 amount) external {
         if (!(amount > 0)) revert AmountZero();
-        if (!(IMarketRegistry(marketRegistry).isActive(marketId))) revert MarketNotActive();
+        if (!(_marketActive(marketId))) revert MarketNotActive();
         IClearingHouse.PositionView storage position = positions[msg.sender][marketId];
         if (!(position.margin >= amount)) revert InsufficientMargin();
         if (position.fundingDebt != 0) revert WouldBeLiquidatable();
         // Unrealized PnL is taken at the index only: the vAMM mark can be moved for one call by a
         // second account, so it must not decide how much margin leaves. Profit never counts towards
         // the initial margin below.
-        IMarketRegistry.Market memory m = IMarketRegistry(marketRegistry).getMarket(marketId);
+        IMarketRegistry.Market memory m = _readMarket(marketId);
         uint256 riskPrice = _getRiskPrice(m);
         int256 unrealizedPnL = _computeUnrealizedPnL(position, riskPrice);
         uint256 absSize = uint256(position.size > 0 ? position.size : -position.size);
@@ -623,7 +624,7 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
             uint256 reserved = _reservedMarginForToken(msg.sender, m.quoteToken);
             if (_isMarketActive[msg.sender][marketId]) reserved -= amount;
             if (reserved > 0) {
-                uint256 vaultBal = ICollateralVault(vault).balanceOf(msg.sender, m.quoteToken);
+                uint256 vaultBal = _vaultBalance(msg.sender, m.quoteToken);
                 uint256 vaultValX18 = _quoteValueX18(m.quoteToken, vaultBal);
                 if (vaultValX18 < reserved) {
                     marginValueAfter = Calculations.mulDiv(nominalAfter, vaultValX18, reserved);
@@ -643,7 +644,7 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
             // The margin left plus min(unrealized PnL at the index, 0) must meet
             // the initial margin of the whole position at max(mark, index), the price and rate of an
             // open or increase. Moving the mark can only raise this requirement.
-            uint256 markPrice = IVAMM(m.vamm).getMarkPrice();
+            uint256 markPrice = _markPrice(IVAMM(m.vamm));
             uint256 imrPrice = markPrice > riskPrice ? markPrice : riskPrice;
             uint256 requiredMargin = Calculations.mulDiv(
                 Calculations.mulDiv(absSize, imrPrice, 1e18), rp.imrBps, BPS_DENOMINATOR
@@ -680,7 +681,7 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
     ///      Delegatecall target of ClearingHouseLogic._coverShortfall only: ClearingHouse forwards no
     ///      call to it, so it cannot be reached from outside a liquidation.
     function coverShortfall(bytes32 marketId, address account, uint256 units, bool toPot) external {
-        IMarketRegistry.Market memory m = IMarketRegistry(marketRegistry).getMarket(marketId);
+        IMarketRegistry.Market memory m = _readMarket(marketId);
         uint256 fromInsurance = _drawInsurance(m, units);
         uint256 rest = units - fromInsurance;
         uint256 fromSurplus;
@@ -709,7 +710,7 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
             if (rest != 0) {
                 for (uint256 i = 0; i < ids.length; i++) {
                     if (totalLongOI[ids[i]] == 0 && totalShortOI[ids[i]] == 0) continue;
-                    address vammAddr = IMarketRegistry(marketRegistry).getMarket(ids[i]).vamm;
+                    address vammAddr = _readMarket(ids[i]).vamm;
                     if (vammAddr == address(0)) continue;
                     uint256 g = gasleft();
                     try IVAMM(vammAddr).pokeFunding() {} catch {

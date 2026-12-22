@@ -138,7 +138,7 @@ abstract contract ClearingHouseLogicBase {
         assembly ("memory-safe") {
             q := tload(slot)
         }
-        if (q == address(0)) q = IMarketRegistry(marketRegistry).getMarket(marketId).quoteToken;
+        if (q == address(0)) q = _readMarket(marketId).quoteToken;
     }
 
     /// @dev _quoteOf, caching what it reads from the registry. Only in a state-changing context.
@@ -148,7 +148,7 @@ abstract contract ClearingHouseLogicBase {
             q := tload(slot)
         }
         if (q == address(0)) {
-            q = IMarketRegistry(marketRegistry).getMarket(marketId).quoteToken;
+            q = _readMarket(marketId).quoteToken;
             assembly ("memory-safe") {
                 tstore(slot, q)
             }
@@ -191,7 +191,7 @@ abstract contract ClearingHouseLogicBase {
     ///      liquidation returns. Neither can change within it. A price that cannot be read is not
     ///      cached (each read then goes to the oracle and fails as it would without the cache).
     function _cacheQuoteParams(address token) internal {
-        ICollateralVault.CollateralConfig memory cfg = ICollateralVault(vault).getConfig(token);
+        ICollateralVault.CollateralConfig memory cfg = _vaultConfig(token);
         uint256 px;
         uint256 g = gasleft();
         try IOracle(ICollateralVault(vault).oracle()).getPrice(cfg.oracleSymbol) returns (uint256 p) {
@@ -236,7 +236,7 @@ abstract contract ClearingHouseLogicBase {
     /// @dev The vault's base unit of `token` (cached during a liquidation).
     function _baseUnitOf(address token) internal view returns (uint256) {
         (bool hit, uint256 bu,,) = _cachedQuote(token);
-        return hit ? bu : ICollateralVault(vault).getConfig(token).baseUnit;
+        return hit ? bu : _vaultConfig(token).baseUnit;
     }
 
     /// @dev The base unit, haircut and oracle price of `token` (cached during a liquidation); the
@@ -245,7 +245,7 @@ abstract contract ClearingHouseLogicBase {
         bool hit;
         (hit, bu, h, px) = _cachedQuote(token);
         if (hit && px != 0) return (bu, h, px);
-        ICollateralVault.CollateralConfig memory cfg = ICollateralVault(vault).getConfig(token);
+        ICollateralVault.CollateralConfig memory cfg = _vaultConfig(token);
         return (cfg.baseUnit, cfg.haircutBps, IOracle(ICollateralVault(vault).oracle()).getPrice(cfg.oracleSymbol));
     }
 
@@ -332,7 +332,7 @@ abstract contract ClearingHouseLogicBase {
     function _pendingFunding(address account, bytes32 marketId) internal view returns (int256) {
         IClearingHouse.PositionView storage position = positions[account][marketId];
         if (position.size == 0 || _settledNow(account, marketId)) return 0;
-        return _pendingFundingOf(position, marketId, IMarketRegistry(marketRegistry).getMarket(marketId));
+        return _pendingFundingOf(position, marketId, _readMarket(marketId));
     }
 
     /// @dev _pendingFunding of an open position not settled at this timestamp, for market `m`.
@@ -379,7 +379,7 @@ abstract contract ClearingHouseLogicBase {
     function _quoteOracleLive(address quoteToken) internal view returns (bool) {
         (bool hit,,, uint256 cachedPx) = _cachedQuote(quoteToken);
         if (hit && cachedPx != 0) return true;
-        ICollateralVault.CollateralConfig memory cfg = ICollateralVault(vault).getConfig(quoteToken);
+        ICollateralVault.CollateralConfig memory cfg = _vaultConfig(quoteToken);
         uint256 g = gasleft();
         try IOracle(ICollateralVault(vault).oracle()).getPrice(cfg.oracleSymbol) returns (uint256 priceX18) {
             return priceX18 > 0;
@@ -425,8 +425,8 @@ abstract contract ClearingHouseLogicBase {
             // CollateralVault.getTokenValueX18, from the cached base unit, haircut and price.
             v = _haircutValue(px, amount, bu, h);
         } else {
-            v = ICollateralVault(vault).getTokenValueX18(quoteToken, amount);
-            ICollateralVault.CollateralConfig memory cfg = ICollateralVault(vault).getConfig(quoteToken);
+            v = _tokenValue(quoteToken, amount);
+            ICollateralVault.CollateralConfig memory cfg = _vaultConfig(quoteToken);
             (bu, h) = (cfg.baseUnit, cfg.haircutBps);
         }
         if (v == 0) {
@@ -435,7 +435,7 @@ abstract contract ClearingHouseLogicBase {
                     && (
                         hit && px != 0
                             ? _haircutValue(px, bu, bu, h)
-                            : ICollateralVault(vault).getTokenValueX18(quoteToken, bu)
+                            : _tokenValue(quoteToken, bu)
                     ) == 0
             ) {
                 revert QuoteTokenValuationUnavailable();
@@ -531,7 +531,7 @@ abstract contract ClearingHouseLogicBase {
         view
         returns (uint256 value, uint256 reserved)
     {
-        uint256 balance = ICollateralVault(vault).balanceOf(account, quoteToken);
+        uint256 balance = _vaultBalance(account, quoteToken);
         value = balance == 0 ? 0 : _quoteValueX18(quoteToken, balance);
         reserved = _reservedMarginForToken(account, quoteToken);
     }
@@ -572,12 +572,12 @@ abstract contract ClearingHouseLogicBase {
         view
         returns (uint256, uint256)
     {
-        uint256 idx = ICollateralVault(vault).lossIndex(token);
+        uint256 idx = _vaultIndex(token);
         if (idx == 1e27) {
             uint256 u = units < room ? units : room;
             return (u, u);
         }
-        return Calculations.fitDebit(ICollateralVault(vault).sharesOf(account, token), idx, units, room);
+        return Calculations.fitDebit(_vaultShares(account, token), idx, units, room);
     }
 
     function _computeUnrealizedPnL(IClearingHouse.PositionView storage position, uint256 priceX18) internal view returns (int256) {
@@ -616,7 +616,7 @@ abstract contract ClearingHouseLogicBase {
         uint256 takenX18;
         bytes32[] memory markets = _userActiveMarkets[account];
         for (uint256 i = 0; i < markets.length && drawn < need; i++) {
-            IMarketRegistry.Market memory mkt = IMarketRegistry(marketRegistry).getMarket(markets[i]);
+            IMarketRegistry.Market memory mkt = _readMarket(markets[i]);
             if (markets[i] == skipMarket || mkt.quoteToken != quoteToken || mkt.oracle == address(0)) continue;
             IClearingHouse.PositionView storage p = positions[account][markets[i]];
             if (p.size == 0 || p.margin == 0) continue;
@@ -748,7 +748,7 @@ abstract contract ClearingHouseLogicBase {
         uint256 netBefore,
         uint256 removed
     ) internal {
-        uint256 availAfter = ICollateralVault(vault).balanceOf(account, quoteToken);
+        uint256 availAfter = _vaultBalance(account, quoteToken);
         uint256 netAfter = availAfter > owed ? _quoteValueX18(quoteToken, availAfter - owed) : 0;
         uint256 d = netBefore > netAfter ? netBefore - netAfter : 0;
         IClearingHouse.UnowedSpend storage us = _unowedSpend[account][marketId];
@@ -809,7 +809,7 @@ abstract contract ClearingHouseLogicBase {
     ) internal returns (uint256 paid, uint256 unpaidX18) {
         unpaidX18 = debitX18;
         while (unpaidX18 != 0) {
-            uint256 available = ICollateralVault(vault).balanceOf(account, quoteToken);
+            uint256 available = _vaultBalance(account, quoteToken);
             uint256 balanceValue = available == 0 ? 0 : _quoteValueX18(quoteToken, available);
             uint256 reserved = _reservedMarginForToken(account, quoteToken);
             uint256 owed = _owedUnits(account, quoteToken, marketId);
@@ -863,7 +863,7 @@ abstract contract ClearingHouseLogicBase {
         view
         returns (uint256 available, uint256 balanceValue, uint256 reserved, uint256 owed)
     {
-        available = ICollateralVault(vault).balanceOf(account, quoteToken);
+        available = _vaultBalance(account, quoteToken);
         balanceValue = available == 0 ? 0 : _quoteValueX18(quoteToken, available);
         reserved = _reservedMarginForToken(account, quoteToken);
         if (netOwed) owed = _owedUnits(account, quoteToken, marketId);
@@ -873,14 +873,14 @@ abstract contract ClearingHouseLogicBase {
     ///      syncing pre-existing ledgers first, bounding sub-RAY pushFee to newly minted shares so existing
     ///      pending fees are never eroded, and booking any unpushed growth cleanly.
     function _pushOrBook(address router, address token, uint256 shBefore, uint256 balBefore, bool isPenalty) internal {
-        uint256 balAfter = ICollateralVault(vault).balanceOf(router, token);
+        uint256 balAfter = _vaultBalance(router, token);
         uint256 grown = balAfter > balBefore ? balAfter - balBefore : 0;
         if (grown == 0) return;
         _syncPending(router, token, grown);
         uint256 pushAmt = grown;
-        uint256 idx = ICollateralVault(vault).lossIndex(token);
+        uint256 idx = _vaultIndex(token);
         if (idx < 1e27) {
-            uint256 shAfter = ICollateralVault(vault).sharesOf(router, token);
+            uint256 shAfter = _vaultShares(router, token);
             uint256 minted = shAfter > shBefore ? shAfter - shBefore : 0;
             uint256 safePush = Calculations.mulDiv(minted, idx, 1e27);
             if (safePush < pushAmt) pushAmt = safePush;
@@ -894,7 +894,7 @@ abstract contract ClearingHouseLogicBase {
         if (!pushed) {
             _bookPending(router, token, grown, isPenalty);
         } else if (grown > pushAmt) {
-            uint256 balNow = ICollateralVault(vault).balanceOf(router, token);
+            uint256 balNow = _vaultBalance(router, token);
             uint256 rem = balNow > balBefore ? balNow - balBefore : 0;
             uint256 extra = grown - pushAmt;
             _bookPending(router, token, extra < rem ? extra : rem, isPenalty);
@@ -903,7 +903,7 @@ abstract contract ClearingHouseLogicBase {
 
     /// @dev Value of the account's balance in `quoteToken` now (after a debit).
     function _balanceValue(address account, address quoteToken) internal view returns (uint256) {
-        return _quoteValueX18(quoteToken, ICollateralVault(vault).balanceOf(account, quoteToken));
+        return _quoteValueX18(quoteToken, _vaultBalance(account, quoteToken));
     }
 
     /// @dev Credits `units` to the account's vault balance and returns what the balance grew by. After
@@ -912,9 +912,9 @@ abstract contract ClearingHouseLogicBase {
     ///      value of that growth, so it never exceeds what the balance gained.
     function _credit(address account, address quoteToken, uint256 units) internal returns (uint256) {
         if (units == 0) return 0;
-        uint256 before = ICollateralVault(vault).balanceOf(account, quoteToken);
+        uint256 before = _vaultBalance(account, quoteToken);
         ICollateralVault(vault).settlePnL(account, quoteToken, int256(units));
-        return ICollateralVault(vault).balanceOf(account, quoteToken) - before;
+        return _vaultBalance(account, quoteToken) - before;
     }
 
     /// @dev Converts realized PnL or funding (1e18 quote value) to quote-token units at a fixed
@@ -999,7 +999,7 @@ abstract contract ClearingHouseLogicBase {
         liqPenalties = pendingLiqPenalties[feeRouter][token];
         uint256 total = tradeFees + liqPenalties;
         if (total == 0) return (0, 0, false);
-        uint256 live = ICollateralVault(vault).balanceOf(feeRouter, token);
+        uint256 live = _vaultBalance(feeRouter, token);
         live = live > excluded ? live - excluded : 0;
         if (total <= live) return (tradeFees, liqPenalties, false);
         tradeFees = Calculations.mulDiv(tradeFees, live, total);
@@ -1034,11 +1034,43 @@ abstract contract ClearingHouseLogicBase {
     ///      owes on the token (_owedUnits), above the margin reserved on it
     ///      (ClearingHouseViews.unowedFreeValue).
     function _unowedFreeValue(address account, address quoteToken, bytes32 marketId) internal view returns (uint256) {
-        uint256 balance = ICollateralVault(vault).balanceOf(account, quoteToken);
+        uint256 balance = _vaultBalance(account, quoteToken);
         uint256 owed = _owedUnits(account, quoteToken, marketId);
         if (balance <= owed) return 0;
         uint256 value = _quoteValueX18(quoteToken, balance - owed);
         uint256 reserved = _reservedMarginForToken(account, quoteToken);
         return value > reserved ? value - reserved : 0;
+    }
+
+    function _readMarket(bytes32 marketId) internal view returns (IMarketRegistry.Market memory) {
+        return IMarketRegistry(marketRegistry).getMarket(marketId);
+    }
+
+    function _vaultBalance(address account, address token) internal view returns (uint256) {
+        return ICollateralVault(vault).balanceOf(account, token);
+    }
+
+    function _vaultConfig(address token) internal view returns (ICollateralVault.CollateralConfig memory) {
+        return ICollateralVault(vault).getConfig(token);
+    }
+
+    function _vaultShares(address account, address token) internal view returns (uint256) {
+        return ICollateralVault(vault).sharesOf(account, token);
+    }
+
+    function _vaultIndex(address token) internal view returns (uint256) {
+        return ICollateralVault(vault).lossIndex(token);
+    }
+
+    function _markPrice(IVAMM vamm) internal view returns (uint256) {
+        return vamm.getMarkPrice();
+    }
+
+    function _tokenValue(address token, uint256 amount) internal view returns (uint256) {
+        return ICollateralVault(vault).getTokenValueX18(token, amount);
+    }
+
+    function _marketActive(bytes32 marketId) internal view returns (bool) {
+        return IMarketRegistry(marketRegistry).isActive(marketId);
     }
 }

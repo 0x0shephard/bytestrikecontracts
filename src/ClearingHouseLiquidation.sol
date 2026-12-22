@@ -75,14 +75,14 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
         int256 effectiveMarginBefore;
         {
             (uint256 debtLeft, int256 margin) = _settledMargin(account, marketId);
-            m = IMarketRegistry(marketRegistry).getMarket(marketId);
+            m = _readMarket(marketId);
             if (!(m.vamm != address(0))) revert MarketNotFound();
             riskPrice = _getRiskPrice(m);
             uint256 maintenanceMargin;
             (effectiveMarginBefore, maintenanceMargin) = _marginAt(position, marketId, margin, riskPrice);
             if (!(effectiveMarginBefore < int256(maintenanceMargin) || debtLeft != 0)) revert NotLiquidatable();
         }
-        if (!(IMarketRegistry(marketRegistry).isActive(marketId))) revert MarketNotActive();
+        if (!(_marketActive(marketId))) revert MarketNotActive();
         // Pre-trade size and effective margin, to compare the remainder of a partial liquidation with.
         uint256 absSizeBefore = uint256(position.size > 0 ? position.size : -position.size);
         {
@@ -199,12 +199,12 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
         returns (uint128 tradeSize, uint256 limit, bool capped)
     {
         IVAMM vamm = IVAMM(vammAddr);
-        _checkLiquidationMark(marketId, closingLong, vamm.getMarkPrice(), riskPrice);
+        _checkLiquidationMark(marketId, closingLong, _markPrice(vamm), riskPrice);
         IClearingHouse.MarketRiskParams storage rp = marketRiskParams[marketId];
         uint256 maxBase = _maxBandFillBase(
             vamm, rp.mmrBps > rp.liquidationPenaltyBps ? rp.mmrBps - rp.liquidationPenaltyBps : 0, closingLong, riskPrice
         );
-        if (maxBase == 0) revert LiquidationPriceOutOfBand(vamm.getMarkPrice(), riskPrice);
+        if (maxBase == 0) revert LiquidationPriceOutOfBand(_markPrice(vamm), riskPrice);
         tradeSize = size;
         limit = amountLimit;
         if (uint256(size) >= maxBase) {
@@ -266,7 +266,7 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
             quoteOracle,
             abi.encodeWithSignature(
                 "priceResumedAt(string,uint256)",
-                ICollateralVault(vault).getConfig(quoteToken).oracleSymbol,
+                _vaultConfig(quoteToken).oracleSymbol,
                 LIQUIDATION_REACTION_WINDOW
             )
         );
@@ -332,7 +332,7 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
         // On a full close (position.size == 0), release 0 margin here (_collectQuote draws room-bounded
         // sibling surplus). On a partial liquidation, release only for room-bounded payable units.
         if (position.size != 0 && units != 0) {
-            uint256 balance = ICollateralVault(vault).balanceOf(account, quoteToken);
+            uint256 balance = _vaultBalance(account, quoteToken);
             uint256 owed = _owedUnits(account, quoteToken, marketId);
             uint256 roomAbove = balance > need ? balance - need : 0;
             roomAbove = roomAbove > owed ? roomAbove - owed : 0;
@@ -381,8 +381,8 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
         returns (uint256 valueX18)
     {
         IClearingHouse.PositionView storage position = positions[account][marketId];
-        IMarketRegistry.Market memory m = IMarketRegistry(marketRegistry).getMarket(marketId);
-        uint256 balAfter = ICollateralVault(vault).balanceOf(account, m.quoteToken);
+        IMarketRegistry.Market memory m = _readMarket(marketId);
+        uint256 balAfter = _vaultBalance(account, m.quoteToken);
         uint256 grown = balAfter > balanceBefore ? balAfter - balanceBefore : 0;
         _rebaseMargins(account, m.quoteToken, balanceBefore);
         valueX18 = _quoteValueX18(m.quoteToken, grown);
@@ -417,7 +417,7 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
             uint256 cure = _pnlToQuoteUnits(netDebt, m.quoteToken, true);
             uint256 owed = _owedUnits(account, m.quoteToken, marketId);
             uint256 owedGap = owed > balanceBefore ? owed - balanceBefore : 0;
-            uint256 slack = ICollateralVault(vault).lossIndex(m.quoteToken) < 1e27 ? 1 : 0;
+            uint256 slack = _vaultIndex(m.quoteToken) < 1e27 ? 1 : 0;
             if (cure == 0 || grown > cure + slack + owedGap) revert ExceedsMarginTopUp();
         }
         IClearingHouse.MarginLock storage lock = marginLocks[account][marketId];
@@ -428,7 +428,7 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
     function _rebaseMargins(address account, address quoteToken, uint256 balanceBefore) internal {
         uint256 reserved = _reservedMarginForToken(account, quoteToken);
         if (reserved == 0) return;
-        ICollateralVault.CollateralConfig memory cfg = ICollateralVault(vault).getConfig(quoteToken);
+        ICollateralVault.CollateralConfig memory cfg = _vaultConfig(quoteToken);
         uint256 parValue = Calculations.mulDiv(
             Calculations.mulDiv(balanceBefore, 1e18, cfg.baseUnit), BPS_DENOMINATOR - cfg.haircutBps, BPS_DENOMINATOR
         );
@@ -526,7 +526,7 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
     function _positionValueDelta(address account, bytes32 id) internal view returns (int256 delta) {
         IClearingHouse.PositionView storage p = positions[account][id];
         if (p.size == 0) return 0;
-        IMarketRegistry.Market memory m = IMarketRegistry(marketRegistry).getMarket(id);
+        IMarketRegistry.Market memory m = _readMarket(id);
         delta = int256(fundingClaims[account][id]) - int256(p.fundingDebt) + _pendingFundingOf(p, id, m);
         if (m.oracle != address(0)) {
             uint256 g = gasleft();
@@ -619,7 +619,7 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
         }
         if (position.liquidationPenaltyCharged != 0) position.liquidationPenaltyCharged = 0;
         if (kind == 2 || owed == 0) return;
-        if (m.quoteToken == address(0)) m = IMarketRegistry(marketRegistry).getMarket(marketId);
+        if (m.quoteToken == address(0)) m = _readMarket(marketId);
         uint256 units;
         // A voluntary close beside another open position on the quote token must pay the share in
         // full (checked on what is collected, below); only the account's last such position may
@@ -648,7 +648,7 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
         if (keep && drop < owed) _setOwed(account, marketId, m.quoteToken, owed - drop);
         if (
             mustPay && drop < owed
-                && (owed - drop > 1 || ICollateralVault(vault).lossIndex(m.quoteToken) >= 1e27)
+                && (owed - drop > 1 || _vaultIndex(m.quoteToken) >= 1e27)
         ) revert PenaltyShareNotCovered();
     }
 
@@ -687,7 +687,7 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
             IClearingHouse.PositionView storage p = positions[account][id];
             lossX18 += p.fundingDebt;
             if (p.size == 0) continue;
-            IMarketRegistry.Market memory mk = IMarketRegistry(marketRegistry).getMarket(id);
+            IMarketRegistry.Market memory mk = _readMarket(id);
             uint256 px;
             if (mk.oracle != address(0)) {
                 uint256 g = gasleft();
@@ -758,7 +758,7 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
         uint256 need,
         bytes32 skipMarket
     ) internal returns (uint256 seized, uint256 drop) {
-        uint256 balance = ICollateralVault(vault).balanceOf(account, quoteToken);
+        uint256 balance = _vaultBalance(account, quoteToken);
         uint256 cap = balance > need ? balance - need : 0;
         cap = cap > keepUnits ? cap - keepUnits : 0;
         uint256 want = amount < cap ? amount : cap;
@@ -794,7 +794,7 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
     ///      An empty balance has none, without reading the quote price.
     function _freeUnits(address account, address quoteToken) internal view returns (uint256) {
         return _freeUnitsAbove(
-            ICollateralVault(vault).balanceOf(account, quoteToken),
+            _vaultBalance(account, quoteToken),
             quoteToken,
             _reservedMarginForToken(account, quoteToken)
         );
@@ -836,8 +836,8 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
     ) internal returns (uint256 drop) {
         if (penaltyInQuoteDecimals == 0) return 0;
 
-        uint256 shBefore = ICollateralVault(vault).sharesOf(m.feeRouter, m.quoteToken);
-        uint256 balBefore = ICollateralVault(vault).balanceOf(m.feeRouter, m.quoteToken);
+        uint256 shBefore = _vaultShares(m.feeRouter, m.quoteToken);
+        uint256 balBefore = _vaultBalance(m.feeRouter, m.quoteToken);
         uint256 seized;
         (seized, drop) = _collectQuote(
             account,

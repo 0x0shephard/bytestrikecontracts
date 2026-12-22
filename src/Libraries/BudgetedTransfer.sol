@@ -212,7 +212,7 @@ library BudgetedTransfer {
     ) private returns (uint256 fit, bool over, bool refused, bool open) {
         Moves memory m;
         m.amount = amount;
-        uint256 held = token.balanceOf(address(this));
+        uint256 held = tokenBalance(address(token), address(this));
         m.target = budget < held ? budget : held;
         // Every move costs at least the amount: nothing above the target fits
         m.notFit = m.target + 1;
@@ -260,10 +260,10 @@ library BudgetedTransfer {
         // A failure between the bounds may be a refusal (a limit, a cap) hiding what the holder could
         // pay, the one amount right above the part included. (a failure naming this holder short is
         // never below notFit; a failed zero is not between them)
-        refused = _above(m, fit) < m.notFit;
-        // Amounts right above the part never probed below a refusal
         uint256 gap = _above(m, fit);
-        open = fit != 0 && gap > fit + 1 && gap < m.notFit;
+        refused = gap < m.notFit;
+        // Amounts right above the part never probed below a refusal
+        open = fit != 0 && gap > fit + 1 && refused;
     }
 
     /// @dev The largest amount shown to fit the target: min(y, target - s) over the moves that went
@@ -425,6 +425,11 @@ library BudgetedTransfer {
         }
     }
 
+    /// @notice Shared ERC-20 balance read helper to collapse repeated balanceOf call stubs.
+    function tokenBalance(address token, address holder) internal view returns (uint256) {
+        return IERC20(token).balanceOf(holder);
+    }
+
     /// @notice Body of IBudgetedSender.budgetedSend for a plain transfer: transfers `amount` and settles
     ///         (see settle). A failed transfer is bubbled as the token reported it (TransferReturnedFalse
     ///         for one that returned false); sendWithin classifies it.
@@ -433,7 +438,7 @@ library BudgetedTransfer {
         returns (uint256 loss)
     {
         if (msg.sender != address(this)) revert NotSelf();
-        uint256 balanceBefore = IERC20(token).balanceOf(address(this));
+        uint256 balanceBefore = tokenBalance(token, address(this));
         (bool success, bytes memory ret) = token.call(abi.encodeCall(IERC20.transfer, (to, amount)));
         if (!success) _bubble(ret);
         if (ret.length == 0 ? token.code.length == 0 : (ret.length < 32 || abi.decode(ret, (uint256)) != 1)) {
@@ -446,7 +451,7 @@ library BudgetedTransfer {
     ///         fell since `balanceBefore`, reverting (which undoes the move) with Probed for a probe and
     ///         with OverBudget when the loss exceeds `maxLoss`.
     function settle(address token, uint256 balanceBefore, uint256 maxLoss) internal view returns (uint256 loss) {
-        uint256 balanceAfter = IERC20(token).balanceOf(address(this));
+        uint256 balanceAfter = tokenBalance(token, address(this));
         loss = balanceBefore > balanceAfter ? balanceBefore - balanceAfter : 0;
         if (maxLoss == PROBE) revert Probed(loss);
         if (loss > maxLoss) revert OverBudget(loss);

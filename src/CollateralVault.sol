@@ -12,7 +12,7 @@ import {IAccessControl} from "@openzeppelin/contracts/access/IAccessControl.sol"
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {IERC20Metadata} from "@openzeppelin/contracts/token/ERC20/extensions/IERC20Metadata.sol";
 import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
-import {Calculations} from "./Libraries/Calculations.sol";
+import {Math} from "@openzeppelin/contracts/utils/math/Math.sol";
 import {BudgetedTransfer, IBudgetedSender} from "./Libraries/BudgetedTransfer.sol";
 
 interface IVaultClearingHouse {
@@ -300,7 +300,7 @@ contract CollateralVault is ICollateralVault, IBudgetedSender, AdminHandoverRule
     function setPause(address token, bool depositsPaused, bool withdrawalsPaused) external onlyAllowed override {
         CollateralConfig storage cfg = _registered(token);
         if (!depositsPaused && wipedOut[token]) {
-            require(IERC20(token).balanceOf(address(this)) >= _liability(token), "CV: underbacked");
+            require(BudgetedTransfer.tokenBalance(token, address(this)) >= _liability(token), "CV: underbacked");
             if (clearinghouse != address(0)) IVaultClearingHouse(clearinghouse).pokeQuoteMarkets(token);
             wipedOut[token] = false;
         }
@@ -318,9 +318,14 @@ contract CollateralVault is ICollateralVault, IBudgetedSender, AdminHandoverRule
     function _pull(address token, uint256 amount, address from) internal returns (uint256 received) {
         require(amount > 0, "CV: amount=0");
         require(from != address(0), "CV: zero address");
-        uint256 beforeBal = IERC20(token).balanceOf(address(this));
+        uint256 beforeBal = BudgetedTransfer.tokenBalance(token, address(this));
         IERC20(token).safeTransferFrom(from, address(this), amount);
-        received = IERC20(token).balanceOf(address(this)) - beforeBal;
+        received = BudgetedTransfer.tokenBalance(token, address(this)) - beforeBal;
+    }
+
+    function _creditDeposit(address onBehalfOf, address token, uint256 received) internal {
+        _credit(onBehalfOf, token, received);
+        if (received > 0) require(_balanceOf(onBehalfOf, token) > 0, "CV: dust deposit");
     }
 
     /// @notice Deposit collateral into the vault for a user.
@@ -341,8 +346,7 @@ contract CollateralVault is ICollateralVault, IBudgetedSender, AdminHandoverRule
         if (cfg.accountCap != 0) {
             require(_balanceOf(onBehalfOf, token) + received <= cfg.accountCap, "CV: account cap");
         }
-        _credit(onBehalfOf, token, received);
-        if (received > 0) require(_balanceOf(onBehalfOf, token) > 0, "CV: dust deposit");
+        _creditDeposit(onBehalfOf, token, received);
         if (cfg.cap != 0) {
             require(_liability(token) <= cfg.cap, "CV: token cap");
         }
@@ -361,8 +365,7 @@ contract CollateralVault is ICollateralVault, IBudgetedSender, AdminHandoverRule
     function depositForMargin(address token, uint256 amount, address onBehalfOf) external onlyClearingHouse override returns (uint256 received) {
         require(!wipedOut[token], "CV: deposits paused");
         received = _pull(token, amount, onBehalfOf);
-        _credit(onBehalfOf, token, received);
-        if (received > 0) require(_balanceOf(onBehalfOf, token) > 0, "CV: dust deposit");
+        _creditDeposit(onBehalfOf, token, received);
         emit Deposit(msg.sender, token, amount, onBehalfOf, received);
     }
 
@@ -384,11 +387,11 @@ contract CollateralVault is ICollateralVault, IBudgetedSender, AdminHandoverRule
         require(balBefore >= amount, "CV: insufficient balance");
 
         // Balance deltas: what the destination received and what the vault actually lost
-        uint256 balanceBefore = IERC20(token).balanceOf(to);
-        uint256 vaultBefore = IERC20(token).balanceOf(address(this));
+        uint256 balanceBefore = BudgetedTransfer.tokenBalance(token, to);
+        uint256 vaultBefore = BudgetedTransfer.tokenBalance(token, address(this));
         IERC20(token).safeTransfer(to, amount);
-        received = IERC20(token).balanceOf(to) - balanceBefore;
-        uint256 vaultAfter = IERC20(token).balanceOf(address(this));
+        received = BudgetedTransfer.tokenBalance(token, to) - balanceBefore;
+        uint256 vaultAfter = BudgetedTransfer.tokenBalance(token, address(this));
 
         // Sender-side surcharge: debit amount + surcharge in one pass
         uint256 loss = vaultBefore > vaultAfter ? vaultBefore - vaultAfter : 0;
@@ -423,19 +426,19 @@ contract CollateralVault is ICollateralVault, IBudgetedSender, AdminHandoverRule
         if (user != address(0)) {
             require(_balanceOf(user, token) >= budget, "CV: insufficient balance");
         } else {
-            uint256 held = IERC20(token).balanceOf(address(this));
+            uint256 held = BudgetedTransfer.tokenBalance(token, address(this));
             uint256 liab = _liability(token);
             uint256 free = held > liab ? held - liab : 0;
             if (free == 0) return (0, 0);
             if (budget > free) budget = free;
         }
 
-        uint256 balanceBefore = IERC20(token).balanceOf(to);
+        uint256 balanceBefore = BudgetedTransfer.tokenBalance(token, to);
         // A token without a surcharge goes out whole in one transfer; with one, less is sent so the
         // vault's loss fits `budget`, possibly nothing.
         uint256 sent;
         (sent, debited) = BudgetedTransfer.sendWithin(IERC20(token), to, budget, budget);
-        received = IERC20(token).balanceOf(to) - balanceBefore;
+        received = BudgetedTransfer.tokenBalance(token, to) - balanceBefore;
         // The ledger never keeps more than the vault kept.
         if (debited < sent) debited = sent;
         if (user != address(0)) _debit(user, token, debited);
@@ -499,7 +502,7 @@ contract CollateralVault is ICollateralVault, IBudgetedSender, AdminHandoverRule
         uint256 total = _liability(token);
         removed = amount < total ? amount : total;
         uint256 left = total - removed;
-        uint256 newIndex = left == 0 ? 0 : Calculations.mulDiv(_index(token), left, total);
+        uint256 newIndex = left == 0 ? 0 : Math.mulDiv(_index(token), left, total);
         if (newIndex != 0) {
             uint256 bu = collateralConfigs[token].baseUnit;
             uint256 dust = bu / 1e4;
@@ -507,7 +510,7 @@ contract CollateralVault is ICollateralVault, IBudgetedSender, AdminHandoverRule
             // The liability the cut leaves (the shares valued at the new index, as _liability reads
             // them after either branch below).
             if (
-                Calculations.mulDiv(totalShares[token] + _stale[token].value, newIndex, RAY) < dust
+                Math.mulDiv(totalShares[token] + _stale[token].value, newIndex, RAY) < dust
                     && IVaultClearingHouse(clearinghouse).hasOpenInterest(token)
             ) newIndex = 0;
         }
@@ -547,7 +550,7 @@ contract CollateralVault is ICollateralVault, IBudgetedSender, AdminHandoverRule
                 st.value = 0;
                 st.liveFrom = epoch + 1;
             } else {
-                st.value = Calculations.mulDiv(cur + st.value, newIndex, RAY);
+                st.value = Math.mulDiv(cur + st.value, newIndex, RAY);
                 st.shares += cur;
             }
             totalShares[token] = 0;
@@ -574,7 +577,7 @@ contract CollateralVault is ICollateralVault, IBudgetedSender, AdminHandoverRule
     }
 
     function _liability(address token) internal view returns (uint256) {
-        return Calculations.mulDiv(totalShares[token] + _stale[token].value, _index(token), RAY);
+        return Math.mulDiv(totalShares[token] + _stale[token].value, _index(token), RAY);
     }
 
     /// @dev The token's share index (RAY until the first socialization of the epoch).
@@ -588,7 +591,7 @@ contract CollateralVault is ICollateralVault, IBudgetedSender, AdminHandoverRule
         sh = _shares[user][token];
         uint256 current = lossEpoch[token];
         for (uint256 e = _shareEpoch[user][token]; e < current && sh != 0; e++) {
-            sh = Calculations.mulDiv(sh, epochCarry[token][e], RAY);
+            sh = Math.mulDiv(sh, epochCarry[token][e], RAY);
         }
     }
 
@@ -617,14 +620,14 @@ contract CollateralVault is ICollateralVault, IBudgetedSender, AdminHandoverRule
 
     function _balanceOf(address user, address token) internal view returns (uint256) {
         uint256 sh = _sharesOf(user, token);
-        return sh == 0 ? 0 : Calculations.mulDiv(sh, _index(token), RAY);
+        return sh == 0 ? 0 : Math.mulDiv(sh, _index(token), RAY);
     }
 
     /// @dev Credits `amount` to the holder: shares minted rounded down, and added to totalShares.
     function _credit(address user, address token, uint256 amount) internal {
         if (amount == 0) return;
         _syncShares(user, token);
-        uint256 minted = Calculations.mulDiv(amount, RAY, _index(token));
+        uint256 minted = Math.mulDiv(amount, RAY, _index(token));
         _shares[user][token] += minted;
         totalShares[token] += minted;
     }
@@ -637,9 +640,9 @@ contract CollateralVault is ICollateralVault, IBudgetedSender, AdminHandoverRule
         _syncShares(user, token);
         uint256 idx = _index(token);
         uint256 sh = _shares[user][token];
-        uint256 burn = Calculations.mulDivRoundingUp(amount, RAY, idx);
+        uint256 burn = Math.mulDiv(amount, RAY, idx, Math.Rounding.Ceil);
         uint256 rest = burn < sh ? sh - burn : 0;
-        if (Calculations.mulDiv(rest, idx, RAY) == 0) rest = 0;
+        if (Math.mulDiv(rest, idx, RAY) == 0) rest = 0;
         _shares[user][token] = rest;
         totalShares[token] -= sh - rest;
     }
@@ -665,9 +668,9 @@ contract CollateralVault is ICollateralVault, IBudgetedSender, AdminHandoverRule
     }
 
     function _value(CollateralConfig storage cfg, uint256 pxX18, uint256 amount) internal view returns (uint256 usdX18) {
-        usdX18 = Calculations.mulDiv(pxX18, amount, cfg.baseUnit);
+        usdX18 = Math.mulDiv(pxX18, amount, cfg.baseUnit);
         if (cfg.haircutBps != 0) {
-            usdX18 = Calculations.mulDiv(usdX18, BPS_DENOMINATOR - cfg.haircutBps, BPS_DENOMINATOR);
+            usdX18 = Math.mulDiv(usdX18, BPS_DENOMINATOR - cfg.haircutBps, BPS_DENOMINATOR);
         }
     }
 
@@ -716,7 +719,7 @@ contract CollateralVault is ICollateralVault, IBudgetedSender, AdminHandoverRule
 
     /// @notice Token balance the vault holds (T in the solvency ledger; totalBalances is the liability).
     function totalOf(address token) external view override returns (uint256) {
-        return IERC20(token).balanceOf(address(this));
+        return BudgetedTransfer.tokenBalance(token, address(this));
     }
 
     /// @notice Value a token amount in USD 1e18 using oracleSymbol and baseUnit, applying haircut.
