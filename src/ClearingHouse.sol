@@ -331,8 +331,8 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
             revert TraderNotAllowed();
         }
         if (!(amount > 0)) revert AmountZero();
-        ICollateralVault(vault).deposit(token, amount, msg.sender);
-        emit CollateralDeposited(msg.sender, token, amount);
+        uint256 received = ICollateralVault(vault).deposit(token, amount, msg.sender);
+        emit CollateralDeposited(msg.sender, token, received);
     }
 
     /// @notice Deposits quote tokens and adds them to an open position's margin in one call.
@@ -360,7 +360,7 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
         if (positions[msg.sender][marketId].size == 0) revert NoPosition();
         IMarketRegistry.Market memory m = IMarketRegistry(marketRegistry).getMarket(marketId);
         uint256 balance = ICollateralVault(vault).balanceOf(msg.sender, m.quoteToken);
-        ICollateralVault(vault).depositForMargin(m.quoteToken, amount, msg.sender);
+        uint256 received = ICollateralVault(vault).depositForMargin(m.quoteToken, amount, msg.sender);
         // Adds the value of what the balance grew by to the margin, bounds the top-up by the position's
         // shortfall from its initial margin at the index and locks it against removeMargin
         // (ClearingHouseViews.lockMarginTopUp).
@@ -371,7 +371,7 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
             (uint256)
         );
         _endPenaltyEpisode(msg.sender, marketId, 0);
-        emit CollateralDeposited(msg.sender, m.quoteToken, amount);
+        emit CollateralDeposited(msg.sender, m.quoteToken, received);
         emit MarginAdded(msg.sender, marketId, valueX18);
     }
 
@@ -706,7 +706,7 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
             msg.sender,
             marketId,
             isLong,
-            size,
+            uint128(uint256(baseDelta >= 0 ? baseDelta : -baseDelta)),
             avgPrice,
             position.margin
         );
@@ -804,7 +804,7 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
         emit PositionClosed(
             msg.sender,
             marketId,
-            size,
+            uint128(uint256(baseDelta >= 0 ? baseDelta : -baseDelta)),
             avgPrice,
             position.realizedPnL - oldRealizedPnL
         );

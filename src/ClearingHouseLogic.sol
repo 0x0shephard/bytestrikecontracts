@@ -130,8 +130,8 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
         } else {
             uint256 reduceAmt = absBaseDelta <= absS0 ? absBaseDelta : absS0;
             bool flips = (s0 > 0 && s1 < 0) || (s0 < 0 && s1 > 0);
-            // A flip filled as two swaps prices each leg at its own fill.
-            uint256 closePxX18 = flips && closeQuote != 0 ? Calculations.mulDiv(closeQuote, 1e18, absS0) : execPxX18;
+            // A flip filled as two swaps prices each leg at its own fill (even when leg-1 quote is 0).
+            uint256 closePxX18 = flips ? Calculations.mulDiv(closeQuote, 1e18, absS0) : execPxX18;
             if (s0 > 0) {
                 realized = (int256(closePxX18) - int256(position.entryPriceX18)) * int256(reduceAmt) / 1e18;
             } else {
@@ -147,8 +147,7 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
             if (absS1 == 0) {
                 position.entryPriceX18 = 0;
             } else if (flips) {
-                position.entryPriceX18 =
-                    closeQuote != 0 ? Calculations.mulDiv(absQuote - closeQuote, 1e18, absS1) : execPxX18;
+                position.entryPriceX18 = Calculations.mulDiv(absQuote - closeQuote, 1e18, absS1);
             }
         }
 

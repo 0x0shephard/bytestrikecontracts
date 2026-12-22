@@ -82,8 +82,11 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
     function checkCloseFill(bytes32 marketId, bool closingLong, int256 baseDelta, int256 quoteDelta) external view {
         uint256 absBase = uint256(baseDelta >= 0 ? baseDelta : -baseDelta);
         if (absBase == 0) return;
-        uint256 fillX18 = Calculations.mulDiv(uint256(quoteDelta >= 0 ? quoteDelta : -quoteDelta), 1e18, absBase);
-        uint256 indexX18 = _getRiskPrice(IMarketRegistry(marketRegistry).getMarket(marketId));
+        IMarketRegistry.Market memory m = IMarketRegistry(marketRegistry).getMarket(marketId);
+        uint256 absQuote = uint256(quoteDelta >= 0 ? quoteDelta : -quoteDelta);
+        uint256 fillX18 =
+            closingLong && absQuote == 0 ? IVAMM(m.vamm).getMarkPrice() : Calculations.mulDiv(absQuote, 1e18, absBase);
+        uint256 indexX18 = _getRiskPrice(m);
         uint256 band = _bandBps(marketId);
         if (
             closingLong
@@ -121,12 +124,9 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
 
         if (oiCaps.maxGrossOI != 0 && longOIAfter + shortOIAfter > oiCaps.maxGrossOI) {
             IMarketRegistry.Market memory m = IMarketRegistry(marketRegistry).getMarket(marketId);
-            uint256 markAfter = IVAMM(m.vamm).getMarkPrice();
-            uint256 index = _getRiskPrice(m);
-            bool towardIndex = markBefore > index
-                ? markAfter < markBefore && markAfter >= index
-                : markAfter > markBefore && markAfter <= index;
-            if (!towardIndex) revert ExceedsMaxGrossOI();
+            if (!_towardIndex(markBefore, IVAMM(m.vamm).getMarkPrice(), _getRiskPrice(m))) {
+                revert ExceedsMaxGrossOI();
+            }
         }
 
         if (oiCaps.maxNetOI != 0) {
@@ -445,6 +445,12 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
     ///      executes refuses it instead of charging past the limit. A limit is a total for `size`,
     ///      scaled to the filled size if a reserve floor clamps the fill, as the vAMM scales it.
     ///      Returns the trade deltas, the closing swap quote of a flip (else 0) and the average price.
+    function _towardIndex(uint256 markBefore, uint256 markAfter, uint256 index) internal pure returns (bool) {
+        return markBefore > index
+            ? markAfter < markBefore && markAfter >= index
+            : markAfter > markBefore && markAfter <= index;
+    }
+
     function fillOpen(address account, bytes32 marketId, bool isLong, uint128 size, uint256 amountLimit)
         external
         returns (int256 baseDelta, int256 quoteDelta, uint256 closeQuote, uint256 avgPriceX18)
@@ -454,22 +460,24 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
         int256 s0 = positions[account][marketId].size;
         uint256 absS0 = uint256(s0 >= 0 ? s0 : -s0);
         bool adds = s0 == 0 || (s0 > 0) == isLong;
-        if (adds) {
-            (baseDelta, quoteDelta, avgPriceX18) = _swap(vamm, isLong, size, 0);
-        } else if (uint256(size) <= absS0) {
-            (baseDelta, quoteDelta, avgPriceX18,) = _reduceSwap(vamm, m.oracle, marketId, isLong, size);
-        } else {
-            bool crossed;
-            (baseDelta, quoteDelta,, crossed) = _reduceSwap(vamm, m.oracle, marketId, isLong, uint128(absS0));
+        uint128 first = adds || uint256(size) <= absS0 ? size : uint128(absS0);
+        bool crossed;
+        (baseDelta, quoteDelta, crossed) =
+            _bandSwap(vamm, m.oracle, adds ? 0 : _bandBps(marketId), isLong, first, adds);
+        int256 opened = quoteDelta;
+        if (!adds && uint256(size) > absS0) {
             closeQuote = uint256(quoteDelta >= 0 ? quoteDelta : -quoteDelta);
             // A closing swap that crossed a floor left the reserve below it, where the opening swap
             // (new exposure) cannot fill: the flip ends at the close, as a clamped one does.
             if (!crossed && uint256(baseDelta >= 0 ? baseDelta : -baseDelta) == absS0) {
-                (int256 b2, int256 q2,) = _swap(vamm, isLong, size - uint128(absS0), 0);
+                (int256 b2, int256 q2) = _swap(vamm, isLong, size - uint128(absS0), 0);
                 baseDelta += b2;
                 quoteDelta += q2;
+                opened = q2;
+                adds = true;
             }
         }
+        require(!adds || opened != 0, "no out");
         uint256 filled = uint256(baseDelta >= 0 ? baseDelta : -baseDelta);
         uint256 totalQuote = uint256(quoteDelta >= 0 ? quoteDelta : -quoteDelta);
         if (amountLimit != 0) {
@@ -482,33 +490,21 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
                 "slippage"
             );
         }
-        if (closeQuote != 0) avgPriceX18 = Calculations.mulDiv(totalQuote, 1e18, filled);
+        avgPriceX18 = Calculations.mulDiv(totalQuote, 1e18, filled);
     }
 
-    function _swap(IVAMM vamm, bool isLong, uint128 size, uint256 limit)
-        internal
-        returns (int256, int256, uint256)
-    {
-        return isLong ? vamm.buyBase(size, limit) : vamm.sellBase(size, limit);
+    function _swap(IVAMM vamm, bool isLong, uint128 size, uint256 limit) internal returns (int256 b, int256 q) {
+        (b, q,) = isLong ? vamm.buyBase(size, limit) : vamm.sellBase(size, limit);
     }
 
-    /// @dev Swap that reduces a position by `size`; `crossed` when it traded through a reserve floor.
-    ///      A reserve on its floor must not trap a position: later trades and index moves can bring a
-    ///      reserve down to the floor with the mark at the index, so no arbitrage refills it, and the
-    ///      floored swap would then clamp every close on that side to nothing. Here B = min(size, the
-    ///      largest size after which the mark is still inside the market's price band around the
-    ///      index (_maxBandMarkBase)). If a fill of B would take a reserve below its floor, B is traded
-    ///      through the floors (vAMM.liquidationSwap), which fills more than the floored swap could;
-    ///      otherwise the floored swap of `size` fills at least B. With no floor set, or while the
-    ///      index cannot be read, or with the mark already past the band against the position, it is
-    ///      the floored swap. So a reduction leaves the reserves below a floor only as far as a mark
-    ///      inside the band: it never moves the mark out of the band (which would also hold up
-    ///      liquidations on that side, ClearingHouseLiquidation._checkLiquidationMark), and its
-    ///      average fill, between the marks before and after, is inside the band too. A larger
-    ///      position closes in band-sized parts as arbitrage brings the mark back toward the index.
-    function _reduceSwap(IVAMM vamm, address indexOracle, bytes32 marketId, bool isLong, uint128 size)
+    /// @dev Unified band-bounded swap for reductions and below-floor mark-restoring adds (#43).
+    ///      For reductions (`!adds`), trades up to `_maxBandMarkBase(..., band)` through a reserve floor
+    ///      when the fill would cross it. For exposure-adding trades (`adds`), only bypasses the floor
+    ///      when the target reserve is already strictly below its floor (`x < floor` buying / `y < floor`
+    ///      selling) AND moves the mark strictly toward the index without crossing it (`band == 0`).
+    function _bandSwap(IVAMM vamm, address indexOracle, uint256 band, bool isLong, uint128 size, bool adds)
         internal
-        returns (int256 baseDelta, int256 quoteDelta, uint256 avgPriceX18, bool crossed)
+        returns (int256 baseDelta, int256 quoteDelta, bool crossed)
     {
         uint256 floor = isLong ? vamm.minReserveBase() : vamm.minReserveQuote();
         if (floor != 0 && indexOracle != address(0)) {
@@ -521,17 +517,19 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
             }
             if (indexX18 != 0) {
                 (uint256 x, uint256 y) = vamm.getReserves();
-                uint256 b = _maxBandMarkBase(x, y, _bandBps(marketId), isLong, indexX18);
-                if (b > size) b = size;
-                // The vAMM swap fee is fixed at 0: buying b leaves x - b base; selling b pays out
-                // floor(y * b / (x + b)) quote.
-                if (b != 0 && (isLong ? x < floor + b : y - (y * b) / (x + b) < floor)) {
-                    (baseDelta, quoteDelta, avgPriceX18) = vamm.liquidationSwap(isLong, uint128(b), 0);
-                    return (baseDelta, quoteDelta, avgPriceX18, true);
+                if (!adds || (isLong ? x < floor : y < floor)) {
+                    uint256 b = _maxBandMarkBase(x, y, band, isLong, indexX18);
+                    if (b > size) b = size;
+                    if (b != 0 && (adds || (isLong ? x < floor + b : y - (y * b) / (x + b) < floor))) {
+                        uint256 markBefore = adds ? Calculations.mulDiv(y, 1e18, x) : 0;
+                        (baseDelta, quoteDelta,) = vamm.liquidationSwap(isLong, uint128(b), 0);
+                        if (adds) require(_towardIndex(markBefore, vamm.getMarkPrice(), indexX18), "no restore");
+                        return (baseDelta, quoteDelta, true);
+                    }
                 }
             }
         }
-        (baseDelta, quoteDelta, avgPriceX18) = _swap(vamm, isLong, size, 0);
+        (baseDelta, quoteDelta) = _swap(vamm, isLong, size, 0);
     }
 
     /// @dev Largest base amount a fee-free constant product swap on reserves (x, y) can buy (`buy`) or

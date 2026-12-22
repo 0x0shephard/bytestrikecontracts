@@ -6,6 +6,7 @@ import {IVAMM} from "./Interfaces/IVAMM.sol";
 import {IInsuranceFund} from "./Interfaces/IInsuranceFund.sol";
 import {IFeeRouter} from "./Interfaces/IFeeRouter.sol";
 import {IClearingHouse} from "./Interfaces/IClearingHouse.sol";
+import {ICollateralVault} from "./Interfaces/ICollateralVault.sol";
 import {IOracleHistory, IIndexSource, IIndexPublishListener, IIndexPublisher} from "./Interfaces/IOracle.sol";
 import {AccessControlDefaultAdminRules} from "@openzeppelin/contracts/access/extensions/AccessControlDefaultAdminRules.sol";
 import {AdminHandoverRules} from "./Libraries/AdminHandoverRules.sol";
@@ -17,6 +18,10 @@ import {IAccessControl} from "@openzeppelin/contracts/access/IAccessControl.sol"
 /// @dev The clearing house a vAMM or fee router is bound to (both expose it under this name).
 interface IClearinghouseBound {
     function clearinghouse() external view returns (address);
+}
+
+interface IVaultHolder {
+    function vault() external view returns (address);
 }
 
 /// @dev FeeRouter getters the registry reads when it pairs a router with a fund.
@@ -205,13 +210,17 @@ contract MarketRegistry is IMarketRegistry, IIndexPublishListener, AdminHandover
         Market storage market = markets[config.marketId];
         _validateConfig(config, market);
         IndexBinding memory binding = _checkIndexOracle(config.oracle);
-        _storeMarket(config, market);
-        marketIds.push(config.marketId);
-        _quoteMarketIds[config.quoteToken].push(config.marketId);
         IVAMM vamm = IVAMM(config.vamm);
         require(vamm.registry() == address(this), "vAMM registry mismatch");
         require(clearingHouse != address(0), "CH not set");
         require(vamm.clearinghouse() == clearingHouse, "vAMM CH mismatch");
+        require(
+            ICollateralVault(IVaultHolder(clearingHouse).vault()).getConfig(config.quoteToken).baseUnit > 0,
+            "Quote not registered"
+        );
+        _storeMarket(config, market);
+        marketIds.push(config.marketId);
+        _quoteMarketIds[config.quoteToken].push(config.marketId);
         _bindRouting(address(0), address(0), config.feeRouter, config.insuranceFund);
         if (vamm.oracle() != config.oracle) vamm.setOracle(config.oracle);
         _bindIndex(config.vamm, binding);
@@ -434,11 +443,16 @@ contract MarketRegistry is IMarketRegistry, IIndexPublishListener, AdminHandover
         uint16 feeBps,
         address feeRouter,
         address insuranceFund
-    ) external override onlyRole(PARAM_ADMIN_ROLE) {
+    ) external override {
         Market storage market = markets[marketId];
         require(market.vamm != address(0), "No such market");
         address oldFeeRouter = market.feeRouter;
         address oldInsuranceFund = market.insuranceFund;
+        if (feeRouter != oldFeeRouter || insuranceFund != oldInsuranceFund) {
+            _checkRole(DEFAULT_ADMIN_ROLE);
+        } else {
+            _checkRole(PARAM_ADMIN_ROLE);
+        }
         require(feeBps <= MAX_FEE_BPS, "Fee too high");
         require(feeRouter != address(0), "FeeRouter addr(0)");
         require(insuranceFund != address(0), "IF addr(0)");

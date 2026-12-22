@@ -355,8 +355,6 @@ contract vAMM is Initializable, UUPSUpgradeable, HandoverOwnableUpgradeable, IVA
 			}
 		}
 
-		require(quoteOut > 0, "no out");
-
 		avgPriceX18 = Calculations.mulDiv(quoteOut, 1e18, grossBaseIn);
 		// minQuoteOut is a total for baseAmount: scale it to a clamped fill (rounded up)
 		require(
@@ -708,14 +706,18 @@ contract vAMM is Initializable, UUPSUpgradeable, HandoverOwnableUpgradeable, IVA
 			uint256 count = _indexUpdateCount();
 			QuoteSource memory q = _quoteSource();
 			uint256 end = to;
-			for (uint256 k = 0; k < count && k < MAX_INDEX_UPDATES_PER_ACCRUAL; k++) {
+			uint256 budget = MAX_FUNDING_ELAPSED;
+			for (uint256 k = 0; k < count && k < MAX_INDEX_UPDATES_PER_ACCRUAL && budget != 0; k++) {
 				(uint256 at, uint256 price, uint256 readableUntil) = _indexUpdateAt(count - 1 - k);
 				uint256 start = at > last ? at : last;
 				uint256 hi = readableUntil < end ? readableUntil : end;
 				if (k == 0 && !liveNow && readableUntil >= block.timestamp) hi = start;
 				if (price != 0 && hi > start) {
-					uint256 live = _quoteLiveSeconds(q, start, hi);
-					if (live != 0) segs[n++] = IndexSegment(live, price);
+					uint256 live = _quoteLiveSeconds(q, start, hi, budget);
+					if (live != 0) {
+						segs[n++] = IndexSegment(live, price);
+						budget = live < budget ? budget - live : 0;
+					}
 				}
 				if (at <= last) break;
 				if (at < end) end = at;
@@ -868,11 +870,15 @@ contract vAMM is Initializable, UUPSUpgradeable, HandoverOwnableUpgradeable, IVA
 	///      no quote token is bound yet). An oracle that keeps no history of its price's readability
 	///      (IOracleLiveTime) counts as readable throughout while it prices the token now, and
 	///      otherwise up to the moment it reports the price became unreadable (none if unknown).
-	function _quoteLiveSeconds(QuoteSource memory q, uint256 from, uint256 to) internal view returns (uint256) {
+	function _quoteLiveSeconds(QuoteSource memory q, uint256 from, uint256 to, uint256 cap)
+		internal
+		view
+		returns (uint256)
+	{
 		if (to <= from) return 0;
 		if (!q.bound) return to - from;
 		uint256 g = gasleft();
-		try IOracleLiveTime(q.oracle).priceLiveSeconds(q.symbol, from, to, MAX_FUNDING_ELAPSED) returns (uint256 live) {
+		try IOracleLiveTime(q.oracle).priceLiveSeconds(q.symbol, from, to, cap) returns (uint256 live) {
 			return live < to - from ? live : to - from;
 		} catch {
 			_probeGas(g);
@@ -954,16 +960,18 @@ contract vAMM is Initializable, UUPSUpgradeable, HandoverOwnableUpgradeable, IVA
 	function _pokeFundingInternal() internal {
 		if (swapsPaused) return;
 
-		// Snapshot long pay before accrual to compute the delta for the event
+		// Snapshot pay indices before accrual to compute the signed delta for the event
 		uint256 longPayBefore = _cumulativeLongPayPerUnitX18;
+		uint256 shortPayBefore = _cumulativeShortPayPerUnitX18;
 
 		// Read the index first: funding accrues only while the index oracle is live.
 		uint256 price = _indexPrice();
 		_accrueTo(block.timestamp, price);
 		if (price > 0) _cachedIndexPriceX18 = price;
 
-		// Derive the signed funding rate delta from the long pay index change
-		int256 fundingRateDelta = int256(_cumulativeLongPayPerUnitX18 - longPayBefore);
+		// Derive the signed funding rate delta (positive when longs paid, negative when shorts paid)
+		int256 fundingRateDelta =
+			int256(_cumulativeLongPayPerUnitX18 - longPayBefore) - int256(_cumulativeShortPayPerUnitX18 - shortPayBefore);
 
 		emit FundingPoked(
 			_cumulativeLongPayPerUnitX18,
