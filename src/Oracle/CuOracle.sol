@@ -203,6 +203,8 @@ contract CuOracle is HandoverOwnable {
     /// @notice Counts handover windows: incremented when a transfer starts while none is pending or
     ///         cooling down
     uint256 public handoverWindow;
+    /// @dev Timestamp when the current continuous handover window started (preserved across cancel/restart).
+    uint256 private _handoverWindowStartedAt;
     /// @dev An asset's anchor at the start of a handover window, recorded at the window's first anchor
     ///      move (the anchor cannot move before then within the window)
     struct WindowAnchor {
@@ -508,17 +510,18 @@ contract CuOracle is HandoverOwnable {
         uint256 minCommitTime = inWindow
             ? (anchorSlot ? _lastAnchorCommitTime[_assetId] : _lastPublisherCommitTime[_assetId])
             : prevTime;
-        if (inWindow && commitTime < handoverStartedAt && commitTime < prevTime) {
+        if (inWindow && commitTime < _handoverWindowStartedAt && commitTime < prevTime) {
             revert CommitExpired();
         }
         if (block.timestamp > commitTime + maxCommitAge || commitTime < minCommitTime) {
             revert CommitExpired();
         }
-        // In a window the anchor publisher's price must still be at most handoverPriceBound() old when it
-        // lands, so it cannot publish pre-aged prices that keep a suspended publisher out while the index
-        // goes stale; 2 * minCommitRevealDelay < handoverPriceBound() (_checkCadence, MarketRegistry), so this
-        // leaves a reveal window longer than the delay
-        if (anchorSlot && block.timestamp > commitTime + handoverPriceBound()) revert CommitExpired();
+        // In a window the anchor publisher's price (and any cross-slot overlapping reveal with
+        // commitTime < prevTime) must still be at most handoverPriceBound() old when it lands, so
+        // neither slot can land pre-aged prices or inherit the other slot's fresher timestamp.
+        if ((anchorSlot || (inWindow && commitTime < prevTime)) && block.timestamp > commitTime + handoverPriceBound()) {
+            revert CommitExpired();
+        }
 
         // Verify the commitment
         if (keccak256(abi.encodePacked(_price, _nonce)) != commit) {
@@ -553,9 +556,11 @@ contract CuOracle is HandoverOwnable {
         }
 
         // The markets reading the asset accrue funding up to now at the price being replaced, before
-        // the new one becomes visible
+        // the new one becomes visible. Record the same monotonic updatedAt in both history and live state
+        // so adapter readability and priceUpdateAt().readableUntil always agree.
+        uint256 updatedAt = commitTime > prevTime ? commitTime : prevTime;
         _notifyPublish(_assetId);
-        _recordPriceUpdate(_assetId, _price, commitTime);
+        _recordPriceUpdate(_assetId, _price, updatedAt);
         _priceFromAnchorSlot[_assetId] = anchorSlot;
         if (!_suspendedInWindow(msg.sender)) _referencePrices[_assetId] = ReferencePrice(_price, msg.sender);
 
@@ -566,7 +571,6 @@ contract CuOracle is HandoverOwnable {
         }
 
         // Update the price using monotonic commit time (when price was observed, never moving backwards)
-        uint256 updatedAt = commitTime > prevTime ? commitTime : prevTime;
         latestPrices[_assetId] = PriceData({
             price: _price,
             lastUpdatedAt: updatedAt
@@ -633,8 +637,11 @@ contract CuOracle is HandoverOwnable {
         bool wasFrozen = _handoverFrozen();
         super.transferOwnership(newOwner);
         if (pendingAnchorPublisher != address(0)) delete pendingAnchorPublisher;
-        // A new handover window starts: the anchor drift cap counts from the anchor as it stands now
-        if (!wasFrozen && _handoverFrozen()) handoverWindow += 1;
+        // A new handover window starts: the anchor drift cap and pre-window commit floor count from now
+        if (!wasFrozen && _handoverFrozen()) {
+            handoverWindow += 1;
+            _handoverWindowStartedAt = block.timestamp;
+        }
     }
 
     /// @dev A publisher cannot become the owner (grantRole is frozen while a transfer is pending, so this

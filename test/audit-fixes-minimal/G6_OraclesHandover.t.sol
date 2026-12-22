@@ -327,6 +327,35 @@ contract G6OraclesHandoverTest is BaseTest {
         vm.prank(pubNew);
         cu.updatePrices(ASSET, 120e18, pubNonce);
         assertEq(cu.getLatestPrice(ASSET).lastUpdatedAt, anchorTs, "lastUpdatedAt must stay monotonic");
+        // Live timestamp and history stampedAt must agree after cross-slot overlap
+        (,, uint256 histStamped) = cu.priceUpdateAt(ASSET, cu.priceUpdateCount(ASSET) - 1);
+        assertEq(histStamped, anchorTs, "history stampedAt must match lastUpdatedAt");
+
+        // Cancel & restart within the same continuous handoverWindow must NOT expire an in-window commit
+        vm.warp(block.timestamp + 2);
+        bytes32 contNonce = bytes32(uint256(55));
+        vm.prank(pubNew);
+        cu.commitPrice(ASSET, keccak256(abi.encodePacked(uint256(120e18), contNonce)));
+        vm.warp(block.timestamp + 2);
+        vm.startPrank(admin);
+        cu.transferOwnership(address(0));
+        cu.transferOwnership(alice);
+        vm.stopPrank();
+        vm.warp(block.timestamp + 10);
+        _cuReveal(cu, anchor, 120e18, 56);
+        vm.prank(pubNew);
+        cu.updatePrices(ASSET, 120e18, contNonce);
+
+        // Stale cross-slot publisher commit older than handoverPriceBound() MUST revert CommitExpired
+        vm.warp(block.timestamp + 2);
+        bytes32 agedNonce = bytes32(uint256(57));
+        vm.prank(pubNew);
+        cu.commitPrice(ASSET, keccak256(abi.encodePacked(uint256(120e18), agedNonce)));
+        vm.warp(block.timestamp + cu.handoverPriceBound() + 1);
+        _cuReveal(cu, anchor, 120e18, 58);
+        vm.prank(pubNew);
+        vm.expectRevert(CuOracle.CommitExpired.selector);
+        cu.updatePrices(ASSET, 120e18, agedNonce);
 
         // SW-56: Pre-handover / post-handover stale commit older than lastUpdatedAt reverts CommitExpired
         vm.warp(block.timestamp + 2);

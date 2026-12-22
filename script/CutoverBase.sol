@@ -1468,6 +1468,7 @@ abstract contract CutoverBase is Script {
         address[] memory pendingAdmins = vm.parseJsonAddressArray(json, ".pendingAdmins");
         uint256[] memory schedules = vm.parseJsonUintArray(json, ".schedules");
         uint256 n = targets.length;
+        require(n != 0, "handover pins empty");
         require(
             isAdmins.length == n && nonces.length == n && pendingAdmins.length == n && schedules.length == n,
             "handover pins malformed"
