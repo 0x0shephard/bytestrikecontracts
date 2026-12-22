@@ -180,6 +180,7 @@ contract ReexpressedAuditFixesPart2Round15_66FeesTest is ReexpressedRound15Surch
 
         // so the booked fee can be swept
         uint256 routerTokens = usdc.balanceOf(router);
+        vm.prank(admin);
         clearingHouse.sweepFees(router, address(usdc));
         assertGe(usdc.balanceOf(router) - routerTokens, booked * 95 / 100 / 2, "booked fee not swept");
         assertEq(vault.balanceOf(router, address(usdc)), _pending(router), "booked fee not backed after the sweep");
@@ -213,6 +214,7 @@ contract ReexpressedAuditFixesPart2Round15_66FeesTest is ReexpressedRound15Surch
         assertEq(_pending(address(router2)), pending);
         assertEq(vault.balanceOf(address(router2), address(usdc)), pending, "rerouted fees not backed");
 
+        vm.prank(admin);
         clearingHouse.sweepFees(address(router2), address(usdc));
         assertGt(usdc.balanceOf(address(router2)), 0, "rerouted fees not swept");
         assertEq(vault.balanceOf(address(router2), address(usdc)), _pending(address(router2)));
@@ -265,6 +267,7 @@ contract ReexpressedAuditFixesPart2Round15_66FeesTest is ReexpressedRound15Surch
         uint256 trackedBefore = _tracked();
         uint256 fundTokens = insuranceFund.balance();
         uint256 vaultTokens = usdc.balanceOf(address(vault));
+        vm.prank(admin);
         clearingHouse.sweepFundingSurplus(ETH_PERP);
 
         // the fund received and booked the surplus less the surcharge; the vault lost no more than

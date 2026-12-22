@@ -122,7 +122,9 @@ abstract contract Issue1LedgerBase is BaseTest {
     }
 
     function _trackedInsurance() internal view returns (uint256) {
-        return insuranceFund.totalReceived() - insuranceFund.totalPaid();
+        unchecked {
+            return insuranceFund.totalReceived() - insuranceFund.totalPaid();
+        }
     }
 
     function _drainInsuranceTo(uint256 remaining) internal {

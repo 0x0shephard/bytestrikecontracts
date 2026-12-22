@@ -6,6 +6,7 @@ import {IFeeRouter} from "./Interfaces/IFeeRouter.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
 import {BudgetedTransfer, IBudgetedSender} from "./Libraries/BudgetedTransfer.sol";
+import {Calculations} from "./Libraries/Calculations.sol";
 import {Ownable} from "@openzeppelin/contracts/access/Ownable2Step.sol";
 import {HandoverOwnable} from "./Libraries/HandoverOwnable.sol";
 
@@ -38,6 +39,8 @@ contract FeeRouter is IFeeRouter, IBudgetedSender, HandoverOwnable {
 	// Basis points splits. Remainder (if any) goes to treasury.
 	uint16 public tradeToFundBps;           // out of 10000
 	uint16 public liqToFundBps;             // out of 10000
+	uint16 private _tradeFundRemainder;     // sub-unit numerator carry (< BPS_DENOMINATOR), packed
+	uint16 private _liqFundRemainder;       // sub-unit numerator carry (< BPS_DENOMINATOR), packed
 
 	modifier onlyCH() {
 		require(msg.sender == clearinghouse, "FR: not CH");
@@ -63,6 +66,7 @@ contract FeeRouter is IFeeRouter, IBudgetedSender, HandoverOwnable {
 		require(_treasuryAdmin != address(0), "FR: treasury admin=0");
 		require(_clearinghouse != address(0), "FR: CH=0");
 		require(_tradeToFundBps <= BPS_DENOMINATOR && _liqToFundBps <= BPS_DENOMINATOR, "FR: bps>1e4");
+		require(IInsuranceFund(_insuranceFund).quoteToken() == _quoteToken, "FR: fund quote mismatch");
 		quoteToken = _quoteToken;
 		insuranceFund = _insuranceFund;
 		treasuryAdmin = _treasuryAdmin;
@@ -81,82 +85,49 @@ contract FeeRouter is IFeeRouter, IBudgetedSender, HandoverOwnable {
 	/// sender surcharge left no room to send anything, the fee staying booked in the ClearingHouse)
 	/// routes nothing instead of reverting, so it cannot block the push of another ledger.
 	function onTradeFee(uint256 amount) external override onlyCH {
-
-		// Use actual balance for fee-on-transfer support
-		uint256 actualBalance = IERC20(quoteToken).balanceOf(address(this));
-		uint256 actualAmount = actualBalance < amount ? actualBalance : amount;
-
-		if (actualAmount == 0) {
-			emit TradeFeeRouted(amount, 0, 0);
-			return;
-		}
-
-		uint256 toFund = _payFund((actualAmount * tradeToFundBps) / BPS_DENOMINATOR);
-		uint256 toTreasury = actualAmount - toFund;
-
-		emit TradeFeeRouted(actualAmount, toFund, toTreasury);
+		_route(amount, false);
 	}
 
 	/// @inheritdoc IFeeRouter
 	/// @dev Takes no balance delta: it splits `amount` capped at the router's whole token balance (see
-	/// onTradeFee). A zero amount routes nothing
-	/// (see onTradeFee).
+	/// onTradeFee). A zero amount routes nothing (see onTradeFee).
 	function onLiquidationPenalty(uint256 amount) external override onlyCH {
+		_route(amount, true);
+	}
 
-		// Use actual balance for fee-on-transfer support
-		uint256 actualBalance = IERC20(quoteToken).balanceOf(address(this));
+	/// @dev Splits `amount` (capped at the router's balance) using per-ledger numerator carry and sends
+	///      the fund's share via BudgetedTransfer.sendWithin bounded strictly by `actualAmount`, so
+	///      prior accumulated treasury reserves are never drained by sender-side surcharges.
+	///      Emits actual balance increase (`actualAmount - loss`) as `toTreasury`.
+	function _route(uint256 amount, bool isLiq) internal {
+		IERC20 token = IERC20(quoteToken);
+		uint256 actualBalance = token.balanceOf(address(this));
 		uint256 actualAmount = actualBalance < amount ? actualBalance : amount;
 
 		if (actualAmount == 0) {
-			emit LiquidationPenaltyRouted(amount, 0, 0);
+			if (isLiq) emit LiquidationPenaltyRouted(amount, 0, 0);
+			else emit TradeFeeRouted(amount, 0, 0);
 			return;
 		}
 
-		uint256 toFund = _payFund((actualAmount * liqToFundBps) / BPS_DENOMINATOR);
-		uint256 toTreasury = actualAmount - toFund;
+		uint256 bps = isLiq ? liqToFundBps : tradeToFundBps;
+		uint256 rem = mulmod(actualAmount, bps, BPS_DENOMINATOR)
+			+ uint256(isLiq ? _liqFundRemainder : _tradeFundRemainder);
+		uint256 share = Calculations.mulDiv(actualAmount, bps, BPS_DENOMINATOR) + rem / BPS_DENOMINATOR;
+		if (isLiq) _liqFundRemainder = uint16(rem % BPS_DENOMINATOR);
+		else _tradeFundRemainder = uint16(rem % BPS_DENOMINATOR);
 
-		emit LiquidationPenaltyRouted(actualAmount, toFund, toTreasury);
-	}
+		(uint256 toFund, uint256 loss) = BudgetedTransfer.sendWithin(token, insuranceFund, share, actualAmount);
+		uint256 toTreasury = actualAmount - loss;
 
-	/// @dev Lets the insurance fund pull its share of a fee (pull pattern) and returns what it pulled.
-	///      A quote token that takes a surcharge from the sender on top of the amount costs the router
-	///      more than the fund pulls. The treasury's share normally absorbs it; when the fund's share
-	///      leaves too little for that (a split close to 100%), the pull of the whole share fails or
-	///      costs more than the router holds. The share is then sent as a budgeted transfer
-	///      (BudgetedTransfer.sendWithin, budget: the router's balance) whose every move, probes
-	///      included, is the fund's real pull (budgetedSend), so the fund's own checks run each time.
-	///      What does not fit stays with the treasury only on proof that the whole share does not fit
-	///      the router's balance (see BudgetedTransfer); any other failure (a paused or blocked token, a
-	///      per-transfer limit on a share the router could send, a fund refusing this router) reverts.
-	///      A share (or part) that the token delivers to the fund as nothing, e.g. dust under a fee
-	///      taken from the recipient, is refused by the fund ("IF: no tokens received"); that pull is
-	///      undone and the part stays with the treasury instead of reverting the fee's routing.
-	///      A share whose failure carries no proof reverts the routing even when it is dust: e.g. a flat
-	///      surcharge `s` reported with the token's own message and a router holding at most `s` (the
-	///      fund refuses zero pulls, so no move shows the surcharge). Such a fee stays booked in the
-	///      ClearingHouse, and ClearingHouse.sweepFees pushes each ledger on its own, so it cannot hold
-	///      back the sweep of the router's other ledger.
-	function _payFund(uint256 share) internal returns (uint256 pulled) {
-		if (share == 0) return 0;
-		IERC20 token = IERC20(quoteToken);
-		address fund = insuranceFund;
-		// The whole share first, directly: a pull that goes through cannot cost more than the router
-		// holds, the budget below. Any failure is handed, undone, to the budgeted transfer, which
-		// tries the whole again and classifies the failure.
-		token.forceApprove(fund, share);
-		try IInsuranceFund(fund).onFeeReceived(share) {
-			return share;
-		} catch {
-			token.forceApprove(fund, 0);
-		}
-		(pulled,) = BudgetedTransfer.sendWithin(token, fund, share, token.balanceOf(address(this)));
+		if (isLiq) emit LiquidationPenaltyRouted(actualAmount, toFund, toTreasury);
+		else emit TradeFeeRouted(actualAmount, toFund, toTreasury);
 	}
 
 	/// @inheritdoc IBudgetedSender
-	/// @dev Self-call of _payFund (BudgetedTransfer.sendWithin): approves the fund for `amount`, lets it
-	///      pull (InsuranceFund.onFeeReceived) and settles the router's loss, reverting (undoing the
-	///      pull) over `maxLoss` or for a probe. The fund's refusal of a pull that delivered nothing is
-	///      reported as BudgetedTransfer.NothingDelivered; any other failure is bubbled.
+	/// @dev Self-call of _route (BudgetedTransfer.sendWithin): approves max so allowance-first
+	///      sender-surcharge tokens surface balance shortages rather than allowance reverts, lets the
+	///      fund pull (InsuranceFund.onFeeReceived), resets approval to 0, and settles the router's loss.
 	function budgetedSend(address token, address to, uint256 amount, uint256 maxLoss)
 		external
 		override
@@ -164,7 +135,7 @@ contract FeeRouter is IFeeRouter, IBudgetedSender, HandoverOwnable {
 	{
 		if (msg.sender != address(this)) revert BudgetedTransfer.NotSelf();
 		uint256 balanceBefore = IERC20(token).balanceOf(address(this));
-		IERC20(token).forceApprove(to, amount);
+		IERC20(token).forceApprove(to, type(uint256).max);
 		try IInsuranceFund(to).onFeeReceived(amount) {}
 		catch (bytes memory err) {
 			if (_nothingReceived(err)) revert BudgetedTransfer.NothingDelivered();
@@ -197,6 +168,7 @@ contract FeeRouter is IFeeRouter, IBudgetedSender, HandoverOwnable {
 	function setInsuranceFund(address fund) external override onlyActiveOwner {
 		require(fund != address(0), "FR: fund=0");
 		require(liveMarketCount() == 0, "FR: router in use");
+		require(IInsuranceFund(fund).quoteToken() == quoteToken, "FR: fund quote mismatch");
 		_requireFundAcceptsRouter(fund, tradeToFundBps, liqToFundBps);
 		insuranceFund = fund;
 		emit InsuranceFundSet(fund);

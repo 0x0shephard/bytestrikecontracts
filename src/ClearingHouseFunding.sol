@@ -8,11 +8,13 @@ import {IVAMM} from "./Interfaces/IVAMM.sol";
 import {IOracle} from "./Interfaces/IOracle.sol";
 import {IInsuranceFund} from "./Interfaces/IInsuranceFund.sol";
 import {IFeeRouter} from "./Interfaces/IFeeRouter.sol";
+import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {Calculations} from "./Libraries/Calculations.sol";
 import {ClearingHouseLogicBase} from "./ClearingHouseLogicBase.sol";
 
 interface IClearingHouseSelfCalls {
     function endPenaltyEpisode(address account, bytes32 marketId, uint256 kind) external;
+    function owner() external view returns (address);
 }
 
 /// @notice Funding settlement of ClearingHouse (per market and per account), the holding fee rate
@@ -85,6 +87,7 @@ contract ClearingHouseFunding is ClearingHouseLogicBase {
         // stays booked as surplus.
         (uint256 received, uint256 debited) =
             ICollateralVault(vault).withdrawWithin(address(0), m.quoteToken, amount, m.insuranceFund);
+        _checkSweepLoss(debited, received);
         fundingSurplus[marketId] = amount - debited;
         // The fund must book all of it: one that cannot (it holds another token) is not paid.
         if (IInsuranceFund(m.insuranceFund).onSurplusReceived(received) != received) revert SurplusNotBooked();
@@ -569,41 +572,55 @@ contract ClearingHouseFunding is ClearingHouseLogicBase {
         (ok, err) = address(this).call(
             abi.encodeWithSignature("pushFee(address,address,uint256,bool)", feeRouter, token, amount, isLiquidationPenalty)
         );
-        if (ok) return (before - ICollateralVault(vault).balanceOf(feeRouter, token), false, err);
+        if (ok) {
+            _checkSweepLoss(abi.decode(err, (uint256)), 0);
+            return (before - ICollateralVault(vault).balanceOf(feeRouter, token), false, err);
+        }
         _bookPending(feeRouter, token, amount, isLiquidationPenalty);
         emit FeeSweepFailed(feeRouter, token, isLiquidationPenalty, amount, err);
         return (0, true, err);
     }
 
-    /// @notice Withdraws a fee booked on a fee router's vault balance to the router and runs its split.
-    /// @dev Delegatecall target of ClearingHouse.pushFee (self-call only, checked there), so a failing
-    ///      withdrawal or split reverts both and the fee stays booked.
-    function pushFee(address feeRouter, address token, uint256 amount, bool isLiquidationPenalty) external {
-        _sendFee(feeRouter, token, amount, isLiquidationPenalty);
+    function _checkSweepLoss(uint256 lost, uint256 received) private view {
+        if (lost > received && msg.sender != IClearingHouseSelfCalls(address(this)).owner()) {
+            revert SweepBurnsRevenue();
+        }
     }
 
-    /// @dev Withdraws `amount` booked on the router's vault balance within that amount: with a quote
-    ///      token that takes a surcharge from the sender, less is sent so that the vault's whole debit
-    ///      fits (CollateralVault.withdrawWithin). What was not debited stays on the router's vault
-    ///      balance and is booked as pending, so pending fees always have their balance behind them.
-    ///      The amount is first capped at the router's live vault balance: a socialized liquidation
-    ///      shortfall cuts that balance pro rata like any other (CollateralVault.socializeLoss), and
-    ///      the part of the booked fees it took is dropped instead of making the push revert.
-    ///      A receipt of zero skips the router hook. Returns the amount debited.
+    /// @notice Withdraws a fee booked on a fee router's vault balance to the router and runs its split.
+    /// @dev Delegatecall target of ClearingHouse.pushFee (self-call only, checked there), so a failing
+    ///      withdrawal or split reverts both and the fee stays booked. Returns ERC-20 tokens burned in
+    ///      transit (vault token loss minus router receipt), independent of vault share rounding.
+    function pushFee(address feeRouter, address token, uint256 amount, bool isLiquidationPenalty)
+        external
+        returns (uint256 burned)
+    {
+        return _sendFee(feeRouter, token, amount, isLiquidationPenalty);
+    }
+
+    /// @dev Withdraws `amount` booked on the router's vault balance within that amount, measuring actual
+    ///      router balance drop (`balDrop`) for rebooking and actual ERC-20 custody burn (`vaultLoss -
+    ///      received`) for loss-conditional sweep gating.
     function _sendFee(address feeRouter, address token, uint256 amount, bool isLiquidationPenalty)
         internal
-        returns (uint256 debited)
+        returns (uint256 burned)
     {
         uint256 live = ICollateralVault(vault).balanceOf(feeRouter, token);
         if (amount > live) amount = live;
         if (amount == 0) return 0;
-        uint256 received;
-        (received, debited) = ICollateralVault(vault).withdrawWithin(feeRouter, token, amount, feeRouter);
-        if (debited < amount) _bookPending(feeRouter, token, amount - debited, isLiquidationPenalty);
-        // A ledger the token delivers to the router as nothing (dust under a fee taken from the
-        // recipient) has nothing to split: the hook is skipped, so it cannot revert the push or the
-        // sweep of the router's other ledger.
-        if (received == 0) return debited;
+        (uint256 send,) = _fitDebit(feeRouter, token, amount, amount);
+        if (send == 0) {
+            _bookPending(feeRouter, token, amount, isLiquidationPenalty);
+            return 0;
+        }
+        uint256 vaultBefore = IERC20(token).balanceOf(vault);
+        (uint256 received,) = ICollateralVault(vault).withdrawWithin(feeRouter, token, send, feeRouter);
+        uint256 vaultAfter = IERC20(token).balanceOf(vault);
+        uint256 vaultLoss = vaultBefore > vaultAfter ? vaultBefore - vaultAfter : 0;
+        burned = vaultLoss > received ? vaultLoss - received : 0;
+        uint256 balDrop = live - ICollateralVault(vault).balanceOf(feeRouter, token);
+        if (balDrop < amount) _bookPending(feeRouter, token, amount - balDrop, isLiquidationPenalty);
+        if (received == 0) return burned;
         if (isLiquidationPenalty) IFeeRouter(feeRouter).onLiquidationPenalty(received);
         else IFeeRouter(feeRouter).onTradeFee(received);
     }

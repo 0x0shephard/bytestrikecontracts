@@ -156,6 +156,14 @@ contract R35FlatSurchargeToken is MockERC20 {
     }
 }
 
+contract R35MockRouter {
+    address public immutable quoteToken;
+
+    constructor(address q) {
+        quoteToken = q;
+    }
+}
+
 /// @notice The insurance fund keeps no record of how the token failed before: a payout pays the
 ///         whole (a plain token), pays less only on proof that the payout and its surcharge do not
 ///         fit, and reverts on any other failure. A pause, a freeze, a deny list, a per-block cap or a
@@ -367,7 +375,7 @@ contract AuditFixesPart2Round35_66Test is Test {
     function test_InflowsRunNoTransferOut() public {
         R35RestrictedToken t = new R35RestrictedToken(0);
         InsuranceFund f = new InsuranceFund(address(t), ch);
-        address router = makeAddr("router");
+        address router = address(new R35MockRouter(address(t)));
         f.setFeeRouter(router, true);
         t.mint(donor, 1_000);
         t.mint(router, 1_000);

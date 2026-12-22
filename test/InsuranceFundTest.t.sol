@@ -4,6 +4,14 @@ pragma solidity 0.8.28;
 import {BaseTest} from "./BaseTest.sol";
 import {MockERC20} from "../script/MockERC20.sol";
 
+contract MockFeeRouterQuote {
+    address public immutable quoteToken;
+
+    constructor(address q) {
+        quoteToken = q;
+    }
+}
+
 /// @title InsuranceFundTest
 /// @notice Comprehensive tests for InsuranceFund
 contract InsuranceFundTest is BaseTest {
@@ -213,7 +221,7 @@ contract InsuranceFundTest is BaseTest {
     }
 
     function test_SetFeeRouter() public {
-        address newFeeRouter = makeAddr("newFeeRouter");
+        address newFeeRouter = address(new MockFeeRouterQuote(address(usdc)));
 
         vm.prank(admin);
         insuranceFund.setFeeRouter(newFeeRouter, true);
@@ -223,7 +231,7 @@ contract InsuranceFundTest is BaseTest {
 
     function test_RemoveFeeRouter() public {
         // The market's own router cannot be removed while it routes a fund share (audit finding 68)
-        address spareRouter = makeAddr("spareRouter");
+        address spareRouter = address(new MockFeeRouterQuote(address(usdc)));
         vm.startPrank(admin);
         insuranceFund.setFeeRouter(spareRouter, true);
         insuranceFund.setFeeRouter(spareRouter, false);

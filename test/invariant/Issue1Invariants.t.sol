@@ -124,9 +124,13 @@ abstract contract Issue1InvariantBase is Issue1Deploy {
     function invariant_INS3_fundBacked() public view {
         for (uint256 t = 0; t < 2; t++) {
             InsuranceFund f = InsuranceFund(handler.fundAt(t));
+            uint256 tracked;
+            unchecked {
+                tracked = f.totalReceived() - f.totalPaid();
+            }
             assertGe(
                 MockERC20(handler.tokenAt(t)).balanceOf(address(f)),
-                f.totalReceived() - f.totalPaid(),
+                tracked,
                 "INS-3: fund tracks more than it holds"
             );
         }

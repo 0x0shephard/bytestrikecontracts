@@ -374,7 +374,7 @@ contract Round32Finding1FeeSweepTest is BaseTest {
 
         uint256 tLive = live * t / (t + p);
         uint256 proRataFund = tLive * 2000 / 10000 + (live - tLive);
-        assertEq(fundGot, proRataFund, "cut was not applied pro rata");
+        assertApproxEqAbs(fundGot, proRataFund, 1, "cut was not applied pro rata");
         assertEq(vault.balanceOf(address(feeRouter), address(usdc)), 0);
         assertEq(clearingHouse.pendingTradeFees(address(feeRouter), address(usdc)), 0);
         assertEq(clearingHouse.pendingLiqPenalties(address(feeRouter), address(usdc)), 0);

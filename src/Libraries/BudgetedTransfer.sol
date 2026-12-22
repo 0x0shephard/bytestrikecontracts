@@ -352,7 +352,7 @@ library BudgetedTransfer {
             else c = lo == 0 || costLo == 0 ? target - costLo : Math.mulDiv(lo, target, costLo);
         } else if (up != 0) {
             // the surcharge measured on the smallest amount above the target, taken as constant
-            c = target + up > costUp ? target + up - costUp : 0;
+            c = Math.saturatingSub(target, costUp - up);
         } else {
             c = hi / 2;
         }

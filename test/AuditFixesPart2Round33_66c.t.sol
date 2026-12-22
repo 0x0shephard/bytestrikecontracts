@@ -439,11 +439,11 @@ contract AuditFixesPart2Round33_66cTest is Test {
             assertGe(held - token.balanceOf(address(router)), fund.totalReceived(), "router lost what the fund got");
             // the router keeps the treasury's part, so what it lost is what it sent to the fund
             uint256 sent = c.s.recipientPays ? held - token.balanceOf(address(router)) : fund.totalReceived();
-            if (share != 0) _assertNoUnrelatedFailure(token, c, held, share, held, sent, true);
+            if (share != 0) _assertNoUnrelatedFailure(token, c, held, share, fee, sent, true);
             if (share != 0 && c.mode == 4) fail("a refusing fund must revert");
         } catch {
             if (c.mode == 4) return;
-            _assertRevertAllowed(token, c, held, share, held, true);
+            _assertRevertAllowed(token, c, held, share, fee, true);
         }
     }
 

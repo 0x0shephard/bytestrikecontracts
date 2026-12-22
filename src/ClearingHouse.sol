@@ -193,6 +193,7 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
     error InvalidLiquidationPriceBand();
     error InvalidLogic();
     error SurplusNotBooked();
+    error SweepBurnsRevenue();
     error InvalidOpenInterestCaps();
     error InvalidRegistry();
     error InvalidSize();
@@ -1136,9 +1137,9 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
     /// @notice Withdraws a fee booked on a fee router's vault balance to the router and runs its split.
     /// @dev Self-call only, so a failing withdrawal or split reverts both and the fee stays booked.
     ///      Runs in ClearingHouseFunding.pushFee.
-    function pushFee(address, address, uint256, bool) external {
+    function pushFee(address, address, uint256, bool) external returns (uint256 burned) {
         if (msg.sender != address(this)) revert NotSelf();
-        _delegateTo(_funding, msg.data);
+        return abi.decode(_delegateTo(_funding, msg.data), (uint256));
     }
 
 }

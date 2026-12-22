@@ -1428,7 +1428,11 @@ contract InvariantHandler is Test {
             // ECON-1 (change 2): the clearing house never holds a vault balance
             if (vault.balanceOf(address(ch), tk) != 0) _fail("ECON-1: the clearing house holds a vault balance");
             // SOLV-3 / INS-1: the waterfall's insurance equals the fund's payout and the vault's inflow from it
-            if (c.fi[t] != c.fundToVault[t] || c.fi[t] != funds[t].totalPaid() - s0.fPaid[t]) {
+            uint256 paidDelta;
+            unchecked {
+                paidDelta = funds[t].totalPaid() - s0.fPaid[t];
+            }
+            if (c.fi[t] != c.fundToVault[t] || c.fi[t] != paidDelta) {
                 _fail(
                     string.concat(
                         "SOLV-3: fromInsurance ",
@@ -1436,7 +1440,7 @@ contract InvariantHandler is Test {
                         " vs fund->vault ",
                         vm.toString(c.fundToVault[t]),
                         " vs fund totalPaid delta ",
-                        vm.toString(funds[t].totalPaid() - s0.fPaid[t])
+                        vm.toString(paidDelta)
                     )
                 );
             }
@@ -1446,9 +1450,14 @@ contract InvariantHandler is Test {
             }
             // INS-3: a fund's books never run ahead of its tokens or its real inflows
             {
-                uint256 tracked = funds[t].totalReceived() - funds[t].totalPaid();
+                uint256 tracked;
+                uint256 recvDelta;
+                unchecked {
+                    tracked = funds[t].totalReceived() - funds[t].totalPaid();
+                    recvDelta = funds[t].totalReceived() - s0.fRecv[t];
+                }
                 if (tok[t].balanceOf(address(funds[t])) < tracked) _fail("INS-3: fund tracks more than it holds");
-                if (funds[t].totalReceived() - s0.fRecv[t] > c.fundIn[t]) _fail("INS-3: fund booked more than it received");
+                if (recvDelta > c.fundIn[t]) _fail("INS-3: fund booked more than it received");
             }
             // uncovered only after every balance in the token is gone
             if (c.needZero[t] && vault.totalBalances(tk) != 0) {

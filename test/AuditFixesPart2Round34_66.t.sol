@@ -204,6 +204,14 @@ contract R34ExemptPauseToken is MockERC20 {
     }
 }
 
+contract R34MockRouter {
+    address public immutable quoteToken;
+
+    constructor(address q) {
+        quoteToken = q;
+    }
+}
+
 /// @notice Finding 66: InsuranceFund keeps no record about its balance or about how the token failed
 ///         before. A tiny balance under a surcharge token that does not name the fund short reverts
 ///         until topped up (never pays 0 while reserves may be spendable). BudgetedTransfer's search
@@ -334,7 +342,8 @@ contract AuditFixesPart2Round34_66Test is Test {
     function test_SmallFeeInflowIntoEmptyFundReverts() public {
         R34FlatOwnMessageToken token = new R34FlatOwnMessageToken();
         InsuranceFund fund = new InsuranceFund(address(token), ch);
-        fund.setFeeRouter(router, true);
+        address r = address(new R34MockRouter(address(token)));
+        fund.setFeeRouter(r, true);
         token.mint(address(this), 1_000);
         token.approve(address(fund), type(uint256).max);
         fund.donate(100);
@@ -343,8 +352,8 @@ contract AuditFixesPart2Round34_66Test is Test {
         assertEq(fund.payout(vaultAddr, 100), 98);
         assertEq(_tracked(fund), 0);
 
-        token.mint(router, 10);
-        vm.startPrank(router);
+        token.mint(r, 10);
+        vm.startPrank(r);
         token.approve(address(fund), 1);
         fund.onFeeReceived(1);
         vm.stopPrank();
@@ -583,9 +592,10 @@ contract AuditFixesPart2Round34_66Test is Test {
         token.setBlocked(vaultAddr, false);
 
         InsuranceFund feeFund = new InsuranceFund(address(token), ch);
-        feeFund.setFeeRouter(router, true);
-        token.mint(router, 10);
-        vm.startPrank(router);
+        address r = address(new R34MockRouter(address(token)));
+        feeFund.setFeeRouter(r, true);
+        token.mint(r, 10);
+        vm.startPrank(r);
         token.approve(address(feeFund), 1);
         feeFund.onFeeReceived(1);
         vm.stopPrank();

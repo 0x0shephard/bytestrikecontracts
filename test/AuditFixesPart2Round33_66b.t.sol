@@ -352,11 +352,11 @@ contract AuditFixesPart2Round33_66bTest is Test {
             assertGe(token.balanceOf(address(fund)), fund.totalReceived(), "fund backed");
             assertEq(c.balance - token.balanceOf(address(router)) >= fund.totalReceived(), true);
             uint256 sent = c.s.recipientPays ? c.balance - token.balanceOf(address(router)) : fund.totalReceived();
-            if (share != 0) _assertNoUnrelatedFailure(token, c, c.balance, share, sent);
+            if (share != 0) _assertNoUnrelatedFailure(token, c, fee, share, sent);
             if (share != 0 && c.mode == 4) fail("a refusing fund must revert");
         } catch {
             if (c.mode == 4) return;
-            _assertRevertAllowed(token, c, c.balance, share);
+            _assertRevertAllowed(token, c, fee, share);
         }
     }
 
