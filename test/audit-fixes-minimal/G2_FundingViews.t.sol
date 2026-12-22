@@ -66,8 +66,8 @@ contract G2_FundingViewsTest is BaseTest {
         bytes32 posBase = keccak256(abi.encode(ETH_PERP, keccak256(abi.encode(alice, uint256(3)))));
         vm.store(address(clearingHouse), bytes32(uint256(posBase) + 6), bytes32(uint256(60e18)));
         vm.store(address(clearingHouse), bytes32(uint256(posBase) + 8), bytes32(uint256(20e18)));
-        stdstore.target(address(clearingHouse)).sig("fundingClaims(address,bytes32)").with_key(alice).with_key(ETH_PERP)
-            .checked_write(uint256(100e18));
+        bytes32 claimSlot = keccak256(abi.encode(ETH_PERP, keccak256(abi.encode(alice, uint256(22)))));
+        vm.store(address(clearingHouse), claimSlot, bytes32(uint256(100e18)));
         stdstore.target(address(clearingHouse)).sig("fundingPot(bytes32)").with_key(ETH_PERP).checked_write(uint256(0));
 
         uint256 marginBefore = clearingHouse.getPosition(alice, ETH_PERP).margin;
@@ -88,9 +88,11 @@ contract G2_FundingViewsTest is BaseTest {
         fundAndDeposit(alice, 1_000 * USDC_UNIT);
         // Fund vault & pot for a closed-position claim
         usdc.mint(address(vault), 50 * USDC_UNIT);
+        vm.prank(address(clearingHouse));
+        vault.recordIn(address(usdc), 50 * USDC_UNIT);
         stdstore.target(address(clearingHouse)).sig("fundingPot(bytes32)").with_key(ETH_PERP).checked_write(50 * USDC_UNIT);
-        stdstore.target(address(clearingHouse)).sig("fundingClaims(address,bytes32)").with_key(alice).with_key(ETH_PERP)
-            .checked_write(50e18);
+        bytes32 claimSlot = keccak256(abi.encode(ETH_PERP, keccak256(abi.encode(alice, uint256(22)))));
+        vm.store(address(clearingHouse), claimSlot, bytes32(uint256(50e18)));
 
         // Simulate index oracle outage
         vm.mockCallRevert(address(oracle), abi.encodeWithSignature("getPrice()"), abi.encode("stale"));

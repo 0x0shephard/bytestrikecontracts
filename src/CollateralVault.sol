@@ -100,6 +100,8 @@ contract CollateralVault is ICollateralVault, IBudgetedSender, AdminHandoverRule
     mapping(address token => bool) public wipedOut;
     /// @notice Additional admin role besides DEFAULT_ADMIN_ROLE.
     bytes32 public constant VAULT_ADMIN_ROLE = keccak256("VAULT_ADMIN_ROLE");
+    /// @notice Accounted custody per token (tracks deposits, CH-recorded inflows, and withdrawals; excludes raw transfers).
+    mapping(address token => uint256 amount) public accounted;
 
     /// @dev Allow DEFAULT_ADMIN_ROLE or VAULT_ADMIN_ROLE.
     modifier onlyAllowed() {
@@ -321,6 +323,12 @@ contract CollateralVault is ICollateralVault, IBudgetedSender, AdminHandoverRule
         uint256 beforeBal = BudgetedTransfer.tokenBalance(token, address(this));
         IERC20(token).safeTransferFrom(from, address(this), amount);
         received = BudgetedTransfer.tokenBalance(token, address(this)) - beforeBal;
+        accounted[token] += received;
+    }
+
+    /// @inheritdoc ICollateralVault
+    function recordIn(address token, uint256 amount) external onlyClearingHouse override {
+        accounted[token] += amount;
     }
 
     function _creditDeposit(address onBehalfOf, address token, uint256 received) internal {
@@ -401,6 +409,8 @@ contract CollateralVault is ICollateralVault, IBudgetedSender, AdminHandoverRule
             emit WithdrawSurcharge(user, token, totalDebit - amount);
         }
         _debit(user, token, totalDebit);
+        uint256 acc = accounted[token];
+        accounted[token] = acc > totalDebit ? acc - totalDebit : 0;
 
         emit Withdraw(msg.sender, user, token, amount, to, received);
     }
@@ -442,6 +452,8 @@ contract CollateralVault is ICollateralVault, IBudgetedSender, AdminHandoverRule
         // The ledger never keeps more than the vault kept.
         if (debited < sent) debited = sent;
         if (user != address(0)) _debit(user, token, debited);
+        uint256 acc = accounted[token];
+        accounted[token] = acc > debited ? acc - debited : 0;
 
         if (debited > sent) emit WithdrawSurcharge(user, token, debited - sent);
         emit Withdraw(msg.sender, user, token, sent, to, received);

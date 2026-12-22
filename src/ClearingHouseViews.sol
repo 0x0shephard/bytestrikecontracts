@@ -56,12 +56,20 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
         for (uint256 i = 0; i < markets.length; i++) {
             if (markets[i] == skip || _quoteOf(markets[i]) != quoteToken) continue;
             if (mode != 0 && !_indexReadable(_readMarket(markets[i]).oracle)) {
-                result = 2;
+                result |= 2;
                 continue;
             }
             if (IClearingHouse(address(this)).isLiquidatable(account, markets[i])) {
-                if (mode == 2 && !_marketActive(markets[i])) {
-                    result = 2;
+                if ((mode == 2 || mode == 4) && !_marketActive(markets[i])) {
+                    result |= 2;
+                    continue;
+                }
+                if (
+                    mode == 4
+                        && IClearingHouse(address(this)).getMarginRatio(account, markets[i])
+                            >= marketRiskParams[markets[i]].mmrBps * 1e14
+                ) {
+                    result |= 6;
                     continue;
                 }
                 return 1;
@@ -198,7 +206,8 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
         r.bal = _vaultBalance(account, r.quote);
         r.reserved = _reservedMarginForToken(account, r.quote);
         if (!_quoteOracleLive(r.quote)) {
-            return (pos.fundingDebt, int256(_backedMargin(r, pos.margin)) - int256(pos.fundingDebt));
+            EffectivePos memory ep0 = _effectivePosition(account, marketId, pos);
+            return (ep0.debt, int256(_backedMargin(r, pos.margin)) - int256(ep0.debt));
         }
 
         bytes32[] memory markets = _userActiveMarkets[account];
@@ -219,17 +228,19 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
             if (mk.quoteToken != r.quote) continue;
             sameQuote[i] = true;
             IClearingHouse.PositionView storage p = positions[account][markets[i]];
-            IClearingHouse.UnowedSpend storage us = _unowedSpend[account][markets[i]];
+            EffectivePos memory ep = _effectivePosition(account, markets[i], p);
+            IClearingHouse.FundingState storage fs = _fundingState[markets[i]];
             q[i] = MarketReplay({
                 margin: p.margin,
-                valSpent: us.valueSpent,
-                mSpent: us.marginSpent,
-                debt: p.fundingDebt,
-                debtSurplus: p.fundingDebtSurplus,
-                credit: p.fundingRoundCreditX18,
-                claim: fundingClaims[account][markets[i]],
+                mSpent: _unowedSpend[account][markets[i]].marginSpent,
+                debt: ep.debt,
+                debtSurplus: ep.debtSurplus,
+                credit: ep.roundCredit,
+                claim: ep.claim,
                 pot: fundingPot[markets[i]],
-                carry: fundingSurplusCarryX18[markets[i]]
+                carry: fundingSurplusCarryX18[markets[i]],
+                rcTotal: fs.roundCreditTotalX18,
+                protPot: fs.protectedPotUnits
             });
             if (markets[i] == marketId) target = i;
             if (_indexReadable(mk.oracle) || (projectTarget && markets[i] == marketId)) settle[i] = true;
@@ -270,9 +281,11 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
         for (uint256 i = 0; i < markets.length; i++) {
             bytes32 id = markets[i];
             if (_quoteOf(id) != quoteToken) continue;
-            if (!_settledNow(account, id) || positions[account][id].fundingDebt != 0) return false;
-            uint256 claim = fundingClaims[account][id];
-            if (claim != 0 && fundingPot[id] != 0 && _pnlToQuoteUnits(claim, quoteToken, false) != 0) return false;
+            EffectivePos memory ep = _effectivePosition(account, id, positions[account][id]);
+            if (!_settledNow(account, id) || ep.stale || ep.debt != 0) return false;
+            if (ep.claim != 0 && _payablePotUnits(id, quoteToken) != 0 && _pnlToQuoteUnits(ep.claim, quoteToken, false) != 0) {
+                return false;
+            }
         }
         return true;
     }
@@ -292,6 +305,7 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
         m.debtSurplus = 0;
         m.claim = 0;
 
+        uint256 oldCredit = m.credit;
         uint256 debitX18 = net < 0 ? uint256(-net) : 0;
         uint256 used = m.credit < debitX18 ? m.credit : debitX18;
         m.credit -= used;
@@ -302,27 +316,41 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
             uint256 settledX18 = debitX18 - unpaidX18;
             if (paidX18 > settledX18) m.credit += paidX18 - settledX18;
         }
+        if (m.credit != oldCredit) {
+            m.rcTotal = m.rcTotal + m.credit > oldCredit ? m.rcTotal + m.credit - oldCredit : 0;
+        }
         uint256 payingSurplus = surplus < debitX18 ? surplus : debitX18;
         uint256 carried = payingSurplus < unpaidX18 ? payingSurplus : unpaidX18;
         m.debt = unpaidX18;
         m.debtSurplus = carried;
 
         uint256 pot = m.pot + paid;
+        if (m.protPot > pot) m.protPot = pot;
+        uint256 unprot = pot - m.protPot;
+        uint256 rcRes = Calculations.mulDivRoundingUp(m.rcTotal, r.baseUnit, 1e18);
+        uint256 surpCap = unprot > rcRes ? unprot - rcRes : 0;
         uint256 s = (surplus - carried) + m.carry;
         uint256 toSurp = Calculations.mulDiv(s, r.baseUnit, 1e18);
-        if (toSurp > pot) toSurp = pot;
+        if (toSurp > surpCap) toSurp = surpCap;
         uint256 bookedX18 = Calculations.mulDiv(toSurp, 1e18, r.baseUnit);
-        m.carry = s > bookedX18 ? s - bookedX18 : 0;
+        uint256 left = s > bookedX18 ? s - bookedX18 : 0;
+        if (m.protPot != 0) {
+            uint256 unitX18 = Calculations.mulDiv(1, 1e18, r.baseUnit);
+            if (unitX18 != 0 && left >= unitX18) left = left % unitX18;
+        }
+        m.carry = left;
         m.pot = pot - toSurp;
 
         if (net > 0) {
             uint256 dueX18 = uint256(net);
+            uint256 payableUnits = _payablePotUnitsRaw(m.pot, m.protPot, m.carry, m.rcTotal, r.baseUnit);
             uint256 pUnits = Calculations.mulDiv(dueX18, r.baseUnit, 1e18);
-            if (pUnits > m.pot) pUnits = m.pot;
+            if (pUnits > payableUnits) pUnits = payableUnits;
             uint256 pX18 = Calculations.mulDiv(pUnits, 1e18, r.baseUnit);
             m.claim = dueX18 - pX18;
             if (pUnits != 0) {
                 m.pot -= pUnits;
+                if (m.protPot != 0) m.protPot = m.protPot > pUnits ? m.protPot - pUnits : 0;
                 uint256 before = r.bal;
                 _replayVaultMove(r, pUnits, true);
                 uint256 v = _creditValueX18(r.quote, r.bal - before);
@@ -332,13 +360,19 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
         }
     }
 
-    /// @dev Funding surplus share accrued on the position since its last settlement.
+    /// @dev Funding surplus share accrued on the position since its last settlement (epoch-clamped).
     function _pendingSurplus(address account, bytes32 marketId, address vammAddr) internal view returns (uint256) {
         IClearingHouse.PositionView storage p = positions[account][marketId];
         if (p.size == 0) return 0;
-        IVAMM vamm = IVAMM(vammAddr);
-        uint256 idx = p.size > 0 ? vamm.currentCumulativeLongSurplusPerUnitX18() : vamm.currentCumulativeShortSurplusPerUnitX18();
-        return Calculations.mulDiv(idx - p.lastFundingSurplusIndex, uint256(p.size > 0 ? p.size : -p.size), 1e18);
+        EffectivePos memory ep = _effectivePosition(account, marketId, p);
+        uint256 idx = _vammUint(
+            vammAddr,
+            p.size > 0
+                ? IVAMM.currentCumulativeLongSurplusPerUnitX18.selector
+                : IVAMM.currentCumulativeShortSurplusPerUnitX18.selector
+        );
+        uint256 surpD = idx > ep.surpIdx ? idx - ep.surpIdx : 0;
+        return Calculations.mulDiv(surpD, uint256(p.size > 0 ? p.size : -p.size), 1e18);
     }
 
     /// @dev Part of `nominal` margin the quote balance backs: all of it, or nominal * value / reserved
@@ -371,7 +405,6 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
 
     struct MarketReplay {
         uint256 margin;
-        uint256 valSpent;
         uint256 mSpent;
         uint256 debt;
         uint256 debtSurplus;
@@ -379,6 +412,8 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
         uint256 claim;
         uint256 pot;
         uint256 carry;
+        uint256 rcTotal;
+        uint256 protPot;
     }
 
     function _pendingFundingAndFee(address account, bytes32 marketId, IMarketRegistry.Market memory m)
@@ -388,7 +423,7 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
     {
         IClearingHouse.PositionView storage p = positions[account][marketId];
         if (p.size == 0) return (0, 0);
-        funding = _pendingFundingRaw(p, m.vamm);
+        funding = _pendingFundingRaw(account, marketId, p, m.vamm);
         fee = _holdingFeeDue(p, _holdingFeeIndex(marketId, m.vamm));
     }
 
@@ -405,6 +440,8 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
             uint256 resBefore = r.reserved;
             uint256 cap;
             uint256 net;
+            uint256 selfU;
+            uint256 totalU;
             if (balanceValue != 0 && r.bal > r.owed) {
                 uint256 unowed = r.bal - r.owed;
                 net = r.owed == 0 ? balanceValue : _quoteValueX18(r.quote, unowed);
@@ -414,24 +451,17 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
                     if (r.owed == 0 || net >= resBefore) {
                         capX18 = _capX18(q[i].margin, net, resBefore);
                         if (capX18 > grossCapX18) capX18 = grossCapX18;
-                        q[i].valSpent = 0;
-                        q[i].mSpent = 0;
-                    } else {
-                        uint256 sVal;
-                        uint256 sM;
                         for (uint256 k = 0; k < q.length; k++) {
-                            if (sameQuote[k]) {
-                                sVal += q[k].valSpent;
-                                sM += q[k].mSpent;
+                            if (sameQuote[k]) q[k].mSpent = 0;
+                        }
+                    } else {
+                        selfU = q[i].margin > q[i].mSpent ? q[i].margin - q[i].mSpent : 0;
+                        for (uint256 k = 0; k < q.length; k++) {
+                            if (sameQuote[k] && q[k].margin > q[k].mSpent) {
+                                totalU += q[k].margin - q[k].mSpent;
                             }
                         }
-                        uint256 pool = net + sVal;
-                        uint256 wSelf = q[i].margin + q[i].mSpent;
-                        uint256 wTotal = resBefore + sM;
-                        uint256 ent = pool >= wTotal
-                            ? wSelf + (pool - wTotal)
-                            : Calculations.mulDiv(wSelf, pool, wTotal);
-                        uint256 uCap = ent > q[i].valSpent ? ent - q[i].valSpent : 0;
+                        uint256 uCap = totalU == 0 ? 0 : _capX18(selfU, net, totalU);
                         if (uCap > net) uCap = net;
                         capX18 = uCap < grossCapX18 ? uCap : grossCapX18;
                     }
@@ -453,8 +483,11 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
             if (r.owed != 0 && net < resBefore) {
                 uint256 netAfter = r.bal > r.owed ? _quoteValueX18(r.quote, r.bal - r.owed) : 0;
                 uint256 d = net > netAfter ? net - netAfter : 0;
-                q[i].valSpent += d;
-                q[i].mSpent += removed;
+                if (d != 0 && net != 0) {
+                    uint256 w = net < totalU ? Calculations.mulDivRoundingUp(d, totalU, net) : d;
+                    uint256 uAfter = selfU > w ? selfU - w : 0;
+                    q[i].mSpent = q[i].margin > uAfter ? q[i].margin - uAfter : 0;
+                }
             }
             paid += p;
             unpaidX18 -= pX18;
@@ -519,7 +552,7 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
         uint256 filled = uint256(baseDelta >= 0 ? baseDelta : -baseDelta);
         uint256 totalQuote = uint256(quoteDelta >= 0 ? quoteDelta : -quoteDelta);
         bool executedReduction = !adds && filled <= absS0;
-        if (amountLimit != 0 && !(executedReduction && ICollateralVault(vault).wipedOut(m.quoteToken))) {
+        if (amountLimit != 0 && !(executedReduction && _wipedOut(m.quoteToken))) {
             // The trade fee ClearingHouseLogic._applyTrade charges on this quote.
             uint256 fee = Calculations.mulDivRoundingUp(totalQuote, m.feeBps, BPS_DENOMINATOR);
             require(
@@ -545,7 +578,7 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
         internal
         returns (int256 baseDelta, int256 quoteDelta, bool crossed)
     {
-        uint256 floor = isLong ? vamm.minReserveBase() : vamm.minReserveQuote();
+        uint256 floor = _vammUint(address(vamm), isLong ? IVAMM.minReserveBase.selector : IVAMM.minReserveQuote.selector);
         if (floor != 0 && indexOracle != address(0)) {
             uint256 indexX18;
             uint256 g = gasleft();
@@ -688,7 +721,7 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
         uint256 socialized;
         uint256 dropCarry;
         if (rest != 0) {
-            bytes32[] memory ids = IMarketRegistry(marketRegistry).marketIdsForQuote(m.quoteToken);
+            bytes32[] memory ids = _marketIds(m.quoteToken);
             for (uint256 i = 0; i < ids.length && fromSurplus < rest; i++) {
                 uint256 sp = fundingSurplus[ids[i]];
                 if (sp == 0) continue;
@@ -718,42 +751,59 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
                     }
                 }
                 ICollateralVault cv = ICollateralVault(vault);
+                bool wasWiped = _wipedOut(m.quoteToken);
                 uint256 removed = cv.socializeLoss(m.quoteToken, rest);
-                if (cv.totalBalances(m.quoteToken) == 0 && cv.wipedOut(m.quoteToken)) {
+                bool isWiped = _wipedOut(m.quoteToken);
+                if ((!wasWiped && isWiped) || (removed != 0 && cv.totalBalances(m.quoteToken) == 0)) {
                     _wipeoutState[m.quoteToken].epoch += 1;
                 }
-                // A cut that leaves less than one unit in 1e18 wipes every balance: what it removed
-                // beyond `rest` is owned by no one and is booked as the market's surplus.
-                if (removed > rest) {
-                    fundingSurplus[marketId] += removed - rest;
-                    removed = rest;
-                }
-                socialized = removed;
-                for (uint256 i = 0; i < ids.length && socialized < rest; i++) {
-                    // A funding shortfall is owed to this market's pot: taking from it would only be
-                    // credited straight back.
-                    if (toPot && ids[i] == marketId) continue;
-                    uint256 p = fundingPot[ids[i]];
-                    if (p == 0) continue;
-                    uint256 c = rest - socialized < p ? rest - socialized : p;
-                    fundingPot[ids[i]] = p - c;
-                    if (p == c) fundingSurplusCarryX18[ids[i]] = 0;
-                    socialized += c;
+                // Quote-wide dust-wipeout remainder beyond `rest` stays in recognized custody for
+                // subsequent obligations / zero-OI excess allocation rather than one market's surplus.
+                socialized = removed < rest ? removed : rest;
+                if (isWiped) {
+                    for (uint256 i = 0; i < ids.length; i++) {
+                        // A funding shortfall is owed to this market's pot: taking from it would only be
+                        // credited straight back.
+                        if (toPot && ids[i] == marketId) continue;
+                        uint256 p = fundingPot[ids[i]];
+                        uint256 c = rest > socialized ? (rest - socialized < p ? rest - socialized : p) : 0;
+                        if (c != 0) {
+                            fundingPot[ids[i]] = p - c;
+                            socialized += c;
+                            if (_fundingState[ids[i]].protectedPotUnits > p - c) {
+                                _fundingState[ids[i]].protectedPotUnits = p - c;
+                            }
+                            if (p > c) _fundingState[ids[i]].potImpaired = true;
+                        }
+                        if (fundingPot[ids[i]] == 0) {
+                            _rollFundingEpoch(ids[i]);
+                        }
+                    }
                 }
             }
-            rest += dropCarry;
         }
         uint256 uncovered = rest - socialized;
+        uint256 effectiveShortfall = units - dropCarry;
         IClearingHouse.ShortfallStats storage st = shortfallStats[m.quoteToken];
         st.fromInsurance += fromInsurance;
         st.fromSurplus += fromSurplus;
         st.socialized += socialized;
         if (toPot) {
             st.unfundedFunding += uncovered;
-            // Whole-unit carry was already cancelled into dropCarry before socializeLoss; any
-            // further uncovered shortfall (>= 1 unit) exceeds the remaining sub-unit carry.
-            if (uncovered > dropCarry) fundingSurplusCarryX18[marketId] = 0;
-            _bookPot(account, marketId, m.quoteToken, 0, units - uncovered);
+            if (uncovered != 0) fundingSurplusCarryX18[marketId] = 0;
+            uint256 potCredit = effectiveShortfall - uncovered;
+            if (potCredit != 0) {
+                fundingPot[marketId] += potCredit;
+                if (socialized != 0) {
+                    uint256 addProt = socialized < potCredit ? socialized : potCredit;
+                    _fundingState[marketId].protectedPotUnits += addProt;
+                }
+                emit IClearingHouse.FundingPotMoved(marketId, account, int256(potCredit), 0);
+            }
+            if (uncovered != 0) {
+                if (fundingPot[marketId] == 0) _rollFundingEpoch(marketId);
+                else _fundingState[marketId].potImpaired = true;
+            }
         } else {
             st.uncovered += uncovered;
             if (uncovered > 0) {
@@ -763,7 +813,20 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
         }
         totalBadDebt += socialized + uncovered;
         emit IClearingHouse.ShortfallCovered(
-            marketId, account, units, fromInsurance, fromSurplus, socialized, uncovered, toPot
+            marketId, account, effectiveShortfall, fromInsurance, fromSurplus, socialized, uncovered, toPot
         );
+    }
+
+    function syncFundingEpoch(address account, bytes32 marketId) external {
+        _syncFundingEpoch(account, marketId, positions[account][marketId]);
+    }
+
+    function effectiveFunding(address account, bytes32 marketId)
+        external
+        view
+        returns (uint256 debt, uint256 debtSurplus, uint256 roundCredit, uint256 payIdx, uint256 recvIdx, uint256 surpIdx)
+    {
+        EffectivePos memory ep = _effectivePosition(account, marketId, positions[account][marketId]);
+        return (ep.debt, ep.debtSurplus, ep.roundCredit, ep.payIdx, ep.recvIdx, ep.surpIdx);
     }
 }

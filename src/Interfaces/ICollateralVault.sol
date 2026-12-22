@@ -163,6 +163,10 @@ interface ICollateralVault {
     /// @notice A holder's shares in `token`; balanceOf is shares * lossIndex / 1e27, rounded down.
     function sharesOf(address user, address token) external view returns (uint256);
     function totalOf(address token) external view returns (uint256);
+    /// @notice Accounted vault custody of `token` (tracks deposits, CH-recorded inflows, and withdrawals; excludes raw transfers).
+    function accounted(address token) external view returns (uint256);
+    /// @notice Records a sanctioned external token inflow (insurance payout, wipeout recap, close payment) into accounted custody. CH only.
+    function recordIn(address token, uint256 amount) external;
     function getConfig(address token) external view returns (CollateralConfig memory);
 
     /// @notice Valuation helpers using the configured Oracle.

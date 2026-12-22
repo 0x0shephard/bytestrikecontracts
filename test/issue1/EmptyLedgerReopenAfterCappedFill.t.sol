@@ -115,7 +115,22 @@ contract EmptyLedgerReopenAfterCappedFillTest is BaseTest {
         clearingHouse.deposit(address(usdc), 100_000e18);
         vm.stopPrank();
 
-        // The admin reopens deposits on purpose; the arbitrageur deposits and buys the mark back up
+        // Reopening while recognized custody is below fundingPot + fundingSurplus reverts WipeoutHoleUnfunded;
+        // once the deficit is funded via coverWipeoutHole, the admin reopens deposits and the arbitrageur buys the mark back up.
+        uint256 claims = vault.totalBalances(address(usdc)) + clearingHouse.fundingPot(ETH_PERP)
+            + clearingHouse.fundingSurplus(ETH_PERP);
+        uint256 held = vault.totalOf(address(usdc));
+        if (claims > held) {
+            vm.prank(admin);
+            vm.expectRevert();
+            vault.setPause(address(usdc), false, false);
+            uint256 deficit = claims - held;
+            fundUser(admin, deficit);
+            vm.startPrank(admin);
+            usdc.approve(address(clearingHouse), deficit);
+            clearingHouse.coverWipeoutHole(address(usdc), deficit);
+            vm.stopPrank();
+        }
         vm.prank(admin);
         vault.setPause(address(usdc), false, false);
         assertFalse(vault.wipedOut(address(usdc)), "wipedOut kept");

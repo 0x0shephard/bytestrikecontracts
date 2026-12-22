@@ -108,12 +108,9 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
     ///      (ClearingHouseViews.coverShortfall, step 4).
     mapping(bytes32 marketId => uint256 units) public fundingPot; // slot 21
 
-    /// @notice Funding credit an account is owed in a market that the pot could not pay yet, in quote
-    ///         value (1e18). Not a vault balance, not margin, not withdrawable; paid from the market's
-    ///         pot at any later funding settlement of the account in that market, also after the
-    ///         position is closed.
-    /// @dev Mirrored in ClearingHouseLogicBase.
-    mapping(address account => mapping(bytes32 marketId => uint256 valueX18)) public fundingClaims; // slot 22
+    /// @dev Raw funding claims storage (slot 22); read externally through the epoch-scoped
+    ///      `fundingClaims(account, marketId)` getter. Mirrored in ClearingHouseLogicBase.
+    mapping(address account => mapping(bytes32 marketId => uint256 valueX18)) internal _fundingClaimsRaw; // slot 22
 
     /// @notice Running totals of the liquidation shortfall waterfall per quote token
     ///         (IClearingHouse.ShortfallStats).
@@ -148,8 +145,10 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
     mapping(address quoteToken => WipeoutState) internal _wipeoutState; // slot 32
     /// @dev Wipe-out epoch at which an account's owed liquidation penalty units were booked.
     mapping(address account => mapping(bytes32 marketId => uint128 epoch)) internal _penaltyOwedEpoch; // slot 33
-    /// @dev Cumulative un-owed collateral spent and margin consumed while owed penalties exist.
+    /// @dev Consumed un-owed margin weight (`marginSpent`) while owed penalties exist.
     mapping(address account => mapping(bytes32 marketId => UnowedSpend)) internal _unowedSpend; // slot 34
+    /// @dev Per-market funding epoch, rounding-credit reserve, and protected socialized pot state.
+    mapping(bytes32 marketId => FundingState) internal _fundingState; // slot 35
 
     /// @notice Band used when a market has none set: 5%.
     uint256 public constant DEFAULT_LIQUIDATION_PRICE_BAND_BPS = 500;
@@ -800,26 +799,32 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
     function _closePosition(bytes32 marketId, uint128 size, uint256 amountLimit) internal {
         _settleAccountFunding(msg.sender, marketId, 1);
         IMarketRegistry.Market memory m = IMarketRegistry(marketRegistry).getMarket(marketId);
+        bool wiped = ICollateralVault(vault).wipedOut(m.quoteToken);
+        bool mustClose;
         if (_isLiquidatable(msg.sender, marketId)) {
             PositionView storage pos = positions[msg.sender][marketId];
             (, int256 margin) = _settledMargin(msg.sender, marketId);
             (int256 eff, uint256 mm) = _marginAt(pos, marketId, margin, _getRiskPrice(m));
             if (
-                !ICollateralVault(vault).wipedOut(m.quoteToken) || pos.size == 0
+                !wiped || pos.size == 0
                     || uint256(size) != uint256(pos.size > 0 ? pos.size : -pos.size) || eff < int256(mm)
             ) revert PositionLiquidatable();
+            mustClose = true;
         }
+        PositionView storage position = positions[msg.sender][marketId];
+        uint256 absSize = uint256(position.size > 0 ? position.size : -position.size);
         // A sibling no keeper can liquidate now (its index unreadable, or its market paused) does not
-        // block the close, but the close's fill is then held inside the liquidation price band.
-        uint256 siblings = _hasLiquidatable(msg.sender, m.quoteToken, marketId, 2);
-        if (siblings == 1) revert HasLiquidatablePosition();
+        // block the close, but the close's fill is then held inside the liquidation price band. During
+        // wipe-out, full closes also admit siblings liquidatable solely due to fundingDebt (mode 4).
+        uint256 sibMode = wiped && absSize != 0 && uint256(size) == absSize ? 4 : 2;
+        uint256 siblings = _hasLiquidatable(msg.sender, m.quoteToken, marketId, sibMode);
+        if ((siblings & 1) != 0) revert HasLiquidatablePosition();
+        if ((siblings & 4) != 0) mustClose = true;
         if (!(IMarketRegistry(marketRegistry).isActive(marketId))) revert MarketNotActive();
         if (!(m.vamm != address(0))) revert MarketNotFound();
         if (!(size > 0)) revert SizeZero();
 
-        PositionView storage position = positions[msg.sender][marketId];
         if (!(position.size != 0)) revert NoPosition();
-        uint256 absSize = uint256(position.size > 0 ? position.size : -position.size);
         if (!(uint256(size) <= absSize)) revert ReduceExceedsPosition();
 
         // Enforce minPositionSize on the requested remainder to prevent dust. A fill the vAMM reserve
@@ -852,12 +857,13 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
         // Store realized PnL before applying trade
         int256 oldRealizedPnL = position.realizedPnL;
         uint256 effFee = _applyTrade(msg.sender, marketId, baseDelta, quoteDelta, false, 0);
-        if (amountLimit != 0 && ICollateralVault(vault).wipedOut(m.quoteToken)) {
+        if (mustClose && position.size != 0) revert PositionLiquidatable();
+        if (amountLimit != 0 && wiped) {
             _checkDeferredSlippage(!closingLong, baseDelta, quoteDelta, effFee, amountLimit, size);
         }
         // A close that skipped a sibling no keeper can liquidate must have filled inside the
         // liquidation price band (ClearingHouseViews.checkCloseFill).
-        if (siblings == 2) {
+        if ((siblings & 2) != 0) {
             _delegate(
                 abi.encodeWithSignature(
                     "checkCloseFill(bytes32,bool,int256,int256)", marketId, closingLong, baseDelta, quoteDelta
@@ -950,9 +956,29 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
     }
 
 
-    /// @notice Gets the position details for a user in a specific market.
-    function getPosition(address account, bytes32 marketId) external view override returns (PositionView memory) {
-        return positions[account][marketId];
+    /// @notice Funding credit an account is owed in a market (epoch-scoped; 0 if stale).
+    function fundingClaims(address account, bytes32 marketId) external view returns (uint256 valueX18) {
+        FundingState storage fs = _fundingState[marketId];
+        if (fs.accountEpoch[account] != fs.epoch) return 0;
+        return _fundingClaimsRaw[account][marketId];
+    }
+
+    /// @notice Gets the position details for a user in a specific market (epoch-folded on rollover).
+    function getPosition(address account, bytes32 marketId) external view override returns (PositionView memory p) {
+        p = positions[account][marketId];
+        FundingState storage fs = _fundingState[marketId];
+        if (fs.accountEpoch[account] == fs.epoch) return p;
+        (
+            p.fundingDebt,
+            p.fundingDebtSurplus,
+            p.fundingRoundCreditX18,
+            p.lastFundingPayIndex,
+            p.lastFundingReceiveIndex,
+            p.lastFundingSurplusIndex
+        ) = abi.decode(
+            _logicView(abi.encodeWithSignature("effectiveFunding(address,bytes32)", account, marketId)),
+            (uint256, uint256, uint256, uint256, uint256, uint256)
+        );
     }
 
     /// @notice Gets the notional value of a user's position in a market.
@@ -1202,27 +1228,89 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
         if (gasleft() < g / 2) revert OracleProbeOutOfGas();
     }
 
+    function _rollEpochOnReopen(bytes32 id) internal {
+        FundingState storage fs = _fundingState[id];
+        uint256 next = fs.epoch + 1;
+        address vammAddr = IMarketRegistry(marketRegistry).getMarket(id).vamm;
+        if (vammAddr != address(0)) {
+            IVAMM v = IVAMM(vammAddr);
+            fs.snaps[next] = EpochSnap({
+                longPayX18: v.cumulativeLongPayPerUnitX18(),
+                shortPayX18: v.cumulativeShortPayPerUnitX18(),
+                longReceiveX18: v.cumulativeLongReceivePerUnitX18(),
+                shortReceiveX18: v.cumulativeShortReceivePerUnitX18(),
+                longSurplusX18: v.cumulativeLongSurplusPerUnitX18(),
+                shortSurplusX18: v.cumulativeShortSurplusPerUnitX18()
+            });
+        }
+        fs.epoch = next;
+        fs.roundCreditTotalX18 = 0;
+        fs.protectedPotUnits = 0;
+        fs.potImpaired = false;
+        fundingSurplusCarryX18[id] = 0;
+    }
+
+    function _recognizedCustodyCH(address quoteToken) internal view returns (uint256) {
+        ICollateralVault cv = ICollateralVault(vault);
+        uint256 t = cv.totalOf(quoteToken);
+        uint256 a = cv.accounted(quoteToken);
+        return t < a ? t : a;
+    }
+
     /// @notice Checkpoints funding on active markets for `quoteToken` when the vault reopens from a
-    ///         wipe-out. Blocks reopening while open interest and an unfunded wipe-out hole coexist,
-    ///         and clears a stale hole once no open interest remains on `quoteToken`.
+    ///         wipe-out. Blocks reopening if recognized custody cannot cover all senior + junior
+    ///         claims (balances + pots + surplus) or if open interest and an unfunded wipe-out hole
+    ///         coexist; rolls empty/impaired pots into a fresh epoch and books idle zero-OI excess.
     function pokeQuoteMarkets(address quoteToken) external {
         if (msg.sender != vault) revert InvalidVault();
         bytes32[] memory ids = IMarketRegistry(marketRegistry).marketIdsForQuote(quoteToken);
+        uint256 claims = ICollateralVault(vault).totalBalances(quoteToken);
         bool anyOI;
         for (uint256 i = 0; i < ids.length; i++) {
-            if (totalLongOI[ids[i]] == 0 && totalShortOI[ids[i]] == 0) continue;
+            bytes32 id = ids[i];
+            if (_fundingState[id].potImpaired && fundingPot[id] != 0) {
+                fundingSurplus[id] += fundingPot[id];
+                fundingPot[id] = 0;
+            }
+            if (fundingPot[id] == 0) {
+                _rollEpochOnReopen(id);
+            }
+            claims += fundingPot[id] + fundingSurplus[id];
+            if (totalLongOI[id] == 0 && totalShortOI[id] == 0) continue;
             anyOI = true;
             if (_wipeoutState[quoteToken].hole != 0) revert WipeoutHoleUnfunded();
-            address vamm = IMarketRegistry(marketRegistry).getMarket(ids[i]).vamm;
+            address vamm = IMarketRegistry(marketRegistry).getMarket(id).vamm;
             if (vamm == address(0)) continue;
             uint256 g = gasleft();
             try IVAMM(vamm).pokeFunding() {} catch {
                 _probeGas(g);
             }
         }
-        if (!anyOI && _wipeoutState[quoteToken].hole != 0) {
-            _wipeoutState[quoteToken].hole = 0;
+        uint256 held = _recognizedCustodyCH(quoteToken);
+        if (held < claims) revert WipeoutHoleUnfunded();
+        if (!anyOI) {
+            if (_wipeoutState[quoteToken].hole != 0) _wipeoutState[quoteToken].hole = 0;
+            if (held > claims && ids.length != 0) {
+                fundingSurplus[ids[0]] += held - claims;
+            }
         }
+    }
+
+    /// @notice Books unowned recognized custody excess above all liabilities, pots, and surplus into
+    ///         fundingSurplus once all open interest on `quoteToken` has closed after an early reopen.
+    function reclaimVaultExcess(address quoteToken) external onlyAdmin nonReentrant returns (uint256 excess) {
+        ICollateralVault cv = ICollateralVault(vault);
+        if (cv.wipedOut(quoteToken) || hasOpenInterest(quoteToken)) revert WipeoutHoleUnfunded();
+        bytes32[] memory ids = IMarketRegistry(marketRegistry).marketIdsForQuote(quoteToken);
+        if (ids.length == 0) return 0;
+        uint256 claims = cv.totalBalances(quoteToken);
+        for (uint256 i = 0; i < ids.length; i++) {
+            claims += fundingPot[ids[i]] + fundingSurplus[ids[i]];
+        }
+        uint256 held = _recognizedCustodyCH(quoteToken);
+        if (held <= claims) return 0;
+        excess = held - claims;
+        fundingSurplus[ids[0]] += excess;
     }
 
     /// @notice Unfunded wipe-out hole remaining for `quoteToken`, in token units.
@@ -1233,7 +1321,7 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
     /// @notice Transfers up to `amount` of `quoteToken` from the caller into the vault to cover the
     ///         token's unfunded wipe-out hole so deposits can be reopened while open interest remains.
     function coverWipeoutHole(address, uint256) external nonReentrant returns (uint256 applied) {
-        return abi.decode(_delegateTo(_funding, msg.data), (uint256));
+        return abi.decode(_delegateTo(_liquidation, msg.data), (uint256));
     }
 
     /// @notice Pushes trade fees and liquidation penalty shares that stayed booked in the vault to

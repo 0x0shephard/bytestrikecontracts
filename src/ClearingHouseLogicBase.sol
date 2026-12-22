@@ -44,7 +44,7 @@ abstract contract ClearingHouseLogicBase {
     mapping(bytes32 => uint256) internal holdingFeeLiveSecondsAt; // slot 19
     mapping(address => mapping(bytes32 => IClearingHouse.MarginLock)) internal marginLocks; // slot 20
     mapping(bytes32 => uint256) internal fundingPot; // slot 21
-    mapping(address => mapping(bytes32 => uint256)) internal fundingClaims; // slot 22
+    mapping(address => mapping(bytes32 => uint256)) internal _fundingClaimsRaw; // slot 22
     mapping(address => IClearingHouse.ShortfallStats) internal shortfallStats; // slot 23
     mapping(bytes32 => uint256) internal holdingFeeIndexSecondsAt; // slot 24
     mapping(address => mapping(address => mapping(address => IClearingHouse.KeeperShare))) private _deprecatedDeferredKeeperShares; // slot 25 (never read)
@@ -57,6 +57,7 @@ abstract contract ClearingHouseLogicBase {
     mapping(address => IClearingHouse.WipeoutState) internal _wipeoutState; // slot 32
     mapping(address => mapping(bytes32 => uint128)) internal _penaltyOwedEpoch; // slot 33
     mapping(address => mapping(bytes32 => IClearingHouse.UnowedSpend)) internal _unowedSpend; // slot 34
+    mapping(bytes32 => IClearingHouse.FundingState) internal _fundingState; // slot 35
 
     uint256 internal constant BPS_DENOMINATOR = 10_000;
     /// @dev Mirrors ClearingHouse.DEFAULT_LIQUIDATION_PRICE_BAND_BPS and MIN_LIQUIDATION_BAND_BPS.
@@ -116,10 +117,192 @@ abstract contract ClearingHouseLogicBase {
         if (paid == 0) return 0;
         // Only what the vault actually received backs the loss: a quote token with a transfer fee
         // delivers less than the payout, and the rest of the shortfall goes on down the waterfall.
-        uint256 before = IERC20(m.quoteToken).balanceOf(vault);
+        ICollateralVault cv = ICollateralVault(vault);
+        uint256 before = cv.totalOf(m.quoteToken);
         fund.payout(vault, paid);
-        uint256 received = IERC20(m.quoteToken).balanceOf(vault) - before;
+        uint256 afterBal = cv.totalOf(m.quoteToken);
+        uint256 received = afterBal > before ? afterBal - before : 0;
+        if (received != 0) cv.recordIn(m.quoteToken, received);
         if (received < paid) paid = received;
+    }
+
+    /// @dev Recognized vault custody for `quoteToken`: min(physical totalOf, accounted custody),
+    ///      so unsolicited direct ERC-20 transfers cannot bypass wipeout haircuts or reopen checks.
+    function _recognizedCustody(address quoteToken) internal view returns (uint256) {
+        ICollateralVault cv = ICollateralVault(vault);
+        uint256 t = cv.totalOf(quoteToken);
+        uint256 a = cv.accounted(quoteToken);
+        return t < a ? t : a;
+    }
+
+    struct EffectivePos {
+        uint256 debt;
+        uint256 debtSurplus;
+        uint256 roundCredit;
+        uint256 claim;
+        uint256 payIdx;
+        uint256 recvIdx;
+        uint256 surpIdx;
+        bool stale;
+    }
+
+    function _vammUint(address target, bytes4 sel) internal view returns (uint256 v) {
+        assembly ("memory-safe") {
+            mstore(0x00, sel)
+            let ok := staticcall(gas(), target, 0x00, 0x04, 0x00, 0x20)
+            if iszero(ok) {
+                returndatacopy(0x00, 0x00, returndatasize())
+                revert(0x00, returndatasize())
+            }
+            if lt(returndatasize(), 0x20) { revert(0x00, 0x00) }
+            v := mload(0x00)
+        }
+    }
+
+    /// @dev Rolls a market's funding epoch on wipeout pot drain / impaired reopen, snapshotting plain
+    ///      stored vAMM cumulative indices (zero oracle calls) and clearing per-epoch pot state.
+    function _rollFundingEpoch(bytes32 id) internal {
+        IClearingHouse.FundingState storage fs = _fundingState[id];
+        uint256 next = fs.epoch + 1;
+        address vammAddr = _readMarket(id).vamm;
+        if (vammAddr != address(0)) {
+            fs.snaps[next] = IClearingHouse.EpochSnap({
+                longPayX18: _vammUint(vammAddr, IVAMM.cumulativeLongPayPerUnitX18.selector),
+                shortPayX18: _vammUint(vammAddr, IVAMM.cumulativeShortPayPerUnitX18.selector),
+                longReceiveX18: _vammUint(vammAddr, IVAMM.cumulativeLongReceivePerUnitX18.selector),
+                shortReceiveX18: _vammUint(vammAddr, IVAMM.cumulativeShortReceivePerUnitX18.selector),
+                longSurplusX18: _vammUint(vammAddr, IVAMM.cumulativeLongSurplusPerUnitX18.selector),
+                shortSurplusX18: _vammUint(vammAddr, IVAMM.cumulativeShortSurplusPerUnitX18.selector)
+            });
+        }
+        fs.epoch = next;
+        fs.roundCreditTotalX18 = 0;
+        fs.protectedPotUnits = 0;
+        fs.potImpaired = false;
+        fundingSurplusCarryX18[id] = 0;
+    }
+
+    /// @dev Pure storage epoch-folded position funding state (zero oracle/vAMM calls). Folds across
+    ///      any missed rollover epochs: nets pre-roll receive + claim - pay - debt at each snapshot,
+    ///      voiding positive pre-roll residuals while preserving valid payer debt.
+    function _effectivePosition(address account, bytes32 id, IClearingHouse.PositionView storage pos)
+        internal
+        view
+        returns (EffectivePos memory ep)
+    {
+        ep.debt = pos.fundingDebt;
+        ep.debtSurplus = pos.fundingDebtSurplus;
+        ep.roundCredit = pos.fundingRoundCreditX18;
+        ep.claim = _fundingClaimsRaw[account][id];
+        ep.payIdx = pos.lastFundingPayIndex;
+        ep.recvIdx = pos.lastFundingReceiveIndex;
+        ep.surpIdx = pos.lastFundingSurplusIndex;
+        IClearingHouse.FundingState storage fs = _fundingState[id];
+        uint256 curEpoch = fs.epoch;
+        uint256 acctEpoch = fs.accountEpoch[account];
+        if (acctEpoch == curEpoch) return ep;
+        ep.stale = true;
+        ep.roundCredit = 0;
+        if (pos.size == 0) {
+            ep.claim = 0;
+            ep.debt = 0;
+            ep.debtSurplus = 0;
+            return ep;
+        }
+        bool isLong = pos.size > 0;
+        uint256 absSize = uint256(isLong ? pos.size : -pos.size);
+        for (uint256 e = acctEpoch + 1; e <= curEpoch; e++) {
+            IClearingHouse.EpochSnap storage sn = fs.snaps[e];
+            uint256 sPay = isLong ? sn.longPayX18 : sn.shortPayX18;
+            uint256 sRecv = isLong ? sn.longReceiveX18 : sn.shortReceiveX18;
+            uint256 sSurp = isLong ? sn.longSurplusX18 : sn.shortSurplusX18;
+            uint256 payD = sPay > ep.payIdx ? sPay - ep.payIdx : 0;
+            uint256 recvD = sRecv > ep.recvIdx ? sRecv - ep.recvIdx : 0;
+            uint256 surpD = sSurp > ep.surpIdx ? sSurp - ep.surpIdx : 0;
+            int256 fp = recvD >= payD
+                ? int256(Calculations.mulDiv(recvD - payD, absSize, 1e18))
+                : -int256(Calculations.mulDivRoundingUp(payD - recvD, absSize, 1e18));
+            uint256 newSurp = Calculations.mulDiv(surpD, absSize, 1e18);
+            int256 preNet = fp + int256(ep.claim) - int256(ep.debt);
+            ep.claim = 0;
+            if (preNet >= 0) {
+                ep.debt = 0;
+                ep.debtSurplus = 0;
+            } else {
+                ep.debt = uint256(-preNet);
+                uint256 totSurp = ep.debtSurplus + newSurp;
+                ep.debtSurplus = totSurp < ep.debt ? totSurp : ep.debt;
+            }
+            if (sPay > ep.payIdx) ep.payIdx = sPay;
+            if (sRecv > ep.recvIdx) ep.recvIdx = sRecv;
+            if (sSurp > ep.surpIdx) ep.surpIdx = sSurp;
+        }
+    }
+
+    /// @dev Atomically syncs an account's stored funding state in `id` to the current funding epoch.
+    function _syncFundingEpoch(address account, bytes32 id, IClearingHouse.PositionView storage pos) internal virtual {
+        IClearingHouse.FundingState storage fs = _fundingState[id];
+        if (fs.accountEpoch[account] == fs.epoch) return;
+        EffectivePos memory ep = _effectivePosition(account, id, pos);
+        pos.fundingDebt = ep.debt;
+        pos.fundingDebtSurplus = ep.debtSurplus;
+        pos.fundingRoundCreditX18 = 0;
+        if (_fundingClaimsRaw[account][id] != 0) _fundingClaimsRaw[account][id] = 0;
+        if (pos.size != 0) {
+            pos.lastFundingPayIndex = ep.payIdx;
+            pos.lastFundingReceiveIndex = ep.recvIdx;
+            pos.lastFundingSurplusIndex = ep.surpIdx;
+        }
+        fs.accountEpoch[account] = fs.epoch;
+    }
+
+    /// @dev Updates `pos.fundingRoundCreditX18` while maintaining `_fundingState[id].roundCreditTotalX18`.
+    ///      Callers MUST have already called `_syncFundingEpoch(account, id, pos)`.
+    function _setRoundCredit(bytes32 id, IClearingHouse.PositionView storage pos, uint256 newCredit)
+        internal
+    {
+        uint256 oldCredit = pos.fundingRoundCreditX18;
+        if (newCredit == oldCredit) return;
+        pos.fundingRoundCreditX18 = newCredit;
+        IClearingHouse.FundingState storage fs = _fundingState[id];
+        uint256 tot = fs.roundCreditTotalX18;
+        fs.roundCreditTotalX18 = tot + newCredit > oldCredit ? tot + newCredit - oldCredit : 0;
+    }
+
+    function _safeTransferFrom(address token, address from, address to, uint256 amount) internal {
+        if (token.code.length == 0) revert ZeroAddress();
+        (bool ok, bytes memory ret) = token.call(abi.encodeWithSelector(IERC20.transferFrom.selector, from, to, amount));
+        if (!ok) {
+            if (ret.length != 0) assembly ("memory-safe") { revert(add(ret, 32), mload(ret)) }
+            revert InsufficientQuoteCollateral();
+        }
+        if (ret.length != 0 && !abi.decode(ret, (bool))) revert InsufficientQuoteCollateral();
+    }
+
+    /// @dev Receiver-payable pot units after reserving aggregate rounding credits and unprotected
+    ///      surplus carry in a single ceiling without letting carry encroach on protectedPotUnits.
+    function _payablePotUnitsRaw(
+        uint256 pot,
+        uint256 protectedUnits,
+        uint256 carryX18,
+        uint256 rcX18,
+        uint256 baseUnit
+    ) internal pure returns (uint256) {
+        if (pot == 0) return 0;
+        uint256 prot = protectedUnits < pot ? protectedUnits : pot;
+        uint256 unprot = pot - prot;
+        uint256 unprotX18 = Calculations.mulDiv(unprot, 1e18, baseUnit);
+        uint256 unprotRemX18 = unprotX18 > rcX18 ? unprotX18 - rcX18 : 0;
+        uint256 carryBoundX18 = carryX18 < unprotRemX18 ? carryX18 : unprotRemX18;
+        uint256 totalRes = Calculations.mulDivRoundingUp(carryBoundX18 + rcX18, baseUnit, 1e18);
+        return pot > totalRes ? pot - totalRes : 0;
+    }
+
+    function _payablePotUnits(bytes32 id, address quoteToken) internal view returns (uint256) {
+        IClearingHouse.FundingState storage fs = _fundingState[id];
+        return _payablePotUnitsRaw(
+            fundingPot[id], fs.protectedPotUnits, fundingSurplusCarryX18[id], fs.roundCreditTotalX18, _baseUnitOf(quoteToken)
+        );
     }
 
     // Transient caches (EIP-1153), all in ClearingHouse's context. A market's quote token never
@@ -332,36 +515,43 @@ abstract contract ClearingHouseLogicBase {
     function _pendingFunding(address account, bytes32 marketId) internal view returns (int256) {
         IClearingHouse.PositionView storage position = positions[account][marketId];
         if (position.size == 0 || _settledNow(account, marketId)) return 0;
-        return _pendingFundingOf(position, marketId, _readMarket(marketId));
+        return _pendingFundingOf(account, position, marketId, _readMarket(marketId));
     }
 
     /// @dev _pendingFunding of an open position not settled at this timestamp, for market `m`.
     function _pendingFundingOf(
+        address account,
         IClearingHouse.PositionView storage position,
         bytes32 marketId,
         IMarketRegistry.Market memory m
     ) internal view returns (int256) {
         uint256 fee = _holdingFeeDue(position, _holdingFeeIndex(marketId, m.vamm));
-        return _pendingFundingRaw(position, m.vamm) - int256(fee);
+        return _pendingFundingRaw(account, marketId, position, m.vamm) - int256(fee);
     }
 
     /// @dev Funding not yet settled for an open position on `vamm`, from its current (accrued)
-    ///      indices, without the holding fee.
-    function _pendingFundingRaw(IClearingHouse.PositionView storage position, address vammAddr)
-        internal
-        view
-        returns (int256)
-    {
-        IVAMM vamm = IVAMM(vammAddr);
-        uint256 payDelta;
-        uint256 receiveDelta;
-        if (position.size > 0) {
-            payDelta = vamm.currentCumulativeLongPayPerUnitX18() - position.lastFundingPayIndex;
-            receiveDelta = vamm.currentCumulativeLongReceivePerUnitX18() - position.lastFundingReceiveIndex;
-        } else {
-            payDelta = vamm.currentCumulativeShortPayPerUnitX18() - position.lastFundingPayIndex;
-            receiveDelta = vamm.currentCumulativeShortReceivePerUnitX18() - position.lastFundingReceiveIndex;
-        }
+    ///      indices, using epoch-clamped indices, without the holding fee.
+    function _pendingFundingRaw(
+        address account,
+        bytes32 marketId,
+        IClearingHouse.PositionView storage position,
+        address vammAddr
+    ) internal view returns (int256) {
+        EffectivePos memory ep = _effectivePosition(account, marketId, position);
+        uint256 curPay = _vammUint(
+            vammAddr,
+            position.size > 0
+                ? IVAMM.currentCumulativeLongPayPerUnitX18.selector
+                : IVAMM.currentCumulativeShortPayPerUnitX18.selector
+        );
+        uint256 curRecv = _vammUint(
+            vammAddr,
+            position.size > 0
+                ? IVAMM.currentCumulativeLongReceivePerUnitX18.selector
+                : IVAMM.currentCumulativeShortReceivePerUnitX18.selector
+        );
+        uint256 payDelta = curPay > ep.payIdx ? curPay - ep.payIdx : 0;
+        uint256 receiveDelta = curRecv > ep.recvIdx ? curRecv - ep.recvIdx : 0;
         uint256 absSize = uint256(position.size > 0 ? position.size : -position.size);
         return receiveDelta >= payDelta
             ? int256(Calculations.mulDiv(receiveDelta - payDelta, absSize, 1e18))
@@ -636,7 +826,8 @@ abstract contract ClearingHouseLogicBase {
             if (p.margin <= penaltyFloor) continue;
             uint256 mm = Calculations.mulDivRoundingUp(notional, rp.mmrBps, BPS_DENOMINATOR);
             uint256 backedMargin = Calculations.mulDiv(p.margin, backedX18, reserved);
-            int256 equity = int256(backedMargin) + _computeUnrealizedPnL(p, riskPrice) - int256(p.fundingDebt);
+            EffectivePos memory ep = _effectivePosition(account, markets[i], p);
+            int256 equity = int256(backedMargin) + _computeUnrealizedPnL(p, riskPrice) - int256(ep.debt);
             // Funding it still owes (unsettled, e.g. flushed when its market was paused) is charged at its
             // next settlement, so it is not surplus either; pending credits are not counted.
             {
@@ -690,9 +881,20 @@ abstract contract ClearingHouseLogicBase {
     ///      The surplus share is booked in whole units; the fraction of a unit below that stays in the
     ///      pot and is carried for the market (_bookSurplus), so repeated settlements do not move a
     ///      unit of surplus into the pot each.
-    /// @dev Cumulative common-basis un-owed debit cap (Slot 34 _unowedSpend) with gross cross-margin
-    ///      bound: ensures arbitrary debit splits under owed penalties have identical cumulative
-    ///      entitlement, never spend owed units, and never strip sibling backed margin.
+    /// @dev State-free consumed-weight un-owed debit cap (Slot 34 _unowedSpend.marginSpent = x_i)
+    ///      with gross cross-margin bound: u_i = max(m_i - x_i, 0) references nothing external, so
+    ///      owed increases, lossIndex cuts, depegs, or sibling closes can never make it stale.
+    ///      Conservative <= 1 raw unit/split rounding ensures splitting never exceeds a combined debit.
+    function _clearUnowedSpend(address account, address quoteToken) internal {
+        bytes32[] memory markets = _userActiveMarkets[account];
+        for (uint256 i = 0; i < markets.length; i++) {
+            if (_quoteOf(markets[i]) == quoteToken) {
+                IClearingHouse.UnowedSpend storage us = _unowedSpend[account][markets[i]];
+                if (us.marginSpent != 0 || us.valueSpent != 0) delete _unowedSpend[account][markets[i]];
+            }
+        }
+    }
+
     function _debitCapUnits(
         address account,
         bytes32 marketId,
@@ -702,37 +904,34 @@ abstract contract ClearingHouseLogicBase {
         uint256 balanceValue,
         uint256 reserved,
         uint256 owed
-    ) internal view returns (uint256 cap, uint256 net) {
-        if (balanceValue == 0 || available <= owed) return (0, 0);
+    ) internal view returns (uint256 cap, uint256 net, uint256 selfU, uint256 totalU) {
+        if (balanceValue == 0 || available <= owed) return (0, 0, 0, 0);
         uint256 unowed = available - owed;
         net = owed == 0 ? balanceValue : _quoteValueX18(quoteToken, unowed);
-        if (net == 0) return (0, 0);
+        if (net == 0) return (0, 0, 0, 0);
         uint256 grossCapX18 = _capX18(margin, balanceValue, reserved);
         uint256 capX18;
         if (owed == 0 || net >= reserved) {
             capX18 = _capX18(margin, net, reserved);
             if (capX18 > grossCapX18) capX18 = grossCapX18;
         } else {
-            uint256 sVal;
-            uint256 sM;
+            uint256 xSelf = _unowedSpend[account][marketId].marginSpent;
+            selfU = margin > xSelf ? margin - xSelf : 0;
             bytes32[] memory markets = _userActiveMarkets[account];
             for (uint256 i = 0; i < markets.length; i++) {
-                if (_quoteOf(markets[i]) == quoteToken) {
-                    IClearingHouse.UnowedSpend storage us = _unowedSpend[account][markets[i]];
-                    sVal += us.valueSpent;
-                    sM += us.marginSpent;
+                bytes32 id = markets[i];
+                if (_quoteOf(id) == quoteToken) {
+                    if (id == marketId) {
+                        totalU += selfU;
+                    } else {
+                        uint256 mkM = positions[account][id].margin;
+                        uint256 mkX = _unowedSpend[account][id].marginSpent;
+                        if (mkM > mkX) totalU += mkM - mkX;
+                    }
                 }
             }
-            IClearingHouse.UnowedSpend storage selfUs = _unowedSpend[account][marketId];
-            if (!_isMarketActive[account][marketId]) {
-                sVal += selfUs.valueSpent;
-                sM += selfUs.marginSpent;
-            }
-            uint256 pool = net + sVal;
-            uint256 wSelf = margin + selfUs.marginSpent;
-            uint256 wTotal = reserved + sM;
-            uint256 ent = pool >= wTotal ? wSelf + (pool - wTotal) : Calculations.mulDiv(wSelf, pool, wTotal);
-            uint256 unowedCapX18 = ent > selfUs.valueSpent ? ent - selfUs.valueSpent : 0;
+            if (!_isMarketActive[account][marketId]) totalU += selfU;
+            uint256 unowedCapX18 = totalU == 0 ? 0 : _capX18(selfU, net, totalU);
             if (unowedCapX18 > net) unowedCapX18 = net;
             capX18 = unowedCapX18 < grossCapX18 ? unowedCapX18 : grossCapX18;
         }
@@ -746,14 +945,17 @@ abstract contract ClearingHouseLogicBase {
         address quoteToken,
         uint256 owed,
         uint256 netBefore,
-        uint256 removed
+        uint256 selfU,
+        uint256 totalU,
+        uint256 newMargin
     ) internal {
         uint256 availAfter = _vaultBalance(account, quoteToken);
         uint256 netAfter = availAfter > owed ? _quoteValueX18(quoteToken, availAfter - owed) : 0;
         uint256 d = netBefore > netAfter ? netBefore - netAfter : 0;
-        IClearingHouse.UnowedSpend storage us = _unowedSpend[account][marketId];
-        us.valueSpent += d;
-        us.marginSpent += removed;
+        if (d == 0 || netBefore == 0) return;
+        uint256 w = netBefore < totalU ? Calculations.mulDivRoundingUp(d, totalU, netBefore) : d;
+        uint256 uAfter = selfU > w ? selfU - w : 0;
+        _unowedSpend[account][marketId].marginSpent = newMargin > uAfter ? newMargin - uAfter : 0;
     }
 
     function _chargeToPot(
@@ -764,6 +966,7 @@ abstract contract ClearingHouseLogicBase {
         uint256 debitX18,
         uint256 surplusX18
     ) internal {
+        _syncFundingEpoch(account, marketId, position);
         uint256 credit = position.fundingRoundCreditX18;
         if (credit != 0) {
             uint256 used = credit < debitX18 ? credit : debitX18;
@@ -772,7 +975,7 @@ abstract contract ClearingHouseLogicBase {
         }
         (uint256 paid, uint256 unpaidX18) = _chargeFunding(account, marketId, position, quoteToken, debitX18);
         credit += _roundingExcessX18(paid, debitX18, unpaidX18, quoteToken);
-        if (credit != position.fundingRoundCreditX18) position.fundingRoundCreditX18 = credit;
+        _setRoundCredit(marketId, position, credit);
         // The surplus share is the last part of the (credited) debit paid.
         uint256 payingSurplusX18 = surplusX18 < debitX18 ? surplusX18 : debitX18;
         uint256 carried = payingSurplusX18 < unpaidX18 ? payingSurplusX18 : unpaidX18;
@@ -782,16 +985,30 @@ abstract contract ClearingHouseLogicBase {
     }
 
     /// @dev Routes `paid` units and `shareX18` of paid surplus share between fundingPot and
-    ///      fundingSurplus, clamping booked surplus units to available pot BEFORE reducing carry so
-    ///      no surplus is silently lost when pot liquidity is insufficient.
+    ///      fundingSurplus, protecting `protectedPotUnits` and aggregate `roundCreditTotalX18` so
+    ///      socialized depositor/pot inflows are never diverted into protocol surplus.
     function _bookPot(address account, bytes32 marketId, address quoteToken, uint256 shareX18, uint256 paid) internal {
+        IClearingHouse.FundingState storage fs = _fundingState[marketId];
         uint256 pot = fundingPot[marketId] + paid;
+        uint256 prot = fs.protectedPotUnits;
+        if (prot > pot) {
+            prot = pot;
+            fs.protectedPotUnits = pot;
+        }
+        uint256 unprot = pot - prot;
+        uint256 bu = _baseUnitOf(quoteToken);
+        uint256 rcRes = Calculations.mulDivRoundingUp(fs.roundCreditTotalX18, bu, 1e18);
+        uint256 surpCap = unprot > rcRes ? unprot - rcRes : 0;
         uint256 carry = fundingSurplusCarryX18[marketId];
         uint256 s = shareX18 + carry;
-        uint256 units = _pnlToQuoteUnits(s, quoteToken, false);
-        if (units > pot) units = pot;
-        uint256 bookedX18 = Calculations.mulDiv(units, 1e18, _baseUnitOf(quoteToken));
+        uint256 units = Calculations.mulDiv(s, bu, 1e18);
+        if (units > surpCap) units = surpCap;
+        uint256 bookedX18 = Calculations.mulDiv(units, 1e18, bu);
         uint256 left = s > bookedX18 ? s - bookedX18 : 0;
+        if (prot != 0) {
+            uint256 unitX18 = Calculations.mulDiv(1, 1e18, bu);
+            if (unitX18 != 0 && left >= unitX18) left = left % unitX18;
+        }
         if (left != carry) fundingSurplusCarryX18[marketId] = left;
         if (units != 0) fundingSurplus[marketId] += units;
         fundingPot[marketId] = pot - units;
@@ -813,11 +1030,10 @@ abstract contract ClearingHouseLogicBase {
             uint256 balanceValue = available == 0 ? 0 : _quoteValueX18(quoteToken, available);
             uint256 reserved = _reservedMarginForToken(account, quoteToken);
             uint256 owed = _owedUnits(account, quoteToken, marketId);
-            (uint256 cap, uint256 net) =
+            (uint256 cap, uint256 net, uint256 selfU, uint256 totalU) =
                 _debitCapUnits(account, marketId, quoteToken, position.margin, available, balanceValue, reserved, owed);
             if (owed == 0 || net >= reserved) {
-                IClearingHouse.UnowedSpend storage us0 = _unowedSpend[account][marketId];
-                if (us0.valueSpent != 0 || us0.marginSpent != 0) delete _unowedSpend[account][marketId];
+                _clearUnowedSpend(account, quoteToken);
             }
             uint256 units = _pnlToQuoteUnits(unpaidX18, quoteToken, true);
             // The cap bounds the balance drop, not the units moved: after a socialization the vault
@@ -831,10 +1047,9 @@ abstract contract ClearingHouseLogicBase {
             uint256 cut = (capped && owed == 0)
                 ? position.margin
                 : _marginUsed(balanceValue, _balanceValue(account, quoteToken), reserved);
-            uint256 removed = cut < position.margin ? cut : position.margin;
             _reduceMargin(account, marketId, position, cut);
             if (owed != 0 && net < reserved) {
-                _recordUnowedSpend(account, marketId, quoteToken, owed, net, removed);
+                _recordUnowedSpend(account, marketId, quoteToken, owed, net, selfU, totalU, position.margin);
             }
             paid += p;
             unpaidX18 -= pX18;
@@ -1063,7 +1278,7 @@ abstract contract ClearingHouseLogicBase {
     }
 
     function _markPrice(IVAMM vamm) internal view returns (uint256) {
-        return vamm.getMarkPrice();
+        return _vammUint(address(vamm), IVAMM.getMarkPrice.selector);
     }
 
     function _tokenValue(address token, uint256 amount) internal view returns (uint256) {
@@ -1072,5 +1287,13 @@ abstract contract ClearingHouseLogicBase {
 
     function _marketActive(bytes32 marketId) internal view returns (bool) {
         return IMarketRegistry(marketRegistry).isActive(marketId);
+    }
+
+    function _wipedOut(address token) internal view returns (bool) {
+        return ICollateralVault(vault).wipedOut(token);
+    }
+
+    function _marketIds(address token) internal view returns (bytes32[] memory) {
+        return IMarketRegistry(marketRegistry).marketIdsForQuote(token);
     }
 }

@@ -269,8 +269,10 @@ contract G1_VaultTest is BaseTest {
         assertEq(usdc.balanceOf(address(vault)), vaultBefore, "custody touched");
         assertEq(clearingHouse.fundingSurplus(ETH_PERP), 200 * USDC_UNIT, "surplus lost");
 
-        // Add 350 tokens directly to vault -> held = 1_350, L + P = 1_300 -> only 50 may be swept!
+        // Add 350 recognized tokens to vault -> held = 1_350, L + P = 1_300 -> only 50 may be swept!
         usdc.mint(address(vault), 350 * USDC_UNIT);
+        vm.prank(address(clearingHouse));
+        vault.recordIn(address(usdc), 350 * USDC_UNIT);
         uint256 fundBefore = usdc.balanceOf(address(insuranceFund));
         clearingHouse.sweepFundingSurplus(ETH_PERP);
         assertEq(usdc.balanceOf(address(insuranceFund)) - fundBefore, 50 * USDC_UNIT, "swept beyond T - (L + P)");

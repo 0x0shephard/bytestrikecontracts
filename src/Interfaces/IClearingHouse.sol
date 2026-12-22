@@ -116,18 +116,39 @@ interface IClearingHouse {
         uint128 hole;
     }
 
-    /// @notice Cumulative un-owed collateral value spent and margin consumed while a position
-    ///         coexists with an owed protocol penalty on the same quote token.
+    /// @notice Cumulative un-owed margin weight consumed (`marginSpent`) while a position coexists
+    ///         with an owed protocol penalty on the same quote token (`valueSpent` deprecated).
     struct UnowedSpend {
         uint256 valueSpent;
         uint256 marginSpent;
+    }
+
+    /// @notice Cumulative vAMM funding indices snapshotted when a market's funding epoch rolls over.
+    struct EpochSnap {
+        uint256 longPayX18;
+        uint256 shortPayX18;
+        uint256 longReceiveX18;
+        uint256 shortReceiveX18;
+        uint256 longSurplusX18;
+        uint256 shortSurplusX18;
+    }
+
+    /// @notice Per-market funding epoch, rounding-credit reserve, and protected socialized pot state.
+    struct FundingState {
+        uint256 epoch;
+        mapping(address => uint256) accountEpoch;
+        uint256 roundCreditTotalX18;
+        uint256 protectedPotUnits;
+        bool potImpaired;
+        mapping(uint256 => EpochSnap) snaps;
     }
 
     // ===== Events =====
     event WipeoutHoleCovered(address indexed quoteToken, address indexed payer, uint256 applied, uint256 remainingHole);
     event ProfitHaircut(address indexed account, bytes32 indexed marketId, address indexed quoteToken, uint256 haircut);
     /// @notice One liquidation shortfall and how the waterfall covered it, in quote-token units:
-    ///         shortfall == fromInsurance + fromSurplus + socialized + uncovered. `toPot` marks a
+    ///         shortfall == fromInsurance + fromSurplus + socialized + uncovered (after cancelling any
+    ///         whole-unit unbooked funding surplus carry on toPot shortfalls). `toPot` marks a
     ///         payer's unpaid funding, whose covered part was added to the market's funding pot.
     event ShortfallCovered(
         bytes32 indexed marketId,

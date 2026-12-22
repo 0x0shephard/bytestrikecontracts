@@ -9,7 +9,6 @@ import {IOracle} from "./Interfaces/IOracle.sol";
 import {IInsuranceFund} from "./Interfaces/IInsuranceFund.sol";
 import {IFeeRouter} from "./Interfaces/IFeeRouter.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
-import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
 import {Calculations} from "./Libraries/Calculations.sol";
 import {ClearingHouseLogicBase} from "./ClearingHouseLogicBase.sol";
 
@@ -27,7 +26,6 @@ interface IClearingHouseSelfCalls {
 ///      and ClearingHouseLiquidation, i.e. always in ClearingHouse's storage context. Storage layout
 ///      comes from ClearingHouseLogicBase (script/check-storage-layout.sh).
 contract ClearingHouseFunding is ClearingHouseLogicBase {
-    using SafeERC20 for IERC20;
     /// @dev Same signature as ClearingHouse.FeesSwept.
     event FeesSwept(address indexed feeRouter, address indexed token, uint256 tradeFees, uint256 liqPenalties);
     /// @dev Same signature as ClearingHouse.FeeSweepFailed.
@@ -82,12 +80,13 @@ contract ClearingHouseFunding is ClearingHouseLogicBase {
         if (amount == 0) revert AmountZero();
         if (m.insuranceFund == address(0)) revert ZeroAddress();
 
-        // Senior custody guard: never sweep tokens needed to back vault liabilities or funding pots.
-        uint256 held = IERC20(m.quoteToken).balanceOf(vault);
+        // Senior custody guard: never sweep tokens needed to back vault liabilities or funding pots,
+        // and hold booked surplus inside the vault as Step-2 junior cover while wipedOut is active.
+        uint256 held = _recognizedCustody(m.quoteToken);
         uint256 senior = ICollateralVault(vault).totalBalances(m.quoteToken);
         bytes32[] memory ids = IMarketRegistry(marketRegistry).marketIdsForQuote(m.quoteToken);
         for (uint256 i = 0; i < ids.length; i++) senior += fundingPot[ids[i]];
-        uint256 sweep = held > senior ? held - senior : 0;
+        uint256 sweep = held > senior && !ICollateralVault(vault).wipedOut(m.quoteToken) ? held - senior : 0;
         if (sweep > amount) sweep = amount;
         if (sweep == 0) {
             emit FundingSurplusSwept(marketId, m.insuranceFund, 0);
@@ -107,27 +106,6 @@ contract ClearingHouseFunding is ClearingHouseLogicBase {
         // The fund must book all of it: one that cannot (it holds another token) is not paid.
         if (IInsuranceFund(m.insuranceFund).onSurplusReceived(received) != received) revert SurplusNotBooked();
         emit FundingSurplusSwept(marketId, m.insuranceFund, received);
-    }
-
-    /// @notice Transfers up to `amount` of `quoteToken` into the vault to cover an unfunded wipe-out hole.
-    /// @dev Delegatecall target of ClearingHouse.coverWipeoutHole (which holds the reentrancy guard).
-    function coverWipeoutHole(address quoteToken, uint256 amount) external returns (uint256 applied) {
-        if (amount == 0) revert AmountZero();
-        uint256 hole = _wipeoutState[quoteToken].hole;
-        if (hole == 0) revert AmountZero();
-        uint256 take = amount < hole ? amount : hole;
-        uint256 beforeBal = IERC20(quoteToken).balanceOf(vault);
-        IERC20(quoteToken).safeTransferFrom(msg.sender, vault, take);
-        uint256 received = IERC20(quoteToken).balanceOf(vault) - beforeBal;
-        if (received == 0) revert AmountZero();
-        applied = received < hole ? received : hole;
-        uint256 remaining = hole - applied;
-        _wipeoutState[quoteToken].hole = uint128(remaining);
-        IClearingHouse.ShortfallStats storage st = shortfallStats[quoteToken];
-        uint256 absorb = applied < st.uncovered ? applied : st.uncovered;
-        st.uncovered -= absorb;
-        st.socialized += absorb;
-        emit IClearingHouse.WipeoutHoleCovered(quoteToken, msg.sender, applied, remaining);
     }
 
     function settleFundingInternal(bytes32 marketId, address account) external {
@@ -319,6 +297,7 @@ contract ClearingHouseFunding is ClearingHouseLogicBase {
         uint256 feeIndex = _accrueHoldingFee(marketId, m.vamm);
         IClearingHouse.PositionView storage position = positions[account][marketId];
         if (down && position.size != 0) return;
+        _syncFundingEpoch(account, marketId, position);
 
         uint256 currentPay;
         uint256 currentReceive;
@@ -338,15 +317,16 @@ contract ClearingHouseFunding is ClearingHouseLogicBase {
             // A position opened next is charged the holding fee from now on.
             position.lastHoldingFeeIndexX18 = feeIndex;
             // A claim left from a closed position is paid from the pot to the free balance (even during outages).
-            uint256 claimLeft = fundingClaims[account][marketId];
+            uint256 claimLeft = _fundingClaimsRaw[account][marketId];
             if (claimLeft != 0) _payFromPot(account, marketId, position, m.quoteToken, claimLeft);
             return;
         }
 
-        uint256 payDelta = currentPay - position.lastFundingPayIndex;
-        uint256 receiveDelta = currentReceive - position.lastFundingReceiveIndex;
+        uint256 payDelta = currentPay > position.lastFundingPayIndex ? currentPay - position.lastFundingPayIndex : 0;
+        uint256 receiveDelta =
+            currentReceive > position.lastFundingReceiveIndex ? currentReceive - position.lastFundingReceiveIndex : 0;
         uint256 debt = position.fundingDebt;
-        uint256 claim = fundingClaims[account][marketId];
+        uint256 claim = _fundingClaimsRaw[account][marketId];
 
         if (payDelta != 0 || receiveDelta != 0 || debt != 0 || claim != 0) {
             uint256 absSize = uint256(position.size > 0 ? position.size : -position.size);
@@ -361,14 +341,16 @@ contract ClearingHouseFunding is ClearingHouseLogicBase {
             // The position's share of what it paid that no receiver is credited (owed to the insurance
             // fund through fundingSurplus): this interval's share plus the share carried with earlier
             // unpaid debt.
-            uint256 newSurplusX18 = Calculations.mulDiv(currentSurplus - position.lastFundingSurplusIndex, absSize, 1e18);
+            uint256 surpDelta =
+                currentSurplus > position.lastFundingSurplusIndex ? currentSurplus - position.lastFundingSurplusIndex : 0;
+            uint256 newSurplusX18 = Calculations.mulDiv(surpDelta, absSize, 1e18);
             uint256 surplusX18 = position.fundingDebtSurplus + newSurplusX18;
             // Unified net set-off: a net receiver is never billed from margin and never holds both a
             // claim and a funding debt simultaneously.
             int256 net = fundingPayment + int256(claim) - int256(debt);
             position.fundingDebt = 0;
             position.fundingDebtSurplus = 0;
-            if (claim != 0) fundingClaims[account][marketId] = 0;
+            if (claim != 0) _fundingClaimsRaw[account][marketId] = 0;
             _chargeToPot(account, marketId, position, m.quoteToken, net < 0 ? uint256(-net) : 0, surplusX18);
             if (net > 0) _payFromPot(account, marketId, position, m.quoteToken, uint256(net));
 
@@ -389,8 +371,8 @@ contract ClearingHouseFunding is ClearingHouseLogicBase {
     }
 
     /// @dev Pays up to `dueX18` of funding owed to the account in `marketId` from the market's pot
-    ///      (rounded down to token units); the rest is kept as its claim (fundingClaims). Flushes any
-    ///      accumulated whole-unit surplus carry first so receivers cannot drain booked surplus.
+    ///      (rounded down to token units), reserving aggregate rounding credits and unprotected carry
+    ///      so receivers never drain rounding reserves or convert protected socialized pot units.
     function _payFromPot(
         address account,
         bytes32 marketId,
@@ -399,13 +381,17 @@ contract ClearingHouseFunding is ClearingHouseLogicBase {
         uint256 dueX18
     ) internal {
         if (fundingSurplusCarryX18[marketId] != 0) _bookPot(account, marketId, quoteToken, 0, 0);
-        uint256 pot = fundingPot[marketId];
+        uint256 payableUnits = _payablePotUnits(marketId, quoteToken);
         uint256 paid = _pnlToQuoteUnits(dueX18, quoteToken, false);
-        if (paid > pot) paid = pot;
+        if (paid > payableUnits) paid = payableUnits;
         uint256 paidX18 = Calculations.mulDiv(paid, 1e18, _baseUnitOf(quoteToken));
-        fundingClaims[account][marketId] = dueX18 - paidX18;
+        _fundingClaimsRaw[account][marketId] = dueX18 - paidX18;
         if (paid == 0) return;
-        fundingPot[marketId] = pot - paid;
+        fundingPot[marketId] -= paid;
+        IClearingHouse.FundingState storage fs = _fundingState[marketId];
+        if (fs.protectedPotUnits != 0) {
+            fs.protectedPotUnits = fs.protectedPotUnits > paid ? fs.protectedPotUnits - paid : 0;
+        }
         uint256 grown = _credit(account, quoteToken, paid);
         if (position.size != 0) {
             uint256 creditValue = _creditValueX18(quoteToken, grown);
@@ -568,6 +554,25 @@ contract ClearingHouseFunding is ClearingHouseLogicBase {
         (uint256 tradeFees, uint256 liqPenalties,) = _livePending(feeRouter, token, 0);
         delete pendingTradeFees[feeRouter][token];
         delete pendingLiqPenalties[feeRouter][token];
+        // Post-socialization dual-ledger (1, 1) dust escape: when burning 1 unit drops balance by 2,
+        // each ledger individually fits 0; withdraw 2 in one transfer and invoke both callbacks.
+        if (tradeFees == 1 && liqPenalties == 1 && _vaultBalance(feeRouter, token) == 2) {
+            (uint256 s1,) = _fitDebit(feeRouter, token, 1, 1);
+            if (s1 == 0) {
+                uint256 vBefore = IERC20(token).balanceOf(vault);
+                (uint256 rec, uint256 deb) = ICollateralVault(vault).withdrawWithin(feeRouter, token, 2, feeRouter);
+                uint256 vAfter = IERC20(token).balanceOf(vault);
+                uint256 vLoss = vBefore > vAfter ? vBefore - vAfter : 0;
+                _checkSweepLoss(vLoss > rec ? vLoss - rec : 0, 0);
+                if (rec == 2 && deb == 2 && _vaultBalance(feeRouter, token) == 0) {
+                    IFeeRouter(feeRouter).onTradeFee(1);
+                    IFeeRouter(feeRouter).onLiquidationPenalty(1);
+                    emit FeesSwept(feeRouter, token, 1, 1);
+                    return;
+                }
+                revert SweepBurnsRevenue();
+            }
+        }
         bool tradeFailed;
         bool liqFailed;
         bytes memory tradeErr;

@@ -351,10 +351,7 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
         }
         if (position.size != 0 && routeUnits != 0) {
             if (_owedUnits(account, quoteToken, marketId) == 0) {
-                bytes32[] memory markets = _userActiveMarkets[account];
-                for (uint256 i = 0; i < markets.length; i++) {
-                    if (_quoteOf(markets[i]) == quoteToken) delete _unowedSpend[account][markets[i]];
-                }
+                _clearUnowedSpend(account, quoteToken);
             }
             _setOwed(account, marketId, quoteToken, _owedOf(account, marketId, quoteToken) + routeUnits);
         }
@@ -449,6 +446,11 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
                 uint256 newLk = Calculations.mulDivRoundingUp(lk.amount, parValue, reserved);
                 lk.amount = newLk > newM ? newM : newLk;
             }
+            IClearingHouse.UnowedSpend storage us = _unowedSpend[account][id];
+            if (us.marginSpent != 0) {
+                uint256 newX = Calculations.mulDiv(us.marginSpent, parValue, reserved);
+                us.marginSpent = newX > newM ? newM : newX;
+            }
         }
         _totalReservedMargin[account] -= reserved - newReserved;
     }
@@ -527,7 +529,8 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
         IClearingHouse.PositionView storage p = positions[account][id];
         if (p.size == 0) return 0;
         IMarketRegistry.Market memory m = _readMarket(id);
-        delta = int256(fundingClaims[account][id]) - int256(p.fundingDebt) + _pendingFundingOf(p, id, m);
+        EffectivePos memory ep = _effectivePosition(account, id, p);
+        delta = int256(ep.claim) - int256(ep.debt) + _pendingFundingOf(account, p, id, m);
         if (m.oracle != address(0)) {
             uint256 g = gasleft();
             try IOracle(m.oracle).getPrice() returns (uint256 px) {
@@ -685,7 +688,7 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
             bytes32 id = markets[i];
             if (_quoteOf(id) != quoteToken) continue;
             IClearingHouse.PositionView storage p = positions[account][id];
-            lossX18 += p.fundingDebt;
+            lossX18 += _effectivePosition(account, id, p).debt;
             if (p.size == 0) continue;
             IMarketRegistry.Market memory mk = _readMarket(id);
             uint256 px;
@@ -704,7 +707,7 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
             // A position settled at this timestamp in this transaction (as every sibling is by a
             // liquidation's own settlement) has nothing pending.
             if (!_settledNow(account, id)) {
-                int256 pending = _pendingFundingOf(p, id, mk);
+                int256 pending = _pendingFundingOf(account, p, id, mk);
                 if (pending < 0) lossX18 += uint256(-pending);
             }
             IClearingHouse.MarketRiskParams storage rp = marketRiskParams[id];
@@ -849,5 +852,44 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
             marketId
         );
         if (seized > 0) _pushOrBook(m.feeRouter, m.quoteToken, shBefore, balBefore, true);
+    }
+
+    /// @notice Transfers up to `amount` of `quoteToken` into the vault to cover an unfunded wipe-out
+    ///         hole or recognized custody deficit while `wipedOut` is active.
+    /// @dev Delegatecall target of ClearingHouse.coverWipeoutHole (which holds the reentrancy guard).
+    function coverWipeoutHole(address quoteToken, uint256 amount) external returns (uint256 applied) {
+        if (amount == 0) revert AmountZero();
+        ICollateralVault cv = ICollateralVault(vault);
+        if (!cv.wipedOut(quoteToken)) revert AmountZero();
+        uint256 hole = _wipeoutState[quoteToken].hole;
+        bytes32[] memory ids = IMarketRegistry(marketRegistry).marketIdsForQuote(quoteToken);
+        uint256 claims = cv.totalBalances(quoteToken);
+        bool anyOI;
+        for (uint256 i = 0; i < ids.length; i++) {
+            claims += fundingPot[ids[i]] + fundingSurplus[ids[i]];
+            if (totalLongOI[ids[i]] != 0 || totalShortOI[ids[i]] != 0) anyOI = true;
+        }
+        uint256 held = _recognizedCustody(quoteToken);
+        uint256 deficit = claims > held ? claims - held : 0;
+        uint256 needed = anyOI ? (hole > deficit ? hole : deficit) : deficit;
+        if (needed == 0) revert AmountZero();
+        uint256 take = amount < needed ? amount : needed;
+        uint256 beforeBal = cv.totalOf(quoteToken);
+        _safeTransferFrom(quoteToken, msg.sender, vault, take);
+        uint256 afterBal = cv.totalOf(quoteToken);
+        uint256 received = afterBal > beforeBal ? afterBal - beforeBal : 0;
+        if (received == 0) revert AmountZero();
+        cv.recordIn(quoteToken, received);
+        uint256 holeDrop = received < hole ? received : hole;
+        applied = received;
+        uint256 remaining = hole - holeDrop;
+        if (holeDrop != 0) {
+            _wipeoutState[quoteToken].hole = uint128(remaining);
+            IClearingHouse.ShortfallStats storage st = shortfallStats[quoteToken];
+            uint256 absorb = holeDrop < st.uncovered ? holeDrop : st.uncovered;
+            st.uncovered -= absorb;
+            st.socialized += absorb;
+        }
+        emit IClearingHouse.WipeoutHoleCovered(quoteToken, msg.sender, applied, remaining);
     }
 }
