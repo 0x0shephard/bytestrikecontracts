@@ -1180,7 +1180,7 @@ abstract contract ClearingHouseLogicBase {
         // k * boundPx / 1e18 per unit of the remaining size, and k = ceil(8e18 * edge / (boundPx * maxBase))
         // + 1 gains 2 * (edge + k) / (maxBase - k) while k <= maxBase / 2 and k <= edge. A size too
         // small to give that up is dust and is not filled.
-        uint256 k = Calculations.mulDivRoundingUp(8e18, edge, boundPx * maxBase) + 1;
+        uint256 k = Calculations.mulDivRoundingUp(Calculations.mulDivRoundingUp(8e18, edge, boundPx), 1, maxBase) + 1;
         if (k > maxBase / 2 || k > edge) return 0;
         return maxBase - k;
     }

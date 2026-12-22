@@ -205,9 +205,17 @@ contract AuditFixesPart2Rescan70BoundsTest is BaseTest {
         vm.warp(block.timestamp + 2 hours);
         uint256 mark = vamm.getMarkPrice();
         vm.startPrank(admin);
-        vm.expectRevert(bytes("depth below OI"));
+        vm.expectRevert(bytes("OI open"));
         vamm.resetReserves(mark, 1e18);
+        vm.expectRevert(bytes("OI open"));
         vamm.resetReserves(mark, 100e18);
         vm.stopPrank();
+        vm.prank(alice);
+        clearingHouse.closePosition(ETH_PERP, 1e18, 0, block.timestamp);
+        vm.prank(bob);
+        clearingHouse.closePosition(ETH_PERP, 1e18, 0, block.timestamp);
+        uint256 markAfter = vamm.getMarkPrice();
+        vm.prank(admin);
+        vamm.resetReserves(markAfter, 100e18);
     }
 }

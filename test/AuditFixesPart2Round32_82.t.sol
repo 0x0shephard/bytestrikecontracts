@@ -17,39 +17,40 @@ contract AuditFixesPart2Round32_82Test is BaseTest {
         vm.warp(vm.getBlockTimestamp() + vamm.RESET_COOLDOWN());
     }
 
-    /// @dev Inverted PoC: a reset to just above open interest is refused
+    /// @dev Inverted PoC: any depth change while open interest is nonzero is refused ("OI open")
     function test_ResetToShallowDepthIsRefused() public {
         _balancedBook();
         uint256 mark = vamm.getMarkPrice();
         vm.prank(admin);
-        vm.expectRevert(bytes("depth too shallow"));
+        vm.expectRevert(bytes("OI open"));
         vamm.resetReserves(mark, uint256(SIZE) + 1);
 
         uint256 floorDepth = uint256(SIZE) * vamm.MIN_RESET_DEPTH_OVER_OI();
         vm.prank(admin);
-        vm.expectRevert(bytes("depth too shallow"));
+        vm.expectRevert(bytes("OI open"));
         vamm.resetReserves(mark, floorDepth - 1);
     }
 
-    /// @dev Cutting depth to the multiple of open interest, keeping it, or deepening it passes
+    /// @dev Keeping the current depth with balanced OI passes; changing depth requires 0 OI
     function test_ResetAtOrAboveTheFloorPasses() public {
         _balancedBook();
-        uint256 mark = vamm.getMarkPrice();
-        uint256 floorDepth = uint256(SIZE) * vamm.MIN_RESET_DEPTH_OVER_OI();
-        vm.prank(admin);
-        vamm.resetReserves(mark, floorDepth);
         (uint256 base,) = vamm.getReserves();
-        assertEq(base, floorDepth);
+        uint256 mark = vamm.getMarkPrice();
+        vm.prank(admin);
+        vamm.resetReserves(mark, base);
+        (uint256 baseAfter,) = vamm.getReserves();
+        assertEq(baseAfter, base);
     }
 
-    /// @dev A book whose open interest grew past a tenth of its depth can still be reset to its own
-    ///      depth or deeper (a rescue), but not shallower
+    /// @dev A shallow book with balanced OI can still be price-reset at its own depth, while depth
+    ///      changes require 0 OI (DR-L035)
     function test_RescueOfAShallowBookIsNotBlocked() public {
-        _balancedBook();
+        vm.warp(vm.getBlockTimestamp() + vamm.RESET_COOLDOWN());
         uint256 floorDepth = uint256(SIZE) * vamm.MIN_RESET_DEPTH_OVER_OI();
         uint256 mark = vamm.getMarkPrice();
         vm.prank(admin);
         vamm.resetReserves(mark, floorDepth);
+        _balancedBook();
         // open interest grows to 30 a side: the depth is now below ten times it
         openWithMargin(alice, ETH_PERP, true, 10e18, 0, 2_000e18);
         openWithMargin(bob, ETH_PERP, false, 10e18, 0, 2_000e18);
@@ -59,12 +60,15 @@ contract AuditFixesPart2Round32_82Test is BaseTest {
 
         mark = vamm.getMarkPrice();
         vm.prank(admin);
-        vm.expectRevert(bytes("depth too shallow"));
+        vm.expectRevert(bytes("OI open"));
         vamm.resetReserves(mark, base - 1);
         vm.prank(admin);
+        vm.expectRevert(bytes("OI open"));
         vamm.resetReserves(mark, base + 50e18);
+        vm.prank(admin);
+        vamm.resetReserves(mark, base);
         (uint256 newBase,) = vamm.getReserves();
-        assertEq(newBase, base + 50e18);
+        assertEq(newBase, base);
     }
 
     /// @dev Without open interest any depth passes the check

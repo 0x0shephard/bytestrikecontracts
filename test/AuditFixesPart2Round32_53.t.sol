@@ -64,9 +64,9 @@ contract AuditFixesPart2Round32_53Test is BaseTest {
         assertApproxEqAbs(vamm.getMarkPrice(), markBefore * 11 / 10, 1e6);
     }
 
-    /// @dev While the index cannot be read, a reset keeps the mark and only changes depth
+    /// @dev While the index cannot be read, a reset keeps the mark and (with 0 OI) changes depth
     function test_UnreadableIndexKeepsTheMark() public {
-        _balancedBook();
+        vm.warp(vm.getBlockTimestamp() + vamm.RESET_COOLDOWN());
         uint256 markBefore = vamm.getMarkPrice();
         (uint256 baseReserve,) = vamm.getReserves();
         vm.mockCallRevert(address(oracle), abi.encodeWithSignature("getPrice()"), "down");

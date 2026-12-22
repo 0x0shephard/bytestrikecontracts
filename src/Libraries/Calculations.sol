@@ -86,14 +86,24 @@ library Calculations {
                 return prod0 / denominator;
             }
             require(denominator > prod1, "Calculations: overflow");
-            // Make division exact by subtracting the remainder from [prod1 prod0]
             uint256 remainder;
             assembly {
                 remainder := mulmod(a, b, denominator)
+            }
+            return _div512(prod0, prod1, denominator, remainder);
+        }
+    }
+
+    function _div512(uint256 prod0, uint256 prod1, uint256 denominator, uint256 remainder)
+        private
+        pure
+        returns (uint256 result)
+    {
+        unchecked {
+            assembly {
                 prod1 := sub(prod1, gt(remainder, prod0))
                 prod0 := sub(prod0, remainder)
             }
-            // Factor powers of two out of denominator
             uint256 twos = denominator & (~denominator + 1);
             assembly {
                 denominator := div(denominator, twos)
@@ -101,16 +111,14 @@ library Calculations {
                 twos := add(div(sub(0, twos), twos), 1)
             }
             prod0 |= prod1 * twos;
-            // Inverse of denominator mod 2^256
             uint256 inv = (3 * denominator) ^ 2;
-            inv *= 2 - denominator * inv; // inverse mod 2^8
-            inv *= 2 - denominator * inv; // inverse mod 2^16
-            inv *= 2 - denominator * inv; // inverse mod 2^32
-            inv *= 2 - denominator * inv; // inverse mod 2^64
-            inv *= 2 - denominator * inv; // inverse mod 2^128
-            inv *= 2 - denominator * inv; // inverse mod 2^256
-            result = prod0 * inv;
-            return result;
+            inv *= 2 - denominator * inv;
+            inv *= 2 - denominator * inv;
+            inv *= 2 - denominator * inv;
+            inv *= 2 - denominator * inv;
+            inv *= 2 - denominator * inv;
+            inv *= 2 - denominator * inv;
+            return prod0 * inv;
         }
     }
 
@@ -191,6 +199,53 @@ library Calculations {
         r = (r + x / r) >> 1;
         uint256 r1 = x / r;
         return (r < r1) ? r : r1;
+    }
+
+    /**
+     * @notice Overflow-safe square root of `a * b / d`, rounded up when `roundUp` (else down).
+     * @dev Uses exact 512-bit mulDiv when `a * b / d < 2^256`; otherwise shifts the 512-bit product
+     *      right by `2 * s` bits until `hi < d`, divides by `d`, takes sqrt, and shifts left by `s`.
+     */
+    function sqrtRatio(uint256 a, uint256 b, uint256 d, bool roundUp) internal pure returns (uint256) {
+        require(d > 0, "Calculations: div0");
+        if (a == 0 || b == 0) return 0;
+        uint256 prod0;
+        uint256 prod1;
+        assembly {
+            let mm := mulmod(a, b, not(0))
+            prod0 := mul(a, b)
+            prod1 := sub(sub(mm, prod0), lt(mm, prod0))
+        }
+        if (prod1 < d) {
+            uint256 q = roundUp ? mulDivRoundingUp(a, b, d) : mulDiv(a, b, d);
+            uint256 r = sqrt(q);
+            if (roundUp && r * r < q) {
+                unchecked { r += 1; }
+            }
+            return r;
+        }
+        uint256 s;
+        bool hadRem;
+        unchecked {
+            while (prod1 >= d) {
+                if ((prod0 & 3) != 0) hadRem = true;
+                prod0 = (prod0 >> 2) | (prod1 << 254);
+                prod1 >>= 2;
+                s += 1;
+            }
+            uint256 remainder;
+            assembly {
+                // 512-by-256 division of [prod1, prod0] by d, since prod1 < d
+                remainder := addmod(mulmod(prod1, not(0), d), addmod(prod1, prod0, d), d)
+            }
+            uint256 q = _div512(prod0, prod1, d, remainder);
+            uint256 r = sqrt(q);
+            if (roundUp && (r * r < q || remainder != 0 || hadRem)) {
+                uint256 maxR = type(uint256).max >> s;
+                return r < maxR ? (r + 1) << s : type(uint256).max;
+            }
+            return r << s;
+        }
     }
 }
 

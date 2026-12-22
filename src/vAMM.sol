@@ -398,9 +398,7 @@ contract vAMM is Initializable, UUPSUpgradeable, HandoverOwnableUpgradeable, IVA
 	/// @dev Converts the 1e18 mark price into a Q96 value by scaling before taking the square root.
 	function getSqrtPriceX96() external view returns (uint160) {
 		// sqrtPriceX96 = sqrt(priceX18 * 2^192 / 1e18)
-		uint256 priceX18 = getMarkPrice();
-		uint256 scaled = Calculations.mulDiv(priceX18, uint256(1) << 192, 1e18);
-		uint256 r = Calculations.sqrt(scaled);
+		uint256 r = Calculations.sqrtRatio(getMarkPrice(), uint256(1) << 192, 1e18, false);
 		require(r <= type(uint160).max, "sqrt overflow");
 		return uint160(r);
 	}
@@ -847,18 +845,18 @@ contract vAMM is Initializable, UUPSUpgradeable, HandoverOwnableUpgradeable, IVA
 			d.longPay += rate;
 			if (longOI > shortOI) {
 				d.shortReceive += rate;
-				d.longSurplus += (rate * (longOI - shortOI)) / longOI;
+				d.longSurplus += Calculations.mulDiv(rate, longOI - shortOI, longOI);
 			} else {
-				d.shortReceive += (rate * longOI) / shortOI;
+				d.shortReceive += Calculations.mulDiv(rate, longOI, shortOI);
 			}
 		} else if (fundingRateX18 < 0) {
 			uint256 rate = uint256(-fundingRateX18);
 			d.shortPay += rate;
 			if (shortOI > longOI) {
 				d.longReceive += rate;
-				d.shortSurplus += (rate * (shortOI - longOI)) / shortOI;
+				d.shortSurplus += Calculations.mulDiv(rate, shortOI - longOI, shortOI);
 			} else {
-				d.longReceive += (rate * shortOI) / longOI;
+				d.longReceive += Calculations.mulDiv(rate, shortOI, longOI);
 			}
 		}
 	}
@@ -1088,6 +1086,7 @@ contract vAMM is Initializable, UUPSUpgradeable, HandoverOwnableUpgradeable, IVA
 		require(newPriceX18 > 0, "price=0");
 		require(newBaseReserve > 0, "base=0");
 		require(totalLongOI == totalShortOI, "Net OI open");
+		require(newBaseReserve == reserveBase || totalLongOI == 0, "OI open");
 		require(block.timestamp >= lastResetTimestamp + RESET_COOLDOWN, "Reset cooldown active");
 
 		// The step only moves the mark toward the index read now, never away from it or past it: a
@@ -1108,6 +1107,7 @@ contract vAMM is Initializable, UUPSUpgradeable, HandoverOwnableUpgradeable, IVA
 			? newPriceX18 - currentPrice
 			: currentPrice - newPriceX18;
 		uint256 maxAllowedChange = (currentPrice * MAX_PRICE_CHANGE_BPS) / BPS_DENOMINATOR;
+		if (maxAllowedChange == 0) maxAllowedChange = 1;
 		if (priceDiff > maxAllowedChange) {
 			newPriceX18 = newPriceX18 > currentPrice
 				? currentPrice + maxAllowedChange

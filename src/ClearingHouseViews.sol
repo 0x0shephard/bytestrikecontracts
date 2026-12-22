@@ -589,7 +589,7 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
             }
             if (indexX18 != 0) {
                 (uint256 x, uint256 y) = vamm.getReserves();
-                if (!adds || (isLong ? x < floor : y < floor)) {
+                if (!adds || (isLong ? x <= floor + 1 : (y <= floor + 1 || (2 * y) / (x + 2) > y - floor))) {
                     uint256 b = _maxBandMarkBase(x, y, band, isLong, indexX18);
                     if (b > size) b = size;
                     if (b != 0 && (adds || (isLong ? x < floor + b : y - (y * b) / (x + b) < floor))) {
@@ -620,12 +620,12 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
             // The vAMM rounds the quote paid up by up to one wei, which lifts the mark after by up to
             // 1e18 / x'; each wei the base reserve stays above the root lowers it by about
             // 2 * hi / x', so ceil(1e18 / hi) + 2 wei cover it at any price
-            uint256 xMin = Calculations.sqrt(Calculations.mulDivRoundingUp(x, y * 1e18, hi))
+            uint256 xMin = Calculations.sqrtRatio(x, y * 1e18, hi, true)
                 + Calculations.mulDivRoundingUp(1e18, 1, hi) + 2;
             return x > xMin ? x - xMin : 0;
         }
         uint256 lo = Calculations.mulDivRoundingUp(indexX18, BPS_DENOMINATOR - band, BPS_DENOMINATOR);
-        uint256 xMax = Calculations.sqrt(Calculations.mulDiv(x, y * 1e18, lo));
+        uint256 xMax = Calculations.sqrtRatio(x, y * 1e18, lo, false);
         xMax = xMax > 2 ? xMax - 2 : 0;
         return xMax > x ? xMax - x : 0;
     }

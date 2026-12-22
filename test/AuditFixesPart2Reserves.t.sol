@@ -38,8 +38,8 @@ contract AuditFixesPart2ReservesTest is BaseTest {
         vamm.resetReserves(mark * 105 / 100, base);
     }
 
-    /// @notice Finding 2: with balanced open interest a reset moves no value to a net side and
-    /// remains available.
+    /// @notice Finding 2 + DR-L035: with balanced open interest a price-only reset toward index
+    ///         remains available, while changing depth with open interest is refused ("OI open").
     function test_Finding2_resetAllowedWithBalancedOpenInterest() public {
         fundAndDeposit(alice, 50_000 * USDC_UNIT);
         fundAndDeposit(bob, 50_000 * USDC_UNIT);
@@ -48,11 +48,16 @@ contract AuditFixesPart2ReservesTest is BaseTest {
         assertEq(vamm.totalLongOI(), vamm.totalShortOI(), "balanced book");
         _pastCooldown();
 
+        (uint256 base,) = getReserves();
         uint256 mark = getMarkPrice();
         vm.prank(admin);
+        vm.expectRevert(bytes("OI open"));
         vamm.resetReserves(mark, 2 * INITIAL_BASE_RESERVE);
-        (uint256 base,) = getReserves();
-        assertEq(base, 2 * INITIAL_BASE_RESERVE, "depth reset");
+
+        setOraclePrice(mark * 105 / 100);
+        vm.prank(admin);
+        vamm.resetReserves(mark * 105 / 100, base);
+        assertApproxEqAbs(getMarkPrice(), mark * 105 / 100, 1e6, "price reset");
     }
 
     /// @notice Finding 56: with a base floor set, a buy of at least the whole base reserve is clamped
@@ -168,9 +173,10 @@ contract AuditFixesPart2ReservesTest is BaseTest {
         vamm.sellBase(1 ether, 0);
         uint256 markAtExec = getMarkPrice();
         assertLt(markAtExec, markRead);
+        (uint256 baseAtExec,) = getReserves();
 
         vm.prank(admin);
-        vamm.resetReserves(target, base);
+        vamm.resetReserves(target, baseAtExec);
         uint256 expected = markAtExec + markAtExec * vamm.MAX_PRICE_CHANGE_BPS() / vamm.BPS_DENOMINATOR();
         assertApproxEqRel(getMarkPrice(), expected, 1e9, "clamped to a 10% step");
     }

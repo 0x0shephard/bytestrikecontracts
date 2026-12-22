@@ -30,10 +30,14 @@ contract AuditFixesPart2LiquidationFloorTest is BaseTest {
         assertGe(y, vamm.minReserveQuote(), "quote reserve below its floor");
         assertLt(y - vamm.minReserveQuote(), 2_000, "quote reserve parked on its floor");
 
-        // Ordinary trades on that side still hit the floor.
+        // Non-restoring trades on that side still hit the floor (mark below index); mark-restoring
+        // sells through a floor-parked quote reserve are allowed (#43a / CL-34).
+        uint256 snap = vm.snapshotState();
+        setOraclePrice(vamm.getMarkPrice() + 1 ether);
         vm.prank(bob);
         vm.expectRevert(bytes("Reserve quote depleted"));
         clearingHouse.openPosition(ETH_PERP, false, 1 ether, 0, block.timestamp);
+        vm.revertToState(snap);
 
         vm.prank(liquidator);
         clearingHouse.liquidate(alice, ETH_PERP, 10 ether, 0);
