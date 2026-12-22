@@ -85,6 +85,7 @@ contract UnderbackedReductionBlockedTest is RegressionBase {
                         break;
                     } catch {}
                 }
+                vm.roll(vm.getBlockNumber() + 1);
                 _restore(1);
             }
             assertEq(_size(sys.traders[i], 1), 0, "loser liquidated");

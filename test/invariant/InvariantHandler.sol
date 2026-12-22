@@ -70,7 +70,7 @@ contract InvariantHandler is Test {
     uint8 internal constant K_OTHER = 7; // oracle, time, pause, sweeps, donations
 
     // ---------------------------------------------------------------- action ids (counters)
-    uint256 internal constant NA = 24;
+    uint256 internal constant NA = 25;
     string[NA] internal actionName = [
         "deposit",
         "withdraw",
@@ -95,7 +95,8 @@ contract InvariantHandler is Test {
         "collude",
         "keeperLiq",
         "arbTrade",
-        "terminalWithdraw"
+        "terminalWithdraw",
+        "burnDust"
     ];
     uint256[NA] public calls;
     uint256[NA] public oks;
@@ -107,6 +108,7 @@ contract InvariantHandler is Test {
     uint256[2] public gT0;
     uint256[2] public gDepIn;
     uint256[2] public gFundIn;
+    uint256[2] public gHoleIn;
     uint256[2] public gWdOut;
     uint256[2] public gProtoOut;
     mapping(address => uint256[2]) public gDeposited;
@@ -147,6 +149,9 @@ contract InvariantHandler is Test {
     uint256 public nUnderbackedCure;
     uint256 public nUnderbackedDepeg; // of which the quote token was below par (depeg-driven underbacking) // terminal: a stuck underbacked position closed after a top-up deposit
     uint256 public nStrandedClaim;
+    uint256 public nBurnDust;
+    uint256 public nProfitHaircut;
+    uint256 public nHoleCovered;
     uint256 internal constant RAY_ = 1e27;
     bool[3] internal trendUp;
     bytes internal lastCloseErr;
@@ -189,6 +194,7 @@ contract InvariantHandler is Test {
         uint256[2] fi;
         uint256[2] fundToVault;
         uint256[2] fundIn;
+        uint256[2] holeCover;
         bool anySC;
         bool[2] needZero;
         uint256 potPaidToTarget;
@@ -278,6 +284,42 @@ contract InvariantHandler is Test {
         _afterAction();
     }
 
+    /// @dev Shared wipe-out reopen helper: covers any remaining wipeout hole when open interest exists,
+    ///      tops up sub-tolerance rounding dust if T < L, and unpauses deposits.
+    function _reopenWipedVault(uint256 t) internal {
+        address tk = address(tok[t]);
+        ICollateralVault.CollateralConfig memory cfg = vault.getConfig(tk);
+        if (!cfg.depositPaused) return;
+        uint256 hole = ch.wipeoutHole(tk);
+        if (hole != 0 && ch.hasOpenInterest(tk)) {
+            tok[t].mint(admin, hole);
+            vm.prank(admin);
+            tok[t].approve(address(ch), hole);
+            _pre();
+            vm.prank(admin);
+            ch.coverWipeoutHole(tk, hole);
+            _post(K_OTHER, address(0), address(0));
+        }
+        uint256 T = tok[t].balanceOf(address(vault));
+        uint256 L = vault.totalBalances(tk);
+        if (T < L) {
+            uint256 gap = L - T;
+            if (gap > dustTolUnits(t)) {
+                _fail(string.concat("REOPEN-1: custody deficit exceeds dust tol on reopen, gap ", vm.toString(gap)));
+                return;
+            }
+            tok[t].mint(admin, gap);
+            vm.prank(admin);
+            tok[t].transfer(address(vault), gap);
+            gHoleIn[t] += gap;
+        }
+        _pre();
+        vm.prank(admin);
+        vault.setPause(tk, false, cfg.withdrawPaused);
+        _post(K_OTHER, address(0), address(0));
+        nDepositReopen++;
+    }
+
     /// @dev The admin reopens a token's deposits (paused by a wipe-out) once no position is open on
     ///      any of its markets, as the vault's documentation prescribes.
     function _reopenDepositsIfClosed(uint256 t) internal {
@@ -289,11 +331,28 @@ contract InvariantHandler is Test {
                 if (_absSize(actors[i], m) != 0) return;
             }
         }
+        _reopenWipedVault(t);
+    }
+
+    function burnDust(uint256 aSeed, uint256 tSeed) external {
+        _count(24);
+        address a = actors[aSeed % actors.length];
+        uint256 t = tSeed % 2;
+        address tk = address(tok[t]);
+        if (vault.balanceOf(a, tk) != 0 || vault.sharesOf(a, tk) == 0) return;
         _pre();
-        vm.prank(admin);
-        vault.setPause(address(tok[t]), false, cfg.withdrawPaused);
-        _post(K_OTHER, address(0), address(0));
-        nDepositReopen++;
+        vm.prank(a);
+        try vault.burnDust(a, tk) {
+            _ok(24);
+            nBurnDust++;
+            if (vault.sharesOf(a, tk) != 0 || vault.balanceOf(a, tk) != 0) {
+                _fail("VAULT-3: burnDust left nonzero shares or balance");
+            }
+        } catch (bytes memory err) {
+            _rev(24, err);
+        }
+        _post(K_OTHER, a, address(0));
+        _afterAction();
     }
 
     function withdraw(uint256 aSeed, uint256 tSeed, uint256 amtSeed, bool all) external {
@@ -453,7 +512,7 @@ contract InvariantHandler is Test {
     function indexStep(uint256 mSeed, uint256 bpsSeed, bool up) external {
         _count(11);
         uint256 m = mSeed % 3;
-        uint256 maxBps = noGap ? PEN : 300;
+        uint256 maxBps = noGap ? PEN : cu.maxPriceMoveBps();
         uint256 bps = _bound(bpsSeed, 1, maxBps);
         if (_moveIndex(m, bps, up, false)) {
             _ok(11);
@@ -623,6 +682,7 @@ contract InvariantHandler is Test {
                     }
                 }
             }
+            vm.roll(vm.getBlockNumber() + 1);
             for (uint256 m = 0; m < 3; m++) {
                 for (uint256 i = 0; i < 6; i++) {
                     if (_absSize(traders[i], m) == 0 || _isLiq(traders[i], m)) continue;
@@ -638,6 +698,7 @@ contract InvariantHandler is Test {
             }
         }
         // one more unwind round: a cure on one market also backs the account's other positions
+        vm.roll(vm.getBlockNumber() + 1);
         for (uint256 m = 0; m < 3; m++) {
             for (uint256 i = 0; i < 6; i++) {
                 if (_absSize(traders[i], m) == 0) continue;
@@ -665,6 +726,7 @@ contract InvariantHandler is Test {
         }
         for (uint256 m = 0; m < 3; m++) {
             if (_isLiq(arb, m)) _liqFull(arb, m);
+            vm.roll(vm.getBlockNumber() + 1);
             _closeChunked(arb, m, false);
             if (_absSize(arb, m) != 0) {
                 _fail(string.concat("SOLV-6: arb unwind stuck, market ", vm.toString(m), _stuckInfo(arb, m)));
@@ -955,13 +1017,7 @@ contract InvariantHandler is Test {
         }
         if (value >= reserved) return;
         if (qOracle.getPrice(t == 0 ? "USDC" : "QT2") < 1e18) nUnderbackedDepeg++;
-        ICollateralVault.CollateralConfig memory cfg = vault.getConfig(tk);
-        if (cfg.depositPaused) {
-            _pre();
-            vm.prank(admin);
-            vault.setPause(tk, false, cfg.withdrawPaused);
-            _post(K_OTHER, address(0), address(0));
-        }
+        _reopenWipedVault(t);
         uint256 amount = reserved * 2 * unit[t] / 1e18 + 10 * unit[t];
         tok[t].mint(a, amount);
         vm.prank(a);
@@ -1050,6 +1106,10 @@ contract InvariantHandler is Test {
             // FUND-4: a position left with funding debt is liquidatable
             if (ch.getPosition(a, ids[j]).fundingDebt != 0 && !liqPost) {
                 _fail(string.concat("FUND-4: funding debt left but not liquidatable, market ", vm.toString(j)));
+            }
+            // FUND-6: unified net funding never leaves both claim and debt nonzero after settlement
+            if (ch.fundingClaims(a, ids[j]) != 0 && ch.getPosition(a, ids[j]).fundingDebt != 0) {
+                _fail(string.concat("FUND-6: simultaneous claim and debt after settlement, market ", vm.toString(j)));
             }
         }
     }
@@ -1145,6 +1205,7 @@ contract InvariantHandler is Test {
         uint256 xT = _sqrt(x * y / index * 1e18);
         uint256 diff = xT > x ? xT - x : x - xT;
         if (diff * 1e7 < x) return true;
+        vm.roll(vm.getBlockNumber() + 1);
         _count(22);
         ok = _trade(arb, m, xT < x, diff);
         if (ok) _ok(22);
@@ -1261,6 +1322,14 @@ contract InvariantHandler is Test {
                     uint256 ai = _actorIdx(acct);
                     if (ai < actors.length && s0.claim[m][ai] != 0) nClaimPaid++;
                 }
+            } else if (sig == IClearingHouse.WipeoutHoleCovered.selector) {
+                address q = address(uint160(uint256(lg.topics[1])));
+                uint256 t = q == address(tok[0]) ? 0 : 1;
+                (uint256 applied,) = abi.decode(lg.data, (uint256, uint256));
+                c.holeCover[t] += applied;
+                nHoleCovered++;
+            } else if (sig == IClearingHouse.ProfitHaircut.selector) {
+                nProfitHaircut++;
             }
         } else if (lg.emitter == address(vault) && sig == ICollateralVault.LossSocialized.selector) {
             (uint256 amount,, uint256 left) = abi.decode(lg.data, (uint256, uint256, uint256));
@@ -1317,7 +1386,8 @@ contract InvariantHandler is Test {
         c.lsSeen = false;
         if (toPot) {
             nToPot++;
-            gPot[m] += int256(units - unc);
+            // Note: coverShortfall routes `units - unc` via _bookPot, which already emits FundingPotMoved
+            // with the exact net pot change (after flushing any fundingSurplusCarryX18).
             gPotFill[m] += units - unc;
             gUnfunded[m] += unc;
         } else if (unc > 0) {
@@ -1388,6 +1458,8 @@ contract InvariantHandler is Test {
             } else if (from == fund) {
                 gFundIn[t] += v;
                 c.fundToVault[t] += v;
+            } else if (from == admin) {
+                gHoleIn[t] += v;
             } else {
                 _fail("ECON-1: tokens entered the vault from an unexpected address");
             }
@@ -1404,16 +1476,17 @@ contract InvariantHandler is Test {
             address tk = address(tok[t]);
             uint256 T = tok[t].balanceOf(address(vault));
             // ECON-1: the vault's tokens are exactly what the ghost flows say
-            if (T != gT0[t] + gDepIn[t] + gFundIn[t] - gWdOut[t] - gProtoOut[t]) {
+            if (T != gT0[t] + gDepIn[t] + gFundIn[t] + gHoleIn[t] - gWdOut[t] - gProtoOut[t]) {
                 _fail(string.concat("ECON-1: vault tokens differ from the ghost flows, token ", vm.toString(t)));
             }
             uint256 idx = vault.lossIndex(tk);
             uint256 epoch = vault.lossEpoch(tk);
             uint256 stat = _statSum(t);
             // SOLV-4 / VAULT-1: index, shortfall statistics, bad debt and fund payouts move only in a liquidation
+            // (except coverWipeoutHole, which lowers uncovered by exactly c.holeCover[t] as custody enters).
             if (kind != K_LIQ) {
                 if (idx != s0.idx[t] || epoch != s0.epoch[t]) _fail("VAULT-1: share index moved outside a liquidation");
-                if (stat != s0.stat[t]) _fail("SOLV-4: shortfall statistics moved outside a liquidation");
+                if (stat + c.holeCover[t] != s0.stat[t]) _fail("SOLV-4: shortfall statistics moved outside a liquidation");
                 if (funds[t].totalPaid() != s0.fPaid[t]) _fail("SOLV-4: insurance paid outside a liquidation");
             } else {
                 if (epoch == s0.epoch[t] && idx > s0.idx[t]) _fail("VAULT-1: share index rose");

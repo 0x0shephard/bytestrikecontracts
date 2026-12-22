@@ -302,7 +302,7 @@ abstract contract BaseTest is Test {
             uint256 xTarget = _sqrtBase((x * y / IOracle(m.oracle).getPrice()) * 1e18);
             if (xTarget == x) continue;
             _setMarketFee(marketId, m, 0);
-            vm.roll(block.number + 1);
+            vm.roll(vm.getBlockNumber() + 1);
             vm.prank(restorer);
             clearingHouse.openPosition(marketId, xTarget < x, uint128(xTarget < x ? x - xTarget : xTarget - x), 0, block.timestamp);
             _setMarketFee(marketId, m, m.feeBps);

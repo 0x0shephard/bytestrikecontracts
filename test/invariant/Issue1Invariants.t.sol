@@ -33,7 +33,7 @@ abstract contract Issue1InvariantBase is Issue1Deploy {
         _deploy();
         handler = new InvariantHandler(sys);
         targetContract(address(handler));
-        bytes4[] memory s = new bytes4[](29);
+        bytes4[] memory s = new bytes4[](30);
         s[0] = InvariantHandler.deposit.selector;
         s[1] = InvariantHandler.withdraw.selector;
         s[2] = InvariantHandler.open.selector;
@@ -63,6 +63,7 @@ abstract contract Issue1InvariantBase is Issue1Deploy {
         s[26] = InvariantHandler.indexGap.selector;
         s[27] = InvariantHandler.indexStep.selector;
         s[28] = InvariantHandler.liquidateAll.selector;
+        s[29] = InvariantHandler.burnDust.selector;
         targetSelector(StdInvariant.FuzzSelector({addr: address(handler), selectors: s}));
     }
 
@@ -147,6 +148,37 @@ abstract contract Issue1InvariantBase is Issue1Deploy {
         }
     }
 
+    /// WIPEOUT-1: wipeoutHole never exceeds shortfallStats.uncovered (absorb == haircut always).
+    function invariant_WIPEOUT1_holeBoundedByUncovered() public view {
+        for (uint256 t = 0; t < 2; t++) {
+            address tk = handler.tokenAt(t);
+            (,,, uint256 uncovered,) = sys.ch.shortfallStats(tk);
+            assertLe(sys.ch.wipeoutHole(tk), uncovered, "WIPEOUT-1: wipeoutHole > uncovered");
+        }
+    }
+
+    /// FEE-1: while a token has not been socialized, router pending ledgers never exceed vault balance.
+    function invariant_FEE1_routerLedgersBackedAtRay() public view {
+        for (uint256 t = 0; t < 2; t++) {
+            address tk = handler.tokenAt(t);
+            if (sys.vault.lossIndex(tk) != 1e27 || sys.vault.lossEpoch(tk) != 0) continue;
+            address r = address(sys.routers[t]);
+            uint256 booked = sys.ch.pendingTradeFees(r, tk) + sys.ch.pendingLiqPenalties(r, tk);
+            assertLe(booked, sys.vault.balanceOf(r, tk), "FEE-1: pending fee ledgers exceed router vault balance");
+        }
+    }
+
+    /// REOPEN-1: when a token is open with no open interest (U == 0), custody covers liabilities within fill dust.
+    function invariant_REOPEN1_custodyCoversLiability() public view {
+        for (uint256 t = 0; t < 2; t++) {
+            address tk = handler.tokenAt(t);
+            if (sys.vault.wipedOut(tk) || sys.vault.getConfig(tk).depositPaused || sys.ch.hasOpenInterest(tk)) continue;
+            uint256 T = MockERC20(tk).balanceOf(address(sys.vault));
+            uint256 L = sys.vault.totalBalances(tk);
+            assertGe(T + handler.dustTolUnits(t), L, "REOPEN-1: closed-book open vault custody below totalBalances");
+        }
+    }
+
     /// SOLV-6 (terminal) and the vacuity guards.
     function afterInvariant() external {
         handler.terminal(uint256(keccak256(abi.encode(handler.gOps(), handler.gFills(), block.timestamp))));
@@ -176,6 +208,7 @@ abstract contract Issue1InvariantBase is Issue1Deploy {
         // not counted, hence the 90% bound.)
         uint256 entries;
         for (uint256 i = 0; i < 21; i++) entries += handler.calls(i);
+        entries += handler.calls(24);
         if (entries * 10 < vm.envOr("FOUNDRY_INVARIANT_DEPTH", uint256(500)) * 9) return;
         uint256 runs = _acc("runs", 1);
         uint256 rShort = _acc("runsShortfall", handler.nShortfall() > 0 ? 1 : 0);
@@ -287,7 +320,7 @@ abstract contract Issue1InvariantBase is Issue1Deploy {
 
     function _logTotals() internal {
         string memory line = string.concat("[", _key(), "] TOTAL calls/ok:");
-        for (uint256 i = 0; i < 24; i++) {
+        for (uint256 i = 0; i < 25; i++) {
             line = string.concat(
                 line,
                 " ",
@@ -349,7 +382,7 @@ abstract contract Issue1InvariantBase is Issue1Deploy {
 
     function _logCounters() internal {
         string memory line = string.concat("[", _key(), "] calls/ok:");
-        for (uint256 i = 0; i < 24; i++) {
+        for (uint256 i = 0; i < 25; i++) {
             uint256 c = handler.calls(i);
             uint256 o = handler.oks(i);
             _acc(string.concat("calls_", vm.toString(i)), c);
