@@ -168,14 +168,47 @@ abstract contract Issue1InvariantBase is Issue1Deploy {
         }
     }
 
-    /// REOPEN-1: when a token is open with no open interest (U == 0), custody covers liabilities within fill dust.
+    /// REOPEN-1: when a token is open with no open interest (U == 0), recognized custody covers all claims (L + P + S) within fill dust.
     function invariant_REOPEN1_custodyCoversLiability() public view {
         for (uint256 t = 0; t < 2; t++) {
             address tk = handler.tokenAt(t);
             if (sys.vault.wipedOut(tk) || sys.vault.getConfig(tk).depositPaused || sys.ch.hasOpenInterest(tk)) continue;
-            uint256 T = MockERC20(tk).balanceOf(address(sys.vault));
+            uint256 phys = MockERC20(tk).balanceOf(address(sys.vault));
+            uint256 acc = sys.vault.accounted(tk);
+            uint256 T = phys < acc ? phys : acc;
             uint256 L = sys.vault.totalBalances(tk);
-            assertGe(T + handler.dustTolUnits(t), L, "REOPEN-1: closed-book open vault custody below totalBalances");
+            uint256 ps;
+            for (uint256 m = 0; m < 3; m++) {
+                if (handler.marketTok(m) != t) continue;
+                bytes32 id = handler.marketId(m);
+                ps += sys.ch.fundingPot(id) + sys.ch.fundingSurplus(id);
+            }
+            assertGe(T + handler.dustTolUnits(t), L + ps, "REOPEN-1: closed-book open vault custody below L + P + S");
+        }
+    }
+
+    /// CUSTODY-1 (CL-02): vault accounted custody never exceeds physical token balance.
+    function invariant_CUSTODY1_accountedLePhysical() public view {
+        for (uint256 t = 0; t < 2; t++) {
+            address tk = handler.tokenAt(t);
+            assertLe(
+                sys.vault.accounted(tk),
+                MockERC20(tk).balanceOf(address(sys.vault)),
+                "CUSTODY-1: accounted exceeds physical balance"
+            );
+        }
+    }
+
+    /// FEE-2 (CL-38): FeeRouter owed insurance-fund buckets are always backed by router token balance.
+    function invariant_FEE2_routerOwedBacked() public view {
+        for (uint256 t = 0; t < 2; t++) {
+            address tk = handler.tokenAt(t);
+            FeeRouter r = sys.routers[t];
+            assertGe(
+                MockERC20(tk).balanceOf(address(r)),
+                r.tradeFundOwed() + r.liqFundOwed(),
+                "FEE-2: FeeRouter owed fund balance exceeds token balance"
+            );
         }
     }
 

@@ -178,6 +178,7 @@ contract InvariantHandler is Test {
         uint256[2] epoch;
         int256[2] E;
         uint256[2] stat;
+        uint256[2] hole;
         uint256[2] fPaid;
         uint256[2] fRecv;
         uint256 badDebt;
@@ -195,6 +196,8 @@ contract InvariantHandler is Test {
         uint256[2] fundToVault;
         uint256[2] fundIn;
         uint256[2] holeCover;
+        uint256[2] haircut;
+        uint256[2] wipeExcess;
         bool anySC;
         bool[2] needZero;
         uint256 potPaidToTarget;
@@ -285,37 +288,56 @@ contract InvariantHandler is Test {
     }
 
     /// @dev Shared wipe-out reopen helper: covers any remaining wipeout hole when open interest exists,
-    ///      tops up sub-tolerance rounding dust if T < L, and unpauses deposits.
+    ///      covers any recognized custody deficit (via coverWipeoutHole so custody is accounted), and
+    ///      unpauses deposits.
     function _reopenWipedVault(uint256 t) internal {
         address tk = address(tok[t]);
         ICollateralVault.CollateralConfig memory cfg = vault.getConfig(tk);
         if (!cfg.depositPaused) return;
         uint256 hole = ch.wipeoutHole(tk);
-        if (hole != 0 && ch.hasOpenInterest(tk)) {
-            tok[t].mint(admin, hole);
+        bool anyOI = ch.hasOpenInterest(tk);
+        (uint256 P, uint256 S) = _potsSurplus(t);
+        uint256 claims = vault.totalBalances(tk) + P + S;
+        uint256 T = tok[t].balanceOf(address(vault));
+        uint256 acc = vault.accounted(tk);
+        uint256 held = T < acc ? T : acc;
+        uint256 deficit = claims > held ? claims - held : 0;
+        if (!anyOI && deficit > hole + dustTolUnits(t)) {
+            _fail(string.concat("REOPEN-1: custody deficit exceeds dust tol on reopen, gap ", vm.toString(deficit)));
+            return;
+        }
+        uint256 needed = anyOI ? (hole > deficit ? hole : deficit) : deficit;
+        if (needed != 0) {
+            tok[t].mint(admin, needed);
             vm.prank(admin);
-            tok[t].approve(address(ch), hole);
+            tok[t].approve(address(ch), needed);
             _pre();
             vm.prank(admin);
-            ch.coverWipeoutHole(tk, hole);
+            ch.coverWipeoutHole(tk, needed);
             _post(K_OTHER, address(0), address(0));
         }
-        uint256 T = tok[t].balanceOf(address(vault));
-        uint256 L = vault.totalBalances(tk);
-        if (T < L) {
-            uint256 gap = L - T;
-            if (gap > dustTolUnits(t)) {
-                _fail(string.concat("REOPEN-1: custody deficit exceeds dust tol on reopen, gap ", vm.toString(gap)));
-                return;
-            }
-            tok[t].mint(admin, gap);
-            vm.prank(admin);
-            tok[t].transfer(address(vault), gap);
-            gHoleIn[t] += gap;
-        }
+        uint256[3] memory potBefore;
+        for (uint256 m = 0; m < 3; m++) potBefore[m] = ch.fundingPot(ids[m]);
+        uint256 claimsBefore = vault.totalBalances(tk) + P + S;
         _pre();
         vm.prank(admin);
         vault.setPause(tk, false, cfg.withdrawPaused);
+        // Sync ghost pots for any impaired pot moved into fundingSurplus during pokeQuoteMarkets,
+        // and adjust E baseline for zero-OI excess booked into fundingSurplus[ids[0]] on reopen.
+        for (uint256 m = 0; m < 3; m++) {
+            if (mTok[m] != t) continue;
+            uint256 potAfter = ch.fundingPot(ids[m]);
+            if (potAfter < potBefore[m]) {
+                uint256 moved = potBefore[m] - potAfter;
+                gPot[m] -= int256(moved);
+                gCut[m] += moved;
+            }
+        }
+        (uint256 P2, uint256 S2) = _potsSurplus(t);
+        uint256 claimsAfter = vault.totalBalances(tk) + P2 + S2;
+        if (claimsAfter > claimsBefore) {
+            s0.E[t] -= int256(claimsAfter - claimsBefore) * int256(1e36 / unit[t]);
+        }
         _post(K_OTHER, address(0), address(0));
         nDepositReopen++;
     }
@@ -490,7 +512,10 @@ contract InvariantHandler is Test {
         address a = aSeed % 7 == 6 ? arb : traders[aSeed % 6];
         uint256 m = mSeed % 3;
         if (!_isLiq(a, m)) return;
-        if (restoreFirst) _restore(m);
+        if (restoreFirst) {
+            _restore(m);
+            vm.roll(vm.getBlockNumber() + 1);
+        }
         if (!_isLiq(a, m)) return;
         uint256 abs = _absSize(a, m);
         bool full = fracSeed % 2 == 0;
@@ -1142,6 +1167,7 @@ contract InvariantHandler is Test {
         for (uint256 k = 0; k < 12; k++) {
             if (_absSize(a, m) == 0 || !_isLiq(a, m)) return;
             _restore(m);
+            vm.roll(vm.getBlockNumber() + 1);
             if (!_isLiq(a, m)) return;
             _count(21);
             if (!_liqOnce(a, m, _absSize(a, m), true)) return;
@@ -1276,6 +1302,7 @@ contract InvariantHandler is Test {
             s0.epoch[t] = vault.lossEpoch(tk);
             s0.E[t] = E36(t);
             s0.stat[t] = _statSum(t);
+            s0.hole[t] = ch.wipeoutHole(tk);
             s0.fPaid[t] = funds[t].totalPaid();
             s0.fRecv[t] = funds[t].totalReceived();
             for (uint256 h = 0; h < holders.length; h++) {
@@ -1329,6 +1356,10 @@ contract InvariantHandler is Test {
                 c.holeCover[t] += applied;
                 nHoleCovered++;
             } else if (sig == IClearingHouse.ProfitHaircut.selector) {
+                address q = address(uint160(uint256(lg.topics[3])));
+                uint256 t = q == address(tok[0]) ? 0 : 1;
+                uint256 hAmt = abi.decode(lg.data, (uint256));
+                c.haircut[t] += hAmt;
                 nProfitHaircut++;
             }
         } else if (lg.emitter == address(vault) && sig == ICollateralVault.LossSocialized.selector) {
@@ -1414,6 +1445,7 @@ contract InvariantHandler is Test {
             if (c.lsAmount > rest) {
                 // removed beyond the ask: only a wipe-out of a sub-unit remainder may do that
                 nWipeExcess++;
+                c.wipeExcess[t] += c.lsAmount - rest;
                 if (c.lsLeft != 0) _fail("SOLV-3: vault removed more than asked while balances remain");
             } else if (c.lsAmount < rest && c.lsLeft != 0) {
                 _fail("SOLV-3: vault removed less than asked while balances remain");
@@ -1483,10 +1515,10 @@ contract InvariantHandler is Test {
             uint256 epoch = vault.lossEpoch(tk);
             uint256 stat = _statSum(t);
             // SOLV-4 / VAULT-1: index, shortfall statistics, bad debt and fund payouts move only in a liquidation
-            // (except coverWipeoutHole, which lowers uncovered by exactly c.holeCover[t] as custody enters).
+            // (coverWipeoutHole & ProfitHaircut move uncovered -> socialized, keeping _statSum unchanged).
             if (kind != K_LIQ) {
                 if (idx != s0.idx[t] || epoch != s0.epoch[t]) _fail("VAULT-1: share index moved outside a liquidation");
-                if (stat + c.holeCover[t] != s0.stat[t]) _fail("SOLV-4: shortfall statistics moved outside a liquidation");
+                if (stat != s0.stat[t]) _fail("SOLV-4: shortfall statistics moved outside a liquidation");
                 if (funds[t].totalPaid() != s0.fPaid[t]) _fail("SOLV-4: insurance paid outside a liquidation");
             } else {
                 if (epoch == s0.epoch[t] && idx > s0.idx[t]) _fail("VAULT-1: share index rose");
@@ -1586,8 +1618,14 @@ contract InvariantHandler is Test {
                     )
                 );
             }
-            // E grows only by rounding in the vault's favour (no value silently destroyed)
-            if (e > s0.E[t] + tolCall + int256(64 * (1e36 / unit[t]))) {
+            // E grows only by rounding in the vault's favour, dust-wipeout excess (held until zero-OI reopen),
+            // or beyond-hole recapitalization/profit haircuts (no value silently destroyed)
+            uint256 curHole = ch.wipeoutHole(tk);
+            uint256 holeDrop = s0.hole[t] > curHole ? s0.hole[t] - curHole : 0;
+            uint256 extraUnits = c.wipeExcess[t];
+            if (c.holeCover[t] > holeDrop) extraUnits += c.holeCover[t] - holeDrop;
+            if (c.haircut[t] > holeDrop) extraUnits += c.haircut[t] - holeDrop;
+            if (e > s0.E[t] + tolCall + int256((64 + extraUnits) * (1e36 / unit[t]))) {
                 _fail(
                     string.concat(
                         "SOLV-2: E jumped up (value destroyed), token ",
@@ -1646,7 +1684,9 @@ contract InvariantHandler is Test {
     ///         E = T - L - P - S - U + X, U = sum over its markets of (Y_m - C_m).
     function E36(uint256 t) public view returns (int256) {
         address tk = address(tok[t]);
-        uint256 T = tok[t].balanceOf(address(vault));
+        uint256 phys = tok[t].balanceOf(address(vault));
+        uint256 acc = vault.accounted(tk);
+        uint256 T = phys < acc ? phys : acc;
         uint256 L = vault.totalBalances(tk);
         (uint256 P, uint256 S) = _potsSurplus(t);
         (,,, uint256 X,) = ch.shortfallStats(tk);
