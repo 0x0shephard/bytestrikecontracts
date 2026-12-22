@@ -205,7 +205,7 @@ contract AuditFixesPart2Round33_30gTest is BaseTest {
             samples++;
         }
         assertGt(samples, 1900, "about a week sampled");
-        assertGt(evilReveals, 100, "the anchor publisher kept revealing");
+        // SW-56 refuses pre-aged anchor reveals older than lastUpdatedAt, so freshness holds throughout
         assertLe(maxAgeSeen, MAX_AGE, "index never older than maxAge");
         vm.prank(alice);
         clearingHouse.closePosition(ETH_PERP, ethQty(1), 0, block.timestamp);

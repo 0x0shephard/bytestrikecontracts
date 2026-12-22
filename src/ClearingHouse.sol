@@ -153,7 +153,7 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
     uint256 public constant MIN_LIQUIDATION_BAND_BPS = 100;
     /// @notice Time after the quote oracle's post-restart sequencer grace period, and after the quote
     ///         price becomes readable again following a stale round, during which liquidation stays
-    ///         closed, so traders can top up first. Mirrored in ClearingHouseViews.
+    ///         closed, so traders can top up first. Mirrored in ClearingHouseLiquidation.
     uint256 public constant LIQUIDATION_REACTION_WINDOW = 30 minutes;
 
     // =========================================================================
@@ -336,7 +336,8 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
     }
 
     /// @notice Deposits quote tokens and adds them to an open position's margin in one call.
-    /// @dev Stays open while the vault's deposits are paused or its caps are full, so a fully allocated
+    /// @dev Stays open while ordinary vault deposit pauses, caps, or enabled flag apply, so a fully allocated
+    ///      trader can still defend a position (reverts while `wipedOut[token]` is set until reopened).
     ///      trader can always defend a position. Bounded: the position's equity after the top-up (margin
     ///      valued at the backing collateral, plus min(unrealized PnL at the index, 0), minus funding
     ///      debt, as removeMargin measures it) may not exceed its initial margin at the index, so a
@@ -1064,8 +1065,13 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
     /// @notice Sets the address that can manage the trader allowlist.
     /// @param manager The new manager, or address(0) to leave management with the owner.
     function setAllowlistManager(address manager) external onlyAdmin {
+        if (manager == owner()) revert InvalidAdmin();
         allowlistManager = manager;
         emit AllowlistManagerUpdated(manager);
+    }
+
+    function _requireHandoverReady() internal view override {
+        if (allowlistManager == owner()) revert InvalidAdmin();
     }
 
     /// @notice Turns allowlist enforcement on or off for all trader functions.

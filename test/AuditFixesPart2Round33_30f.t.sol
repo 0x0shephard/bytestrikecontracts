@@ -99,6 +99,7 @@ contract AuditFixesPart2Round33_30fTest is BaseTest {
         uint256 real = 1200 * PRICE_PRECISION;
         uint256 interval = cu.HANDOVER_ANCHOR_STEP_INTERVAL();
 
+        uint256 bps = cu.maxPriceMoveBps();
         // the pin still works until the suspension: a band-edge step is refused
         for (uint256 i = 0; i < 3; i++) {
             _reveal(pub, p0);
@@ -106,7 +107,7 @@ contract AuditFixesPart2Round33_30fTest is BaseTest {
         }
         _reveal(pub, p0);
         vm.warp(vm.getBlockTimestamp() + interval);
-        assertFalse(_tryReveal(ms, p0 - p0 * 3 / 100), "pinned before the suspension");
+        assertFalse(_tryReveal(ms, p0 - p0 * bps / 10_000), "pinned before the suspension");
 
         // the hostile publisher holds a commitment when it is suspended
         vm.warp(vm.getBlockTimestamp() + interval);
@@ -122,7 +123,7 @@ contract AuditFixesPart2Round33_30fTest is BaseTest {
         uint256 firstLiquidatableAt;
         while (cu.ownerAnchorPrices(ASSET) > real) {
             uint256 a = cu.ownerAnchorPrices(ASSET);
-            uint256 edge = a - a * 3 / 100;
+            uint256 edge = a - a * bps / 10_000;
             if (edge < real) edge = real;
             if (vm.getBlockTimestamp() + 1 < cu.anchorMovedAt(ASSET) + interval) {
                 vm.warp(cu.anchorMovedAt(ASSET) + interval - 1);
@@ -148,11 +149,11 @@ contract AuditFixesPart2Round33_30fTest is BaseTest {
                 firstLiquidatableAt = vm.getBlockTimestamp();
             }
         }
-        assertEq(steps, 17, "17 steps for a 40% fall");
-        assertLe(vm.getBlockTimestamp() - start, 16 * interval + 60, "reached within 2h41m of the first step");
+        assertEq(steps, 26, "26 steps for a 40% fall");
+        assertLe(vm.getBlockTimestamp() - start, 25 * interval + 60, "reached within 4h11m of the first step");
         assertLt(vm.getBlockTimestamp(), until, "inside the cooldown");
         assertTrue(clearingHouse.isLiquidatable(carol, ETH_PERP), "carol liquidatable");
-        assertTrue(firstLiquidatableAt != 0 && firstLiquidatableAt - start <= 16 * interval + 60);
+        assertTrue(firstLiquidatableAt != 0 && firstLiquidatableAt - start <= 25 * interval + 60);
         vm.prank(liquidator);
         clearingHouse.liquidate(carol, ETH_PERP, ethQty(2), 0);
 
@@ -217,7 +218,7 @@ contract AuditFixesPart2Round33_30fTest is BaseTest {
         vm.warp(vm.getBlockTimestamp() + 10 minutes);
         _reveal(pub, INITIAL_ETH_PRICE);
         vm.warp(vm.getBlockTimestamp() + 1);
-        assertFalse(_tryReveal(ms, INITIAL_ETH_PRICE - INITIAL_ETH_PRICE * 3 / 100), "half-band rule again");
+        assertFalse(_tryReveal(ms, INITIAL_ETH_PRICE - INITIAL_ETH_PRICE * cu.maxPriceMoveBps() / 10_000), "half-band rule again");
     }
 
     /// @notice A suspension never leaves the asset without prices: if the anchor publisher stops keeping it
@@ -239,7 +240,7 @@ contract AuditFixesPart2Round33_30fTest is BaseTest {
 
         // a full band away from the suspended publisher's fresh price is accepted
         vm.warp(vm.getBlockTimestamp() + 1);
-        uint256 step = INITIAL_ETH_PRICE - INITIAL_ETH_PRICE * 3 / 100;
+        uint256 step = INITIAL_ETH_PRICE - INITIAL_ETH_PRICE * cu.maxPriceMoveBps() / 10_000;
         assertTrue(_tryReveal(ms, step), "suspended publisher's price does not pin");
         assertTrue(cu.publisherSuspended(pub, ASSET), "in force again once the anchor publisher publishes");
     }
@@ -259,22 +260,24 @@ contract AuditFixesPart2Round33_30fTest is BaseTest {
         vm.warp(vm.getBlockTimestamp() + interval);
         assertFalse(_tryReveal(ms, startAnchor * 96 / 100));
 
+        uint256 bps = cu.maxPriceMoveBps();
         uint256 steps;
         while (true) {
             vm.warp(vm.getBlockTimestamp() + interval);
             uint256 a = cu.ownerAnchorPrices(ASSET);
-            uint256 next = a - a * 3 / 100;
+            uint256 next = a - a * bps / 10_000;
             if (next < floor) break;
             _reveal(ms, next);
             steps++;
         }
-        assertEq(steps, 22, "22 band steps before the cap");
+        assertEq(steps, 34, "34 band steps before the cap");
         uint256 a2 = cu.ownerAnchorPrices(ASSET);
-        bytes32 nonce = _commit(ms, a2 - a2 * 3 / 100);
+        uint256 over = a2 - a2 * bps / 10_000;
+        bytes32 nonce = _commit(ms, over);
         vm.warp(vm.getBlockTimestamp() + 1);
         vm.prank(ms);
-        vm.expectRevert(abi.encodeWithSelector(CuOracle.HandoverDriftTooLarge.selector, startAnchor, a2 - a2 * 3 / 100));
-        cu.updatePrices(ASSET, a2 - a2 * 3 / 100, nonce);
+        vm.expectRevert(abi.encodeWithSelector(CuOracle.HandoverDriftTooLarge.selector, startAnchor, over));
+        cu.updatePrices(ASSET, over, nonce);
         _reveal(ms, floor);
 
         // nothing lower for the rest of the window, with the honest publisher suspended throughout

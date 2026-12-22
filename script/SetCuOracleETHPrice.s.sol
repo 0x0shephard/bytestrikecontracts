@@ -6,7 +6,7 @@ import {console} from "forge-std/console.sol";
 import {ChainGuard} from "./ChainGuard.sol";
 
 interface ICuOracle {
-    function updatePrice(uint256 newPrice) external;
+    function updatePrice(uint256 newPrice, uint256 deadline) external;
     function getPrice() external view returns (uint256);
 }
 
@@ -37,7 +37,7 @@ contract SetCuOracleETHPrice is Script {
         ChainGuard.requireChain(ChainGuard.SEPOLIA);
         vm.startBroadcast();
 
-        try ICuOracle(CU_ORACLE).updatePrice(ETH_PRICE) {
+        try ICuOracle(CU_ORACLE).updatePrice(ETH_PRICE, block.timestamp + 15 minutes) {
             console.log("Price updated successfully!");
         } catch Error(string memory reason) {
             console.log("Failed with reason:", reason);

@@ -216,13 +216,13 @@ contract AuditFixesPart2Round33_30dTest is BaseTest {
         clearingHouse.closePosition(ETH_PERP, ethQty(1), 0, block.timestamp);
 
         // the publisher refreshes the index within the band at once: trades and closes work again
-        _reveal(pub, INITIAL_ETH_PRICE - INITIAL_ETH_PRICE * 3 / 100);
+        _reveal(pub, INITIAL_ETH_PRICE - INITIAL_ETH_PRICE * cu.maxPriceMoveBps() / cu.BPS_DENOMINATOR());
         openShortPosition(bob, ethQty(20), 0);
         closePosition(bob, ethQty(1), type(uint256).max);
 
         uint256 start = vm.getBlockTimestamp();
-        assertEq(_stepAnchorTo(ms, down), 17);
-        assertLe(vm.getBlockTimestamp() - start, 16 * cu.HANDOVER_ANCHOR_STEP_INTERVAL() + 60, "40% fall in < 2h41m");
+        assertEq(_stepAnchorTo(ms, down), 26);
+        assertLe(vm.getBlockTimestamp() - start, 25 * cu.HANDOVER_ANCHOR_STEP_INTERVAL() + 60, "40% fall in < 4h11m");
         assertEq(adapter.getPrice(), down);
 
         closePosition(bob, ethQty(1), type(uint256).max);
@@ -236,8 +236,8 @@ contract AuditFixesPart2Round33_30dTest is BaseTest {
         vm.warp(cu.anchorMovedAt(ASSET) + cu.HANDOVER_ANCHOR_STEP_INTERVAL());
         start = vm.getBlockTimestamp();
         uint256 up = down * 14 / 10;
-        assertEq(_stepAnchorTo(ms, up), 12);
-        assertLe(vm.getBlockTimestamp() - start, 11 * cu.HANDOVER_ANCHOR_STEP_INTERVAL() + 60, "40% rise in < 1h51m");
+        assertEq(_stepAnchorTo(ms, up), 17);
+        assertLe(vm.getBlockTimestamp() - start, 16 * cu.HANDOVER_ANCHOR_STEP_INTERVAL() + 60, "40% rise in < 2h41m");
         closePosition(bob, ethQty(1), type(uint256).max);
     }
 
@@ -376,6 +376,6 @@ contract AuditFixesPart2Round33_30dScriptTest is CutoverFixture {
             cuOracle.updatePrices(B200_ASSET, next, nonce);
             steps++;
         }
-        assertEq(steps, 7, "1.03^7 > 1.2");
+        assertEq(steps, 10, "1.02^10 > 1.2");
     }
 }

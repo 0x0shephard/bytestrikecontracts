@@ -259,7 +259,7 @@ contract ClearingHouseFunding is ClearingHouseLogicBase {
 
         IVAMM vamm = IVAMM(m.vamm);
 
-        // No funding accrues while the market is not active: its traders cannot top up, trade or close.
+        // No funding accrues while the market is not active (traders cannot open/close, though margin top-ups remain open).
         // What the pause flushed (debit or credit) is still settled below, so a liquidation's own
         // settlement books a paused sibling's flushed funding; the paused time itself stays uncharged.
         if (!IMarketRegistry(marketRegistry).isActive(marketId)) {

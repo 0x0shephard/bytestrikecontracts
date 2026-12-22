@@ -129,6 +129,7 @@ contract DeployBytestrike_BattleChain is BCScript {
         // ===== 3. CuOracle (commit/reveal, GPU compute unit index price) =====
         // minTimeInterval = 1 second for testnet flexibility.
         CuOracle cuOracle = new CuOracle(deployer, 1);
+        require(cuOracle.maxPriceMoveBps() <= LIQ_PENALTY_BPS, "CuOracle maxPriceMoveBps exceeds LIQ_PENALTY_BPS");
         cuOracle.registerAsset(CU_ASSET_ID);
         console.log("CuOracle deployed at:", address(cuOracle));
 

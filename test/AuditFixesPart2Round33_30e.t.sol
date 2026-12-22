@@ -139,10 +139,11 @@ contract AuditFixesPart2Round33_30eTest is BaseTest {
                     vm.prank(second);
                     vm.expectRevert(abi.encodeWithSelector(CuOracle.PriceMoveTooLarge.selector, real, deeper));
                     cu.updatePrices(ASSET, deeper, bytes32(uint256(7)));
-                    vm.warp(vm.getBlockTimestamp() + 1);
-                    hostileNonce = _commit(second, hostilePrice);
-                    vm.warp(vm.getBlockTimestamp() + 1);
                 }
+                // SW-56: commitTime cannot rewind lastUpdatedAt after honest reveal, so recommit fresh
+                vm.warp(vm.getBlockTimestamp() + 1);
+                hostileNonce = _commit(second, hostilePrice);
+                vm.warp(vm.getBlockTimestamp() + 1);
                 _revealCommitted(second, hostilePrice, hostileNonce);
             } else {
                 // the hostile key reveals while the honest commitment is pending; neither blocks the other
@@ -176,10 +177,11 @@ contract AuditFixesPart2Round33_30eTest is BaseTest {
         cu.updateMaxHandoverDriftBps(10_000);
 
         uint256 floor = p0 / 2;
+        uint256 bps = cu.maxPriceMoveBps();
         uint256 steps;
         while (true) {
             uint256 a = cu.ownerAnchorPrices(ASSET);
-            uint256 next = a - a * 3 / 100;
+            uint256 next = a - a * bps / 10_000;
             vm.warp(cu.anchorMovedAt(ASSET) + interval);
             if (next < floor) {
                 _expectRevealReverts(
@@ -191,7 +193,7 @@ contract AuditFixesPart2Round33_30eTest is BaseTest {
             steps++;
             assertEq(cu.handoverWindowAnchor(ASSET), p0, "window-start anchor recorded");
         }
-        assertEq(steps, 22, "22 full steps fit in the cap");
+        assertEq(steps, 34, "34 full 2% steps fit in the 50% cap");
         vm.warp(vm.getBlockTimestamp() + 1);
         _reveal(second, floor);
         assertEq(adapter.getPrice(), floor);
@@ -212,7 +214,7 @@ contract AuditFixesPart2Round33_30eTest is BaseTest {
         vm.prank(ms);
         cu.transferOwnership(makeAddr("later"));
         vm.warp(vm.getBlockTimestamp() + interval);
-        _reveal(makeAddr("next"), floor - floor * 3 / 100);
+        _reveal(makeAddr("next"), floor - floor * bps / 10_000);
         assertEq(cu.handoverWindowAnchor(ASSET), floor, "the next window starts from the anchor at its start");
     }
 
@@ -306,9 +308,10 @@ contract AuditFixesPart2Round33_30eTest is BaseTest {
         uint256 start = vm.getBlockTimestamp();
         uint256 steps;
         uint256 firstLiquidatableAt;
+        uint256 bps = cu.maxPriceMoveBps();
         while (cu.ownerAnchorPrices(ASSET) > down) {
             uint256 a = cu.ownerAnchorPrices(ASSET);
-            uint256 edge = a - a * 3 / 100;
+            uint256 edge = a - a * bps / 10_000;
             if (edge < down) edge = down;
             // the publisher moves the index to the band edge at once, the anchor publisher confirms it
             _reveal(pub, edge);
@@ -322,10 +325,10 @@ contract AuditFixesPart2Round33_30eTest is BaseTest {
             steps++;
             closePosition(bob, ethQty(1) / 10, type(uint256).max);
         }
-        assertEq(steps, 17, "17 steps for a 40% fall");
-        assertLe(vm.getBlockTimestamp() - start, 16 * interval + 60, "reached within 2h41m");
+        assertEq(steps, 26, "26 steps for a 40% fall");
+        assertLe(vm.getBlockTimestamp() - start, 25 * interval + 60, "reached within 4h11m");
         assertTrue(firstLiquidatableAt != 0, "carol liquidatable once the index caught up");
-        assertLe(firstLiquidatableAt - start, 16 * interval + 60, "liquidation delay within the documented bound");
+        assertLe(firstLiquidatableAt - start, 25 * interval + 60, "liquidation delay within the documented bound");
         vm.prank(liquidator);
         clearingHouse.liquidate(carol, ETH_PERP, ethQty(2), 0);
     }

@@ -96,6 +96,7 @@ interface ICutoverHandover {
     function handoverStartedAt() external view returns (uint256);
     function handoverCooldownUntil() external view returns (uint256);
     function HANDOVER_CANCEL_DELAY() external view returns (uint256);
+    function handoverNonce() external view returns (uint96);
 }
 
 /// @dev AdminHandoverRules (MarketRegistry, CollateralVault)
@@ -311,6 +312,10 @@ abstract contract CutoverBase is Script {
         /// @dev The state MultisigKeyCutover recorded when it started the handovers. Required by
         ///      AcceptMultisigOwnership and VerifyProtocolKeyState, which fail on any difference.
         Snapshot snapshot;
+        /// @dev Optional path for separate handover-instance pins (nonces & admin schedules), written
+        ///      by MultisigKeyCutover and verified by AcceptMultisigOwnership without mutating `snapshot`.
+        string handoverPinsPath;
+        HandoverPin[] handoverPins;
         /// @dev The audited build every proxy and ClearingHouse module must run, by address and code
         ///      hash (EXPECT_CH_IMPL, EXPECT_VAMM_IMPL, EXPECT_CH_LOGIC, EXPECT_CH_FUNDING,
         ///      EXPECT_CH_LIQUIDATION, EXPECT_CH_VIEWS and each one's _CODEHASH). Required by all three
@@ -340,6 +345,18 @@ abstract contract CutoverBase is Script {
     struct Snapshot {
         string[] labels;
         bytes32[] values;
+    }
+
+    /// @notice Per-target handover-instance pin recorded separately from the immutable config snapshot.
+    ///         For HandoverOwnable targets, `isAdmin == false` and `nonce` pins `handoverNonce()`.
+    ///         For AdminHandoverRules targets, `isAdmin == true` and `(pendingAdmin, schedule)` pin
+    ///         `pendingDefaultAdmin()`.
+    struct HandoverPin {
+        address target;
+        bool isAdmin;
+        uint96 nonce;
+        address pendingAdmin;
+        uint48 schedule;
     }
 
     /// @notice Router splits and CuOracle parameters to require on acceptance and verification. With
@@ -423,6 +440,7 @@ abstract contract CutoverBase is Script {
         c.snapshotPath = vm.envOr(
             "CUTOVER_SNAPSHOT", string.concat("deployments/cutover-snapshot-", vm.toString(block.chainid), ".json")
         );
+        c.handoverPinsPath = vm.envOr("CUTOVER_HANDOVER_PINS", string(""));
         // Read as optional so a missing pin is reported by name (_requireExpectedImplementations)
         ImplementationPins memory p = c.pins;
         p.chImpl = vm.envOr("EXPECT_CH_IMPL", address(0));
@@ -641,6 +659,10 @@ abstract contract CutoverBase is Script {
         require(
             c.oraclePublisher == address(0) || c.oraclePublisher != c.oracleAdmin,
             "ORACLE_PUBLISHER is ORACLE_ADMIN_MULTISIG"
+        );
+        require(
+            c.allowlistManager == address(0) || c.allowlistManager != c.mainAdmin,
+            "ALLOWLIST_MANAGER is MAIN_ADMIN_MULTISIG"
         );
     }
 
@@ -981,8 +1003,8 @@ abstract contract CutoverBase is Script {
     /// @dev After acceptance: no default admin transfer pending on `target` and no cooldown left from a
     ///      cancelled one
     function _requireAdminLive(address target, string memory label) internal view {
-        (address pending,) = ICutoverAdminHandover(target).pendingDefaultAdmin();
-        require(pending == address(0), string.concat(label, ": a default admin transfer is still pending"));
+        (address pending, uint48 schedule) = ICutoverAdminHandover(target).pendingDefaultAdmin();
+        require(pending == address(0) && schedule == 0, string.concat(label, ": a default admin transfer is still pending"));
         uint256 until = ICutoverAdminHandover(target).adminHandoverCooldownUntil();
         require(
             until <= block.timestamp,
@@ -1374,6 +1396,92 @@ abstract contract CutoverBase is Script {
         require(vm.parseJsonUint(json, ".chainId") == block.chainid, "cutover snapshot is for another chain");
         s.labels = vm.parseJsonStringArray(json, ".labels");
         s.values = vm.parseJsonBytes32Array(json, ".values");
+    }
+
+    /// @notice Collects handover-instance pins (handoverNonce for Ownable targets; pending/schedule
+    ///         for AdminHandoverRules targets) separately from the immutable stateSnapshot.
+    function collectHandoverPins(Config memory c, Targets memory t) public view returns (HandoverPin[] memory pins) {
+        uint256 cap = 4 + t.routers.length + t.funds.length + t.vamms.length + t.cuOracles.length + t.oracles.length;
+        pins = new HandoverPin[](cap);
+        uint256 n;
+        pins[n++] = _ownablePin(c.clearingHouse);
+        for (uint256 i = 0; i < t.routers.length; i++) pins[n++] = _ownablePin(t.routers[i]);
+        for (uint256 i = 0; i < t.funds.length; i++) pins[n++] = _ownablePin(t.funds[i]);
+        for (uint256 i = 0; i < t.vamms.length; i++) pins[n++] = _ownablePin(t.vamms[i]);
+        for (uint256 i = 0; i < t.cuOracles.length; i++) pins[n++] = _ownablePin(t.cuOracles[i]);
+        for (uint256 i = 0; i < t.oracles.length; i++) pins[n++] = _ownablePin(t.oracles[i]);
+        if (c.transferCollateralOracle) pins[n++] = _ownablePin(c.collateralOracle);
+        pins[n++] = _adminPin(c.registry);
+        pins[n++] = _adminPin(c.vault);
+        assembly {
+            mstore(pins, n)
+        }
+    }
+
+    function _ownablePin(address target) private view returns (HandoverPin memory p) {
+        p.target = target;
+        try ICutoverHandover(target).handoverNonce() returns (uint96 nonce) {
+            p.nonce = nonce;
+        } catch {}
+    }
+
+    function _adminPin(address target) private view returns (HandoverPin memory p) {
+        p.target = target;
+        p.isAdmin = true;
+        (p.pendingAdmin, p.schedule) = ICutoverAdminHandover(target).pendingDefaultAdmin();
+    }
+
+    /// @notice Writes handover-instance pins to `path` as JSON (separate from stateSnapshot).
+    function writeHandoverPins(HandoverPin[] memory pins, string memory path) public {
+        uint256 n = pins.length;
+        address[] memory targets = new address[](n);
+        bool[] memory isAdmins = new bool[](n);
+        uint256[] memory nonces = new uint256[](n);
+        address[] memory pendingAdmins = new address[](n);
+        uint256[] memory schedules = new uint256[](n);
+        for (uint256 i = 0; i < n; i++) {
+            targets[i] = pins[i].target;
+            isAdmins[i] = pins[i].isAdmin;
+            nonces[i] = pins[i].nonce;
+            pendingAdmins[i] = pins[i].pendingAdmin;
+            schedules[i] = pins[i].schedule;
+        }
+        string memory obj = "handoverPins";
+        vm.serializeUint(obj, "chainId", block.chainid);
+        vm.serializeAddress(obj, "targets", targets);
+        vm.serializeBool(obj, "isAdmin", isAdmins);
+        vm.serializeUint(obj, "nonces", nonces);
+        vm.serializeAddress(obj, "pendingAdmins", pendingAdmins);
+        string memory json = vm.serializeUint(obj, "schedules", schedules);
+        vm.writeJson(json, path);
+        console.log("Handover pins written:", path);
+    }
+
+    /// @notice Reads handover-instance pins written by writeHandoverPins.
+    function readHandoverPins(string memory path) public view returns (HandoverPin[] memory pins) {
+        require(vm.exists(path), string.concat("handover pins not found: ", path));
+        string memory json = vm.readFile(path);
+        require(vm.parseJsonUint(json, ".chainId") == block.chainid, "handover pins are for another chain");
+        address[] memory targets = vm.parseJsonAddressArray(json, ".targets");
+        bool[] memory isAdmins = vm.parseJsonBoolArray(json, ".isAdmin");
+        uint256[] memory nonces = vm.parseJsonUintArray(json, ".nonces");
+        address[] memory pendingAdmins = vm.parseJsonAddressArray(json, ".pendingAdmins");
+        uint256[] memory schedules = vm.parseJsonUintArray(json, ".schedules");
+        uint256 n = targets.length;
+        require(
+            isAdmins.length == n && nonces.length == n && pendingAdmins.length == n && schedules.length == n,
+            "handover pins malformed"
+        );
+        pins = new HandoverPin[](n);
+        for (uint256 i = 0; i < n; i++) {
+            pins[i] = HandoverPin({
+                target: targets[i],
+                isAdmin: isAdmins[i],
+                nonce: uint96(nonces[i]),
+                pendingAdmin: pendingAdmins[i],
+                schedule: uint48(schedules[i])
+            });
+        }
     }
 
     /// @dev A market's entries: its ClearingHouse and registry settings, its vAMM's implementation and

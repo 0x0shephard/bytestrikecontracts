@@ -70,8 +70,12 @@ contract AuditFixesPart2KeyCutoverTest is BaseTest {
         collateralOracle.transferOwnership(to);
         bytes32[3] memory regRoles =
             [marketRegistry.MARKET_ADMIN_ROLE(), marketRegistry.PARAM_ADMIN_ROLE(), marketRegistry.PAUSE_GUARDIAN_ROLE()];
-        for (uint256 i; i < 3; i++) marketRegistry.grantRole(regRoles[i], to);
+        for (uint256 i; i < 3; i++) {
+            marketRegistry.grantRole(regRoles[i], to);
+            if (marketRegistry.hasRole(regRoles[i], from)) marketRegistry.revokeRole(regRoles[i], from);
+        }
         vault.grantRole(vault.VAULT_ADMIN_ROLE(), to);
+        if (vault.hasRole(vault.VAULT_ADMIN_ROLE(), from)) vault.revokeRole(vault.VAULT_ADMIN_ROLE(), from);
         marketRegistry.beginDefaultAdminTransfer(to);
         vault.beginDefaultAdminTransfer(to);
         vm.stopPrank();
@@ -81,8 +85,6 @@ contract AuditFixesPart2KeyCutoverTest is BaseTest {
         vm.startPrank(to);
         marketRegistry.acceptDefaultAdminTransfer();
         vault.acceptDefaultAdminTransfer();
-        for (uint256 i; i < 3; i++) marketRegistry.revokeRole(regRoles[i], from);
-        vault.revokeRole(vault.VAULT_ADMIN_ROLE(), from);
         vm.stopPrank();
     }
 
@@ -224,7 +226,10 @@ contract AuditFixesPart2KeyCutoverTest is BaseTest {
         feeRouter.transferOwnership(deployer);
         insuranceFund.transferOwnership(deployer);
         marketRegistry.grantRole(marketRegistry.MARKET_ADMIN_ROLE(), deployer);
+        marketRegistry.revokeRole(marketRegistry.MARKET_ADMIN_ROLE(), mainMs);
+        marketRegistry.revokeRole(marketRegistry.PARAM_ADMIN_ROLE(), mainMs);
         vault.grantRole(vault.VAULT_ADMIN_ROLE(), deployer);
+        vault.revokeRole(vault.VAULT_ADMIN_ROLE(), mainMs);
         marketRegistry.beginDefaultAdminTransfer(deployer);
         vault.beginDefaultAdminTransfer(deployer);
         vm.stopPrank();

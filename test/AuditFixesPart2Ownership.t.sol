@@ -78,19 +78,19 @@ contract AuditFixesPart2OwnershipTest is BaseTest {
         vm.expectRevert(abi.encodeWithSignature("OwnershipHandoverPending()"));
         eth.setPublisher(newOwner);
         vm.expectRevert(abi.encodeWithSignature("NotPublisher()"));
-        eth.updatePrice(2100e18);
+        eth.updatePrice(2100e18, block.timestamp);
         vm.stopPrank();
         vm.prank(pricePublisher);
-        eth.updatePrice(2100e18);
+        eth.updatePrice(2100e18, block.timestamp);
 
         vm.prank(newOwner);
         vm.expectRevert(abi.encodeWithSignature("NotPublisher()"));
-        eth.updatePrice(2200e18);
+        eth.updatePrice(2200e18, block.timestamp);
 
         vm.startPrank(newOwner);
         mao.acceptOwnership();
         eth.acceptOwnership();
-        eth.updatePrice(2200e18);
+        eth.updatePrice(2200e18, block.timestamp);
         vm.stopPrank();
         assertEq(mao.owner(), newOwner);
         assertEq(eth.getPrice(), 2200e18);
@@ -110,6 +110,19 @@ contract AuditFixesPart2OwnershipTest is BaseTest {
         vm.expectRevert();
         vault.renounceRole(role, admin);
 
+        // Revoke retiring admin's operational roles before starting default admin transfer (SW-50)
+        if (marketRegistry.hasRole(marketRegistry.MARKET_ADMIN_ROLE(), admin)) {
+            marketRegistry.revokeRole(marketRegistry.MARKET_ADMIN_ROLE(), admin);
+        }
+        if (marketRegistry.hasRole(marketRegistry.PARAM_ADMIN_ROLE(), admin)) {
+            marketRegistry.revokeRole(marketRegistry.PARAM_ADMIN_ROLE(), admin);
+        }
+        if (marketRegistry.hasRole(marketRegistry.PAUSE_GUARDIAN_ROLE(), admin)) {
+            marketRegistry.revokeRole(marketRegistry.PAUSE_GUARDIAN_ROLE(), admin);
+        }
+        if (vault.hasRole(vault.VAULT_ADMIN_ROLE(), admin)) {
+            vault.revokeRole(vault.VAULT_ADMIN_ROLE(), admin);
+        }
         marketRegistry.beginDefaultAdminTransfer(newOwner);
         vault.beginDefaultAdminTransfer(newOwner);
         vm.stopPrank();

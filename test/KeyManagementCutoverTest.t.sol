@@ -62,10 +62,10 @@ contract KeyManagementCutoverTest is Test {
 
     function testAllowedPublisherCanCommitAndRevealPrice() external {
         _publish(owner, price);
-        _publish(publisher, 4.1e18);
+        _publish(publisher, 4.05e18);
 
         CuOracle.PriceData memory data = cuOracle.getLatestPrice(assetId);
-        assertEq(data.price, 4.1e18);
+        assertEq(data.price, 4.05e18);
         assertEq(data.lastUpdatedAt, currentTime - 2);
     }
 
@@ -80,12 +80,12 @@ contract KeyManagementCutoverTest is Test {
     function testPublisherCanMoveExactlyToTheLimit() external {
         _publish(owner, price);
 
-        // Default bound is 3% of both the last price and the owner's anchor (audit finding 18).
-        _publish(publisher, 4.12e18);
-        assertEq(_latestPrice(), 4.12e18);
+        // Default bound is 2% of both the last price and the owner's anchor (audit finding 18).
+        _publish(publisher, 4.08e18);
+        assertEq(_latestPrice(), 4.08e18);
 
-        _publish(publisher, 3.9964e18);
-        assertEq(_latestPrice(), 3.9964e18);
+        _publish(publisher, 3.9984e18);
+        assertEq(_latestPrice(), 3.9984e18);
     }
 
     function testPublisherCannotMovePriceUpPastTheLimit() external {
@@ -284,7 +284,8 @@ contract KeyManagementCutoverTest is Test {
         cuOracle.transferOwnership(stranger);
         vm.expectRevert(abi.encodeWithSignature("HandoverNotCancellable()"));
         cuOracle.transferOwnership(multisig);
-        vm.warp(block.timestamp + cuOracle.HANDOVER_CANCEL_DELAY());
+        // Must cancel first before nominating another address (cooldown stays active for 7 days)
+        cuOracle.transferOwnership(address(0));
         cuOracle.transferOwnership(multisig);
         vm.stopPrank();
 

@@ -31,12 +31,15 @@ abstract contract HandoverOwnable is Ownable2Step {
     ///         (HANDOVER_CANCELLED_MIXED once transfers to different addresses were taken back). Its
     ///         acceptance of a later transfer ends the cooldown.
     address public handoverCancelledTo;
+    /// @notice Monotonic handover counter, packed with handoverCancelledTo (0 extra slots).
+    uint96 public handoverNonce;
 
     /// @dev handoverCancelledTo once transfers to two different addresses were taken back in one cooldown
     address internal constant HANDOVER_CANCELLED_MIXED = address(1);
 
     error OwnershipHandoverPending();
     error HandoverNotCancellable();
+    error HandoverChanged();
 
     event HandoverStarted(address indexed pendingOwner, uint256 startedAt);
     event HandoverCancelled(address indexed pendingOwner, uint256 leversFrozenUntil);
@@ -48,29 +51,35 @@ abstract contract HandoverOwnable is Ownable2Step {
     }
 
     /// @notice Starts a transfer. While one is pending: naming the same pending owner again leaves it as
-    ///         it is; naming zero or the current owner takes it back (the levers stay frozen until
-    ///         HANDOVER_CANCEL_DELAY after its start); naming another address is refused until then.
+    ///         it is; naming zero or the current owner takes it back (the levers stay frozen for
+    ///         HANDOVER_CANCEL_DELAY from the cancellation); redirecting directly to another address is
+    ///         refused (cancel first). During cooldown only the cancelled recipient may be re-nominated.
     function transferOwnership(address newOwner) public virtual override onlyOwner {
         address pending = pendingOwner();
         if (pending != address(0)) {
             if (newOwner == pending) return;
-            uint256 frozenUntil = handoverStartedAt + HANDOVER_CANCEL_DELAY;
-            if (newOwner == address(0) || newOwner == owner()) {
-                if (block.timestamp >= handoverCooldownUntil) handoverCancelledTo = pending;
-                else if (handoverCancelledTo != pending) handoverCancelledTo = HANDOVER_CANCELLED_MIXED;
-                if (frozenUntil > handoverCooldownUntil) handoverCooldownUntil = frozenUntil;
-                handoverStartedAt = 0;
-                super.transferOwnership(address(0));
-                emit HandoverCancelled(pending, handoverCooldownUntil);
-                return;
-            }
-            if (block.timestamp < frozenUntil) revert HandoverNotCancellable();
+            if (newOwner != address(0) && newOwner != owner()) revert HandoverNotCancellable();
+            if (block.timestamp >= handoverCooldownUntil) handoverCancelledTo = pending;
+            else if (handoverCancelledTo != pending) handoverCancelledTo = HANDOVER_CANCELLED_MIXED;
+            uint256 frozenUntil = block.timestamp + HANDOVER_CANCEL_DELAY;
+            if (frozenUntil > handoverCooldownUntil) handoverCooldownUntil = frozenUntil;
+            handoverStartedAt = 0;
+            super.transferOwnership(address(0));
+            emit HandoverCancelled(pending, handoverCooldownUntil);
+            return;
         }
         if (newOwner == address(0) || newOwner == owner()) return;
-        _requirePublishingSurvivesHandover();
+        _requireHandoverReady();
         handoverStartedAt = block.timestamp;
+        handoverNonce += 1;
         super.transferOwnership(newOwner);
         emit HandoverStarted(newOwner, block.timestamp);
+    }
+
+    /// @notice Accepts the pending transfer only if the handover nonce matches `expectedNonce`.
+    function acceptOwnership(uint96 expectedNonce) public virtual {
+        if (handoverNonce != expectedNonce) revert HandoverChanged();
+        acceptOwnership();
     }
 
     /// @notice Accepts the pending transfer. When the new owner is the address whose transfer was taken
@@ -98,9 +107,8 @@ abstract contract HandoverOwnable is Ownable2Step {
         return pendingOwner() != address(0) || block.timestamp < handoverCooldownUntil;
     }
 
-    /// @dev Contracts whose owner may publish prices require a publisher outside the owner levers
-    ///      before a transfer starts, so prices keep flowing while the levers are frozen
-    function _requirePublishingSurvivesHandover() internal view virtual {}
+    /// @dev Pre-handover readiness hook (e.g., separate publisher or non-owner side roles).
+    function _requireHandoverReady() internal view virtual {}
 
     function _transferOwnership(address newOwner) internal virtual override {
         delete handoverStartedAt;

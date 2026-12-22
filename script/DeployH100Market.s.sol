@@ -95,6 +95,7 @@ contract DeployH100Market is Script {
         // MarketRegistry only lists an adapter whose CuOracle names it (CuOracle.setMarketRegistry, oracle
         // owner), so the oracle can refuse to remove an asset a listed market reads
         require(CU_ORACLE.marketRegistry() == address(REGISTRY), "CuOracle must name the registry first");
+        require(CU_ORACLE.maxPriceMoveBps() <= LIQ_PENALTY_BPS, "CuOracle maxPriceMoveBps exceeds LIQ_PENALTY_BPS");
         console.log("H100 CuOracleAdapter: ", address(h100Adapter));
 
         // 4. New vAMM proxy — reuses the existing vAMM impl, fresh storage/state

@@ -3,6 +3,7 @@ pragma solidity 0.8.28;
 
 import {Ownable} from "@openzeppelin/contracts/access/Ownable2Step.sol";
 import {HandoverOwnable} from "../Libraries/HandoverOwnable.sol";
+import {Calculations} from "../Libraries/Calculations.sol";
 import {IIndexPublishListener} from "../Interfaces/IOracle.sol";
 
 /// @dev MarketRegistry's freshness limit for a CuOracle: the smallest positive maxAge among the
@@ -92,7 +93,7 @@ contract CuOracle is HandoverOwnable {
     /// @notice Largest maxCommitAge the owner can set. A commit's expiry is commitTime + maxCommitAge,
     ///         so the age must stay far below what would overflow that sum.
     uint256 public constant MAX_COMMIT_AGE = 30 days;
-    uint256 public constant DEFAULT_MAX_PRICE_MOVE_BPS = 300; // 3%, well inside the IMR - MMR gap
+    uint256 public constant DEFAULT_MAX_PRICE_MOVE_BPS = 200; // 2%, at or below deployed liquidationPenaltyBps
 
     // --- State Variables ---
     uint256 public maxPriceMoveBps; // Largest move a publisher can make from the last and the owner's price
@@ -269,7 +270,7 @@ contract CuOracle is HandoverOwnable {
     ///      soon as the asset's price is older than handoverPriceBound(), so prices keep flowing either way.
     ///      Twice the commit-reveal delay must be below handoverPriceBound(), so the anchor publisher's
     ///      reveals in the window have a window longer than the delay.
-    function _requirePublishingSurvivesHandover() internal view override {
+    function _requireHandoverReady() internal view override {
         address currentOwner = owner();
         if (allowedRoles[currentOwner]) revert OwnerIsPublisher();
         address anchor = anchorPublisher;
@@ -390,7 +391,7 @@ contract CuOracle is HandoverOwnable {
      * @param _minTimeInterval Minimum time between commits for same asset.
      */
     constructor(address _owner, uint256 _minTimeInterval) Ownable(_owner) {
-        if (_minTimeInterval == 0) revert InvalidInterval();
+        if (_minTimeInterval == 0 || _minTimeInterval > MAX_COMMIT_AGE) revert InvalidInterval();
 
         maxPriceMoveBps = DEFAULT_MAX_PRICE_MOVE_BPS;
         maxHandoverDriftBps = DEFAULT_MAX_HANDOVER_DRIFT_BPS;
@@ -497,8 +498,8 @@ contract CuOracle is HandoverOwnable {
             revert CommitRevealDelayNotMet();
         }
 
-        // Ensure commit hasn't expired
-        if (block.timestamp > commitTime + maxCommitAge) {
+        // Ensure commit hasn't expired and cannot rewind lastUpdatedAt
+        if (block.timestamp > commitTime + maxCommitAge || commitTime < latestPrices[_assetId].lastUpdatedAt) {
             revert CommitExpired();
         }
         // In a window the anchor publisher's price must still be at most handoverPriceBound() old when it
@@ -524,6 +525,7 @@ contract CuOracle is HandoverOwnable {
             if (senderSetsAnchor) {
                 ownerAnchorPrices[_assetId] = _price;
                 anchorMovedAt[_assetId] = block.timestamp;
+                delete _lastPublisherPrices[_assetId];
             } else {
                 _checkPriceMove(latestPrices[_assetId].price, _price, maxPriceMoveBps);
                 _checkPriceMove(ownerAnchorPrices[_assetId], _price, maxPriceMoveBps);
@@ -651,7 +653,7 @@ contract CuOracle is HandoverOwnable {
      * @param _newMinTimeInterval The new minimum time interval in seconds.
      */
     function updateMinTimeInterval(uint256 _newMinTimeInterval) external onlyActiveOwner {
-        if (_newMinTimeInterval == 0) revert InvalidInterval();
+        if (_newMinTimeInterval == 0 || _newMinTimeInterval > MAX_COMMIT_AGE) revert InvalidInterval();
         if (_newMinTimeInterval == minTimeInterval) revert InvalidInterval();
         _checkCadence(_newMinTimeInterval, minCommitRevealDelay);
 
@@ -664,6 +666,7 @@ contract CuOracle is HandoverOwnable {
      * @param _newDelay The new minimum delay in seconds.
      */
     function updateCommitRevealDelay(uint256 _newDelay) external onlyActiveOwner {
+        if (_newDelay == 0 || _newDelay > MAX_COMMIT_AGE) revert InvalidInterval();
         _checkCadence(minTimeInterval, _newDelay);
         // A commit is revealable from the delay until maxCommitAge: that window must be longer than the
         // delay itself, as it must below handoverPriceBound() (_checkCadence)
@@ -871,19 +874,20 @@ contract CuOracle is HandoverOwnable {
      * price nor for the half-band rule (and does not replace an earlier publisher price there): the anchor
      * publisher is then bounded as with a silent publisher, so it can step a full band per interval.
      */
+    function _boundsAnchorStep(address p) internal view returns (bool) {
+        return allowedRoles[p] && !_suspendedInWindow(p);
+    }
+
     function _checkHandoverAnchorStep(bytes32 _assetId, uint256 _price) internal {
         uint256 band = maxPriceMoveBps;
         uint256 anchor = ownerAnchorPrices[_assetId];
-        // The last price, unless a publisher suspended in this window revealed it: then the last price
-        // revealed by anyone else (the anchor publisher's own, or a non-suspended publisher's), and none
-        // if that revealer is suspended too. A suspended publisher's price never bounds the anchor publisher
         ReferencePrice storage ref = _referencePrices[_assetId];
-        if (!_suspendedInWindow(ref.revealer)) _checkPriceMove(ref.price, _price, band);
+        if (_boundsAnchorStep(ref.revealer)) _checkPriceMove(ref.price, _price, band);
         _checkPriceMove(anchor, _price, band);
         PublisherPrice storage pp = _lastPublisherPrices[_assetId];
         if (
             pp.price != 0 && block.timestamp <= pp.revealedAt + HANDOVER_PUBLISHER_PRICE_TTL
-                && !_suspendedInWindow(pp.publisher)
+                && _boundsAnchorStep(pp.publisher)
         ) {
             _checkPriceMove(pp.price, _price, band / 2);
         }
@@ -901,7 +905,9 @@ contract CuOracle is HandoverOwnable {
         }
         uint256 start = w.price;
         uint256 drift = _price > start ? _price - start : start - _price;
-        if (drift * BPS_DENOMINATOR > start * maxHandoverDriftBps) revert HandoverDriftTooLarge(start, _price);
+        if (drift > Calculations.mulDiv(start, maxHandoverDriftBps, BPS_DENOMINATOR)) {
+            revert HandoverDriftTooLarge(start, _price);
+        }
 
         ownerAnchorPrices[_assetId] = _price;
         anchorMovedAt[_assetId] = block.timestamp;
@@ -918,7 +924,7 @@ contract CuOracle is HandoverOwnable {
         if (_previousPrice == 0) revert PriceMoveTooLarge(_previousPrice, _newPrice);
 
         uint256 move = _newPrice > _previousPrice ? _newPrice - _previousPrice : _previousPrice - _newPrice;
-        if (move * BPS_DENOMINATOR > _previousPrice * _bps) {
+        if (move > Calculations.mulDiv(_previousPrice, _bps, BPS_DENOMINATOR)) {
             revert PriceMoveTooLarge(_previousPrice, _newPrice);
         }
     }

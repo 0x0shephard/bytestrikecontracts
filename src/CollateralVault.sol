@@ -21,7 +21,7 @@ import {BudgetedTransfer, IBudgetedSender} from "./Libraries/BudgetedTransfer.so
 /// @dev
 /// - Holds ERC20 balances per user for a set of registered collateral tokens.
 /// - Admins configure per-token risk params, caps, and per-token pause flags.
-/// - Only Clearinghouse can move funds out (withdrawFor / seize / sweepFees).
+/// - Only Clearinghouse can move funds out (withdrawFor / withdrawWithin / seize / settlePnL / socializeLoss).
 /// - Valuation helpers call an external Oracle by symbol and apply haircuts.
 /// - While a default admin transfer is pending the outgoing default admin has no powers at all
 ///   (AdminHandoverRules); VAULT_ADMIN_ROLE holders keep working, so a token can still be paused.
@@ -39,7 +39,8 @@ contract CollateralVault is ICollateralVault, IBudgetedSender, AdminHandoverRule
     /// @dev Per-user shares of each token held in the vault. A balance is shares * lossIndex / 1e27,
     ///      rounded down (balanceOf); a credit mints shares rounded down and a debit burns them rounded
     ///      up (all of them when the balance left would be 0), so no holder is ever left with shares
-    ///      a debit could not reach.
+    ///      share-index reductions or sub-RAY credits can leave dust shares that round to 0 balance
+    ///      (clearable via burnDust).
     mapping(address user => mapping(address token => uint256 shares)) internal _shares;
     /// @notice List of registered collateral token addresses for iteration in views.
     address[] public registeredTokens;
@@ -112,7 +113,7 @@ contract CollateralVault is ICollateralVault, IBudgetedSender, AdminHandoverRule
     /// @notice Initializes the admin to the deployer.
     /// @dev DEFAULT_ADMIN_ROLE has a single holder and moves only in two steps
     ///      (beginDefaultAdminTransfer, then acceptDefaultAdminTransfer by the new admin after the
-    ///      delay); renouncing it goes through the same delayed two steps.
+    ///      delay); it cannot be renounced to zero.
     constructor() AccessControlDefaultAdminRules(INITIAL_DEFAULT_ADMIN_DELAY, msg.sender) {}
 
     // Role membership is enumerable (getRoleMemberCount, getRoleMember) so a key handover can list and
@@ -167,6 +168,10 @@ contract CollateralVault is ICollateralVault, IBudgetedSender, AdminHandoverRule
 
     function _checkRole(bytes32 role, address account) internal view override(AccessControl, AdminHandoverRules) {
         super._checkRole(role, account);
+    }
+
+    function _holdsOperationalRole(address account) internal view override returns (bool) {
+        return hasRole(VAULT_ADMIN_ROLE, account);
     }
 
     function _setRoleAdmin(bytes32 role, bytes32 adminRole) internal override(AccessControl, AccessControlDefaultAdminRules) {

@@ -93,7 +93,8 @@ contract AuditFixesPart2Round33_30hTest is BaseTest {
         uint256 lastPubCommit = vm.getBlockTimestamp();
         while (cu.ownerAnchorPrices(ASSET) != target) {
             uint256 a = cu.ownerAnchorPrices(ASSET);
-            uint256 px = fall ? a - a * 300 / 10_000 : a + a * 300 / 10_000;
+            uint256 bps = cu.maxPriceMoveBps();
+            uint256 px = fall ? a - a * bps / 10_000 : a + a * bps / 10_000;
             if (fall ? px < target : px > target) px = target;
             uint256 nextStep = cu.anchorMovedAt(ASSET) + interval;
             if (nextStep < vm.getBlockTimestamp() + 1) nextStep = vm.getBlockTimestamp() + 1;
@@ -144,9 +145,9 @@ contract AuditFixesPart2Round33_30hTest is BaseTest {
         address carol = makeAddr("carol");
         uint256 target = INITIAL_ETH_PRICE * 60 / 100;
         (uint256 steps, uint256 elapsed, uint256 reentries) = _follow(target, type(uint256).max);
-        assertEq(reentries, 16, "the suspended publisher re-entered before every step after the first");
-        assertEq(steps, 17, "17 steps for a 40% fall");
-        assertEq(elapsed, 16 * cu.HANDOVER_ANCHOR_STEP_INTERVAL(), "2 h 40 min after the first step");
+        assertEq(reentries, 25, "the suspended publisher re-entered before every step after the first");
+        assertEq(steps, 26, "26 steps for a 40% fall");
+        assertEq(elapsed, 25 * cu.HANDOVER_ANCHOR_STEP_INTERVAL(), "4 h 10 min after the first step");
         assertEq(adapter.getPrice(), target);
         assertTrue(clearingHouse.isLiquidatable(carol, ETH_PERP), "carol liquidatable");
         vm.prank(liquidator);
@@ -179,8 +180,8 @@ contract AuditFixesPart2Round33_30hTest is BaseTest {
         vm.warp(vm.getBlockTimestamp() + 2 hours);
         address carol = makeAddr("carol");
         (uint256 steps, uint256 elapsed,) = _follow(target, type(uint256).max);
-        assertEq(steps, 17, "17 steps for a 40% fall");
-        assertEq(elapsed, 16 * cu.HANDOVER_ANCHOR_STEP_INTERVAL(), "2 h 40 min after the first step");
+        assertEq(steps, 26, "26 steps for a 40% fall");
+        assertEq(elapsed, 25 * cu.HANDOVER_ANCHOR_STEP_INTERVAL(), "4 h 10 min after the first step");
         assertTrue(clearingHouse.isLiquidatable(carol, ETH_PERP), "carol liquidatable");
         vm.prank(liquidator);
         clearingHouse.liquidate(carol, ETH_PERP, ethQty(2), 0);
@@ -201,7 +202,8 @@ contract AuditFixesPart2Round33_30hTest is BaseTest {
 
         vm.warp(vm.getBlockTimestamp() + 2 hours);
         _openWindow();
-        uint256 p = INITIAL_ETH_PRICE - INITIAL_ETH_PRICE * 3 / 100;
+        uint256 bps = cu.maxPriceMoveBps();
+        uint256 p = INITIAL_ETH_PRICE - INITIAL_ETH_PRICE * bps / 10_000;
         _commit(ms, INITIAL_ETH_PRICE);
         vm.warp(vm.getBlockTimestamp() + 1);
         bytes32 n = _commit(ms, p);
@@ -215,7 +217,7 @@ contract AuditFixesPart2Round33_30hTest is BaseTest {
         assertEq(cu.ownerAnchorPrices(ASSET), p);
 
         // a commitment a second later is accepted, the reveal waits for the step interval
-        uint256 p2 = p - p * 3 / 100;
+        uint256 p2 = p - p * bps / 10_000;
         bytes32 n2 = _commit(ms, p2);
         vm.warp(vm.getBlockTimestamp() + 30);
         vm.prank(ms);
@@ -243,26 +245,26 @@ contract AuditFixesPart2Round33_30hTest is BaseTest {
         vm.prank(ms);
         cu.suspendPublisher(pub);
         // the suspended publisher (not locked out: the price is pub2's) reveals near the upper edge
-        uint256 high = p0 * 1019 / 1000;
+        uint256 high = p0 * 1009 / 1000;
         _commitReveal(pub, high);
         assertEq(adapter.getPrice(), high);
         vm.warp(vm.getBlockTimestamp() + 10 minutes);
-        // pub2's price still bounds the anchor publisher (half band): its record was not replaced, so a
+        // pub2's price still bounds the anchor publisher (half band = 1%): its record was not replaced, so a
         // step more than half a band above pub2's price is refused
-        uint256 up = p0 * 1006 / 1000;
+        uint256 up = p0 * 1002 / 1000;
         bytes32 n = _commit(ms, up);
         vm.warp(vm.getBlockTimestamp() + 1);
         vm.prank(ms);
         vm.expectPartialRevert(CuOracle.PriceMoveTooLarge.selector);
         cu.updatePrices(ASSET, up, n);
-        // a step 4.2% below the suspended publisher's last price (beyond one band of it) is accepted: it
+        // a step 2.8% below the suspended publisher's last price (beyond one 2% band of it) is accepted: it
         // is checked against pub2's price and the anchor only
-        uint256 a = p0 * 976 / 1000;
+        uint256 a = p0 * 981 / 1000;
         _commitReveal(ms, a);
         assertEq(cu.ownerAnchorPrices(ASSET), a);
         // beyond the band of the anchor is still refused
         vm.warp(vm.getBlockTimestamp() + 10 minutes);
-        uint256 tooLow = a - a * 301 / 10_000;
+        uint256 tooLow = a - a * 201 / 10_000;
         n = _commit(ms, tooLow);
         vm.warp(vm.getBlockTimestamp() + 1);
         vm.prank(ms);
@@ -271,12 +273,12 @@ contract AuditFixesPart2Round33_30hTest is BaseTest {
 
         // a price pub2 revealed before it was suspended no longer bounds the anchor publisher
         vm.warp(vm.getBlockTimestamp() + 1 hours);
-        uint256 low2 = a - a * 3 / 100;
+        uint256 low2 = a - a * 2 / 100;
         _commitReveal(pub2, low2);
         vm.prank(ms);
         cu.suspendPublisher(pub2);
         vm.warp(vm.getBlockTimestamp() + 10 minutes);
-        uint256 up2 = a + a * 3 / 100; // 6.2% above pub2's last price, one band above the anchor
+        uint256 up2 = a + a * 2 / 100; // 4% above pub2's last price, one band above the anchor
         _commitReveal(ms, up2);
         assertEq(cu.ownerAnchorPrices(ASSET), up2);
         assertEq(adapter.getPrice(), up2);
@@ -301,7 +303,7 @@ contract AuditFixesPart2Round33_30hTest is BaseTest {
         vm.warp(vm.getBlockTimestamp() + minInterval + 1);
         uint256 target = fall ? INITIAL_ETH_PRICE * 60 / 100 : INITIAL_ETH_PRICE * 140 / 100;
         (uint256 steps, uint256 elapsed,) = _follow(target, seed);
-        uint256 expected = fall ? 17 : 12;
+        uint256 expected = fall ? 26 : 17;
         assertEq(steps, expected);
         assertEq(elapsed, (expected - 1) * cu.HANDOVER_ANCHOR_STEP_INTERVAL());
         assertEq(cu.ownerAnchorPrices(ASSET), target);

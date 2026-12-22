@@ -215,6 +215,10 @@ contract FeeRouter is IFeeRouter, IBudgetedSender, HandoverOwnable {
 		}
 	}
 
+	function _requireHandoverReady() internal view override {
+		require(treasuryAdmin != owner(), "FR: owner is treasury admin");
+	}
+
 	/// @notice Disabled: renouncing would permanently remove split, insurance fund and treasury-admin authority.
 	function renounceOwnership() public pure override {
 		revert("FR: renounce disabled");

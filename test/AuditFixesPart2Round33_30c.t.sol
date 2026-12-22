@@ -112,10 +112,10 @@ contract AuditFixesPart2Round33_30cTest is BaseTest {
         vm.expectRevert(abi.encodeWithSelector(CuOracle.PriceMoveTooLarge.selector, INITIAL_ETH_PRICE, newPrice));
         cu.updatePrices(ASSET, newPrice, nonce);
 
-        // ...but it trails the price: 17 steps of 3%, 10 minutes apart, reach it within 2 h 41 min
+        // ...but it trails the price: 26 steps of 2%, 10 minutes apart, reach it within 4 h 11 min
         uint256 start = vm.getBlockTimestamp();
-        assertEq(_stepAnchorTo(ms, newPrice), 17, "17 steps");
-        assertLe(vm.getBlockTimestamp() - start, 16 * cu.HANDOVER_ANCHOR_STEP_INTERVAL() + 60, "within 2h41m");
+        assertEq(_stepAnchorTo(ms, newPrice), 26, "26 steps");
+        assertLe(vm.getBlockTimestamp() - start, 25 * cu.HANDOVER_ANCHOR_STEP_INTERVAL() + 60, "within 4h11m");
         assertEq(cu.ownerAnchorPrices(ASSET), newPrice, "anchor followed the price in the window");
 
         // the publisher keeps the index fresh within the new band
@@ -266,11 +266,17 @@ contract AuditFixesPart2Round33_30cTest is BaseTest {
         // ...nor replace it: its commitment goes to its own slot
         bytes32 msNonce = _commit(ms, 2005 * PRICE_PRECISION);
         assertEq(cu.commitOwners(ASSET), pub, "publisher commitment untouched");
-        // and a publisher's commitment does not block the anchor publisher's reveal, nor the reverse
+        // and a publisher's commitment does not block the anchor publisher's reveal; an older commitment
+        // cannot rewind lastUpdatedAt (SW-56), so the overtaken publisher recommits and reveals cleanly
         vm.warp(vm.getBlockTimestamp() + 1);
         vm.prank(ms);
         cu.updatePrices(ASSET, 2005 * PRICE_PRECISION, msNonce);
         assertEq(cu.ownerAnchorPrices(ASSET), 2005 * PRICE_PRECISION);
+        vm.prank(pub);
+        vm.expectRevert(CuOracle.CommitExpired.selector);
+        cu.updatePrices(ASSET, 2010 * PRICE_PRECISION, pubNonce);
+        pubNonce = _commit(pub, 2010 * PRICE_PRECISION);
+        vm.warp(vm.getBlockTimestamp() + 1);
         vm.prank(pub);
         cu.updatePrices(ASSET, 2010 * PRICE_PRECISION, pubNonce);
         assertEq(cu.ownerAnchorPrices(ASSET), 2005 * PRICE_PRECISION, "a publisher reveal never moves the anchor");
@@ -346,10 +352,10 @@ contract AuditFixesPart2Round33_30cScriptsTest is CutoverFixture {
         vm.prank(anchorMs);
         vm.expectRevert(abi.encodeWithSelector(CuOracle.PriceMoveTooLarge.selector, 5e18, 6e18));
         cuOracle.updatePrices(B200_ASSET, 6e18, bytes32(uint256(8)));
-        // 1.03^7 > 1.2: seven steps
-        assertEq(_stepTo(cuOracle, B200_ASSET, anchorMs, 6e18), 7);
+        // 1.02^10 > 1.2: ten steps
+        assertEq(_stepTo(cuOracle, B200_ASSET, anchorMs, 6e18), 10);
         _reveal(cuOracle, B200_ASSET, publisher, 6.1e18);
-        assertEq(_stepTo(cuOracle2, A100_ASSET, anchorMs, 3.6e18), 7);
+        assertEq(_stepTo(cuOracle2, A100_ASSET, anchorMs, 3.6e18), 10);
         _reveal(cuOracle2, A100_ASSET, publisher, 3.65e18);
 
         // prices are not configuration: the acceptance's snapshot check passes, and after the

@@ -7,7 +7,7 @@ import {ChainGuard} from "./ChainGuard.sol";
 
 
 interface IUpdatableOracle {
-    function updatePrice(uint256 newPrice) external;
+    function updatePrice(uint256 newPrice, uint256 deadline) external;
     function getPrice() external view returns (uint256);
 }
 
@@ -41,7 +41,7 @@ contract UpdateOracleTo378 is Script {
         console.log("Current Price (USD): $", currentPrice / 1e16, ".", (currentPrice % 1e16) / 1e14);
 
         // Update price
-        oracle.updatePrice(newPrice);
+        oracle.updatePrice(newPrice, block.timestamp + 15 minutes);
         console.log("");
         console.log("Price updated successfully!");
 

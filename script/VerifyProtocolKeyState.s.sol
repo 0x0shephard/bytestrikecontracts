@@ -109,7 +109,7 @@ contract VerifyProtocolKeyState is CutoverBase {
         _printLiquidator(c.clearingHouse, c.newLiquidator);
         _printVammOwners(t, c.mainAdmin, c.oldAdmin);
 
-        _requireOwnership(t, c.clearingHouse, c.collateralOracle, c.mainAdmin, c.oracleAdmin);
+        _requireOwnership(t, c.clearingHouse, c.collateralOracle, c.transferCollateralOracle, c.mainAdmin, c.oracleAdmin);
         _requireRoles(c.registry, c.vault, c.oldAdmin, c.mainAdmin);
         _requireNoForeignGrants(c, t);
         address[] memory retiring = retiringPublishers(c);
@@ -157,6 +157,7 @@ contract VerifyProtocolKeyState is CutoverBase {
         Targets memory t,
         address clearingHouse,
         address collateralOracle,
+        bool transferCollateralOracle,
         address mainAdmin,
         address oracleAdmin
     ) internal view {
@@ -173,7 +174,11 @@ contract VerifyProtocolKeyState is CutoverBase {
         for (uint256 i = 0; i < t.oracles.length; i++) {
             require(IVerifyOwnable(t.oracles[i]).owner() == oracleAdmin, "Index oracle owner != oracle admin");
         }
-        require(IVerifyOwnable(collateralOracle).owner() == oracleAdmin, "Collateral Oracle owner != oracle admin");
+        if (transferCollateralOracle) {
+            require(IVerifyOwnable(collateralOracle).owner() == oracleAdmin, "Collateral Oracle owner != oracle admin");
+        } else {
+            console.log("Collateral Oracle: transfer skipped, owner not checked");
+        }
     }
 
     /// @dev No retired CuOracle publisher may still be authorized: OLD_ADMIN, OLD_ORACLE_PUBLISHER and

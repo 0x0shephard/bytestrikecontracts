@@ -26,6 +26,8 @@ abstract contract HandoverOwnableUpgradeable is Ownable2StepUpgradeable {
         uint256 handoverCooldownUntil;
         /// @dev Appended: the pending owner whose transfer was taken back during the current cooldown
         address handoverCancelledTo;
+        /// @dev Packed with handoverCancelledTo (0 extra slots): monotonic handover counter
+        uint96 handoverNonce;
     }
 
     /// @dev handoverCancelledTo once transfers to two different addresses were taken back in one cooldown
@@ -37,6 +39,7 @@ abstract contract HandoverOwnableUpgradeable is Ownable2StepUpgradeable {
 
     error OwnershipHandoverPending();
     error HandoverNotCancellable();
+    error HandoverChanged();
 
     event HandoverStarted(address indexed pendingOwner, uint256 startedAt);
     event HandoverCancelled(address indexed pendingOwner, uint256 leversFrozenUntil);
@@ -72,30 +75,42 @@ abstract contract HandoverOwnableUpgradeable is Ownable2StepUpgradeable {
         return _getHandoverStorage().handoverCancelledTo;
     }
 
+    /// @notice Monotonic handover counter incremented on each started ownership transfer.
+    function handoverNonce() public view returns (uint96) {
+        return _getHandoverStorage().handoverNonce;
+    }
+
     /// @notice Starts a transfer. While one is pending: naming the same pending owner again leaves it as
-    ///         it is; naming zero or the current owner takes it back (the levers stay frozen until
-    ///         HANDOVER_CANCEL_DELAY after its start); naming another address is refused until then.
+    ///         it is; naming zero or the current owner takes it back (the levers stay frozen for
+    ///         HANDOVER_CANCEL_DELAY from the cancellation); redirecting directly to another address is
+    ///         refused (cancel first). During cooldown only the cancelled recipient may be re-nominated.
     function transferOwnership(address newOwner) public virtual override onlyOwner {
         address pending = pendingOwner();
         HandoverOwnableStorage storage $ = _getHandoverStorage();
         if (pending != address(0)) {
             if (newOwner == pending) return;
-            uint256 frozenUntil = $.handoverStartedAt + HANDOVER_CANCEL_DELAY;
-            if (newOwner == address(0) || newOwner == owner()) {
-                if (block.timestamp >= $.handoverCooldownUntil) $.handoverCancelledTo = pending;
-                else if ($.handoverCancelledTo != pending) $.handoverCancelledTo = HANDOVER_CANCELLED_MIXED;
-                if (frozenUntil > $.handoverCooldownUntil) $.handoverCooldownUntil = frozenUntil;
-                $.handoverStartedAt = 0;
-                super.transferOwnership(address(0));
-                emit HandoverCancelled(pending, $.handoverCooldownUntil);
-                return;
-            }
-            if (block.timestamp < frozenUntil) revert HandoverNotCancellable();
+            if (newOwner != address(0) && newOwner != owner()) revert HandoverNotCancellable();
+            if (block.timestamp >= $.handoverCooldownUntil) $.handoverCancelledTo = pending;
+            else if ($.handoverCancelledTo != pending) $.handoverCancelledTo = HANDOVER_CANCELLED_MIXED;
+            uint256 frozenUntil = block.timestamp + HANDOVER_CANCEL_DELAY;
+            if (frozenUntil > $.handoverCooldownUntil) $.handoverCooldownUntil = frozenUntil;
+            $.handoverStartedAt = 0;
+            super.transferOwnership(address(0));
+            emit HandoverCancelled(pending, $.handoverCooldownUntil);
+            return;
         }
         if (newOwner == address(0) || newOwner == owner()) return;
+        _requireHandoverReady();
         $.handoverStartedAt = block.timestamp;
+        $.handoverNonce += 1;
         super.transferOwnership(newOwner);
         emit HandoverStarted(newOwner, block.timestamp);
+    }
+
+    /// @notice Accepts the pending transfer only if the handover nonce matches `expectedNonce`.
+    function acceptOwnership(uint96 expectedNonce) public virtual {
+        if (_getHandoverStorage().handoverNonce != expectedNonce) revert HandoverChanged();
+        acceptOwnership();
     }
 
     /// @notice Accepts the pending transfer. When the new owner is the address whose transfer was taken
@@ -118,6 +133,9 @@ abstract contract HandoverOwnableUpgradeable is Ownable2StepUpgradeable {
     function _handoverFrozen() internal view returns (bool) {
         return pendingOwner() != address(0) || block.timestamp < _getHandoverStorage().handoverCooldownUntil;
     }
+
+    /// @dev Pre-handover readiness hook (e.g., disallowing owner-held side roles).
+    function _requireHandoverReady() internal view virtual {}
 
     function _transferOwnership(address newOwner) internal virtual override {
         delete _getHandoverStorage().handoverStartedAt;

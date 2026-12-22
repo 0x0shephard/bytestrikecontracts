@@ -8,6 +8,7 @@ interface IOwnable2StepAccept {
     function owner() external view returns (address);
     function pendingOwner() external view returns (address);
     function acceptOwnership() external;
+    function acceptOwnership(uint96 expectedNonce) external;
 }
 
 interface IAcceptAccessControl {
@@ -113,6 +114,7 @@ contract AcceptMultisigOwnership is CutoverBase {
         Config memory c = loadConfig(address(0));
         if (c.oracleAdmin == address(0)) c.oracleAdmin = c.mainAdmin;
         c.snapshot = readSnapshot(c.snapshotPath);
+        if (bytes(c.handoverPinsPath).length != 0) c.handoverPins = readHandoverPins(c.handoverPinsPath);
         execute(c);
     }
 
@@ -160,10 +162,10 @@ contract AcceptMultisigOwnership is CutoverBase {
         vm.startBroadcast();
 
         if (c.acceptMain) {
-            _acceptIfPending(c.clearingHouse, c.mainAdmin, "ClearingHouse");
+            _acceptIfPending(c, c.clearingHouse, c.mainAdmin, "ClearingHouse");
             _requireNonZero(c.treasury, "TREASURY_MULTISIG");
             for (uint256 i = 0; i < t.routers.length; i++) {
-                _acceptIfPending(t.routers[i], c.mainAdmin, "FeeRouter");
+                _acceptIfPending(c, t.routers[i], c.mainAdmin, "FeeRouter");
                 // The old key owned the router until now and could have moved its treasury share
                 if (IAcceptRouter(t.routers[i]).treasuryAdmin() != c.treasury) {
                     IAcceptRouter(t.routers[i]).setTreasuryAdmin(c.treasury);
@@ -171,10 +173,10 @@ contract AcceptMultisigOwnership is CutoverBase {
                 }
             }
             _requireRouterTreasuries(t, c.treasury);
-            for (uint256 i = 0; i < t.funds.length; i++) _acceptIfPending(t.funds[i], c.mainAdmin, "InsuranceFund");
-            for (uint256 i = 0; i < t.vamms.length; i++) _acceptIfPending(t.vamms[i], c.mainAdmin, "vAMM");
-            _acceptDefaultAdmin(c.registry, c.mainAdmin, "MarketRegistry");
-            _acceptDefaultAdmin(c.vault, c.mainAdmin, "CollateralVault");
+            for (uint256 i = 0; i < t.funds.length; i++) _acceptIfPending(c, t.funds[i], c.mainAdmin, "InsuranceFund");
+            for (uint256 i = 0; i < t.vamms.length; i++) _acceptIfPending(c, t.vamms[i], c.mainAdmin, "vAMM");
+            _acceptDefaultAdmin(c, c.registry, c.mainAdmin, "MarketRegistry");
+            _acceptDefaultAdmin(c, c.vault, c.mainAdmin, "CollateralVault");
             if (c.oldAdmin != c.mainAdmin) _revokeOldAdmin(c.registry, c.vault, c.oldAdmin);
             _revokeForeignGrants(c, t);
         }
@@ -182,16 +184,20 @@ contract AcceptMultisigOwnership is CutoverBase {
             if (t.cuOracles.length != 0) _requireNonZero(c.oraclePublisher, "ORACLE_PUBLISHER");
             address[] memory retiring = retiringPublishers(c);
             for (uint256 i = 0; i < t.cuOracles.length; i++) {
-                _acceptIfPending(t.cuOracles[i], c.oracleAdmin, "CuOracle");
+                _acceptIfPending(c, t.cuOracles[i], c.oracleAdmin, "CuOracle");
                 // The old key owned the oracle until now and could have granted publishers
                 _revokePublishers(t.cuOracles[i], c.oraclePublisher, retiring);
                 _requirePublishers(t.cuOracles[i], c.oraclePublisher, retiring);
                 _requireAnchorPublisher(t.cuOracles[i], anchorPublisherOf(c));
             }
-            for (uint256 i = 0; i < t.oracles.length; i++) _acceptIfPending(t.oracles[i], c.oracleAdmin, "Index oracle");
+            for (uint256 i = 0; i < t.oracles.length; i++) {
+                _acceptIfPending(c, t.oracles[i], c.oracleAdmin, "Index oracle");
+            }
             if (t.oracles.length != 0) _requireNonZero(c.oraclePublisher, "ORACLE_PUBLISHER");
             _requireIndexPublishers(t, c.oraclePublisher);
-            _acceptIfPending(c.collateralOracle, c.oracleAdmin, "Collateral Oracle");
+            if (c.transferCollateralOracle) {
+                _acceptIfPending(c, c.collateralOracle, c.oracleAdmin, "Collateral Oracle");
+            }
         }
 
         vm.stopBroadcast();
@@ -236,15 +242,22 @@ contract AcceptMultisigOwnership is CutoverBase {
 
     /// @dev Accepts a pending default admin transfer (AccessControlDefaultAdminRules); on a legacy
     ///      AccessControl deployment the role was granted by the cutover and is only checked.
-    function _acceptDefaultAdmin(address target, address expectedAdmin, string memory label) internal {
+    function _acceptDefaultAdmin(Config memory c, address target, address expectedAdmin, string memory label) internal {
         IAcceptAccessControl ac = IAcceptAccessControl(target);
         bytes32 role = ac.DEFAULT_ADMIN_ROLE();
         if (ac.hasRole(role, expectedAdmin)) {
             console.log(label, "default admin already held", target);
             return;
         }
-        (address pending,) = IAcceptDefaultAdminRules(target).pendingDefaultAdmin();
+        (address pending, uint48 schedule) = IAcceptDefaultAdminRules(target).pendingDefaultAdmin();
         require(pending == expectedAdmin, "pending default admin mismatch");
+        (bool hasPin, HandoverPin memory pin) = _findPin(c.handoverPins, target);
+        if (hasPin) {
+            require(
+                pin.isAdmin && pin.pendingAdmin == pending && pin.schedule == schedule,
+                string.concat(label, ": handover pin mismatch")
+            );
+        }
         IAcceptDefaultAdminRules(target).acceptDefaultAdminTransfer();
         require(ac.hasRole(role, expectedAdmin), "default admin accept failed");
         console.log(label, "default admin accepted", target);
@@ -271,15 +284,29 @@ contract AcceptMultisigOwnership is CutoverBase {
         }
     }
 
-    function _acceptIfPending(address target, address expectedOwner, string memory label) internal {
+    function _acceptIfPending(Config memory c, address target, address expectedOwner, string memory label) internal {
         IOwnable2StepAccept ownable = IOwnable2StepAccept(target);
         if (ownable.owner() == expectedOwner) {
             console.log(label, "already owned", target);
             return;
         }
         require(ownable.pendingOwner() == expectedOwner, "pending owner mismatch");
-        ownable.acceptOwnership();
+        (bool hasPin, HandoverPin memory pin) = _findPin(c.handoverPins, target);
+        if (hasPin) {
+            require(!pin.isAdmin, string.concat(label, ": handover pin mismatch"));
+            ownable.acceptOwnership(pin.nonce);
+        } else {
+            ownable.acceptOwnership();
+        }
         require(ownable.owner() == expectedOwner, "accept failed");
         console.log(label, "accepted", target);
+    }
+
+    function _findPin(HandoverPin[] memory pins, address target) internal pure returns (bool, HandoverPin memory) {
+        for (uint256 i = 0; i < pins.length; i++) {
+            if (pins[i].target == target) return (true, pins[i]);
+        }
+        HandoverPin memory empty;
+        return (false, empty);
     }
 }

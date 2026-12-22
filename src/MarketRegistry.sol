@@ -113,7 +113,7 @@ contract MarketRegistry is IMarketRegistry, IIndexPublishListener, AdminHandover
     /// @notice Constructor grants DEFAULT_ADMIN to the deployer to bootstrap role assignments.
     /// @dev DEFAULT_ADMIN_ROLE has a single holder and moves only in two steps
     ///      (beginDefaultAdminTransfer, then acceptDefaultAdminTransfer by the new admin after the
-    ///      delay); renouncing it goes through the same delayed two steps.
+    ///      delay); it cannot be renounced to zero.
     constructor() AccessControlDefaultAdminRules(INITIAL_DEFAULT_ADMIN_DELAY, msg.sender) {}
 
     // Role membership is enumerable (getRoleMemberCount, getRoleMember) so a key handover can list and
@@ -168,6 +168,11 @@ contract MarketRegistry is IMarketRegistry, IIndexPublishListener, AdminHandover
 
     function _checkRole(bytes32 role, address account) internal view override(AccessControl, AdminHandoverRules) {
         super._checkRole(role, account);
+    }
+
+    function _holdsOperationalRole(address account) internal view override returns (bool) {
+        return hasRole(MARKET_ADMIN_ROLE, account) || hasRole(PARAM_ADMIN_ROLE, account)
+            || hasRole(PAUSE_GUARDIAN_ROLE, account);
     }
 
     function _setRoleAdmin(bytes32 role, bytes32 adminRole) internal override(AccessControl, AccessControlDefaultAdminRules) {

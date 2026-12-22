@@ -41,28 +41,28 @@ contract AuditFixesPart2CuOracleTest is Test {
     }
 
     function test_Finding18_defaultMoveBoundIsTight() public view {
-        assertEq(cu.maxPriceMoveBps(), 300, "default publisher bound is 3%");
+        assertEq(cu.maxPriceMoveBps(), 200, "default publisher bound is 2%");
         assertEq(cu.ownerAnchorPrices(ASSET), 100e18, "owner reveal sets the anchor");
     }
 
     /// @notice Finding 18: chained publisher reveals, each within the per-reveal bound, cannot walk
     /// the price beyond maxPriceMoveBps of the owner's last price.
     function test_Finding18_chainedPublisherRevealsCannotCompound() public {
-        _reveal(publisher, 102.9e18); // 2.9% from both the last price and the anchor
+        _reveal(publisher, 101.9e18); // 1.9% from both the last price and the anchor
 
-        bytes32 nonce = _commit(publisher, 105.5e18); // 2.5% from the last price, 5.5% from the anchor
+        bytes32 nonce = _commit(publisher, 103.5e18); // ~1.6% from the last price, 3.5% from the anchor
         vm.prank(publisher);
-        vm.expectRevert(abi.encodeWithSelector(CuOracle.PriceMoveTooLarge.selector, 100e18, 105.5e18));
-        cu.updatePrices(ASSET, 105.5e18, nonce);
-        assertEq(cu.getLatestPrice(ASSET).price, 102.9e18);
+        vm.expectRevert(abi.encodeWithSelector(CuOracle.PriceMoveTooLarge.selector, 100e18, 103.5e18));
+        cu.updatePrices(ASSET, 103.5e18, nonce);
+        assertEq(cu.getLatestPrice(ASSET).price, 101.9e18);
     }
 
     /// @notice Finding 18: an owner reveal re-centres the anchor, so publishers can follow a trend the
     /// owner has confirmed.
     function test_Finding18_ownerRevealRecentresAnchor() public {
         _reveal(owner, 105.5e18);
-        _reveal(publisher, 108e18);
-        assertEq(cu.getLatestPrice(ASSET).price, 108e18);
+        _reveal(publisher, 107.5e18);
+        assertEq(cu.getLatestPrice(ASSET).price, 107.5e18);
         assertEq(cu.ownerAnchorPrices(ASSET), 105.5e18);
     }
 

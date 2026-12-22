@@ -81,7 +81,7 @@ interface IClearingHouse {
     ///         it releases that share of the margin; growing the position back does not raise it
     ///         again. It is cleared when the position closes or flips, and does not count towards
     ///         the initial margin removeMargin must leave. Losses, funding and penalties charged to
-    ///         the position's margin do not lower it: they come out of the margin above the lock.
+    ///         the position's margin deduct from the margin lock first (_spendMarginLock).
     struct MarginLock {
         uint256 amount;
         uint256 size;

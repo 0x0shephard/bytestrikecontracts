@@ -79,6 +79,9 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
         bool isLiquidation,
         uint256 closeQuote
     ) external {
+        if (positions[account][marketId].size != 0 && !_settledNow(account, marketId)) {
+            revert QuoteOracleUnavailable();
+        }
         _applyTrade(account, marketId, baseDelta, quoteDelta, isLiquidation, closeQuote);
     }
 

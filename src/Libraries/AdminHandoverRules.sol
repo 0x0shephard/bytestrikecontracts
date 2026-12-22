@@ -38,27 +38,29 @@ abstract contract AdminHandoverRules is AccessControlDefaultAdminRules {
     error HandoverNotCancellable();
 
     /// @notice Starts a default admin transfer. While one is pending, naming the same admin again does
-    ///         nothing, and naming another one is refused until HANDOVER_CANCEL_DELAY after its schedule
-    ///         (cancel it first).
+    ///         nothing and redirecting to another admin is refused (cancel first). Rejects zero address
+    ///         (renouncing default admin is disabled) and requires the outgoing admin to hold no
+    ///         operational role. During a cancel cooldown only the cancelled recipient may be nominated.
     function beginDefaultAdminTransfer(address newAdmin) public virtual override {
         _requireDefaultAdminForHandover();
         (address pending, uint48 schedule) = pendingDefaultAdmin();
-        if (pending != address(0)) {
-            if (newAdmin == pending) return;
-            if (block.timestamp < uint256(schedule) + HANDOVER_CANCEL_DELAY) revert HandoverNotCancellable();
+        if (pending != address(0) && newAdmin == pending) return;
+        if (pending != address(0) || schedule != 0 || newAdmin == address(0) || _holdsOperationalRole(msg.sender)) {
+            revert HandoverNotCancellable();
         }
         _beginDefaultAdminTransfer(newAdmin);
     }
 
-    /// @notice Cancels a pending default admin transfer. The default admin powers stay frozen until
-    ///         HANDOVER_CANCEL_DELAY after its schedule.
+    /// @notice Cancels a pending default admin transfer. The default admin powers stay frozen for
+    ///         HANDOVER_CANCEL_DELAY from the cancellation.
     function cancelDefaultAdminTransfer() public virtual override {
         _requireDefaultAdminForHandover();
         (address pending, uint48 schedule) = pendingDefaultAdmin();
-        if (pending != address(0)) {
-            uint256 frozenUntil = uint256(schedule) + HANDOVER_CANCEL_DELAY;
-            if (block.timestamp >= adminHandoverCooldownUntil) adminHandoverCancelledTo = pending;
+        if (pending != address(0) || schedule != 0) {
+            if (pending == address(0)) adminHandoverCancelledTo = ADMIN_HANDOVER_CANCELLED_MIXED;
+            else if (block.timestamp >= adminHandoverCooldownUntil) adminHandoverCancelledTo = pending;
             else if (adminHandoverCancelledTo != pending) adminHandoverCancelledTo = ADMIN_HANDOVER_CANCELLED_MIXED;
+            uint256 frozenUntil = block.timestamp + HANDOVER_CANCEL_DELAY;
             if (frozenUntil > adminHandoverCooldownUntil) adminHandoverCooldownUntil = frozenUntil;
         }
         _cancelDefaultAdminTransfer();
@@ -86,9 +88,12 @@ abstract contract AdminHandoverRules is AccessControlDefaultAdminRules {
     }
 
     function _adminHandoverFrozen() internal view returns (bool) {
-        (address pending,) = pendingDefaultAdmin();
-        return pending != address(0) || block.timestamp < adminHandoverCooldownUntil;
+        (address pending, uint48 schedule) = pendingDefaultAdmin();
+        return pending != address(0) || schedule != 0 || block.timestamp < adminHandoverCooldownUntil;
     }
+
+    /// @dev Whether `account` still holds any operational sub-role that would survive the handover freeze.
+    function _holdsOperationalRole(address account) internal view virtual returns (bool);
 
     function _requireDefaultAdminForHandover() private view {
         if (!hasRole(DEFAULT_ADMIN_ROLE, msg.sender)) {

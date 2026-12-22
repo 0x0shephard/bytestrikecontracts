@@ -60,7 +60,7 @@ contract vAMM is Initializable, UUPSUpgradeable, HandoverOwnableUpgradeable, IVA
 
 	bool public swapsPaused;
 
-	uint256 private _cachedIndexPriceX18; // Cached oracle price for funding between pokeFunding calls
+	uint256 private _cachedIndexPriceX18; // Last cached oracle index price (fallback during index outages)
 
 	// ========= Constants =========
 	uint256 public constant BPS_DENOMINATOR = 10_000;
@@ -98,8 +98,8 @@ contract vAMM is Initializable, UUPSUpgradeable, HandoverOwnableUpgradeable, IVA
 
 	// ========= Live funding time (appended storage) =========
 	/// @notice Seconds over which funding has accrued (each accrual capped at MAX_FUNDING_ELAPSED, as
-	///         funding is). Paused time, skipped outage time and time no accrual covers never count, so
-	///         ClearingHouse's holding fee, measured in these seconds, runs on exactly the funding clock.
+	///         funding is). Paused time, skipped outage time and time no accrual covers never count;
+	///         ClearingHouse's holding fee uses liveIndexSeconds (the index-weighted integral below).
 	uint256 public liveFundingSeconds;
 
 	// ========= Index-weighted live funding time (appended storage) =========
@@ -192,7 +192,7 @@ contract vAMM is Initializable, UUPSUpgradeable, HandoverOwnableUpgradeable, IVA
 		kFundingX18 = kFundingX18_;
 		lastFundingTimestamp = uint64(block.timestamp);
 
-		// Seed cached oracle price for continuous funding accrual
+		// Seed cached index price fallback for outage margin top-up valuation
 		try IOracle(_oracle).getPrice() returns (uint256 price) {
 			_cachedIndexPriceX18 = price > 0 ? price : initialPriceX18;
 		} catch {
@@ -545,7 +545,7 @@ contract vAMM is Initializable, UUPSUpgradeable, HandoverOwnableUpgradeable, IVA
 		return _cumulativeShortSurplusPerUnitX18 + d.shortSurplus;
 	}
 
-	/// @notice Returns the cached oracle index price used for continuous funding accrual.
+	/// @notice Returns the cached oracle index price fallback used during index outages.
 	function cachedIndexPrice() external view returns (uint256) {
 		return _cachedIndexPriceX18;
 	}
@@ -989,7 +989,7 @@ contract vAMM is Initializable, UUPSUpgradeable, HandoverOwnableUpgradeable, IVA
 			// Skip the paused interval for funding so it doesn't retroactively accrue. Only on a
 			// paused-to-unpaused transition: a redundant unpause must not erase funding owed.
 			lastFundingTimestamp = uint64(block.timestamp);
-			// Refresh the index cached at pause time so the first accrual prices against the current index
+			// Refresh cached index price fallback on unpause
 			try IOracle(oracle).getPrice() returns (uint256 price) {
 				if (price > 0) _cachedIndexPriceX18 = price;
 			} catch {}

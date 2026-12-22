@@ -425,17 +425,6 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
         return _unowedFreeValue(account, quoteToken, marketId);
     }
 
-    /// @notice Takes up to `need` token units of surplus margin from the account's positions in
-    ///         `quoteToken` (except `skipMarket`) into free collateral; see _drawSurplusMargin.
-    /// @dev Reached through ClearingHouse.delegateView (ClearingHouseLiquidation._collectQuote runs
-    ///      _drawSurplusMargin directly).
-    function drawSurplusMargin(address account, address quoteToken, uint256 need, uint256 balanceLeft, bytes32 skipMarket)
-        external
-        returns (uint256)
-    {
-        return _drawSurplusMargin(account, quoteToken, need, balanceLeft, skipMarket);
-    }
-
     // Trade and margin steps moved from ClearingHouse and ClearingHouseLogic for size.
 
     /// @notice Fills an openPosition or closePosition trade on the vAMM; ClearingHouse then applies it

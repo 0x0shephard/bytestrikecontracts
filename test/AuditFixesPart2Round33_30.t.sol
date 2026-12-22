@@ -104,7 +104,10 @@ contract AuditFixesPart2Round33_30Test is CutoverFixture {
         vm.startPrank(mainMs);
         for (uint256 i = 0; i < main.length; i++) IOwnable2StepT(main[i]).transferOwnership(deployer);
         marketRegistry.grantRole(marketRegistry.MARKET_ADMIN_ROLE(), deployer);
+        marketRegistry.revokeRole(marketRegistry.MARKET_ADMIN_ROLE(), mainMs);
+        marketRegistry.revokeRole(marketRegistry.PARAM_ADMIN_ROLE(), mainMs);
         vault.grantRole(vault.VAULT_ADMIN_ROLE(), deployer);
+        vault.revokeRole(vault.VAULT_ADMIN_ROLE(), mainMs);
         marketRegistry.beginDefaultAdminTransfer(deployer);
         vault.beginDefaultAdminTransfer(deployer);
         vm.stopPrank();
@@ -257,11 +260,11 @@ contract AuditFixesPart2Round33_30Test is CutoverFixture {
         address pub = multiOracle.publisher();
         uint256 h100 = multiOracle.getPrice(H100_ASSET);
         vm.prank(pub);
-        multiOracle.updatePrice(H100_ASSET, h100);
+        multiOracle.updatePrice(H100_ASSET, h100, block.timestamp);
         pub = updatableOracle.publisher();
         uint256 eth = updatableOracle.getPrice();
         vm.prank(pub);
-        updatableOracle.updatePrice(eth);
+        updatableOracle.updatePrice(eth, block.timestamp);
         _publishCu(address(cuOracle), B200_ASSET, 5e18);
         _publishCu(address(cuOracle2), A100_ASSET, 3e18);
     }

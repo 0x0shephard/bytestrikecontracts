@@ -69,9 +69,9 @@ contract AuditFixesPart2Round32_30bTest is CutoverFixture {
         cuOracle.commitPrice(B200_ASSET, keccak256("x"));
         // the index oracles publish through ORACLE_PUBLISHER now; the old key cannot
         vm.expectRevert(abi.encodeWithSignature("NotPublisher()"));
-        multiOracle.updatePrice(H100_ASSET, 5e18);
+        multiOracle.updatePrice(H100_ASSET, 5e18, block.timestamp);
         vm.expectRevert(abi.encodeWithSignature("NotPublisher()"));
-        updatableOracle.updatePrice(2100e18);
+        updatableOracle.updatePrice(2100e18, block.timestamp);
         vm.expectRevert(PENDING);
         multiOracle.setPublisher(deployer);
         // nor redirect the transfer to reopen them
@@ -83,9 +83,9 @@ contract AuditFixesPart2Round32_30bTest is CutoverFixture {
 
         // the index oracles' publisher keeps publishing through the window
         vm.prank(publisher);
-        multiOracle.updatePrice(H100_ASSET, 5e18);
+        multiOracle.updatePrice(H100_ASSET, 5e18, block.timestamp);
         vm.prank(publisher);
-        updatableOracle.updatePrice(2100e18);
+        updatableOracle.updatePrice(2100e18, block.timestamp);
 
         // the publisher handed over keeps its rights through the window
         vm.prank(publisher);
@@ -113,13 +113,16 @@ contract AuditFixesPart2Round32_30bTest is CutoverFixture {
         cuOracle.commitPrice(B200_ASSET, keccak256("publisher"));
     }
 
-    /// @notice A week after the start, the outgoing owner may cancel; the acceptance then stops
-    ///         instead of accepting a contract that could have changed
+    /// @notice Cancelling at day 7 still imposes a full cancel-anchored 7-day cooldown before levers reopen,
+    ///         and the acceptance stops because no handover is pending.
     function test_CancelledHandoverStopsTheAcceptance() public {
         _keep(cutover.execute(_config()));
         vm.warp(block.timestamp + 7 days);
         vm.startPrank(deployer);
         feeRouter2.transferOwnership(address(0));
+        vm.expectRevert(PENDING);
+        feeRouter2.setSplits(0, 0);
+        vm.warp(block.timestamp + 7 days);
         feeRouter2.setSplits(0, 0);
         vm.stopPrank();
         AcceptMultisigOwnership accept = new AcceptMultisigOwnership();

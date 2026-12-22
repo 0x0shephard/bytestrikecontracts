@@ -158,6 +158,19 @@ contract SubRayCreditBackingFuzzTest is BaseTest {
     }
 }
 
+import {ClearingHouseLogic} from "../../src/ClearingHouseLogic.sol";
+import {ClearingHouseViews} from "../../src/ClearingHouseViews.sol";
+
+/// @dev Test-only harness exposing internal _drawSurplusMargin (removed from production ClearingHouseViews).
+contract DrawSurplusViewsHarness is ClearingHouseViews {
+    function drawSurplusMargin(address account, address quoteToken, uint256 need, uint256 balanceLeft, bytes32 skipMarket)
+        external
+        returns (uint256)
+    {
+        return _drawSurplusMargin(account, quoteToken, need, balanceLeft, skipMarket);
+    }
+}
+
 // A surplus draw (ClearingHouseLogicBase._drawSurplusMargin, run as _collectQuote runs it, followed by
 // the seize of the units drawn) never leaves a position that was healthy before it liquidatable, with
 // the quote token priced below par (the account underbacked) or at par.
@@ -169,6 +182,9 @@ contract SurplusDrawKeepsDonorsHealthyFuzzTest is BaseTest {
 
     function setUp() public override {
         super.setUp();
+        (address logic,,) = clearingHouse.modules();
+        address viewsAddr = ClearingHouseLogic(logic).viewsModule();
+        vm.etch(viewsAddr, address(new DrawSurplusViewsHarness()).code);
         vm.startPrank(admin);
         oracleB = _market(MARKET_B);
         oracleC = _market(MARKET_C);

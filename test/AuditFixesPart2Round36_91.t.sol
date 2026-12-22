@@ -55,7 +55,7 @@ contract Round36Finding91Test is Test {
         multi.transferOwnership(multisig);
 
         vm.expectRevert(MultiAssetOracle.NotPublisher.selector);
-        multi.updatePrice(ASSET, 3e18);
+        multi.updatePrice(ASSET, 3e18, block.timestamp);
         // It cannot name itself publisher again while the transfer is pending
         vm.expectRevert(HandoverOwnable.OwnershipHandoverPending.selector);
         multi.setPublisher(deployer);
@@ -63,13 +63,13 @@ contract Round36Finding91Test is Test {
         // Nor during the cooldown after taking the transfer back
         multi.transferOwnership(address(0));
         vm.expectRevert(MultiAssetOracle.NotPublisher.selector);
-        multi.updatePrice(ASSET, 3e18);
+        multi.updatePrice(ASSET, 3e18, block.timestamp);
         vm.expectRevert(HandoverOwnable.OwnershipHandoverPending.selector);
         multi.setPublisher(deployer);
         vm.stopPrank();
 
         vm.prank(publisherKey);
-        multi.updatePrice(ASSET, 3e18);
+        multi.updatePrice(ASSET, 3e18, block.timestamp);
         assertEq(multi.prices(ASSET), 3e18);
     }
 
@@ -117,19 +117,19 @@ contract Round36Finding91Test is Test {
         single.transferOwnership(multisig);
 
         vm.expectRevert(UpdatableETHOracle.NotPublisher.selector);
-        single.updatePrice(3e18);
+        single.updatePrice(3e18, block.timestamp);
         vm.expectRevert(HandoverOwnable.OwnershipHandoverPending.selector);
         single.setPublisher(deployer);
 
         single.transferOwnership(address(0));
         vm.expectRevert(UpdatableETHOracle.NotPublisher.selector);
-        single.updatePrice(3e18);
+        single.updatePrice(3e18, block.timestamp);
         vm.expectRevert(HandoverOwnable.OwnershipHandoverPending.selector);
         single.setPublisher(deployer);
         vm.stopPrank();
 
         vm.prank(publisherKey);
-        single.updatePrice(3e18);
+        single.updatePrice(3e18, block.timestamp);
         assertEq(single.getPrice(), 3e18);
     }
 }

@@ -1,10 +1,11 @@
 //SPDX-License-Identifier: MIT
 pragma solidity 0.8.28;
 
-//@dev - having same stale time period for uptime and price staleness check
+// @dev Applies SEQUENCER_GRACE_PERIOD after sequencer restarts and per-symbol priceStalePeriods for price staleness.
 
 import {Ownable} from "@openzeppelin/contracts/access/Ownable2Step.sol";
 import {HandoverOwnable} from "../Libraries/HandoverOwnable.sol";
+import {Calculations} from "../Libraries/Calculations.sol";
 import {AggregatorV3Interface, AggregatorInterface} from "./Interfaces/AggregatorV3Interface.sol";
 
 // --- Errors ---
@@ -62,12 +63,14 @@ contract Oracle is HandoverOwnable {
         AggregatorV3Interface feed;
         uint64 from;
         uint256 stalePeriod;
+        uint80 endRoundId;
     }
 
     /// @dev The sequencer uptime feed (zero: none) prices were read with from `from` until the next entry.
     struct UptimeEpoch {
         AggregatorV3Interface feed;
         uint64 from;
+        uint80 endRoundId;
     }
 
     /// @notice Per token: every setting (feed, stale period) its price was read with and since when.
@@ -82,6 +85,9 @@ contract Oracle is HandoverOwnable {
     /// @notice Whether the token has had both a feed and a stale period at some point. A change that
     ///         makes the price of such a token readable is a recovery (priceRestoredAt).
     mapping(string => bool) public priceConfigured;
+    /// @notice Last acknowledged Chainlink aggregator phase per token symbol. Any proxy phase upgrade
+    ///         holds the reaction window open until permissionless recordPriceResume(symbol) runs.
+    mapping(string => uint16) public feedPhase;
 
     // --- Events ---
     event PriceFeedSet(string indexed tokenSymbol, address indexed priceFeedAddress);
@@ -140,7 +146,7 @@ contract Oracle is HandoverOwnable {
      * @return The time of the latest recovery within `_within`, or 0.
      */
     function priceResumedAt(string memory _tokenSymbol, uint256 _within) external view returns (uint256) {
-        uint256 resumed = _scanResume(_tokenSymbol, _within);
+        uint256 resumed = _resumeTime(_tokenSymbol, _within);
         uint256 recorded = priceRestoredAt[_tokenSymbol];
         if (recorded > resumed && recorded <= block.timestamp && block.timestamp - recorded < _within) {
             resumed = recorded;
@@ -149,12 +155,43 @@ contract Oracle is HandoverOwnable {
     }
 
     /**
-     * @notice Records the recovery _scanResume finds for a token now, so it stays reported after the
-     *         feed prints more than RESUME_LOOKBACK_ROUNDS later rounds. Callable by anyone.
+     * @notice Records the recovery found for a token now (including acknowledging a Chainlink proxy
+     *         phase upgrade, which opens one reaction window from this call), so it stays reported
+     *         after RESUME_LOOKBACK_ROUNDS later rounds. Callable by anyone; keepers should call this
+     *         whenever LiquidationReactionWindow() is observed after a Chainlink phase upgrade.
      * @param _tokenSymbol The symbol of the token (e.g., "USDC").
      */
     function recordPriceResume(string memory _tokenSymbol) external {
-        _recordRestored(_tokenSymbol, _scanResume(_tokenSymbol, RESUME_RETENTION));
+        _recordRestored(_tokenSymbol, _resumeTime(_tokenSymbol, RESUME_RETENTION));
+        if (_priceReadable(_tokenSymbol)) {
+            feedPhase[_tokenSymbol] = _latestPhase(priceFeeds[_tokenSymbol]);
+        }
+    }
+
+    function _latestRoundId(AggregatorV3Interface feed) internal view returns (uint80) {
+        if (address(feed) == address(0)) return 0;
+        uint256 g = gasleft();
+        try feed.latestRoundData() returns (uint80 id, int256, uint256, uint256, uint80) {
+            return id;
+        } catch {
+            _requireGas(g);
+            return 0;
+        }
+    }
+
+    function _latestPhase(AggregatorV3Interface feed) internal view returns (uint16) {
+        return uint16(_latestRoundId(feed) >> 64);
+    }
+
+    function _resumeTime(string memory _tokenSymbol, uint256 _within) internal view returns (uint256) {
+        AggregatorV3Interface feed = priceFeeds[_tokenSymbol];
+        if (
+            address(feed) != address(0) && priceStalePeriods[_tokenSymbol] != 0
+                && _latestPhase(feed) != feedPhase[_tokenSymbol]
+        ) {
+            return _within != 0 ? block.timestamp : 0;
+        }
+        return _scanResume(_tokenSymbol, _within);
     }
 
     /**
@@ -175,18 +212,24 @@ contract Oracle is HandoverOwnable {
      */
     function _scanResume(string memory _tokenSymbol, uint256 _within) internal view returns (uint256) {
         AggregatorV3Interface priceFeed = priceFeeds[_tokenSymbol];
-        if (priceStalePeriods[_tokenSymbol] == 0 || address(priceFeed) == address(0)) return 0;
+        uint256 staleNow = priceStalePeriods[_tokenSymbol];
+        if (staleNow == 0 || address(priceFeed) == address(0)) return 0;
         FeedEpoch[] storage epochs = feedEpochs[_tokenSymbol];
         // Cursor into the settings: the walk goes back in time, so it only moves back
         uint256 k = epochs.length;
-        (bool bounded, int256 minAnswer, int256 maxAnswer, ) = _answerBounds(priceFeed);
+        (bool bounded, int256 minAnswer, int256 maxAnswer, bool broken) = _answerBounds(priceFeed);
+        if (broken) return 0;
         uint80 roundId;
         uint256 updatedAt;
         uint256 g1 = gasleft();
         try priceFeed.latestRoundData() returns (
             uint80 latestId, int256 answer, uint256 startedAt, uint256 latestUpdatedAt, uint80 answeredInRound
         ) {
-            if (!_roundReadable(latestId, answer, startedAt, answeredInRound, bounded, minAnswer, maxAnswer)) return 0;
+            if (
+                !_roundReadable(latestId, answer, startedAt, answeredInRound, bounded, minAnswer, maxAnswer)
+                    || startedAt > block.timestamp || latestUpdatedAt == 0 || latestUpdatedAt > block.timestamp
+                    || block.timestamp - latestUpdatedAt > staleNow
+            ) return 0;
             roundId = latestId;
             updatedAt = latestUpdatedAt;
         } catch {
@@ -293,7 +336,7 @@ contract Oracle is HandoverOwnable {
     ///      for the first time has nothing to recover from. The new settings start a FeedEpoch, so the
     ///      time before the change stays classified under the settings it was read with.
     modifier keepsPriceRecovery(string memory _tokenSymbol) {
-        uint256 restoredAt = _scanResume(_tokenSymbol, RESUME_RETENTION);
+        uint256 restoredAt = _resumeTime(_tokenSymbol, RESUME_RETENTION);
         bool readableBefore = _priceReadable(_tokenSymbol);
         _;
         if (!readableBefore && priceConfigured[_tokenSymbol] && _priceReadable(_tokenSymbol)) {
@@ -302,6 +345,7 @@ contract Oracle is HandoverOwnable {
         AggregatorV3Interface feed = priceFeeds[_tokenSymbol];
         uint256 stalePeriod = priceStalePeriods[_tokenSymbol];
         if (stalePeriod != 0 && address(feed) != address(0)) priceConfigured[_tokenSymbol] = true;
+        feedPhase[_tokenSymbol] = _latestPhase(feed);
         FeedEpoch[] storage epochs = feedEpochs[_tokenSymbol];
         uint256 n = epochs.length;
         // Several changes in one block leave one entry: only the last settings are ever read with
@@ -309,7 +353,8 @@ contract Oracle is HandoverOwnable {
             epochs[n - 1].feed = feed;
             epochs[n - 1].stalePeriod = stalePeriod;
         } else {
-            epochs.push(FeedEpoch(feed, uint64(block.timestamp), stalePeriod));
+            if (n != 0) epochs[n - 1].endRoundId = _latestRoundId(epochs[n - 1].feed);
+            epochs.push(FeedEpoch(feed, uint64(block.timestamp), stalePeriod, 0));
         }
         _recordRestored(_tokenSymbol, restoredAt);
     }
@@ -344,7 +389,9 @@ contract Oracle is HandoverOwnable {
         uint256 normalizedPrice = _normalizeTo1e18(price, feedDecimals);
         uint256 baseUnit = baseUnits[_tokenSymbol];
         require(baseUnit != 0, "Oracle: base unit not set");
-        return (normalizedPrice * 1e18) / baseUnit;
+        uint256 value = Calculations.mulDiv(normalizedPrice, 1e18, baseUnit);
+        if (value == 0) revert ChainlinkOracle_ZeroPrice();
+        return value;
     }
 
     /**
@@ -408,9 +455,10 @@ contract Oracle is HandoverOwnable {
             FeedEpoch memory epoch = epochs[k - 1];
             if (epoch.from >= to) continue;
             uint256 lo = epoch.from > from ? epoch.from : from;
-            (uint256 found, uint256 last) = _feedLive(epoch, lo, to, cap - live);
+            (uint256 found, uint256 last, bool exhausted) = _feedLive(epoch, lo, to, cap - live);
             live += found;
             if (lastLive == 0) lastLive = last;
+            if (exhausted) break;
             to = lo;
         }
     }
@@ -424,43 +472,92 @@ contract Oracle is HandoverOwnable {
         uint80 answeredInRound;
     }
 
+    /// @dev Coalesced contiguous readable price stretch so _uptimeLive runs once per stretch instead
+    ///      of once per price round.
+    struct Run {
+        uint256 lo;
+        uint256 hi;
+        uint256 live;
+        uint256 lastLive;
+    }
+
+    function _closeRun(Run memory r) internal view {
+        if (r.hi > r.lo) {
+            (uint256 found, uint256 last) = _uptimeLive(r.lo, r.hi);
+            r.live += found;
+            if (r.lastLive == 0) r.lastLive = last;
+        }
+        r.hi = r.lo;
+    }
+
+    function _addToRun(Run memory r, uint256 lo, uint256 hi, uint256 cap) internal view {
+        if (r.hi == r.lo || hi != r.lo) {
+            _closeRun(r);
+            r.hi = hi;
+        }
+        r.lo = lo;
+        if (r.hi - r.lo >= cap) _closeRun(r);
+    }
+
+    function _loadInitialRound(AggregatorV3Interface feed, uint80 endRoundId)
+        internal
+        view
+        returns (Round memory round, bool ok)
+    {
+        if (endRoundId != 0) {
+            uint256 g0 = gasleft();
+            try feed.getRoundData(endRoundId) returns (
+                uint80, int256 answer, uint256 startedAt, uint256 updatedAt, uint80 answeredInRound
+            ) {
+                return (Round(endRoundId, answer, startedAt, updatedAt, answeredInRound), true);
+            } catch {
+                _requireGas(g0);
+            }
+        }
+        uint256 g19 = gasleft();
+        try feed.latestRoundData() returns (
+            uint80 id, int256 answer, uint256 startedAt, uint256 updatedAt, uint80 answeredInRound
+        ) {
+            return (Round(id, answer, startedAt, updatedAt, answeredInRound), true);
+        } catch {
+            _requireGas(g19);
+            return (round, false);
+        }
+    }
+
     /// @dev _liveBetween for (`lo`, `hi`] inside one FeedEpoch. A round is current from its updatedAt
     ///      until the next round's, and readable for the stale period at most.
     function _feedLive(FeedEpoch memory epoch, uint256 lo, uint256 hi, uint256 cap)
         internal
         view
-        returns (uint256 live, uint256 lastLive)
+        returns (uint256 live, uint256 lastLive, bool exhausted)
     {
         AggregatorV3Interface feed = epoch.feed;
-        if (epoch.stalePeriod == 0 || address(feed) == address(0)) return (0, 0);
-        // getPrice also needs the feed's decimals and, when the feed names an aggregator, its bounds
+        if (epoch.stalePeriod == 0 || address(feed) == address(0)) return (0, 0, false);
+        // getPrice also needs the feed's decimals (<= 18) and, when the feed names an aggregator, its bounds
         uint256 g18 = gasleft();
-        try feed.decimals() returns (uint8) {} catch {
+        try feed.decimals() returns (uint8 dec) {
+            if (dec > 18) return (0, 0, false);
+        } catch {
             _requireGas(g18);
-            return (0, 0);
+            return (0, 0, false);
         }
         (bool bounded, int256 minAnswer, int256 maxAnswer, bool broken) = _answerBounds(feed);
-        if (broken) return (0, 0);
+        if (broken) return (0, 0, false);
 
-        Round memory round;
-        uint256 g19 = gasleft();
-        try feed.latestRoundData() returns (
-            uint80 id, int256 answer, uint256 startedAt, uint256 updatedAt, uint80 answeredInRound
-        ) {
-            round = Round(id, answer, startedAt, updatedAt, answeredInRound);
-        } catch {
-            _requireGas(g19);
-            return (0, 0);
-        }
+        (Round memory round, bool ok) = _loadInitialRound(feed, epoch.endRoundId);
+        if (!ok) return (0, 0, false);
 
         // (cursor, hi] is classified; `readable` is the readability of the oldest round seen and
         // `noEarlier` tells that the walk ended because the round before it cannot be had
+        Run memory run;
         uint256 cursor = hi;
         bool readable;
         bool noEarlier = true;
         for (uint256 i = 0; ; i++) {
             if (i == RESUME_LOOKBACK_ROUNDS) {
                 noEarlier = false;
+                exhausted = true;
                 break;
             }
             if (round.updatedAt == 0 || round.updatedAt > block.timestamp) break;
@@ -476,15 +573,16 @@ contract Oracle is HandoverOwnable {
                         : round.updatedAt + epoch.stalePeriod;
                     if (segHi > cursor) segHi = cursor;
                     if (segHi > segLo) {
-                        (uint256 found, uint256 last) = _uptimeLive(segLo, segHi);
-                        live += found;
-                        if (lastLive == 0) lastLive = last;
-                        if (live >= cap) return (live, lastLive);
+                        _addToRun(run, segLo, segHi, cap);
+                        if (run.live >= cap) return (run.live, run.lastLive, false);
                     }
                 }
                 cursor = round.updatedAt;
             }
-            if (cursor <= lo) return (live, lastLive);
+            if (cursor <= lo) {
+                _closeRun(run);
+                return (run.live, run.lastLive, false);
+            }
             if (round.id == 0) break;
             uint256 g20 = gasleft();
             try feed.getRoundData(round.id - 1) returns (
@@ -498,10 +596,10 @@ contract Oracle is HandoverOwnable {
         }
         // No round shows what was read in (lo, cursor]
         if (noEarlier && readable && cursor > lo) {
-            (uint256 found, uint256 last) = _uptimeLive(lo, cursor);
-            live += found;
-            if (lastLive == 0) lastLive = last;
+            _addToRun(run, lo, cursor, cap);
         }
+        _closeRun(run);
+        return (run.live, run.lastLive, exhausted);
     }
 
     /// @dev Seconds of (`lo`, `hi`] in which no sequencer uptime feed blocked getPrice, and the last
@@ -515,9 +613,10 @@ contract Oracle is HandoverOwnable {
                 live += hi - from;
                 if (lastLive == 0) lastLive = hi;
             } else {
-                (uint256 found, uint256 last) = _uptimeFeedLive(epoch.feed, from, hi);
+                (uint256 found, uint256 last, bool exhausted) = _uptimeFeedLive(epoch.feed, epoch.endRoundId, from, hi);
                 live += found;
                 if (lastLive == 0) lastLive = last;
+                if (exhausted) return (live, lastLive);
             }
             hi = from;
         }
@@ -531,20 +630,31 @@ contract Oracle is HandoverOwnable {
     /// @dev _uptimeLive for (`lo`, `hi`] under one uptime feed. A status round holds from its
     ///      startedAt until the next round's: "down" blocks getPrice throughout, "up" for the grace
     ///      period after it started.
-    function _uptimeFeedLive(AggregatorV3Interface feed, uint256 lo, uint256 hi)
+    function _uptimeFeedLive(AggregatorV3Interface feed, uint80 endRoundId, uint256 lo, uint256 hi)
         internal
         view
-        returns (uint256 live, uint256 lastLive)
+        returns (uint256 live, uint256 lastLive, bool exhausted)
     {
         uint80 roundId;
         int256 status;
         uint256 since;
-        uint256 g21 = gasleft();
-        try feed.latestRoundData() returns (uint80 id, int256 answer, uint256 startedAt, uint256, uint80) {
-            (roundId, status, since) = (id, answer, startedAt);
-        } catch {
-            _requireGas(g21);
-            return (0, 0);
+        bool loaded;
+        if (endRoundId != 0) {
+            uint256 g21a = gasleft();
+            try feed.getRoundData(endRoundId) returns (uint80, int256 answer, uint256 startedAt, uint256, uint80) {
+                (roundId, status, since, loaded) = (endRoundId, answer, startedAt, true);
+            } catch {
+                _requireGas(g21a);
+            }
+        }
+        if (!loaded) {
+            uint256 g21 = gasleft();
+            try feed.latestRoundData() returns (uint80 id, int256 answer, uint256 startedAt, uint256, uint80) {
+                (roundId, status, since) = (id, answer, startedAt);
+            } catch {
+                _requireGas(g21);
+                return (0, 0, false);
+            }
         }
 
         // (cursor, hi] is classified; `down` is the status of the oldest round seen and `noEarlier`
@@ -555,6 +665,7 @@ contract Oracle is HandoverOwnable {
         for (uint256 i = 0; ; i++) {
             if (i == RESUME_LOOKBACK_ROUNDS) {
                 noEarlier = false;
+                exhausted = true;
                 break;
             }
             if (since == 0 || since > block.timestamp) break;
@@ -570,7 +681,7 @@ contract Oracle is HandoverOwnable {
                 }
                 cursor = since;
             }
-            if (cursor <= lo) return (live, lastLive);
+            if (cursor <= lo) return (live, lastLive, false);
             if (roundId == 0) break;
             uint256 g22 = gasleft();
             try feed.getRoundData(roundId - 1) returns (uint80, int256 answer, uint256 startedAt, uint256, uint80) {
@@ -606,7 +717,9 @@ contract Oracle is HandoverOwnable {
         // The feed must answer the calls getPrice makes; for a symbol already in use (its stale period
         // is set) its latest round must also be one getPrice can read now.
         uint256 g12 = gasleft();
-        try AggregatorV3Interface(_priceFeedAddress).decimals() returns (uint8) {} catch {
+        try AggregatorV3Interface(_priceFeedAddress).decimals() returns (uint8 dec) {
+            if (dec > 18) revert Oracle_IncompatibleFeed();
+        } catch {
             _requireGas(g12);
             revert Oracle_IncompatibleFeed();
         }
@@ -671,7 +784,8 @@ contract Oracle is HandoverOwnable {
         if (n != 0 && uptimeEpochs[n - 1].from == block.timestamp) {
             uptimeEpochs[n - 1].feed = AggregatorV3Interface(_uptimeFeedAddress);
         } else {
-            uptimeEpochs.push(UptimeEpoch(AggregatorV3Interface(_uptimeFeedAddress), uint64(block.timestamp)));
+            if (n != 0) uptimeEpochs[n - 1].endRoundId = _latestRoundId(uptimeEpochs[n - 1].feed);
+            uptimeEpochs.push(UptimeEpoch(AggregatorV3Interface(_uptimeFeedAddress), uint64(block.timestamp), 0));
         }
         if (restoredAt > sequencerRestoredAt) {
             sequencerRestoredAt = restoredAt;
@@ -785,14 +899,10 @@ contract Oracle is HandoverOwnable {
     }
 
     function _normalizeTo1e18(uint256 price, uint256 feedDecimals) internal pure returns (uint256) {
+        if (feedDecimals > 18) revert Oracle_IncompatibleFeed();
         if (feedDecimals == 18) {
             return price;
         }
-        if (feedDecimals < 18) {
-            return price * (10**(18 - feedDecimals));
-        }
-        uint256 divisor = 10**(feedDecimals - 18);
-        require(divisor != 0, "Oracle: invalid decimals");
-        return price / divisor;
+        return price * (10 ** (18 - feedDecimals));
     }
 }

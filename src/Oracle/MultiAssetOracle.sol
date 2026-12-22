@@ -31,6 +31,7 @@ contract MultiAssetOracle is HandoverOwnable {
     error MarketRegistryNotSet();
     error MarketRegistryInUse();
     error AssetInUse();
+    error DeadlineExpired();
 
     // --- State Variables ---
     /// @notice Mapping from assetId to price in 1e18 format
@@ -99,7 +100,7 @@ contract MultiAssetOracle is HandoverOwnable {
     ///      as CuOracle refuses to transfer from an owner holding the publisher role. Unlike CuOracle, the
     ///      publisher may accept ownership; it then cannot hand the oracle on until it names another
     ///      publisher, which it can do only once no transfer is pending or cooling down.
-    function _requirePublishingSurvivesHandover() internal view override {
+    function _requireHandoverReady() internal view override {
         address p = publisher;
         if (p == address(0)) revert NotPublisher();
         if (p == owner()) revert PublisherIsOwner();
@@ -167,7 +168,13 @@ contract MultiAssetOracle is HandoverOwnable {
     /// @notice Update the price for a registered asset (publisher, or the owner while its levers are live)
     /// @param assetId The asset identifier
     /// @param newPrice New price in 1e18 format (e.g., 3.79e18 for $3.79)
-    function updatePrice(bytes32 assetId, uint256 newPrice) external onlyPublisher assetExists(assetId) {
+    /// @param deadline Latest block.timestamp at which this publication may land
+    function updatePrice(bytes32 assetId, uint256 newPrice, uint256 deadline)
+        external
+        onlyPublisher
+        assetExists(assetId)
+    {
+        if (block.timestamp > deadline) revert DeadlineExpired();
         if (newPrice == 0) revert InvalidPrice();
 
         _notifyPublish(assetId);
@@ -181,7 +188,12 @@ contract MultiAssetOracle is HandoverOwnable {
     /// @notice Batch update prices for multiple assets
     /// @param assetIds Array of asset identifiers
     /// @param newPrices Array of new prices in 1e18 format
-    function batchUpdatePrices(bytes32[] calldata assetIds, uint256[] calldata newPrices) external onlyPublisher {
+    /// @param deadline Latest block.timestamp at which this publication may land
+    function batchUpdatePrices(bytes32[] calldata assetIds, uint256[] calldata newPrices, uint256 deadline)
+        external
+        onlyPublisher
+    {
+        if (block.timestamp > deadline) revert DeadlineExpired();
         require(assetIds.length == newPrices.length, "Length mismatch");
 
         for (uint256 i = 0; i < assetIds.length; i++) {

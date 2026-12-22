@@ -61,12 +61,12 @@ contract AuditFixesPart2Review18Test is Test {
         assertEq(_price(), 97e18, "owner price not published");
         assertEq(cu.ownerAnchorPrices(ASSET), 97e18, "owner reveal did not re-centre");
 
-        // The band now follows the owner's price, so the publisher cannot climb to 102.9
-        _commitAndReveal(publisher, 99.91e18);
-        bytes32 n = _commit(publisher, 102.9e18);
+        // The band now follows the owner's price, so the publisher cannot climb to 100.9
+        _commitAndReveal(publisher, 98.94e18);
+        bytes32 n = _commit(publisher, 100.9e18);
         vm.prank(publisher);
-        vm.expectRevert(abi.encodeWithSelector(CuOracle.PriceMoveTooLarge.selector, 97e18, 102.9e18));
-        cu.updatePrices(ASSET, 102.9e18, n);
+        vm.expectRevert(abi.encodeWithSelector(CuOracle.PriceMoveTooLarge.selector, 97e18, 100.9e18));
+        cu.updatePrices(ASSET, 100.9e18, n);
     }
 
     function test_PublisherCannotRevealAnotherPublishersCommitment() public {

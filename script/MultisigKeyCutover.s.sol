@@ -344,6 +344,9 @@ contract MultisigKeyCutover is CutoverBase {
         // on any difference
         snap = stateSnapshot(c, t);
         if (bytes(c.snapshotPath).length != 0) writeSnapshot(snap, c.snapshotPath);
+        if (bytes(c.handoverPinsPath).length != 0) {
+            writeHandoverPins(collectHandoverPins(c, t), c.handoverPinsPath);
+        }
 
         console.log("Cutover submission complete. The old admin holds no registry/vault role but a frozen default admin.");
         console.log("Every owner lever (upgrades included) is frozen until accepted; transfers cannot be cancelled for 7 days.");

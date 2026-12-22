@@ -25,17 +25,25 @@ contract UpdatableETHOracle is IOracle, IOracleHistory, IIndexSource, HandoverOw
     error InvalidPrice();
     error InvalidAddress();
     error MarketRegistryInUse();
+    error PriceStale();
+    error InvalidMaxAge();
+    error DeadlineExpired();
+
+    uint256 public constant DEFAULT_MAX_AGE = 1 hours;
+    uint256 public constant MAX_MAX_AGE = 30 days;
 
     uint256 public ethPrice; // Price in 1e18 format
+    uint256 public maxAge = DEFAULT_MAX_AGE;
 
     /// @notice The MarketRegistry whose markets read this oracle. MarketRegistry only lists it when this
     ///         names that registry, and updatePrice calls the registry's publish hook first.
     address public marketRegistry;
 
-    /// @dev One price the oracle was set to, and when.
+    /// @dev One price the oracle was set to, when, and until when it stays readable.
     struct PriceUpdate {
         uint256 price;
         uint64 at;
+        uint64 readableUntil;
     }
     /// @dev Every price the oracle was set to, oldest first, so funding settlement can price each
     ///      stretch since its last accrual at the price that was current in it.
@@ -43,6 +51,7 @@ contract UpdatableETHOracle is IOracle, IOracleHistory, IIndexSource, HandoverOw
 
     event PriceUpdated(uint256 indexed newPrice, uint256 timestamp);
     event MarketRegistrySet(address indexed marketRegistry);
+    event MaxAgeUpdated(uint256 newMaxAge);
 
     constructor(uint256 _initialPrice) Ownable(msg.sender) {
         if (_initialPrice == 0) revert InvalidPrice();
@@ -77,7 +86,7 @@ contract UpdatableETHOracle is IOracle, IOracleHistory, IIndexSource, HandoverOw
     ///      as CuOracle refuses to transfer from an owner holding the publisher role. Unlike CuOracle, the
     ///      publisher may accept ownership; it then cannot hand the oracle on until it names another
     ///      publisher, which it can do only once no transfer is pending or cooling down.
-    function _requirePublishingSurvivesHandover() internal view override {
+    function _requireHandoverReady() internal view override {
         address p = publisher;
         if (p == address(0)) revert NotPublisher();
         if (p == owner()) revert PublisherIsOwner();
@@ -89,14 +98,27 @@ contract UpdatableETHOracle is IOracle, IOracleHistory, IIndexSource, HandoverOw
         emit PublisherSet(_publisher);
     }
 
+    /// @notice Updates the maximum age of future published prices (bounded in (0, MAX_MAX_AGE]).
+    function setMaxAge(uint256 _maxAge) external onlyActiveOwner {
+        if (_maxAge == 0 || _maxAge > MAX_MAX_AGE) revert InvalidMaxAge();
+        maxAge = _maxAge;
+        emit MaxAgeUpdated(_maxAge);
+    }
+
+    function _readPrice() internal view returns (uint256) {
+        PriceUpdate storage u = _priceUpdates[_priceUpdates.length - 1];
+        if (block.timestamp > u.readableUntil) revert PriceStale();
+        return u.price;
+    }
+
     /// @inheritdoc IOracle
     function getPrice() external view override returns (uint256) {
-        return ethPrice;
+        return _readPrice();
     }
 
     /// @inheritdoc IOracle
     function getPrice(string memory) external view override returns (uint256) {
-        return ethPrice;
+        return _readPrice();
     }
 
     /// @notice Names the MarketRegistry whose markets read this oracle. It cannot be replaced while one
@@ -114,7 +136,9 @@ contract UpdatableETHOracle is IOracle, IOracleHistory, IIndexSource, HandoverOw
 
     /// @notice Update the ETH price (publisher, or the owner while its levers are live)
     /// @param _newPrice New price in 1e18 format (e.g., 3.79e18 for $3.79)
-    function updatePrice(uint256 _newPrice) external onlyPublisher {
+    /// @param deadline Latest block.timestamp at which this publication may land
+    function updatePrice(uint256 _newPrice, uint256 deadline) external onlyPublisher {
+        if (block.timestamp > deadline) revert DeadlineExpired();
         if (_newPrice == 0) revert InvalidPrice();
         // The markets reading this oracle accrue funding up to now at the price being replaced
         address registry = marketRegistry;
@@ -135,20 +159,22 @@ contract UpdatableETHOracle is IOracle, IOracleHistory, IIndexSource, HandoverOw
     }
 
     /// @inheritdoc IOracleHistory
-    /// @dev The price has no staleness bound, so it stays readable until the next update.
+    /// @dev Returns the immutable readableUntil deadline recorded when this update was published.
     function priceUpdateAt(uint256 i) external view override returns (uint256 at, uint256 price, uint256 readableUntil) {
         PriceUpdate storage u = _priceUpdates[i];
-        return (u.at, u.price, type(uint256).max);
+        return (u.at, u.price, u.readableUntil);
     }
 
     /// @dev Lists a price. A second one in the same second replaces the first, which no reader could
     ///      see, so each listed price was current from its own second on.
     function _recordPriceUpdate(uint256 price) internal {
+        uint64 until = uint64(block.timestamp + maxAge);
         uint256 n = _priceUpdates.length;
         if (n > 0 && _priceUpdates[n - 1].at == block.timestamp) {
             _priceUpdates[n - 1].price = price;
+            _priceUpdates[n - 1].readableUntil = until;
         } else {
-            _priceUpdates.push(PriceUpdate(price, uint64(block.timestamp)));
+            _priceUpdates.push(PriceUpdate(price, uint64(block.timestamp), until));
         }
     }
 

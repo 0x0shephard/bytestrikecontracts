@@ -236,6 +236,7 @@ abstract contract CutoverFixture is BaseTest {
         // Likewise an index oracle hands over only with a publisher other than its owner
         multiOracle.setPublisher(legacyPub);
         updatableOracle.setPublisher(legacyPub);
+        updatableOracle.setMaxAge(30 days);
         // and an accepted anchor publisher other than the owner and the publisher it needs, to move the
         // band while the owner is frozen
         cuOracle.setAnchorPublisher(makeAddr("legacyAnchorPublisher"));
@@ -252,6 +253,11 @@ abstract contract CutoverFixture is BaseTest {
         marketRegistry.grantRole(marketRegistry.PARAM_ADMIN_ROLE(), deployer);
         marketRegistry.grantRole(marketRegistry.PAUSE_GUARDIAN_ROLE(), deployer);
         vault.grantRole(vault.VAULT_ADMIN_ROLE(), deployer);
+        // Revoke retiring admin's operational roles before starting default admin transfer (SW-50)
+        marketRegistry.revokeRole(marketRegistry.MARKET_ADMIN_ROLE(), admin);
+        marketRegistry.revokeRole(marketRegistry.PARAM_ADMIN_ROLE(), admin);
+        marketRegistry.revokeRole(marketRegistry.PAUSE_GUARDIAN_ROLE(), admin);
+        vault.revokeRole(vault.VAULT_ADMIN_ROLE(), admin);
         marketRegistry.beginDefaultAdminTransfer(deployer);
         vault.beginDefaultAdminTransfer(deployer);
         vm.stopPrank();
@@ -262,9 +268,10 @@ abstract contract CutoverFixture is BaseTest {
         for (uint256 i = 0; i < oracles.length; i++) IOwnable2StepT(oracles[i]).acceptOwnership();
         marketRegistry.acceptDefaultAdminTransfer();
         vault.acceptDefaultAdminTransfer();
-        marketRegistry.revokeRole(marketRegistry.MARKET_ADMIN_ROLE(), admin);
-        vault.revokeRole(vault.VAULT_ADMIN_ROLE(), admin);
         vm.stopPrank();
+        // Refresh UpdatableETHOracle after delay warp so it stays fresh for cutover checks
+        vm.prank(legacyPub);
+        updatableOracle.updatePrice(INITIAL_ETH_PRICE, block.timestamp);
         // The cutover's first step: the retiring key nominates ORACLE_ANCHOR_PUBLISHER as anchor publisher
         // on every CuOracle (MultisigKeyCutover.nominate) and it accepts
         _nominateAndAcceptAnchorPublisher(anchorMs);

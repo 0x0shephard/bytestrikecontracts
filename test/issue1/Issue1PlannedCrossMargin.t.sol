@@ -529,6 +529,7 @@ contract Issue1PlannedCrossMarginTest is Issue1PlannedBase {
         publisher = makeAddr("publisher");
         gpu = new MockERC20("H100 GPU", "H100", 18);
         cuB = new CuOracle(admin, 1);
+        cuB.updateMaxPriceMoveBps(300);
         cuB.registerAsset(ASSET_B);
         cuB.setMarketRegistry(address(marketRegistry));
         cuB.grantRole(publisher);
