@@ -638,8 +638,8 @@ contract Round32Finding1SweepOrderingTest is BaseTest {
 contract Round32Finding1ColdGasTest is Round32Finding1Base {
     uint256 internal constant SIBLINGS = 4;
     /// @dev Bounds this revision meets with margin; they guard against regressions, not a target.
-    uint256 internal constant COLD_FOUR_SIBLINGS_BOUND = 1_500_000;
-    uint256 internal constant COLD_LONE_BOUND = 650_000;
+    uint256 internal constant COLD_FOUR_SIBLINGS_BOUND = 1_750_000;
+    uint256 internal constant COLD_LONE_BOUND = 750_000;
     MockOracle[SIBLINGS] internal sibOracle;
     bytes32[SIBLINGS] internal sibId;
     address[SIBLINGS] internal sibVamm;

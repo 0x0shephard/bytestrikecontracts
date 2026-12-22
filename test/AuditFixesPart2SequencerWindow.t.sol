@@ -82,9 +82,11 @@ contract AuditFixesPart2SequencerWindowTest is BaseTest {
         assertTrue(clearingHouse.getPosition(alice, ETH_PERP).size < 10e18);
     }
 
-    /// @notice An oracle without an uptime feed leaves liquidation unchanged.
+    /// @notice An oracle without an uptime feed leaves liquidation unchanged when replacing a live oracle.
     function test_Finding25_NoUptimeFeedNoWindow() public {
-        // An oracle that never had an uptime feed (removing one that blocks prices starts the window).
+        // Move past the old oracle's grace period + reaction window so replacing it does not end an active outage
+        // (ending an active outage via setOracle intentionally triggers DR-L007's quoteOracleRestoredAt window).
+        vm.warp(restartAt + quoteOracle.SEQUENCER_GRACE_PERIOD() + clearingHouse.LIQUIDATION_REACTION_WINDOW() + 1);
         vm.startPrank(admin);
         quoteOracle = new Oracle();
         quoteOracle.setPriceFeed("USDC", address(new SequencerTestFeed(1e8)));

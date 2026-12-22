@@ -572,12 +572,14 @@ contract Oracle is HandoverOwnable {
         (Round memory round, bool ok) = _loadInitialRound(feed, epoch.endRoundId);
         if (!ok) return (0, 0, false);
         uint16 rPhase = uint16(round.id >> 64);
-        uint16 maxObs = feedMaxObservedPhase[address(feed)];
-        if (maxObs != 0 && rPhase > maxObs) return (0, 0, false);
-        uint256 obsAt = feedPhaseObservedAt[address(feed)][rPhase];
-        if (obsAt != 0) {
-            if (obsAt >= hi) return (0, 0, false);
-            if (obsAt > lo) lo = obsAt;
+        if (rPhase != 0) {
+            uint16 maxObs = feedMaxObservedPhase[address(feed)];
+            if (maxObs != 0 && rPhase > maxObs) return (0, 0, false);
+            uint256 obsAt = feedPhaseObservedAt[address(feed)][rPhase];
+            if (obsAt != 0) {
+                if (obsAt >= hi) return (0, 0, false);
+                if (obsAt > lo) lo = obsAt;
+            }
         }
 
         // (cursor, hi] is classified; `readable` is the readability of the oldest round seen and

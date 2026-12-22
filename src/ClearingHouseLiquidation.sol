@@ -114,7 +114,7 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
             (tradeSize, amountLimit, capped) =
                 _liquidationFill(marketId, m.vamm, closingLong, size, amountLimit, riskPrice);
             if (!capped && uint256(tradeSize) < absSizeBefore) {
-                if (effectiveMarginBefore <= 0) revert MustLiquidateMore();
+                if (effectiveMarginBefore <= 0 && _vaultBalance(account, m.quoteToken) == 0) revert MustLiquidateMore();
                 uint256 minSize = marketRiskParams[marketId].minPositionSize;
                 if (
                     (minSize != 0 && uint256(tradeSize) < minSize) || tradeSize <= 1
@@ -179,7 +179,10 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
             uint256 absSizeAfter = uint256(position.size > 0 ? position.size : -position.size);
             (, int256 marginAfter) = _settledMargin(account, marketId);
             (int256 effectiveMarginAfter,) = _marginAt(position, marketId, marginAfter, _getRiskPrice(m));
-            if ((effectiveMarginAfter + 1) * int256(absSizeBefore) < effectiveMarginBefore * int256(absSizeAfter)) {
+            if (
+                (effectiveMarginAfter + 1) * int256(absSizeBefore) < effectiveMarginBefore * int256(absSizeAfter)
+                    || (effectiveMarginAfter <= 0 && _vaultBalance(account, m.quoteToken) == 0)
+            ) {
                 revert MustLiquidateMore();
             }
         }
