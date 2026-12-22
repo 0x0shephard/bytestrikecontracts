@@ -217,9 +217,9 @@ library Calculations {
             prod1 := sub(sub(mm, prod0), lt(mm, prod0))
         }
         if (prod1 < d) {
-            uint256 q = roundUp ? mulDivRoundingUp(a, b, d) : mulDiv(a, b, d);
+            uint256 q = mulDiv(a, b, d);
             uint256 r = sqrt(q);
-            if (roundUp && r * r < q) {
+            if (roundUp && (r * r < q || mulmod(a, b, d) != 0)) {
                 unchecked { r += 1; }
             }
             return r;

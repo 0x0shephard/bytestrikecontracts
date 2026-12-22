@@ -1255,10 +1255,6 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
         bool anyOI;
         for (uint256 i = 0; i < ids.length; i++) {
             bytes32 id = ids[i];
-            if (_fundingState[id].potImpaired && fundingPot[id] != 0) {
-                fundingSurplus[id] += fundingPot[id];
-                fundingPot[id] = 0;
-            }
             if (fundingPot[id] == 0) {
                 _delegate(abi.encodeWithSignature("rollFundingEpoch(bytes32)", id));
             }

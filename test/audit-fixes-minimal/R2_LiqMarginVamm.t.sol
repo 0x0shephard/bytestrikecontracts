@@ -337,9 +337,9 @@ contract R2_LiqMarginVammTest is BaseTest {
         m1BackedAfter = Calculations.mulDiv(m1After, valAfter, resAfter);
 
         (uint256 locked,) = clearingHouse.marginLocks(alice, ETH_PERP);
-        assertEq(locked, 100e18, "lock matches deposited live value");
-        assertEq(m1After, m1Before + 100e18, "nominal margin addition capped at min(parGrown, nonDiluting)");
-        assertGt(m1BackedAfter, m1BackedBefore, "backed margin increased");
+        assertEq(locked, 200e18, "non-diluting nominal lock equals par-at-1 cap (200e18)");
+        assertEq(m1After, m1Before + 200e18, "nominal margin addition preserves full $100 backed value without sibling dilution");
+        assertGe(m1BackedAfter - m1BackedBefore, 99e18, "full $100 live value backs target position under 50% depeg");
     }
 
     // -------------------------------------------------------------------------
@@ -1148,6 +1148,10 @@ contract R2_LiqMarginVammTest is BaseTest {
         );
         assertLe(calc.sqrtRatio(1e40, 1e40, 1, false), 1e40, "sqrtRatio large floor <= exact");
         assertGe(calc.sqrtRatio(1e40, 1e40, 1, true), 1e40, "sqrtRatio large ceil >= exact");
+        // R1-P2-B: [2^256 - 1, 2^256) boundary where mulDivRoundingUp would overflow but ceil(sqrt) == 2^128 fits
+        uint256 maxU = type(uint256).max;
+        assertEq(calc.sqrtRatio(maxU - 1, maxU - 1, maxU - 2, true), uint256(1) << 128, "sqrtRatio [2^256-1, 2^256) ceil");
+        assertEq(calc.sqrtRatio(maxU - 1, maxU - 1, maxU - 2, false), (uint256(1) << 128) - 1, "sqrtRatio [2^256-1, 2^256) floor");
         assertEq(
             calc.sqrtRatio(type(uint256).max, type(uint256).max, 1, true),
             type(uint256).max,

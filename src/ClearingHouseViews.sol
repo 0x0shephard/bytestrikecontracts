@@ -785,7 +785,6 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
                             if (_fundingState[ids[i]].protectedPotUnits > p - c) {
                                 _fundingState[ids[i]].protectedPotUnits = p - c;
                             }
-                            if (p > c) _fundingState[ids[i]].potImpaired = true;
                         }
                         if (fundingPot[ids[i]] == 0) {
                             _rollFundingEpoch(ids[i]);
@@ -812,9 +811,8 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
                 }
                 emit IClearingHouse.FundingPotMoved(marketId, account, int256(potCredit), 0);
             }
-            if (uncovered != 0) {
-                if (fundingPot[marketId] == 0) _rollFundingEpoch(marketId);
-                else _fundingState[marketId].potImpaired = true;
+            if (uncovered != 0 && fundingPot[marketId] == 0) {
+                _rollFundingEpoch(marketId);
             }
         } else {
             st.uncovered += uncovered;

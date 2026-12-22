@@ -1271,6 +1271,7 @@ contract R2_PeripheralsOraclesTest is BaseTest {
         vm.warp(tStart);
 
         address pub = makeAddr("cl55Publisher");
+        address pub2 = makeAddr("cl55Publisher2");
         address anchor = makeAddr("cl55Anchor");
         uint256 maxAge = 3600; // handoverPriceBound() = 1800s
 
@@ -1278,6 +1279,7 @@ contract R2_PeripheralsOraclesTest is BaseTest {
         CuOracle cu = new CuOracle(admin, 1);
         cu.registerAsset(CL55_ASSET);
         cu.grantRole(pub);
+        cu.grantRole(pub2);
         cu.setAnchorPublisher(anchor);
         cu.setMarketRegistry(address(marketRegistry));
         vm.stopPrank();
@@ -1355,6 +1357,39 @@ contract R2_PeripheralsOraclesTest is BaseTest {
         assertEq(latest.lastUpdatedAt, pubCommitTs, "fresh publisher timestamp preserved");
         assertEq(adapter.priceUpdateCount(), histCountBefore, "no stale history entry recorded");
         assertFalse(cu.publisherSuspended(pub, CL55_ASSET), "no anchor-slot lockout from unpublished stale reveal");
+
+        // R1-P2-A: Stale regular-publisher reveal (!publish) must NOT overwrite _lastPublisherPrices
+        // or block the anchor publisher from refreshing its own live price within handover.
+        vm.warp(tCommit + 1810);
+        bytes32 stalePubNonce = bytes32(uint256(4));
+        // Publisher2 commits $100.50 before anchor commits & reveals $102.00 (within 2% full band)
+        vm.prank(pub2);
+        cu.commitPrice(CL55_ASSET, keccak256(abi.encodePacked(uint256(100.5e18), stalePubNonce)));
+        vm.warp(tCommit + 1812);
+        bytes32 anchorMoveNonce = bytes32(uint256(5));
+        vm.prank(anchor);
+        cu.commitPrice(CL55_ASSET, keccak256(abi.encodePacked(uint256(102e18), anchorMoveNonce)));
+        vm.warp(tCommit + 1814);
+        vm.prank(anchor);
+        cu.updatePrices(CL55_ASSET, 102e18, anchorMoveNonce);
+        assertEq(cu.getLatestPrice(CL55_ASSET).price, 102e18, "anchor published $102");
+
+        // Publisher2 reveals stale $100.50 commit (commitTime < anchor commitTime -> !publish):
+        // must clear slot without pinning half-band reference to $100.50
+        vm.warp(tCommit + 1815);
+        vm.prank(pub2);
+        cu.updatePrices(CL55_ASSET, 100.5e18, stalePubNonce);
+        assertEq(cu.getLatestPrice(CL55_ASSET).price, 102e18, "stale publisher reveal did not overwrite $102");
+
+        // Anchor can immediately refresh $102 (would have reverted PriceMoveTooLarge if $100.50 pinned half-band!)
+        vm.warp(tCommit + 1816);
+        bytes32 anchorRefreshNonce = bytes32(uint256(6));
+        vm.prank(anchor);
+        cu.commitPrice(CL55_ASSET, keccak256(abi.encodePacked(uint256(102e18), anchorRefreshNonce)));
+        vm.warp(tCommit + 1818);
+        vm.prank(anchor);
+        cu.updatePrices(CL55_ASSET, 102e18, anchorRefreshNonce);
+        assertEq(cu.getLatestPrice(CL55_ASSET).price, 102e18, "anchor refresh at $102 succeeded cleanly");
     }
 
     function _cuReveal(CuOracle cu, address who, bytes32 assetId, uint256 px, bytes32 nonce) internal {

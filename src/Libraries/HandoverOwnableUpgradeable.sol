@@ -8,6 +8,7 @@ import {Ownable2StepUpgradeable} from "@openzeppelin/contracts-upgradeable/acces
 ///         freezes while an ownership transfer is pending.
 /// @dev Same rules as HandoverOwnable: between transferOwnership and acceptOwnership every function
 ///      gated by onlyActiveOwner (and _authorizeUpgrade) reverts, so what the new owner accepts is what
+///      was verified when the transfer started.
 ///      A mistyped transfer can be taken back at once (to zero or the current owner), but the levers
 ///      then stay frozen for HANDOVER_CANCEL_DELAY from the cancellation, whoever owns the proxy by
 ///      then, unless the address that accepts is the one whose transfer was taken back (then the

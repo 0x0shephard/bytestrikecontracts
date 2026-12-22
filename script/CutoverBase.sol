@@ -312,8 +312,8 @@ abstract contract CutoverBase is Script {
         /// @dev The state MultisigKeyCutover recorded when it started the handovers. Required by
         ///      AcceptMultisigOwnership and VerifyProtocolKeyState, which fail on any difference.
         Snapshot snapshot;
-        /// @dev Optional path for separate handover-instance pins (nonces & admin schedules), written
-        ///      by MultisigKeyCutover and verified by AcceptMultisigOwnership without mutating `snapshot`.
+        /// @dev Path for separate handover-instance pins (nonces & admin schedules), written by
+        ///      MultisigKeyCutover.recordHandoverPins and required by AcceptMultisigOwnership.run().
         string handoverPinsPath;
         HandoverPin[] handoverPins;
         /// @dev The audited build every proxy and ClearingHouse module must run, by address and code
@@ -1432,6 +1432,7 @@ abstract contract CutoverBase is Script {
 
     function _ownablePin(address target) private view returns (HandoverPin memory p) {
         p.target = target;
+        if (ICutoverPendingOwner(target).pendingOwner() == address(0)) return p;
         p.nonce = ICutoverHandover(target).handoverNonce();
     }
 

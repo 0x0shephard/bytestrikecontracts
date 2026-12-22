@@ -1433,4 +1433,87 @@ contract R2_WipeoutFundingTest is BaseTest {
         fund.setFeeRouter(address(router), false);
         assertFalse(fund.isRouter(address(router)), "retired router revoked cleanly");
     }
+
+    // =========================================================================
+    // Stage 4 R1: Surviving nonzero pot preserved on reopen & duplicate wipeout
+    //             epoch rolls skipped
+    // =========================================================================
+
+    function test_R2_R1_SurvivingPotNotConfiscatedAndDuplicateEpochRollSkipped() public {
+        (MockOracle o2, vAMM v2) = _deployExtraUsdcMarket(BTC_PERP);
+        address carol = makeAddr("carol");
+
+        // Open balanced positions on ETH_PERP and BTC_PERP (carol is BTC_PERP receiver, alice/bob on ETH_PERP)
+        fundAndDeposit(alice, 5_000 * USDC_UNIT);
+        fundAndDeposit(bob, 5_000 * USDC_UNIT);
+        fundAndDeposit(carol, 5_000 * USDC_UNIT);
+        vm.prank(alice);
+        clearingHouse.openPosition(ETH_PERP, true, 1e18, 0, block.timestamp);
+        vm.prank(bob);
+        clearingHouse.openPosition(ETH_PERP, false, 1e18, 0, block.timestamp);
+        vm.prank(carol);
+        clearingHouse.openPosition(BTC_PERP, true, 1e18, 0, block.timestamp);
+        vm.prank(bob);
+        clearingHouse.openPosition(BTC_PERP, false, 1e18, 0, block.timestamp);
+
+        // Fund BTC_PERP pot from bob -> carol (1h funding cap = 25 USDC on 1 ETH at $600 spread)
+        o2.setPrice(2_600e18);
+        skipTime(1 hours);
+        clearingHouse.settleFunding(BTC_PERP, bob);
+        uint256 btcPotBefore = clearingHouse.fundingPot(BTC_PERP);
+        assertGt(btcPotBefore, 20 * USDC_UNIT, "BTC_PERP has surviving pot");
+
+        // Carol keeps her position until after funding settles? Even simpler: carol opens -> funding accrues ->
+        // bob pays pot -> carol closes before wipeout? No, closing settles! Keep carol's claim unfunded?
+        // Actually, keep BTC_PERP pot funded (25 USDC) and trigger wipeout; then carol stays open and covers hole,
+        // OR reopen with zero OI after bob/alice close on ETH_PERP while carol's funding pot survives partial cut!
+        // Here: simulate a partial Step-4 cut by reducing BTC_PERP pot slightly? Better: just keep bob's 25 USDC
+        // in fundingPot while alice & bob liquidate on ETH_PERP, and cover wipeout hole so reopen runs with carol open!
+        uint256 liab = vault.totalBalances(address(usdc));
+        vm.prank(address(clearingHouse));
+        vault.socializeLoss(address(usdc), liab);
+        assertTrue(vault.wipedOut(address(usdc)));
+
+        // Liquidate ETH_PERP positions (bob & alice); carol stays open on BTC_PERP (unsettled, pot untouched!)
+        vm.prank(liquidator);
+        clearingHouse.liquidate(alice, ETH_PERP, 1e18, 0);
+        vm.roll(block.number + 1);
+        vm.prank(liquidator);
+        clearingHouse.liquidate(bob, ETH_PERP, 1e18, 0);
+
+        uint256 btcPotBeforeReopen = clearingHouse.fundingPot(BTC_PERP);
+        assertGt(btcPotBeforeReopen, 20 * USDC_UNIT, "BTC_PERP still holds surviving pot before reopen");
+        uint256 btcSurplusBefore = clearingHouse.fundingSurplus(BTC_PERP);
+
+        // Admin reopens deposits while BTC_PERP has surviving pot: pot MUST stay in fundingPot, NOT fundingSurplus!
+        vm.prank(admin);
+        vault.setPause(address(usdc), false, false);
+        assertEq(clearingHouse.fundingPot(BTC_PERP), btcPotBeforeReopen, "surviving nonzero fundingPot preserved on reopen");
+        assertEq(clearingHouse.fundingSurplus(BTC_PERP), btcSurplusBefore, "surviving pot NOT confiscated to fundingSurplus");
+
+        // Carol settles after reopen and collects her surviving pot!
+        clearingHouse.settleFunding(BTC_PERP, carol);
+        assertGt(vault.balanceOf(carol, address(usdc)), 20 * USDC_UNIT, "carol collected preserved pot after reopen");
+
+        // Verify duplicate empty-pot wipeout rolls on ETH_PERP skip redundant epoch increments
+        bytes32 ethEpochSlot = keccak256(abi.encode(ETH_PERP, uint256(35)));
+        uint256 epAfterFirst = uint256(vm.load(address(clearingHouse), ethEpochSlot));
+        assertEq(epAfterFirst, 1, "first empty-pot roll advances epoch 0 -> 1");
+
+        // Re-enter wipeout with identical vAMM indices and reopen -> epoch stays 1 (no duplicate roll)
+        o2.setPrice(v2.getMarkPrice());
+        vm.roll(block.number + 1);
+        vm.prank(liquidator);
+        clearingHouse.liquidate(carol, BTC_PERP, 1e18, 0);
+        vm.roll(block.number + 1);
+        vm.prank(liquidator);
+        clearingHouse.liquidate(bob, BTC_PERP, 1e18, 0);
+        fundAndDeposit(alice, 1_000 * USDC_UNIT);
+        liab = vault.totalBalances(address(usdc));
+        vm.prank(address(clearingHouse));
+        vault.socializeLoss(address(usdc), liab);
+        vm.prank(admin);
+        vault.setPause(address(usdc), false, false);
+        assertEq(uint256(vm.load(address(clearingHouse), ethEpochSlot)), epAfterFirst, "duplicate empty-pot roll skipped");
+    }
 }

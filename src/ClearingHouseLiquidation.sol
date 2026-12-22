@@ -420,12 +420,8 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
         uint256 cut = r > target ? r - target : 0;
         if (cut > ownBudget) cut = ownBudget;
         if (cut == 0) return;
-        uint256 remBal = balance > owed ? balance - owed : 0;
-        uint256 remVal = remBal == 0 ? 0 : _quoteValueX18(quoteToken, remBal);
-        uint256 rAfter = r > cut ? r - cut : 0;
-        uint256 freeAfterVal = remVal > rAfter ? remVal - rAfter : 0;
-        uint256 keepU = _unitsWorth(quoteToken, remVal > freeAfterVal ? remVal - freeAfterVal : 0);
-        uint256 freeAfterU = remBal > keepU ? remBal - keepU : 0;
+        uint256 freeAfterU = _freeUnitsAbove(balance, quoteToken, r > cut ? r - cut : 0);
+        freeAfterU = freeAfterU > owed ? freeAfterU - owed : 0;
         (uint256 kFit,) = _fitDebit(account, quoteToken, keeperUnits, freeAfterU < roomAbove ? freeAfterU : roomAbove);
         if (kFit != 0) _reduceMargin(account, marketId, position, cut);
     }
@@ -466,10 +462,10 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
         uint256 v0 = balanceBefore == 0 ? 0 : _quoteValueX18(m.quoteToken, balanceBefore);
         uint256 v1 = balAfter == 0 ? 0 : _quoteValueX18(m.quoteToken, balAfter);
         uint256 dV = v1 > v0 ? v1 - v0 : 0;
-        uint256 parGrown = _quoteValueX18(m.quoteToken, grown);
         if (v0 == 0 || v0 >= r0) {
             valueX18 = dV;
         } else {
+            uint256 parGrown = _parAtOne(m.quoteToken, grown);
             uint256 nonDiluting = Calculations.mulDiv(dV, r0, v0);
             valueX18 = parGrown < nonDiluting ? parGrown : nonDiluting;
         }
@@ -506,13 +502,17 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
         lock.size = absSize;
     }
 
+    function _parAtOne(address quoteToken, uint256 units) internal view returns (uint256) {
+        ICollateralVault.CollateralConfig memory cfg = _vaultConfig(quoteToken);
+        return Calculations.mulDiv(
+            Calculations.mulDiv(units, 1e18, cfg.baseUnit), BPS_DENOMINATOR - cfg.haircutBps, BPS_DENOMINATOR
+        );
+    }
+
     function _rebaseMargins(address account, address quoteToken, uint256 balanceBefore) internal {
         uint256 reserved = _reservedMarginForToken(account, quoteToken);
         if (reserved == 0) return;
-        ICollateralVault.CollateralConfig memory cfg = _vaultConfig(quoteToken);
-        uint256 parValue = Calculations.mulDiv(
-            Calculations.mulDiv(balanceBefore, 1e18, cfg.baseUnit), BPS_DENOMINATOR - cfg.haircutBps, BPS_DENOMINATOR
-        );
+        uint256 parValue = _parAtOne(quoteToken, balanceBefore);
         if (parValue >= reserved) return;
         bytes32[] memory markets = _userActiveMarkets[account];
         uint256 newReserved;

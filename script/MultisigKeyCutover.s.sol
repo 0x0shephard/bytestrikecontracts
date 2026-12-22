@@ -365,13 +365,27 @@ contract MultisigKeyCutover is CutoverBase {
         Targets memory t = cutoverTargets(c);
         requireConsistent(c, t);
         pins = collectHandoverPins(c, t);
+        uint256 n;
         for (uint256 i = 0; i < pins.length; i++) {
+            address target = pins[i].target;
             if (pins[i].isAdmin) {
+                if (pins[i].pendingAdmin == address(0) && IDefaultAdminRules(target).defaultAdmin() == c.mainAdmin) {
+                    continue;
+                }
                 require(pins[i].pendingAdmin != address(0) && pins[i].schedule != 0, "admin handover not pending");
             } else {
+                address owner_ = IOwnableDirect(target).owner();
+                address pending = ICutoverPendingOwner(target).pendingOwner();
+                if (pending == address(0) && (owner_ == c.mainAdmin || owner_ == c.oracleAdmin)) {
+                    continue;
+                }
                 require(pins[i].nonce != 0, "ownable handover nonce zero");
-                require(ICutoverPendingOwner(pins[i].target).pendingOwner() != address(0), "ownable handover not pending");
+                require(pending != address(0), "ownable handover not pending");
             }
+            pins[n++] = pins[i];
+        }
+        assembly {
+            mstore(pins, n)
         }
         if (bytes(c.handoverPinsPath).length != 0) {
             writeHandoverPins(pins, c.handoverPinsPath);

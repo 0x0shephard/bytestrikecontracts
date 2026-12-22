@@ -316,23 +316,11 @@ contract InvariantHandler is Test {
             ch.coverWipeoutHole(tk, needed);
             _post(K_OTHER, address(0), address(0));
         }
-        uint256[3] memory potBefore;
-        for (uint256 m = 0; m < 3; m++) potBefore[m] = ch.fundingPot(ids[m]);
         uint256 claimsBefore = vault.totalBalances(tk) + P + S;
         _pre();
         vm.prank(admin);
         vault.setPause(tk, false, cfg.withdrawPaused);
-        // Sync ghost pots for any impaired pot moved into fundingSurplus during pokeQuoteMarkets,
-        // and adjust E baseline for zero-OI excess booked into fundingSurplus[ids[0]] on reopen.
-        for (uint256 m = 0; m < 3; m++) {
-            if (mTok[m] != t) continue;
-            uint256 potAfter = ch.fundingPot(ids[m]);
-            if (potAfter < potBefore[m]) {
-                uint256 moved = potBefore[m] - potAfter;
-                gPot[m] -= int256(moved);
-                gCut[m] += moved;
-            }
-        }
+        // Adjust E baseline for zero-OI excess booked into fundingSurplus[ids[0]] on reopen.
         (uint256 P2, uint256 S2) = _potsSurplus(t);
         uint256 claimsAfter = vault.totalBalances(tk) + P2 + S2;
         if (claimsAfter > claimsBefore) {

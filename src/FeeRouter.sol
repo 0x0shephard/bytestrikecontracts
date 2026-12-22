@@ -100,8 +100,8 @@ contract FeeRouter is IFeeRouter, IBudgetedSender, HandoverOwnable {
 	}
 
 	/// @dev Splits `amount` (capped at the router's balance) using per-ledger numerator carry and sends
-	///      the fund's share via BudgetedTransfer.sendWithin bounded strictly by `actualAmount`, so
-	///      prior accumulated treasury reserves are never drained by sender-side surcharges.
+	///      the fund's share via BudgetedTransfer.sendWithinEx bounded by `min(actualBalance, actualAmount + owed)`,
+	///      so prior accumulated treasury reserves are never drained by sender-side surcharges.
 	///      Emits actual balance increase (`actualAmount - loss`) as `toTreasury`.
 	function _route(uint256 amount, bool isLiq) internal {
 		IERC20 token = IERC20(quoteToken);

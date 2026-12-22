@@ -529,9 +529,9 @@ contract CuOracle is HandoverOwnable {
         }
 
         // Only publish if this commit is at least as recent as the latest published commit; a stale
-        // cross-slot reveal (commitTime < prevTime) still clears its slot (and updates publisher
-        // half-band state on a non-suspended publisher reveal) without overwriting live price,
-        // reference price, history, or handover anchor step state.
+        // cross-slot reveal (commitTime < prevTime) only clears its commitment slot and advances its
+        // slot commit-time watermark without mutating live price, history, anchor state, or half-band
+        // publisher reference.
         bool publish = commitTime >= prevTime;
         if (anchorSlot) {
             if (publish) _checkHandoverAnchorStep(_assetId, _price);
@@ -539,18 +539,18 @@ contract CuOracle is HandoverOwnable {
             delete _anchorCommits[_assetId].committedAt;
             if (commitTime > _lastAnchorCommitTime[_assetId]) _lastAnchorCommitTime[_assetId] = commitTime;
         } else {
-            if (senderSetsAnchor) {
-                if (publish) {
+            if (publish) {
+                if (senderSetsAnchor) {
                     ownerAnchorPrices[_assetId] = _price;
                     anchorMovedAt[_assetId] = block.timestamp;
                     delete _lastPublisherPrices[_assetId];
-                }
-            } else {
-                _checkPriceMove(latestPrices[_assetId].price, _price, maxPriceMoveBps);
-                _checkPriceMove(ownerAnchorPrices[_assetId], _price, maxPriceMoveBps);
-                // A suspended publisher's reveal (once its lockout lapsed) leaves the half-band reference alone
-                if (!_suspendedInWindow(msg.sender)) {
-                    _lastPublisherPrices[_assetId] = PublisherPrice(_price, block.timestamp, msg.sender);
+                } else {
+                    _checkPriceMove(latestPrices[_assetId].price, _price, maxPriceMoveBps);
+                    _checkPriceMove(ownerAnchorPrices[_assetId], _price, maxPriceMoveBps);
+                    // A suspended publisher's reveal (once its lockout lapsed) leaves the half-band reference alone
+                    if (!_suspendedInWindow(msg.sender)) {
+                        _lastPublisherPrices[_assetId] = PublisherPrice(_price, block.timestamp, msg.sender);
+                    }
                 }
             }
             delete priceCommits[_assetId];

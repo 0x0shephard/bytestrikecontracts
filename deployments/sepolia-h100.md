@@ -98,7 +98,7 @@ Scripts:
 - `script/DeploySepoliaH100.s.sol` — Phases 1–4 (tokens, oracles, core, market, commit).
 - `script/SeedAndUnpauseH100.s.sol` — Phase 5 (reveal + seed long/short + unpause).
 
-Required env vars (sign with `--account <keystore>` / `--ledger` rather than storing a raw deployer private key in `.env`):
+Required env vars (sign deployer broadcasts with `--account <keystore>` / `--ledger` rather than storing a raw deployer private key in `.env`; Phase 5 still reads the two non-privileged seed-wallet keys `SEED_LONG_PK` and `SEED_SHORT_PK`):
 
 ```
 SEPOLIA_RPC_URL=<provider RPC>
@@ -106,6 +106,8 @@ ETHERSCAN_API_KEY=<for verification>
 TREASURY_ADDR=<fee treasury>
 SEED_LONG_ADDR=<seed long address>
 SEED_SHORT_ADDR=<seed short address>
+SEED_LONG_PK=<non-privileged seed long private key, Phase 5 only>
+SEED_SHORT_PK=<non-privileged seed short private key, Phase 5 only>
 H100_NONCE=<openssl rand -hex 32, prefixed 0x>
 ```
 
@@ -113,15 +115,17 @@ Run:
 
 ```bash
 forge script script/DeploySepoliaH100.s.sol \
-  --rpc-url $SEPOLIA_RPC_URL --broadcast --slow
+  --rpc-url $SEPOLIA_RPC_URL --account $DEPLOYER_KEYSTORE --broadcast --slow
 
 # wait ≥ 1 block (Sepolia: ~12-15 s) for CuOracle minCommitRevealDelay
 
 forge script script/SeedAndUnpauseH100.s.sol \
-  --rpc-url $SEPOLIA_RPC_URL --broadcast --slow
+  --rpc-url $SEPOLIA_RPC_URL --account $DEPLOYER_KEYSTORE --broadcast --slow
 ```
 
-## Smoke trade for any user
+## Smoke trade for any user (HEAD ClearingHouse ABI)
+
+> Note: On the historical deployment commit (`9e6477430c98`), `openPosition` took 4 arguments (no `deadline`) and allowed `addMargin` before opening. Against current `HEAD`, `openPosition` requires a `deadline` (5 arguments) and `addMargin` requires an already-open position (`openPosition` first, optional `addMargin` after):
 
 ```bash
 USDC=0x947Cc17D8CbC0Fc1E64de138eE4947d3AF9C26EE
@@ -129,19 +133,20 @@ VAULT=0x44345dFCD97973329A88aaE8c1432ea90525Ed13
 CH=0xDf4DDD4019097B335dD507f916984A1A53E40a0d
 H100_PERP=0x2bc0c3f3ef82289c7da8a9335c83ea4f2b5b8bd62b67c4f4e0dba00b304c2937
 
-cast send --rpc-url $SEPOLIA_RPC_URL --private-key $YOUR_PK \
+cast send --rpc-url $SEPOLIA_RPC_URL --account $YOUR_KEYSTORE \
   $USDC "mint(address,uint256)" $YOUR_ADDR 1000000000   # 1000 USDC
 
-cast send --rpc-url $SEPOLIA_RPC_URL --private-key $YOUR_PK \
+cast send --rpc-url $SEPOLIA_RPC_URL --account $YOUR_KEYSTORE \
   $USDC "approve(address,uint256)" $VAULT 1000000000
 
-cast send --rpc-url $SEPOLIA_RPC_URL --private-key $YOUR_PK \
+cast send --rpc-url $SEPOLIA_RPC_URL --account $YOUR_KEYSTORE \
   $CH "deposit(address,uint256)" $USDC 1000000000
-
-cast send --rpc-url $SEPOLIA_RPC_URL --private-key $YOUR_PK \
-  $CH "addMargin(bytes32,uint256)" $H100_PERP 100000000000000000000   # $100 in WAD
 
 cast send --rpc-url $SEPOLIA_RPC_URL --account $YOUR_KEYSTORE \
   $CH "openPosition(bytes32,bool,uint128,uint256,uint256)" \
   $H100_PERP true 10000000000000000000 50000000000000000000 $(($(date +%s) + 300))   # 10 H100-hr long, max $50 spend, 5m deadline
+
+# Optional: add extra margin once position is open
+cast send --rpc-url $SEPOLIA_RPC_URL --account $YOUR_KEYSTORE \
+  $CH "addMargin(bytes32,uint256)" $H100_PERP 100000000000000000000   # $100 in WAD
 ```

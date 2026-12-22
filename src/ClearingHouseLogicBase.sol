@@ -159,16 +159,30 @@ abstract contract ClearingHouseLogicBase {
         }
     }
 
-    /// @dev Rolls a market's funding epoch on wipeout pot drain / impaired reopen, snapshotting plain
-    ///      stored vAMM cumulative indices (zero oracle calls) and clearing per-epoch pot state.
+    /// @dev Rolls a market's funding epoch on wipeout pot drain / empty-pot reopen, snapshotting plain
+    ///      stored vAMM cumulative indices (zero oracle calls) and clearing per-epoch pot state. Skips
+    ///      duplicate epoch increments when nothing has accrued since the last snapshot.
     function _rollFundingEpoch(bytes32 id) internal {
         IClearingHouse.FundingState storage fs = _fundingState[id];
-        uint256 next = fs.epoch + 1;
+        fs.protectedPotUnits = 0;
+        fs.potImpaired = false;
+        fundingSurplusCarryX18[id] = 0;
         address vammAddr = _readMarket(id).vamm;
+        uint256 lp;
+        uint256 sp;
+        if (vammAddr != address(0)) {
+            lp = _vammUint(vammAddr, IVAMM.cumulativeLongPayPerUnitX18.selector);
+            sp = _vammUint(vammAddr, IVAMM.cumulativeShortPayPerUnitX18.selector);
+            if (fs.epoch != 0 && fs.roundCreditTotalX18 == 0) {
+                IClearingHouse.EpochSnap storage prev = fs.snaps[fs.epoch];
+                if (prev.longPayX18 == lp && prev.shortPayX18 == sp) return;
+            }
+        }
+        uint256 next = fs.epoch + 1;
         if (vammAddr != address(0)) {
             fs.snaps[next] = IClearingHouse.EpochSnap({
-                longPayX18: _vammUint(vammAddr, IVAMM.cumulativeLongPayPerUnitX18.selector),
-                shortPayX18: _vammUint(vammAddr, IVAMM.cumulativeShortPayPerUnitX18.selector),
+                longPayX18: lp,
+                shortPayX18: sp,
                 longReceiveX18: _vammUint(vammAddr, IVAMM.cumulativeLongReceivePerUnitX18.selector),
                 shortReceiveX18: _vammUint(vammAddr, IVAMM.cumulativeShortReceivePerUnitX18.selector),
                 longSurplusX18: _vammUint(vammAddr, IVAMM.cumulativeLongSurplusPerUnitX18.selector),
@@ -177,9 +191,6 @@ abstract contract ClearingHouseLogicBase {
         }
         fs.epoch = next;
         fs.roundCreditTotalX18 = 0;
-        fs.protectedPotUnits = 0;
-        fs.potImpaired = false;
-        fundingSurplusCarryX18[id] = 0;
     }
 
     /// @dev Pure storage epoch-folded position funding state (zero oracle/vAMM calls). Folds across
@@ -205,8 +216,6 @@ abstract contract ClearingHouseLogicBase {
         ep.roundCredit = 0;
         if (pos.size == 0) {
             ep.claim = 0;
-            ep.debt = 0;
-            ep.debtSurplus = 0;
             return ep;
         }
         bool isLong = pos.size > 0;
