@@ -462,9 +462,10 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
             revert HasLiquidatablePosition();
         }
         // Value of the balance without the penalty share units still owed on the token, above the
-        // reserved margin (ClearingHouseViews.unowedFreeValue).
+        // reserved margin (ClearingHouseLiquidation.unowedFreeValue).
         uint256 freeX18 = abi.decode(
-            _delegate(
+            _delegateTo(
+                _liquidation,
                 abi.encodeWithSignature(
                     "unowedFreeValue(address,address,bytes32)", msg.sender, m.quoteToken, marketId
                 )
@@ -616,7 +617,7 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
     /// @notice Shared helper to compute unrealized PnL from a provided price.
     function _computeUnrealizedPnL(PositionView storage position, uint256 priceX18) internal view returns (int256) {
         int256 size = position.size;
-        if (size == 0) return 0;
+        if (size == 0 || priceX18 == 0) return 0;
         return Calculations.pnlX18(position.entryPriceX18, priceX18, uint256(size > 0 ? size : -size), size > 0);
     }
 
@@ -1186,8 +1187,8 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
     /// @notice Whether any market quoted in `quoteToken` (MarketRegistry.marketIdsForQuote, paused
     ///         ones included) has an open position, long or short.
     /// @dev Read by CollateralVault only in socializeLoss, when a liquidation shortfall would leave
-    ///      the token's total below 1e-4 of a whole token: open positions with only that dust behind
-    ///      them make the token's book a wipe-out (CollateralVault.wipedOut). Ordinary debits never
+    ///      the token's total below max(baseUnit / 1e4, min(baseUnit, 1e6)) raw units: open positions
+    ///      with only that dust behind them make the token's book a wipe-out (CollateralVault.wipedOut). Ordinary debits never
     ///      read it.
     function hasOpenInterest(address quoteToken) public view returns (bool) {
         bytes32[] memory ids = IMarketRegistry(marketRegistry).marketIdsForQuote(quoteToken);

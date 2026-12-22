@@ -7,6 +7,7 @@ import {CutoverBase} from "./CutoverBase.sol";
 interface IOwnable2StepAccept {
     function owner() external view returns (address);
     function pendingOwner() external view returns (address);
+    function handoverNonce() external view returns (uint96);
     function acceptOwnership() external;
     function acceptOwnership(uint96 expectedNonce) external;
 }
@@ -22,6 +23,7 @@ interface IAcceptDefaultAdminRules {
     function defaultAdmin() external view returns (address);
     function pendingDefaultAdmin() external view returns (address newAdmin, uint48 schedule);
     function acceptDefaultAdminTransfer() external;
+    function acceptDefaultAdminTransfer(uint48 expectedSchedule) external;
 }
 
 interface IAcceptRegistryRoles is IAcceptAccessControl {
@@ -252,13 +254,13 @@ contract AcceptMultisigOwnership is CutoverBase {
         (address pending, uint48 schedule) = IAcceptDefaultAdminRules(target).pendingDefaultAdmin();
         require(pending == expectedAdmin, "pending default admin mismatch");
         (bool hasPin, HandoverPin memory pin) = _findPin(c.handoverPins, target);
-        if (hasPin) {
+        if (c.handoverPins.length != 0) {
             require(
-                pin.isAdmin && pin.pendingAdmin == pending && pin.schedule == schedule,
+                hasPin && pin.isAdmin && pin.pendingAdmin == pending && pin.schedule == schedule,
                 string.concat(label, ": handover pin mismatch")
             );
         }
-        IAcceptDefaultAdminRules(target).acceptDefaultAdminTransfer();
+        IAcceptDefaultAdminRules(target).acceptDefaultAdminTransfer(hasPin ? pin.schedule : schedule);
         require(ac.hasRole(role, expectedAdmin), "default admin accept failed");
         console.log(label, "default admin accepted", target);
     }
@@ -292,12 +294,11 @@ contract AcceptMultisigOwnership is CutoverBase {
         }
         require(ownable.pendingOwner() == expectedOwner, "pending owner mismatch");
         (bool hasPin, HandoverPin memory pin) = _findPin(c.handoverPins, target);
-        if (hasPin) {
-            require(!pin.isAdmin, string.concat(label, ": handover pin mismatch"));
-            ownable.acceptOwnership(pin.nonce);
-        } else {
-            ownable.acceptOwnership();
+        if (c.handoverPins.length != 0) {
+            require(hasPin && !pin.isAdmin, string.concat(label, ": handover pin mismatch"));
         }
+        uint96 expectedNonce = hasPin ? pin.nonce : ownable.handoverNonce();
+        ownable.acceptOwnership(expectedNonce);
         require(ownable.owner() == expectedOwner, "accept failed");
         console.log(label, "accepted", target);
     }

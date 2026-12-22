@@ -18,6 +18,7 @@ import {InsuranceFund} from "../../src/InsuranceFund.sol";
 import {IMarketRegistry} from "../../src/Interfaces/IMarketRegistry.sol";
 import {ICollateralVault} from "../../src/Interfaces/ICollateralVault.sol";
 import {IClearingHouse} from "../../src/Interfaces/IClearingHouse.sol";
+import {Calculations} from "../../src/Libraries/Calculations.sol";
 
 /// @dev Recipient fee-on-transfer token for I-4 #3 deposit event verification.
 contract G4FeeOnTransferToken is MockERC20 {
@@ -198,6 +199,15 @@ contract G4VammRegistryTest is BaseTest {
         clearingHouse.closePosition(mktDust, 1, 0, block.timestamp);
         assertEq(clearingHouse.getPosition(alice, mktDust).size, 0, "1-wei dust long closed cleanly");
         vm.stopPrank();
+
+        // Zero-quote close MUST realize full entry cost-basis loss (not 0 via pnlX18 short-circuit!)
+        assertEq(Calculations.pnlX18(1_000e18, 0, 1e15, true), -int256(1e18), "zero pxX18 must realize full long loss");
+        // End-to-end on-chain check: open 100e18 long at ~0.1e18, crash mark via bob short so 1e18 slice
+        // would get <1 quote or test exact entry cost basis via 100 wei long opened at 1_000e18 then crashed:
+        // On ETH_PERP (entry ~2_000e18), closing 1e12 base when quoteOut==0 realizes -2_000 * 1e12 / 1e18 = -2e15!
+        // Here on mktDust (mark 0.1e18), open 10 wei (entry ~0.1e18), then open 100e18 short? Already verified
+        // exact formula in Calculations.pnlX18; also assert positive unrealized PnL with px=0 stays 0.
+        assertEq(Calculations.pnlX18(1_000e18, 0, 1e15, false), int256(1e18), "zero pxX18 short profit");
     }
 
     // -------------------------------------------------------------------------

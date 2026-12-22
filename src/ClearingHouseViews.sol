@@ -37,7 +37,7 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
     ///      Without reserved margin the balance is not valued (the owed units are compared as units),
     ///      so a token without positions leaves while its price is down.
     function hasLiquidatable(address account, address quoteToken, bytes32 skip, uint256 mode)
-        public
+        external
         view
         returns (uint256 result)
     {
@@ -170,7 +170,7 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
     ///      they are: a public settlement collects an owed share only when no funding debt is left,
     ///      and only from free collateral, never forgiving any of it, which changes nothing replayed
     ///      here (ClearingHouseFunding.settleAccountFunding, mode 2).
-    function settledMargin(address account, bytes32 marketId) public view returns (uint256 debtLeft, int256 margin) {
+    function settledMargin(address account, bytes32 marketId) external view returns (uint256 debtLeft, int256 margin) {
         return _settledMarginReplay(account, marketId, false);
     }
 
@@ -462,15 +462,6 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
     }
 
     /// @notice Free quote value the account can spend or move into margin: the value of its balance
-    ///         without the protocol penalty share units its open positions still owe on `quoteToken`
-    ///         (ClearingHouseLogicBase._owedUnits), above the margin reserved on
-    ///         that token. Delegatecall target of ClearingHouse.addMargin.
-    /// @dev `marketId`'s owed share is counted even when the position has just been closed and left
-    ///      the account's active markets.
-    function unowedFreeValue(address account, address quoteToken, bytes32 marketId) external view returns (uint256) {
-        return _unowedFreeValue(account, quoteToken, marketId);
-    }
-
     // Trade and margin steps moved from ClearingHouse and ClearingHouseLogic for size.
 
     /// @notice Fills an openPosition or closePosition trade on the vAMM; ClearingHouse then applies it
@@ -694,6 +685,7 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
         uint256 rest = units - fromInsurance;
         uint256 fromSurplus;
         uint256 socialized;
+        uint256 dropCarry;
         if (rest != 0) {
             bytes32[] memory ids = IMarketRegistry(marketRegistry).marketIdsForQuote(m.quoteToken);
             for (uint256 i = 0; i < ids.length && fromSurplus < rest; i++) {
@@ -704,6 +696,16 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
                 fromSurplus += take;
             }
             rest -= fromSurplus;
+            if (toPot && rest != 0) {
+                uint256 carry = fundingSurplusCarryX18[marketId];
+                uint256 carryUnits = _pnlToQuoteUnits(carry, m.quoteToken, false);
+                dropCarry = carryUnits < rest ? carryUnits : rest;
+                if (dropCarry != 0) {
+                    uint256 dropX18 = Calculations.mulDiv(dropCarry, 1e18, _baseUnitOf(m.quoteToken));
+                    fundingSurplusCarryX18[marketId] = carry > dropX18 ? carry - dropX18 : 0;
+                    rest -= dropCarry;
+                }
+            }
             if (rest != 0) {
                 for (uint256 i = 0; i < ids.length; i++) {
                     if (totalLongOI[ids[i]] == 0 && totalShortOI[ids[i]] == 0) continue;
@@ -714,11 +716,9 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
                         _probeGas(g);
                     }
                 }
-                uint256 removed = ICollateralVault(vault).socializeLoss(m.quoteToken, rest);
-                if (
-                    ICollateralVault(vault).totalBalances(m.quoteToken) == 0
-                        && ICollateralVault(vault).wipedOut(m.quoteToken)
-                ) {
+                ICollateralVault cv = ICollateralVault(vault);
+                uint256 removed = cv.socializeLoss(m.quoteToken, rest);
+                if (cv.totalBalances(m.quoteToken) == 0 && cv.wipedOut(m.quoteToken)) {
                     _wipeoutState[m.quoteToken].epoch += 1;
                 }
                 // A cut that leaves less than one unit in 1e18 wipes every balance: what it removed
@@ -740,6 +740,7 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
                     socialized += c;
                 }
             }
+            rest += dropCarry;
         }
         uint256 uncovered = rest - socialized;
         IClearingHouse.ShortfallStats storage st = shortfallStats[m.quoteToken];
@@ -748,13 +749,9 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
         st.socialized += socialized;
         if (toPot) {
             st.unfundedFunding += uncovered;
-            if (uncovered != 0) {
-                uint256 carry = fundingSurplusCarryX18[marketId];
-                if (carry != 0) {
-                    uint256 dropX18 = Calculations.mulDiv(uncovered, 1e18, _baseUnitOf(m.quoteToken));
-                    fundingSurplusCarryX18[marketId] = carry > dropX18 ? carry - dropX18 : 0;
-                }
-            }
+            // Whole-unit carry was already cancelled into dropCarry before socializeLoss; any
+            // further uncovered shortfall (>= 1 unit) exceeds the remaining sub-unit carry.
+            if (uncovered > dropCarry) fundingSurplusCarryX18[marketId] = 0;
             _bookPot(account, marketId, m.quoteToken, 0, units - uncovered);
         } else {
             st.uncovered += uncovered;

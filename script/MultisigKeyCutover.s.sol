@@ -164,9 +164,9 @@ interface IClearingHouseAdmin is IOwnableDirect {
 /// publishers' band, but bounded: it commits in its own slot (no precedence over the publisher, which
 /// cannot block it either), each reveal moves the anchor by at most maxPriceMoveBps, within half of it of
 /// the publisher's latest price, at most once per HANDOVER_ANCHOR_STEP_INTERVAL (10 minutes), and at most
-/// maxHandoverDriftBps (default 50%) from the anchor at the window's start. With the default 3% band a
-/// 40% fall takes 17 steps (the index reaches it 2 h 40 min after the first; positions underwater only
-/// at the real price become liquidatable that much later) and a 40% rise 12 steps (1 h 50 min). Against
+/// maxHandoverDriftBps (default 50%) from the anchor at the window's start. With the default 2% band a
+/// 40% fall takes 26 steps (the index reaches it 4 h 10 min after the first; positions underwater only
+/// at the real price become liquidatable that much later) and a 40% rise 17 steps (2 h 40 min). Against
 /// an honest publisher the anchor publisher cannot hold the index more than about one band from the price
 /// that publisher reveals; with no publisher revealing (or one it suspended, below) it cannot move the
 /// anchor beyond the drift cap, and
@@ -341,19 +341,33 @@ contract MultisigKeyCutover is CutoverBase {
         _checkParams(c, t);
 
         // Record every owner/admin-settable value as handed over; the acceptance and the verifier fail
-        // on any difference
+        // on any difference. Record handover pins separately via recordHandoverPins() AFTER broadcast
+        // mines so default-admin schedules reflect the mined block timestamp rather than local simulation.
         snap = stateSnapshot(c, t);
         if (bytes(c.snapshotPath).length != 0) writeSnapshot(snap, c.snapshotPath);
-        if (bytes(c.handoverPinsPath).length != 0) {
-            writeHandoverPins(collectHandoverPins(c, t), c.handoverPinsPath);
-        }
 
         console.log("Cutover submission complete. The old admin holds no registry/vault role but a frozen default admin.");
-        console.log("Every owner lever (upgrades included) is frozen until accepted; transfers cannot be cancelled for 7 days.");
+        console.log("Every owner lever (upgrades included) is frozen until accepted; transfers cannot be redirected.");
         console.log("Keep the snapshot file: AcceptMultisigOwnership and VerifyProtocolKeyState require it unchanged.");
+        console.log("After broadcast mines, run `MultisigKeyCutover --sig \"recordHandoverPins()\"` to pin nonces/schedules.");
         console.log("Next: main multisig runs AcceptMultisigOwnership (OLD_ADMIN set) to accept ClearingHouse,");
         console.log("vAMMs, fee routers, insurance funds and the registry/vault default admin.");
         console.log("CuOracles, index oracles and the Collateral Oracle must be accepted by the oracle admin multisig.");
+    }
+
+    /// @notice Read-only post-broadcast step: records live mined handover nonces and default-admin
+    ///         schedules to CUTOVER_HANDOVER_PINS (used by AcceptMultisigOwnership to pin acceptance).
+    function recordHandoverPins() external returns (HandoverPin[] memory pins) {
+        return recordHandoverPins(loadConfig(msg.sender));
+    }
+
+    function recordHandoverPins(Config memory c) public returns (HandoverPin[] memory pins) {
+        Targets memory t = cutoverTargets(c);
+        requireConsistent(c, t);
+        pins = collectHandoverPins(c, t);
+        if (bytes(c.handoverPinsPath).length != 0) {
+            writeHandoverPins(pins, c.handoverPinsPath);
+        }
     }
 
     /// @dev Revokes what the old key granted to other addresses, read from each contract's enumeration:

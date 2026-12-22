@@ -273,4 +273,79 @@ contract G2_FundingViewsTest is BaseTest {
         assertEq(vault.balanceOf(alice, address(usdc)), balMid, "not idempotent on balance");
         assertEq(clearingHouse.getPosition(alice, ETH_PERP).fundingDebt, debtMid, "not idempotent on debt");
     }
+
+    // 10. Stage 4 R1 (Claude P2 M-1): Partial penalty collection on a lone owing market does NOT reset _unowedSpend
+    function test_G2_PartialPenaltyCollectionDoesNotResetUnowedSpend() public {
+        MockOracle o2 = new MockOracle(INITIAL_ETH_PRICE, 18);
+        bytes32 m2 = keccak256("ETH-B-PERP");
+        _deployExtraMarket(m2, o2);
+
+        fundAndDeposit(alice, 1_000 * USDC_UNIT);
+        vm.startPrank(alice);
+        clearingHouse.openPosition(ETH_PERP, true, 1e18, 0, block.timestamp);
+        clearingHouse.openPosition(m2, true, 1e18, 0, block.timestamp);
+        // Reserve all free collateral evenly so A and B each hold ~500 margin and balance == ~1000
+        uint256 rem = vault.balanceOf(alice, address(usdc)) - clearingHouse._totalReservedMargin(alice);
+        clearingHouse.addMargin(ETH_PERP, rem / 2);
+        clearingHouse.addMargin(m2, rem - rem / 2);
+        vm.stopPrank();
+
+        // Book 400 USDC owed penalty on m2 (lone owing market) and 400e18 fundingDebt on ETH_PERP
+        stdstore.target(address(clearingHouse)).sig("liquidationPenaltyOwedUnits(address,bytes32)").with_key(alice)
+            .with_key(m2).checked_write(uint256(400 * USDC_UNIT));
+        bytes32 posBase = keccak256(abi.encode(ETH_PERP, keccak256(abi.encode(alice, uint256(3)))));
+        vm.store(address(clearingHouse), bytes32(uint256(posBase) + 6), bytes32(uint256(400e18)));
+
+        // First settlement exhausts ETH_PERP's pro-rata un-owed entitlement (~300), leaving ~100 debt
+        clearingHouse.settleFunding(ETH_PERP, alice);
+        uint256 debtAfter1 = clearingHouse.getPosition(alice, ETH_PERP).fundingDebt;
+        assertGt(debtAfter1, 80e18, "A should still have ~100 debt left");
+
+        // Deposit 1 USDC dust and call removeMargin(m2, 1) to trigger partial collection of m2's owed penalty
+        fundAndDeposit(alice, 1 * USDC_UNIT);
+        vm.prank(alice);
+        clearingHouse.removeMargin(m2, 1);
+
+        // ETH_PERP's debt must NOT collapse by ~85 from a wiped _unowedSpend — at most ~1 USDC paid!
+        uint256 debtAfter2 = clearingHouse.getPosition(alice, ETH_PERP).fundingDebt;
+        assertGt(debtAfter2, debtAfter1 - 2e18, "partial penalty collection wiped _unowedSpend cap!");
+    }
+
+    // 11. Stage 4 R1 (Claude P2 M-2): toPot shortfall cancels whole-unit fundingSurplusCarryX18 before socializeLoss
+    function test_G2_ToPotShortfallCancelsWholeUnitCarryBeforeSocializing() public {
+        // Empty insurance fund so any shortfall reaches Step 2/3
+        uint256 insBal = usdc.balanceOf(address(insuranceFund));
+        if (insBal > 0) {
+            vm.prank(address(insuranceFund));
+            usdc.transfer(address(0xdead), insBal);
+        }
+
+        fundAndDeposit(alice, 5_000 * USDC_UNIT);
+        fundAndDeposit(bob, 1_000 * USDC_UNIT);
+        vm.prank(alice);
+        clearingHouse.openPosition(ETH_PERP, true, 1e18, 0, block.timestamp);
+        vm.prank(bob);
+        clearingHouse.openPosition(ETH_PERP, false, 1e18, 0, block.timestamp);
+
+        // Inject 30e18 whole-unit fundingSurplusCarryX18 (slot 28) and 50e18 fundingDebt on bob with 0 balance
+        bytes32 carrySlot = keccak256(abi.encode(ETH_PERP, uint256(28)));
+        vm.store(address(clearingHouse), carrySlot, bytes32(uint256(30e18)));
+        bytes32 bobPos = keccak256(abi.encode(ETH_PERP, keccak256(abi.encode(bob, uint256(3)))));
+        vm.store(address(clearingHouse), bytes32(uint256(bobPos) + 6), bytes32(uint256(50e18)));
+        // Drain bob's vault balance so liquidation sends all 50e18 unpaid funding through coverShortfall(toPot=true)
+        uint256 bobBal = vault.balanceOf(bob, address(usdc));
+        vm.prank(address(clearingHouse));
+        vault.settlePnL(bob, address(usdc), -int256(bobBal));
+
+        uint256 aliceBefore = vault.balanceOf(alice, address(usdc));
+        uint256 surplusBefore = clearingHouse.fundingSurplus(ETH_PERP);
+        vm.prank(liquidator);
+        clearingHouse.liquidate(bob, ETH_PERP, 1e18, 0);
+
+        // Whole-unit carry (30) was cancelled BEFORE socializeLoss: fundingSurplus did NOT grow from
+        // socialized depositor funds, and Alice was NOT socialized for the 30 units of protocol surplus!
+        assertEq(clearingHouse.fundingSurplus(ETH_PERP), surplusBefore, "socialized funds diverted to fundingSurplus");
+        assertGt(aliceBefore - vault.balanceOf(alice, address(usdc)), 0, "receiver share covered");
+        assertLt(aliceBefore - vault.balanceOf(alice, address(usdc)), 35 * USDC_UNIT, "depositors socialized for protocol surplus carry!");
+    }
 }

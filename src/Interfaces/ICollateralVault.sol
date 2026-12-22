@@ -147,7 +147,7 @@ interface ICollateralVault {
     ///         that sum), through the token's share index. ClearingHouse only, for a liquidation
     ///         shortfall that insurance and funding surplus did not cover. Returns the amount removed,
     ///         which is the whole sum when less than one unit in 1e18 would be left, or when less than
-    ///         1e-4 of a whole token (at least 1 unit) would be left while the clearing house reports
+    ///         max(baseUnit / 1e4, min(baseUnit, 1e6)) raw units would be left while the clearing house reports
     ///         open interest on the token (a wipe-out, which voids every balance and pauses the
     ///         token's deposits). A positive `amount` with no balance left removes nothing and also
     ///         pauses deposits; `amount` 0 is a no-op. This is the only path that wipes the ledger out

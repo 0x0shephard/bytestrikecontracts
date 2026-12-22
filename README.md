@@ -890,7 +890,7 @@ Liquidation Penalty
    reveals: `updatePrices(assetId, price, nonce)`. In a handover window only the maker reveals a
    publisher's commitment, and the anchor publisher reveals only its own slot.
 
-**Publisher bounds**: a publisher reveal (by anyone other than an anchor setter) must be within `maxPriceMoveBps` (default 300 = 3%)
+**Publisher bounds**: a publisher reveal (by anyone other than an anchor setter) must be within `maxPriceMoveBps` (default 200 = 2%)
 of both the asset's last price and the anchor (`ownerAnchorPrices`), so chained publisher reveals
 cannot compound. Only an anchor setter can set the first price or move beyond the band, and its reveal
 re-centres the anchor: the owner while its levers are live, and the `anchorPublisher`. The anchor
@@ -960,7 +960,7 @@ anchor publisher's reveals are the index (`latestPrices`, read by the adapters) 
 band per interval and the drift cap: an honest anchor publisher steps a full band every
 `HANDOVER_ANCHOR_STEP_INTERVAL` (its slot ignores `minTimeInterval`, and a suspended publisher that
 re-enters at the opposite band edge between two steps does not shrink the next one), so it follows a
-real move within the catch-up time below (a 40% fall in 17 steps, 2 h 40 min after the first) whatever
+real move within the catch-up time below (a 40% fall in 26 steps, 4 h 10 min after the first) whatever
 the publisher does, irrespective of `minTimeInterval` and of the markets' `maxAge`, and keeps the index
 fresh between steps by refreshing at the anchor (a refresh is not a step). A hostile anchor
 publisher gains nothing new: suspending a publisher only puts it where it already was with a silent or
@@ -968,7 +968,7 @@ colluding publisher, whose worst case is the documented one band per interval an
 `maxHandoverDriftBps` from the window-start anchor.
 
 **How long a window lasts**: from the transfer's start until the acceptance, plus any cooldown after a
-cancel (7 days from the cancelled transfer's start). An owner in a cooldown (the incoming multisig after
+cancel (7 days from the cancellation). An owner in a cooldown (the incoming multisig after
 accepting, or an address a retiring key restarted the transfer to) can start and cancel another transfer,
 which extends the cooldown; the window continues with the same index, so the same drift base
 (`handoverWindowAnchor`) and the same suspensions. This is deliberate: an extension only keeps that
@@ -990,9 +990,9 @@ rates over a 7-day window. The cost, inherent to any step bound: a real move bey
 reflected in the index only in steps, one band per interval as long as the publisher reveals at the
 band edge at least once per interval (the anchor publisher then confirms the publisher's price), or
 after the anchor publisher suspended it (one step per interval whatever `minTimeInterval` is). A move of X takes n = ceil(ln(1 - X) / ln(1 - b)) steps down
-(ln(1 + X) / ln(1 + b) up) and the index reaches it n - 1 intervals after the first step: with the 3%
-band a 40% fall takes 17 steps (0.97^17 = 0.596), reached 2 h 40 min after the first step, and a 40%
-rise 12 steps (1.03^12 = 1.426), 1 h 50 min. Until then the index (the ClearingHouse risk price) lags
+(ln(1 + X) / ln(1 + b) up) and the index reaches it n - 1 intervals after the first step: with the 2%
+band a 40% fall takes 26 steps (0.98^26 = 0.591), reached 4 h 10 min after the first step, and a 40%
+rise 17 steps (1.02^17 = 1.400), 2 h 40 min. Until then the index (the ClearingHouse risk price) lags
 the real price, so a position underwater only at the real price becomes liquidatable up to that much
 later; a real move beyond `maxHandoverDriftBps` within one window is followed only up to the cap, and
 the index keeps lagging by the rest until the window ends. The pause guardian (unaffected by the
@@ -1121,7 +1121,7 @@ non-privileged seed wallets (`SEED_LONG_PK`, `SEED_SHORT_PK`) from the environme
   uncovered (`ShortfallCovered`, `shortfallStats(quoteToken)`). A wipe-out pauses the token's
   deposits, `depositMargin` included (`CollateralVault.wipedOut`), and only a shortfall reaching
   the vault (`CollateralVault.socializeLoss`) causes one: a shortfall that finds no balance left, one that
-  removes every balance, or one that leaves the token's vault total below 1e-4 of a whole token
+  removes every balance, or one that leaves the token's vault total below `max(baseUnit / 1e4, min(baseUnit, 1e6))` raw units
   while any market quoted in the token has open interest (`ClearingHouse.hasOpenInterest`), which
   voids what is left, since every open position is then unbacked and a new deposit would bear
   losses that already exist. The vault total (`totalBalances`) is derived from an exact sum of the
@@ -1209,9 +1209,13 @@ non-privileged seed wallets (`SEED_LONG_PK`, `SEED_SHORT_PK`) from the environme
   whose reported `maxAge` later changes can break it. With the 1-hour
   cap the delay is therefore below 30 minutes on any CuOracle, and below a quarter of the shortest
   `maxAge`.
-- **Quote oracle changes.** Changing a symbol's stale period or feed, or the sequencer uptime feed,
+- **Quote oracle changes & Chainlink phase upgrades.** Changing a symbol's stale period or feed, or the sequencer uptime feed,
   on `Oracle` needs no settlement: the oracle keeps the time of each change and classifies earlier
-  time under the earlier settings. Replacing the vault's oracle contract
+  time under the earlier settings. If a Chainlink aggregator proxy upgrades to a new phase
+  (`latestRoundData().roundId >> 64` changes), `Oracle.priceResumedAt` keeps the liquidation
+  reaction window active until a keeper calls the permissionless `Oracle.recordPriceResume(symbol)`
+  to record the new phase and anchor the 30-minute reaction window; operators should monitor each
+  quote feed's phase and call `recordPriceResume(symbol)` on phase changes. Replacing the vault's oracle contract
   (`CollateralVault.setOracle`) or the quote token's oracle symbol does: settle every market in the
   same transaction (see "Oracle outages and setting changes"). The funding clock reads
   `Oracle.priceLiveSeconds` and the index oracles' price lists, and the index oracles poke the
@@ -1240,14 +1244,19 @@ non-privileged seed wallets (`SEED_LONG_PK`, `SEED_SHORT_PK`) from the environme
   upgrades included): the outgoing owner can no longer set splits, the fund or the treasury admin,
   withdraw treasury fees, change a fund's grantees or routers, set a collateral feed, change a CuOracle parameter, grant
   or revoke publishers, commit or reveal as owner, publish a `MultiAssetOracle` / `UpdatableETHOracle`
-  price as owner, or register or remove an asset, and it cannot redirect the transfer until
-  `HANDOVER_CANCEL_DELAY` (7 days) after it started. It can take a transfer back at once (to zero or
-  to itself), but the levers then stay frozen until 7 days after the cancelled transfer started,
-  unless the address that finally accepts is the one whose transfer was taken back: that acceptance
-  ends the cooldown, so a cancel and a restart to the same multisig leaves the multisig nothing
-  frozen, while a restart to any other address (one the retiring key controls, or the right address
-  after a typo) stays frozen until the cooldown ends. `MarketRegistry` / `CollateralVault`
-  (`AdminHandoverRules`) apply the same rule to `cancelDefaultAdminTransfer`. The acceptance and the
+  price as owner, or register or remove an asset, and direct redirects to another address are
+  refused (cancel first). It can take a transfer back at once (to zero or
+  to itself), but the levers then stay frozen for `HANDOVER_CANCEL_DELAY` (7 days) from the
+  cancellation, unless the address that finally accepts is the one whose transfer was taken back:
+  that acceptance ends the cooldown, so a cancel and a restart to the same multisig leaves the
+  multisig nothing frozen, while a restart to any other address (one the retiring key controls, or
+  the right address after a typo) stays frozen until the cooldown ends. `MarketRegistry` /
+  `CollateralVault` (`AdminHandoverRules`) apply the same rule to `cancelDefaultAdminTransfer`.
+  After broadcasting `MultisigKeyCutover`, run `MultisigKeyCutover --sig "recordHandoverPins()"`
+  against mined chain state to record the exact `handoverNonce` and `schedule` pins into
+  `CUTOVER_HANDOVER_PINS` before running `AcceptMultisigOwnership` (which calls
+  `acceptOwnership(expectedNonce)` and `acceptDefaultAdminTransfer(expectedSchedule)` on-chain).
+  The acceptance and the
   verifier require every accepted contract and the registry/vault default admin to have no transfer
   pending and no cooldown left. Granted publishers (CuOracle publishers, and the `ORACLE_PUBLISHER`
   the cutover names on every `MultiAssetOracle` / `UpdatableETHOracle`) keep publishing through the
@@ -1274,7 +1283,7 @@ non-privileged seed wallets (`SEED_LONG_PK`, `SEED_SHORT_PK`) from the environme
   moving the anchor, bounded as the CuOracle section describes: its own commit slot, one step of at
   most `maxPriceMoveBps` per `HANDOVER_ANCHOR_STEP_INTERVAL`, within half a band of the publisher's
   latest price, and within `maxHandoverDriftBps` of the window-start anchor. A real 40% fall is
-  reflected in the index after 17 steps (2 h 40 min after the first; liquidations of positions
+  reflected in the index after 26 steps (4 h 10 min after the first; liquidations of positions
   underwater only at the real price wait that long, the pause guardian and the insurance fund cover
   it). That bound holds for any anchor publisher: a compromised retiring key that named a second key
   of its own before the handover can, through that key, hold the index at most about one band from
@@ -1287,7 +1296,7 @@ non-privileged seed wallets (`SEED_LONG_PK`, `SEED_SHORT_PK`) from the environme
   CuOracle. The suspension lasts until the window ends; the anchor publisher then publishes the index
   itself (each reveal at most `handoverPriceBound()` old when it lands, and the publisher is kept out
   only while the latest such price is younger than that bound, so the publisher can always refresh the
-  index before any adapter's `maxAge` runs out) and follows a real move in the same steps (a 40% fall in 17 steps, 2 h 40 min
+  index before any adapter's `maxAge` runs out) and follows a real move in the same steps (a 40% fall in 26 steps, 4 h 10 min
   after the first). Suspension grants nothing, so a hostile anchor publisher gets no more than with a
   silent publisher (the drift cap), and the role and `publisherCount` are unchanged, so the acceptance
   and the verifier see the publisher roster as recorded. An owner in a cooldown can start and cancel

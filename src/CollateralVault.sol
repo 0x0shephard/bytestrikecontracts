@@ -85,9 +85,9 @@ contract CollateralVault is ICollateralVault, IBudgetedSender, AdminHandoverRule
     uint256 public constant MIN_INDEX = 1e18;
     /// @notice Set by a wipe-out of the token's balances, which only a liquidation shortfall reaching
     ///         the vault (socializeLoss) causes: one that finds no balance left, one that removes the
-    ///         whole total, or one that leaves the liability (totalBalances) below 1e-4 of a whole
-    ///         token while a market quoted in the token has open interest
-    ///         (ClearingHouse.hasOpenInterest), which voids what is left. Every deposit path, depositForMargin
+    ///         whole total, or one that leaves the liability (totalBalances) below
+    ///         max(baseUnit / 1e4, min(baseUnit, 1e6)) raw units while a market quoted in the token has
+    ///         open interest (ClearingHouse.hasOpenInterest), which voids what is left. Every deposit path, depositForMargin
     ///         included, is then refused until the admin reopens deposits (setPause), because the
     ///         token's open positions have no collateral and new money would bear their later losses.
     ///         An ordinary debit (a withdrawal, a loss or funding debit, a fee sweep) never wipes the
@@ -274,8 +274,8 @@ contract CollateralVault is ICollateralVault, IBudgetedSender, AdminHandoverRule
     ///      sets depositPaused), so a parameter update composed before an emergency pause cannot
     ///      lift it.
     function _storeConfig(CollateralConfig calldata cfg) internal returns (bool dp, bool wp) {
-        _validateConfig(cfg);
         CollateralConfig storage slot = collateralConfigs[cfg.token];
+        _validateConfig(slot, cfg);
         if (slot.token == address(0)) {
             registeredTokens.push(cfg.token);
             dp = cfg.depositPaused;
@@ -307,6 +307,12 @@ contract CollateralVault is ICollateralVault, IBudgetedSender, AdminHandoverRule
         cfg.depositPaused = depositsPaused;
         cfg.withdrawPaused = withdrawalsPaused;
         emit PauseUpdated(token, depositsPaused, withdrawalsPaused);
+    }
+
+    function _checkWithdraw(address token, uint256 amount, address to) internal view {
+        require(!collateralConfigs[token].withdrawPaused, "CV: withdrawals paused");
+        require(amount > 0, "CV: amount=0");
+        require(to != address(0), "CV: to zero address");
     }
 
     function _pull(address token, uint256 amount, address from) internal returns (uint256 received) {
@@ -372,10 +378,8 @@ contract CollateralVault is ICollateralVault, IBudgetedSender, AdminHandoverRule
     /// @param to Destination address receiving the tokens.
     /// @return received Actual amount received by destination (may be less due to transfer fees).
     function withdrawFor(address user, address token, uint256 amount, address to) external onlyClearingHouse override returns (uint256 received) {
-        require(!collateralConfigs[token].withdrawPaused, "CV: withdrawals paused");
-        require(amount > 0, "CV: amount=0");
+        _checkWithdraw(token, amount, to);
         require(user != address(0), "CV: zero address");
-        require(to != address(0), "CV: to zero address");
         uint256 balBefore = _balanceOf(user, token);
         require(balBefore >= amount, "CV: insufficient balance");
 
@@ -412,9 +416,7 @@ contract CollateralVault is ICollateralVault, IBudgetedSender, AdminHandoverRule
         override
         returns (uint256 received, uint256 debited)
     {
-        require(!collateralConfigs[token].withdrawPaused, "CV: withdrawals paused");
-        require(budget > 0, "CV: amount=0");
-        require(to != address(0), "CV: to zero address");
+        _checkWithdraw(token, budget, to);
         // `user` 0 sends tokens the vault holds for no account (a market's funding surplus, which the
         // clearing house books): capped to vault holdings above credited liabilities so depositor
         // custody is never touched.
@@ -488,8 +490,8 @@ contract CollateralVault is ICollateralVault, IBudgetedSender, AdminHandoverRule
     ///      finds no balance left (total == 0) removes nothing but is a wipe-out all the same: deposits
     ///      pause, so a new deposit cannot join a book whose open positions have no collateral, and
     ///      shares worth less than one unit in all are voided. A cut that would leave the liability
-    ///      below 1e-4 of a whole token (at least 1 unit) while a market quoted in the token still has
-    ///      open interest is a wipe-out too: the shortfall shows the book is insolvent, and that dust
+    ///      below max(baseUnit / 1e4, min(baseUnit, 1e6)) raw units while a market quoted in the token
+    ///      still has open interest is a wipe-out too: the shortfall shows the book is insolvent, and that dust
     ///      cannot back what is still open. These are the only wipe-outs: an ordinary debit never
     ///      sets wipedOut or pauses deposits. amount == 0 is a no-op.
     function socializeLoss(address token, uint256 amount) external onlyClearingHouse override returns (uint256 removed) {
@@ -648,7 +650,7 @@ contract CollateralVault is ICollateralVault, IBudgetedSender, AdminHandoverRule
     }
 
     function _tryPrice(address _oracle, string memory symbol) internal view returns (bool ok, uint256 pxX18) {
-        if (_oracle == address(0) || _oracle.code.length == 0) return (false, 0);
+        if (_oracle.code.length == 0) return (false, 0);
         try Oracle(_oracle).getPrice(symbol) returns (uint256 px) {
             return (true, px);
         } catch {
@@ -671,12 +673,11 @@ contract CollateralVault is ICollateralVault, IBudgetedSender, AdminHandoverRule
 
     /// @dev Validate collateral config parameters to prevent division-by-zero
     /// and underflow in valuation helpers.
-    function _validateConfig(CollateralConfig calldata cfg) internal view {
+    function _validateConfig(CollateralConfig storage existing, CollateralConfig calldata cfg) internal view {
         require(cfg.baseUnit > 0, "CV: baseUnit zero");
         require(bytes(cfg.oracleSymbol).length > 0, "CV: oracle cannot price");
         // The unit every raw balance is read in: set from the token's decimals at first registration
         // and fixed from then on, so live balances are never reinterpreted.
-        CollateralConfig storage existing = collateralConfigs[cfg.token];
         uint256 registeredUnit = existing.baseUnit;
         if (registeredUnit == 0) {
             require(cfg.baseUnit == 10 ** uint256(IERC20Metadata(cfg.token).decimals()), "CV: baseUnit != decimals");

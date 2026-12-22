@@ -266,17 +266,12 @@ contract AuditFixesPart2Round33_30cTest is BaseTest {
         // ...nor replace it: its commitment goes to its own slot
         bytes32 msNonce = _commit(ms, 2005 * PRICE_PRECISION);
         assertEq(cu.commitOwners(ASSET), pub, "publisher commitment untouched");
-        // and a publisher's commitment does not block the anchor publisher's reveal; an older commitment
-        // cannot rewind lastUpdatedAt (SW-56), so the overtaken publisher recommits and reveals cleanly
+        // and a publisher's commitment does not block the anchor publisher's reveal, nor does the
+        // anchor publisher's cross-slot reveal expire the publisher's pending commitment
         vm.warp(vm.getBlockTimestamp() + 1);
         vm.prank(ms);
         cu.updatePrices(ASSET, 2005 * PRICE_PRECISION, msNonce);
         assertEq(cu.ownerAnchorPrices(ASSET), 2005 * PRICE_PRECISION);
-        vm.prank(pub);
-        vm.expectRevert(CuOracle.CommitExpired.selector);
-        cu.updatePrices(ASSET, 2010 * PRICE_PRECISION, pubNonce);
-        pubNonce = _commit(pub, 2010 * PRICE_PRECISION);
-        vm.warp(vm.getBlockTimestamp() + 1);
         vm.prank(pub);
         cu.updatePrices(ASSET, 2010 * PRICE_PRECISION, pubNonce);
         assertEq(cu.ownerAnchorPrices(ASSET), 2005 * PRICE_PRECISION, "a publisher reveal never moves the anchor");

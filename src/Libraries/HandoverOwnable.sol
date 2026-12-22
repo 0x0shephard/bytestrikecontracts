@@ -10,13 +10,13 @@ import {Ownable2Step} from "@openzeppelin/contracts/access/Ownable2Step.sol";
 ///      accepts is exactly what was configured when the transfer started.
 ///      A transfer to a wrong address can be taken back at once (transferOwnership to zero or to the
 ///      current owner), so a mistyped handover never strands the contract, but taking it back does not
-///      reopen the levers: they stay frozen until HANDOVER_CANCEL_DELAY after the cancelled transfer
-///      started, unless the address that accepts ownership is the one whose transfer was taken back
+///      reopen the levers: they stay frozen for HANDOVER_CANCEL_DELAY from the cancellation,
+///      unless the address that accepts ownership is the one whose transfer was taken back
 ///      (the cooldown binds the outgoing owner, not the owner it was handing over to). The outgoing
 ///      owner therefore cannot use a cancel, or a cancel and a new transfer to another address it
 ///      controls, to change anything in the window, while a transfer taken back and restarted to the
 ///      same new owner leaves that owner nothing frozen once it accepts.
-///      Redirecting a pending transfer straight to another address is refused for the same delay.
+///      Redirecting a pending transfer straight to another address is always refused (cancel first).
 ///      Contracts with a price or publishing role keep it outside these levers, so a handover never
 ///      stops prices.
 abstract contract HandoverOwnable is Ownable2Step {
@@ -53,7 +53,9 @@ abstract contract HandoverOwnable is Ownable2Step {
     /// @notice Starts a transfer. While one is pending: naming the same pending owner again leaves it as
     ///         it is; naming zero or the current owner takes it back (the levers stay frozen for
     ///         HANDOVER_CANCEL_DELAY from the cancellation); redirecting directly to another address is
-    ///         refused (cancel first). During cooldown only the cancelled recipient may be re-nominated.
+    ///         refused (cancel first). After cancelling, another address may be nominated during cooldown,
+    ///         but its owner levers stay frozen until the cooldown ends (only the cancelled recipient's
+    ///         acceptance clears the cooldown early).
     function transferOwnership(address newOwner) public virtual override onlyOwner {
         address pending = pendingOwner();
         if (pending != address(0)) {

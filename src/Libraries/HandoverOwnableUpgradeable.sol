@@ -83,7 +83,9 @@ abstract contract HandoverOwnableUpgradeable is Ownable2StepUpgradeable {
     /// @notice Starts a transfer. While one is pending: naming the same pending owner again leaves it as
     ///         it is; naming zero or the current owner takes it back (the levers stay frozen for
     ///         HANDOVER_CANCEL_DELAY from the cancellation); redirecting directly to another address is
-    ///         refused (cancel first). During cooldown only the cancelled recipient may be re-nominated.
+    ///         refused (cancel first). After cancelling, another address may be nominated during cooldown,
+    ///         but its owner levers stay frozen until the cooldown ends (only the cancelled recipient's
+    ///         acceptance clears the cooldown early).
     function transferOwnership(address newOwner) public virtual override onlyOwner {
         address pending = pendingOwner();
         HandoverOwnableStorage storage $ = _getHandoverStorage();

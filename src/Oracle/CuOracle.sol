@@ -175,9 +175,9 @@ contract CuOracle is HandoverOwnable {
     ///         this interval, and by at most maxPriceMoveBps of its current value. A real move of X beyond
     ///         the band therefore takes n = ceil(ln(1 - X) / ln(1 - maxPriceMoveBps)) steps down (with
     ///         ln(1 + X) and ln(1 + maxPriceMoveBps) up), and the index reaches the new price n - 1
-    ///         intervals after the first step: with the default 3% band, a 40% fall takes 17 steps
-    ///         (0.97^17 = 0.596), reached 2 h 40 min after the first, and a 40% rise 12 steps
-    ///         (1.03^12 = 1.426), reached after 1 h 50 min. Until then the index (the ClearingHouse risk
+    ///         intervals after the first step: with the default 2% band (200 bps), a 40% fall takes 26 steps
+    ///         (0.98^26 = 0.591), reached 4 h 10 min after the first, and a 40% rise 17 steps
+    ///         (1.02^17 = 1.400), reached after 2 h 40 min. Until then the index (the ClearingHouse risk
     ///         price) trails the real price by up to the remaining gap, so a position underwater only at
     ///         the real price becomes liquidatable that much later. The anchor publisher's slot is exempt
     ///         from minTimeInterval in a window and a suspended publisher's price does not bound it, so this
@@ -247,6 +247,10 @@ contract CuOracle is HandoverOwnable {
     /// @dev The last price an anchor publisher reveal in a window is checked against (_checkHandoverAnchorStep):
     ///      reveals by a suspended publisher never replace it, and it is ignored once its revealer is suspended
     mapping(bytes32 => ReferencePrice) internal _referencePrices;
+    /// @dev Latest revealed commit timestamp per slot so a cross-slot handover refresh cannot expire
+    ///      the other slot's pending commit while same-slot and non-handover rewinds stay blocked.
+    mapping(bytes32 => uint256) private _lastPublisherCommitTime;
+    mapping(bytes32 => uint256) private _lastAnchorCommitTime;
 
     event PublisherSuspended(address indexed publisher, uint256 indexed window);
     error NotAnchorPublisherInWindow();
@@ -498,8 +502,16 @@ contract CuOracle is HandoverOwnable {
             revert CommitRevealDelayNotMet();
         }
 
-        // Ensure commit hasn't expired and cannot rewind lastUpdatedAt
-        if (block.timestamp > commitTime + maxCommitAge || commitTime < latestPrices[_assetId].lastUpdatedAt) {
+        // Ensure commit hasn't expired and cannot rewind its own slot (or asset-wide outside handover).
+        uint256 prevTime = latestPrices[_assetId].lastUpdatedAt;
+        bool inWindow = _handoverFrozen();
+        uint256 minCommitTime = inWindow
+            ? (anchorSlot ? _lastAnchorCommitTime[_assetId] : _lastPublisherCommitTime[_assetId])
+            : prevTime;
+        if (inWindow && commitTime < handoverStartedAt && commitTime < prevTime) {
+            revert CommitExpired();
+        }
+        if (block.timestamp > commitTime + maxCommitAge || commitTime < minCommitTime) {
             revert CommitExpired();
         }
         // In a window the anchor publisher's price must still be at most handoverPriceBound() old when it
@@ -547,13 +559,20 @@ contract CuOracle is HandoverOwnable {
         _priceFromAnchorSlot[_assetId] = anchorSlot;
         if (!_suspendedInWindow(msg.sender)) _referencePrices[_assetId] = ReferencePrice(_price, msg.sender);
 
-        // Update the price using commit time (when price was observed, not reveal time)
+        if (anchorSlot) {
+            if (commitTime > _lastAnchorCommitTime[_assetId]) _lastAnchorCommitTime[_assetId] = commitTime;
+        } else {
+            if (commitTime > _lastPublisherCommitTime[_assetId]) _lastPublisherCommitTime[_assetId] = commitTime;
+        }
+
+        // Update the price using monotonic commit time (when price was observed, never moving backwards)
+        uint256 updatedAt = commitTime > prevTime ? commitTime : prevTime;
         latestPrices[_assetId] = PriceData({
             price: _price,
-            lastUpdatedAt: commitTime
+            lastUpdatedAt: updatedAt
         });
 
-        emit PriceUpdated(_assetId, _price, commitTime);
+        emit PriceUpdated(_assetId, _price, updatedAt);
     }
 
     /**

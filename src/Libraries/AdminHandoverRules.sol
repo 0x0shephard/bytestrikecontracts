@@ -14,10 +14,10 @@ import {AccessControlDefaultAdminRules} from "@openzeppelin/contracts/access/ext
 ///      keep acting, so a pause guardian or vault admin granted before the transfer can still pause in
 ///      an emergency.
 ///      A transfer to a wrong address can be cancelled at once, but the default admin powers then stay
-///      frozen until HANDOVER_CANCEL_DELAY after the cancelled transfer's schedule, whoever is admin by
+///      frozen for HANDOVER_CANCEL_DELAY from the cancellation, whoever is admin by
 ///      then, unless the admin that accepts is the one whose transfer was cancelled (then the cooldown
 ///      ends: it binds the outgoing admin, not the admin it was handing over to); redirecting a pending
-///      transfer straight to another admin is refused for the same delay.
+///      transfer straight to another admin is always refused (cancel first).
 ///      Naming the pending admin again changes nothing.
 abstract contract AdminHandoverRules is AccessControlDefaultAdminRules {
     /// @notice How long after a transfer's schedule the default admin powers stay frozen (and the
@@ -40,7 +40,9 @@ abstract contract AdminHandoverRules is AccessControlDefaultAdminRules {
     /// @notice Starts a default admin transfer. While one is pending, naming the same admin again does
     ///         nothing and redirecting to another admin is refused (cancel first). Rejects zero address
     ///         (renouncing default admin is disabled) and requires the outgoing admin to hold no
-    ///         operational role. During a cancel cooldown only the cancelled recipient may be nominated.
+    ///         operational role. After cancelling, another address may be nominated during cooldown, but
+    ///         default admin powers stay frozen until the cooldown ends (only the cancelled recipient's
+    ///         acceptance clears the cooldown early).
     function beginDefaultAdminTransfer(address newAdmin) public virtual override {
         _requireDefaultAdminForHandover();
         (address pending, uint48 schedule) = pendingDefaultAdmin();
@@ -64,6 +66,13 @@ abstract contract AdminHandoverRules is AccessControlDefaultAdminRules {
             if (frozenUntil > adminHandoverCooldownUntil) adminHandoverCooldownUntil = frozenUntil;
         }
         _cancelDefaultAdminTransfer();
+    }
+
+    /// @notice Accepts the pending default admin transfer only if its schedule matches `expectedSchedule`.
+    function acceptDefaultAdminTransfer(uint48 expectedSchedule) public virtual {
+        (, uint48 schedule) = pendingDefaultAdmin();
+        if (schedule != expectedSchedule) revert HandoverNotCancellable();
+        acceptDefaultAdminTransfer();
     }
 
     /// @notice Accepts the pending default admin transfer. When the new admin is the one whose transfer

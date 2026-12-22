@@ -312,18 +312,35 @@ contract G6OraclesHandoverTest is BaseTest {
         _cuReveal(cu, anchor, 120e18, 4);
         assertEq(cu.getLatestPrice(ASSET).price, 120e18);
 
-        // SW-56: pubNew commits at t0, anchor commits & reveals at t1 > t0, pubNew's older commit reverts CommitExpired
+        // Cross-slot isolation during handover: pubNew commits at t0, anchor refreshes at t1 > t0;
+        // pubNew's pending commit MUST STILL LAND (anchor refresh cannot DoS honest publisher!),
+        // while latestPrices.lastUpdatedAt remains monotonic (>= t1).
         vm.warp(block.timestamp + 2);
-        bytes32 oldNonce = bytes32(uint256(5));
+        bytes32 pubNonce = bytes32(uint256(5));
         vm.prank(pubNew);
-        cu.commitPrice(ASSET, keccak256(abi.encodePacked(uint256(120e18), oldNonce)));
+        cu.commitPrice(ASSET, keccak256(abi.encodePacked(uint256(120e18), pubNonce)));
 
         vm.warp(block.timestamp + 100);
         _cuReveal(cu, anchor, 120e18, 6);
+        uint256 anchorTs = cu.getLatestPrice(ASSET).lastUpdatedAt;
 
         vm.prank(pubNew);
+        cu.updatePrices(ASSET, 120e18, pubNonce);
+        assertEq(cu.getLatestPrice(ASSET).lastUpdatedAt, anchorTs, "lastUpdatedAt must stay monotonic");
+
+        // SW-56: Pre-handover / post-handover stale commit older than lastUpdatedAt reverts CommitExpired
+        vm.warp(block.timestamp + 2);
+        bytes32 staleNonce = bytes32(uint256(7));
+        vm.prank(pubNew);
+        cu.commitPrice(ASSET, keccak256(abi.encodePacked(uint256(120e18), staleNonce)));
+        vm.warp(block.timestamp + 10);
+        // Anchor advances lastUpdatedAt via its separate slot, then handover completes (!inWindow)
+        _cuReveal(cu, anchor, 120e18, 8);
+        vm.prank(alice);
+        cu.acceptOwnership();
+        vm.prank(pubNew);
         vm.expectRevert(CuOracle.CommitExpired.selector);
-        cu.updatePrices(ASSET, 120e18, oldNonce);
+        cu.updatePrices(ASSET, 120e18, staleNonce);
     }
 
     function _cuReveal(CuOracle cu, address who, uint256 px, uint256 n) internal {
@@ -392,8 +409,8 @@ contract G6CutoverScriptTest is CutoverFixture {
 
         CutoverBase.Snapshot memory snap = cutover.execute(c);
         c.snapshot = snap;
-        CutoverBase.Targets memory t = cutover.cutoverTargets(c);
-        c.handoverPins = cutover.collectHandoverPins(c, t);
+        // Post-broadcast read-only pin recording (captures mined nonces and schedules)
+        c.handoverPins = cutover.recordHandoverPins(c);
         assertGt(c.handoverPins.length, 0, "collected handover pins");
 
         // Acceptance with TRANSFER_COLLATERAL_ORACLE=false succeeds for main and oracles
@@ -408,13 +425,20 @@ contract G6CutoverScriptTest is CutoverFixture {
         vm.expectRevert(HandoverOwnable.HandoverChanged.selector);
         clearingHouse.acceptOwnership(expected - 1);
 
+        // On-chain schedule-pinned acceptDefaultAdminTransfer rejects mismatched schedule
+        (, uint48 regSchedule) = marketRegistry.pendingDefaultAdmin();
+        (, uint48 vaultSchedule) = vault.pendingDefaultAdmin();
+        vm.prank(mainMs);
+        vm.expectRevert(AdminHandoverRules.HandoverNotCancellable.selector);
+        vault.acceptDefaultAdminTransfer(vaultSchedule - 1);
+
         vm.startPrank(mainMs);
         address[] memory main = _mainOwnables();
         for (uint256 i = 0; i < main.length; i++) {
             HandoverOwnable(main[i]).acceptOwnership(expected);
         }
-        marketRegistry.acceptDefaultAdminTransfer();
-        vault.acceptDefaultAdminTransfer();
+        marketRegistry.acceptDefaultAdminTransfer(regSchedule);
+        vault.acceptDefaultAdminTransfer(vaultSchedule);
         vm.stopPrank();
 
         vm.startPrank(oracleMs);

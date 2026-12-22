@@ -497,20 +497,10 @@ abstract contract ClearingHouseLogicBase {
         if (u != 0 && _penaltyOwedEpoch[account][marketId] != _wipeoutState[quoteToken].epoch) return 0;
     }
 
-    /// @dev Writes epoch-scoped protocol liquidation penalty units owed; resets same-quote _unowedSpend
-    ///      when a brand-new penalty episode starts from zero total owed units on `quoteToken`.
+    /// @dev Writes epoch-scoped protocol liquidation penalty units owed.
     function _setOwed(address account, bytes32 marketId, address quoteToken, uint256 units) internal {
-        uint256 beforeAll = units != 0 ? _owedUnits(account, quoteToken, marketId) : 0;
         _owedPenaltyRaw[account][marketId] = units;
-        if (units != 0) {
-            _penaltyOwedEpoch[account][marketId] = _wipeoutState[quoteToken].epoch;
-            if (beforeAll == 0) {
-                bytes32[] memory markets = _userActiveMarkets[account];
-                for (uint256 i = 0; i < markets.length; i++) {
-                    if (_quoteOf(markets[i]) == quoteToken) delete _unowedSpend[account][markets[i]];
-                }
-            }
-        }
+        if (units != 0) _penaltyOwedEpoch[account][marketId] = _wipeoutState[quoteToken].epoch;
     }
 
     /// @dev Token units the account still owes as penalty shares on `quoteToken` in the current wipe-out epoch.
@@ -592,7 +582,7 @@ abstract contract ClearingHouseLogicBase {
 
     function _computeUnrealizedPnL(IClearingHouse.PositionView storage position, uint256 priceX18) internal view returns (int256) {
         int256 size = position.size;
-        if (size == 0) return 0;
+        if (size == 0 || priceX18 == 0) return 0;
         return Calculations.pnlX18(position.entryPriceX18, priceX18, uint256(size > 0 ? size : -size), size > 0);
     }
 

@@ -253,6 +253,11 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
         _checkLiquidationWindow(quoteToken);
     }
 
+    /// @notice Value of the account's quote balance without owed penalty units, above reserved margin.
+    function unowedFreeValue(address account, address quoteToken, bytes32 marketId) external view returns (uint256) {
+        return _unowedFreeValue(account, quoteToken, marketId);
+    }
+
     function _checkLiquidationWindow(address quoteToken) internal view {
         if (!_quoteOracleLive(quoteToken)) revert QuoteOracleUnavailable();
         address quoteOracle = ICollateralVault(vault).oracle();
@@ -345,6 +350,12 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
             }
         }
         if (position.size != 0 && routeUnits != 0) {
+            if (_owedUnits(account, quoteToken, marketId) == 0) {
+                bytes32[] memory markets = _userActiveMarkets[account];
+                for (uint256 i = 0; i < markets.length; i++) {
+                    if (_quoteOf(markets[i]) == quoteToken) delete _unowedSpend[account][markets[i]];
+                }
+            }
             _setOwed(account, marketId, quoteToken, _owedOf(account, marketId, quoteToken) + routeUnits);
         }
     }
