@@ -88,12 +88,23 @@ contract SeedAndUnpauseH100 is Script {
         uint256 seedShortPk = vm.envUint("SEED_SHORT_PK");
         bytes32 nonce       = vm.envBytes32("H100_NONCE");
 
-        address deployer  = msg.sender;
+        RunCtx memory ctx = _loadJsonCtx();
+        execute(ctx, msg.sender, seedLongPk, seedShortPk, nonce);
+    }
+
+    function execute(
+        RunCtx memory ctx,
+        address deployer,
+        uint256 seedLongPk,
+        uint256 seedShortPk,
+        bytes32 nonce
+    ) public {
+        ChainGuard.requireChain(ChainGuard.SEPOLIA);
         address seedLong  = vm.addr(seedLongPk);
         address seedShort = vm.addr(seedShortPk);
         require(seedLong != seedShort, "seed wallets must differ");
 
-        RunCtx memory ctx = _loadAndPreflight(deployer);
+        _preflight(ctx, deployer);
         ClearingHouse ch = ClearingHouse(payable(ctx.chAddr));
 
         console.log("============================================");
@@ -198,8 +209,8 @@ contract SeedAndUnpauseH100 is Script {
         console.log("============================================");
     }
 
-    /// @dev Resolves live market addresses and runs fail-fast preflights BEFORE Step 0 mutates allowlist state.
-    function _loadAndPreflight(address deployer) internal view returns (RunCtx memory ctx) {
+    /// @dev Loads deployment addresses and env overrides from deployments/sepolia.json.
+    function _loadJsonCtx() internal view returns (RunCtx memory ctx) {
         string memory j = vm.readFile("./deployments/sepolia.json");
         ctx.cuOracle      = vm.parseJsonAddress(j, ".cuOracle");
         ctx.h100Adapter   = vm.parseJsonAddress(j, ".h100Adapter");
@@ -209,19 +220,26 @@ contract SeedAndUnpauseH100 is Script {
         ctx.usdc          = vm.parseJsonAddress(j, ".usdc");
         ctx.feeRouter     = vm.parseJsonAddress(j, ".feeRouter");
         ctx.insuranceFund = vm.parseJsonAddress(j, ".insuranceFund");
-        address vammAddr  = vm.parseJsonAddress(j, ".vamm");
+        ctx.targetVamm    = vm.parseJsonAddress(j, ".vamm");
+        ctx.minPosSize    = vm.envOr("MIN_POSITION_SIZE", uint256(1e18)); // I-10: nonzero default below SEED_SIZE
+        ctx.keepAllowlist = vm.envOr("KEEP_ALLOWLIST_ENFORCED", false);
+    }
 
-        ctx.minPosSize = vm.envOr("MIN_POSITION_SIZE", uint256(1e18)); // I-10: nonzero default below SEED_SIZE
+    /// @dev Resolves live market addresses and runs fail-fast preflights BEFORE Step 0 mutates allowlist state.
+    function _preflight(RunCtx memory ctx, address deployer) internal view {
         require(ctx.minPosSize > 0 && ctx.minPosSize <= SEED_SIZE, "bad MIN_POSITION_SIZE");
 
         ClearingHouse ch = ClearingHouse(payable(ctx.chAddr));
-        ctx.keepAllowlist = vm.envOr("KEEP_ALLOWLIST_ENFORCED", false);
         _requireAllowlistGuard(ch.allowlistEnforced(), ctx.keepAllowlist);
 
         IMarketRegistry.Market memory existing = MarketRegistry(ctx.registryAddr).getMarket(H100_PERP);
         ctx.alreadyListed = existing.vamm != address(0);
-        ctx.targetVamm = ctx.alreadyListed ? existing.vamm : vammAddr;
-        ctx.liveAdapter = ctx.alreadyListed ? existing.oracle : ctx.h100Adapter;
+        if (ctx.alreadyListed) {
+            ctx.targetVamm = existing.vamm;
+            ctx.liveAdapter = existing.oracle;
+        } else {
+            ctx.liveAdapter = ctx.h100Adapter;
+        }
 
         if (ctx.alreadyListed) {
             (address livePub, bytes32 liveAsset) = IIndexSource(existing.oracle).indexSource();
@@ -265,13 +283,13 @@ contract SeedAndUnpauseH100 is Script {
     function _seedSide(RunCtx memory ctx, uint256 seedPk, address seedAddr, bool isLong) internal {
         ClearingHouse ch = ClearingHouse(payable(ctx.chAddr));
         IClearingHouse.PositionView memory pos = ch.getPosition(seedAddr, H100_PERP);
-        bool hasPos = isLong ? pos.size > 0 : pos.size < 0;
+        uint256 targetMargin = SafeOiCaps.seedMarginTarget(pos, isLong, INITIAL_PRICE_X18, ctx.effImrBps, SEED_MARGIN_X18);
+        bool hasPos = pos.size != 0;
         uint256 currentBal = ICollateralVault(ctx.vault).balanceOf(seedAddr, ctx.usdc);
-        uint256 targetMargin = _targetSeedMargin(ch, seedAddr, hasPos);
 
         bool needDeposit = !hasPos && currentBal < SEED_DEPOSIT_USDC;
         bool needOpen = !hasPos;
-        bool needMargin = pos.margin < targetMargin;
+        bool needMargin = needOpen || pos.margin < targetMargin;
         if (!needDeposit && !needOpen && !needMargin) {
             console.log(isLong ? "Step 2: seed long already complete (skipped)" : "Step 3: seed short already complete (skipped)");
             return;
@@ -305,14 +323,6 @@ contract SeedAndUnpauseH100 is Script {
         console.log("  size: ");
         console.logInt(finalPos.size);
         console.log("  entry price: ", finalPos.entryPriceX18);
-    }
-
-    function _targetSeedMargin(ClearingHouse ch, address seedAddr, bool hasPos) internal view returns (uint256) {
-        if (!hasPos) return SEED_MARGIN_X18;
-        IClearingHouse.PositionView memory pos = ch.getPosition(seedAddr, H100_PERP);
-        uint256 absSize = uint256(pos.size > 0 ? pos.size : -pos.size);
-        uint256 baseImr = (absSize * pos.entryPriceX18 / 1e18) * IMR_BPS / 10_000;
-        return baseImr + SEED_MARGIN_X18;
     }
 
     function _requireAllowlistGuard(bool allowlistWasEnforced, bool keepAllowlist) internal pure {

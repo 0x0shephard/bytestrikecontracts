@@ -2,6 +2,7 @@
 pragma solidity 0.8.28;
 
 import {ClearingHouse} from "../src/ClearingHouse.sol";
+import {IClearingHouse} from "../src/Interfaces/IClearingHouse.sol";
 import {CuOracle} from "../src/Oracle/CuOracle.sol";
 import {IVAMM} from "../src/Interfaces/IVAMM.sol";
 import {IOracle, IIndexSource} from "../src/Interfaces/IOracle.sol";
@@ -50,7 +51,7 @@ library SafeOiCaps {
     }
 
     /// @notice Reconciles OI caps on an existing market whenever `netCap == 0`, `netCap > safeMaxNetOI`,
-    ///         or `grossCap < netCap`. Preserves stricter operator-configured caps.
+    ///         or `grossCap < netCap`. Preserves stricter operator-configured gross and net caps.
     function reconcileSafeOiCaps(
         ClearingHouse ch,
         bytes32 marketId,
@@ -58,13 +59,15 @@ library SafeOiCaps {
         uint256 imrBps,
         uint256 liqPenaltyBps
     ) internal returns (bool updated) {
-        (uint128 grossCap, uint128 netCap) = ch.openInterestCaps(marketId);
-        uint128 maxSafe = safeMaxNetOI(vamm, imrBps, liqPenaltyBps);
-        if (netCap == 0 || netCap > maxSafe || grossCap < netCap) {
-            configureSafeOiCaps(ch, marketId, vamm, imrBps, liqPenaltyBps);
-            return true;
-        }
-        return false;
+        (uint128 curGross, uint128 curNet) = ch.openInterestCaps(marketId);
+        uint128 safeNet = safeMaxNetOI(vamm, imrBps, liqPenaltyBps);
+        if (curNet > 0 && curNet <= safeNet && curGross >= curNet) return false;
+        uint128 safeGross = safeNet * 4;
+        uint128 targetNet = (curNet != 0 && curNet < safeNet) ? curNet : safeNet;
+        uint128 targetGross = (curGross != 0 && curGross < safeGross) ? curGross : safeGross;
+        if (targetGross < targetNet) targetNet = targetGross;
+        ch.setOpenInterestCaps(marketId, targetGross, targetNet);
+        return true;
     }
 
     /// @notice Reverts unless non-zero OI caps are configured within the H-1 custody bound.
@@ -138,7 +141,8 @@ library SafeOiCaps {
     ///         - Always true when a matching pending commitment exists on `cu` (preserves intentional
     ///           same-price refreshes even while the prior reading is still fresh);
     ///         - False when the commitment is already consumed AND `adapter` is fresh at `priceX18`
-    ///           (allowing idempotent reruns);
+    ///           (or, when `adapter` is unlisted/uncode, `cu.latestPrices(assetId)` is already at
+    ///           `priceX18` within the last hour), allowing idempotent reruns;
     ///         - True otherwise so `updatePrices` reverts clearly on missing commit + stale/wrong price.
     function shouldReveal(CuOracle cu, address adapter, bytes32 assetId, uint256 priceX18, bytes32 nonce)
         internal
@@ -146,6 +150,27 @@ library SafeOiCaps {
         returns (bool)
     {
         if (cu.priceCommits(assetId) == keccak256(abi.encodePacked(priceX18, nonce))) return true;
-        return !alreadyFreshAtTarget(adapter, priceX18);
+        if (adapter.code.length != 0) return !alreadyFreshAtTarget(adapter, priceX18);
+        (uint256 latestPx, uint256 updatedAt) = cu.latestPrices(assetId);
+        return !(latestPx == priceX18 && updatedAt > 0 && block.timestamp >= updatedAt && block.timestamp - updatedAt <= 1 hours);
+    }
+
+    /// @notice Deterministic minimum seed margin target for an existing seed position
+    ///         (`baseImr + extraMarginX18` using `min(entryPriceX18, refPriceX18)` and live `imrBps`).
+    ///         Validates expected direction when non-zero; guarantees completed opens+top-ups satisfy
+    ///         `pos.margin >= target` on rerun while interrupted open-only runs satisfy `pos.margin < target`.
+    function seedMarginTarget(
+        IClearingHouse.PositionView memory pos,
+        bool isLong,
+        uint256 refPriceX18,
+        uint256 imrBps,
+        uint256 extraMarginX18
+    ) internal pure returns (uint256) {
+        if (pos.size == 0) return extraMarginX18;
+        require(isLong ? pos.size > 0 : pos.size < 0, "SafeOiCaps: seed wallet has opposite position");
+        uint256 absSize = uint256(pos.size > 0 ? pos.size : -pos.size);
+        uint256 refPx = pos.entryPriceX18 < refPriceX18 ? pos.entryPriceX18 : refPriceX18;
+        uint256 baseImr = Calculations.mulDiv(absSize, refPx, 1e18) * imrBps / BPS;
+        return baseImr + extraMarginX18;
     }
 }

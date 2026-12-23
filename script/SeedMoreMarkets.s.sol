@@ -193,25 +193,45 @@ contract SeedMoreMarkets is Script {
             vm.stopBroadcast();
         }
 
-        // 2. Seed long (idempotent per side).
-        if (ch.getPosition(seedLong, marketId).size == 0) {
-            ChainGuard.requireChain(ChainGuard.SEPOLIA);
-            vm.startBroadcast(seedLongPk);
-            ch.openPosition(marketId, true, SEED_SIZE, SeedLimits.longMaxQuoteIn(vamm, SEED_SIZE, SeedLimits.feeBpsOf(REGISTRY, marketId)), SeedLimits.deadline());
-            ch.addMargin(marketId, SEED_MARGIN_X18);
-            vm.stopBroadcast();
-        }
-
-        // 3. Seed short (idempotent per side).
-        if (ch.getPosition(seedShort, marketId).size == 0) {
-            ChainGuard.requireChain(ChainGuard.SEPOLIA);
-            vm.startBroadcast(seedShortPk);
-            ch.openPosition(marketId, false, SEED_SIZE, SeedLimits.shortMinQuoteOut(vamm, SEED_SIZE, SeedLimits.feeBpsOf(REGISTRY, marketId)), SeedLimits.deadline());
-            ch.addMargin(marketId, SEED_MARGIN_X18);
-            vm.stopBroadcast();
-        }
+        // 2. Seed long & short (idempotent per side; reconciles open and margin independently).
+        (uint256 liveImr,,,,,) = ch.marketRiskParams(marketId);
+        _seedSide(ch, marketId, vamm, spec.priceX18, liveImr, seedLongPk, seedLong, true);
+        _seedSide(ch, marketId, vamm, spec.priceX18, liveImr, seedShortPk, seedShort, false);
 
         console.log(spec.name);
+    }
+
+    function _seedSide(
+        ClearingHouse ch,
+        bytes32 marketId,
+        address vamm,
+        uint256 refPriceX18,
+        uint256 liveImr,
+        uint256 seedPk,
+        address seedAddr,
+        bool isLong
+    ) internal {
+        IClearingHouse.PositionView memory pos = ch.getPosition(seedAddr, marketId);
+        uint256 target = SafeOiCaps.seedMarginTarget(pos, isLong, refPriceX18, liveImr, SEED_MARGIN_X18);
+        bool needOpen = pos.size == 0;
+        bool needMargin = needOpen || pos.margin < target;
+        if (!needOpen && !needMargin) return;
+
+        ChainGuard.requireChain(ChainGuard.SEPOLIA);
+        vm.startBroadcast(seedPk);
+        if (needOpen) {
+            uint256 feeBps = SeedLimits.feeBpsOf(REGISTRY, marketId);
+            uint256 limit = isLong
+                ? SeedLimits.longMaxQuoteIn(vamm, SEED_SIZE, feeBps)
+                : SeedLimits.shortMinQuoteOut(vamm, SEED_SIZE, feeBps);
+            ch.openPosition(marketId, isLong, SEED_SIZE, limit, SeedLimits.deadline());
+        }
+        IClearingHouse.PositionView memory afterOpen = ch.getPosition(seedAddr, marketId);
+        uint256 want = needOpen ? afterOpen.margin + SEED_MARGIN_X18 : target;
+        if (afterOpen.margin < want) {
+            ch.addMargin(marketId, want - afterOpen.margin);
+        }
+        vm.stopBroadcast();
     }
 
     /// @dev Must mirror DeployMoreMarkets._buildSpecs (name, assetSymbol, priceX18).

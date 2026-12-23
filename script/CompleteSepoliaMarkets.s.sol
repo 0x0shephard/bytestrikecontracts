@@ -369,23 +369,44 @@ contract CompleteSepoliaMarketsSeed is Script {
             vm.stopBroadcast();
         }
 
-        if (ch.getPosition(seedLong, marketId).size == 0) {
-            ChainGuard.requireChain(ChainGuard.SEPOLIA);
-            vm.startBroadcast(seedLongPk);
-            ch.openPosition(marketId, true, SEED_SIZE, SeedLimits.longMaxQuoteIn(seedVamm, SEED_SIZE, SeedLimits.feeBpsOf(REGISTRY, marketId)), SeedLimits.deadline());
-            ch.addMargin(marketId, SEED_MARGIN_X18);
-            vm.stopBroadcast();
-        }
-
-        if (ch.getPosition(seedShort, marketId).size == 0) {
-            ChainGuard.requireChain(ChainGuard.SEPOLIA);
-            vm.startBroadcast(seedShortPk);
-            ch.openPosition(marketId, false, SEED_SIZE, SeedLimits.shortMinQuoteOut(seedVamm, SEED_SIZE, SeedLimits.feeBpsOf(REGISTRY, marketId)), SeedLimits.deadline());
-            ch.addMargin(marketId, SEED_MARGIN_X18);
-            vm.stopBroadcast();
-        }
+        (uint256 liveImr,,,,,) = ch.marketRiskParams(marketId);
+        _seedSideComplete(ch, marketId, seedVamm, spec.priceX18, liveImr, seedLongPk, seedLong, true);
+        _seedSideComplete(ch, marketId, seedVamm, spec.priceX18, liveImr, seedShortPk, seedShort, false);
 
         console.log("Seeded/skipped:", spec.name);
+    }
+
+    function _seedSideComplete(
+        ClearingHouse ch,
+        bytes32 marketId,
+        address seedVamm,
+        uint256 refPriceX18,
+        uint256 liveImr,
+        uint256 seedPk,
+        address seedAddr,
+        bool isLong
+    ) internal {
+        IClearingHouse.PositionView memory pos = ch.getPosition(seedAddr, marketId);
+        uint256 target = SafeOiCaps.seedMarginTarget(pos, isLong, refPriceX18, liveImr, SEED_MARGIN_X18);
+        bool needOpen = pos.size == 0;
+        bool needMargin = needOpen || pos.margin < target;
+        if (!needOpen && !needMargin) return;
+
+        ChainGuard.requireChain(ChainGuard.SEPOLIA);
+        vm.startBroadcast(seedPk);
+        if (needOpen) {
+            uint256 feeBps = SeedLimits.feeBpsOf(REGISTRY, marketId);
+            uint256 limit = isLong
+                ? SeedLimits.longMaxQuoteIn(seedVamm, SEED_SIZE, feeBps)
+                : SeedLimits.shortMinQuoteOut(seedVamm, SEED_SIZE, feeBps);
+            ch.openPosition(marketId, isLong, SEED_SIZE, limit, SeedLimits.deadline());
+        }
+        IClearingHouse.PositionView memory afterOpen = ch.getPosition(seedAddr, marketId);
+        uint256 want = needOpen ? afterOpen.margin + SEED_MARGIN_X18 : target;
+        if (afterOpen.margin < want) {
+            ch.addMargin(marketId, want - afterOpen.margin);
+        }
+        vm.stopBroadcast();
     }
 
     function _nonce(bytes32 nonceBase, bytes32 marketId, bytes32 assetId) internal pure returns (bytes32) {
@@ -615,25 +636,43 @@ abstract contract SepoliaSeedBase is Script {
         }
         vm.stopBroadcast();
 
-        IClearingHouse.PositionView memory longPos = ClearingHouse(payable(CH)).getPosition(seedLong, marketId);
-        if (longPos.size == 0) {
-            ChainGuard.requireChain(ChainGuard.SEPOLIA);
-            vm.startBroadcast(seedLongPk);
-            ClearingHouse(payable(CH)).openPosition(marketId, true, SEED_SIZE, SeedLimits.longMaxQuoteIn(seedVamm, SEED_SIZE, SeedLimits.feeBpsOf(REGISTRY, marketId)), SeedLimits.deadline());
-            ClearingHouse(payable(CH)).addMargin(marketId, SEED_MARGIN_X18);
-            vm.stopBroadcast();
-        }
-
-        IClearingHouse.PositionView memory shortPos = ClearingHouse(payable(CH)).getPosition(seedShort, marketId);
-        if (shortPos.size == 0) {
-            ChainGuard.requireChain(ChainGuard.SEPOLIA);
-            vm.startBroadcast(seedShortPk);
-            ClearingHouse(payable(CH)).openPosition(marketId, false, SEED_SIZE, SeedLimits.shortMinQuoteOut(seedVamm, SEED_SIZE, SeedLimits.feeBpsOf(REGISTRY, marketId)), SeedLimits.deadline());
-            ClearingHouse(payable(CH)).addMargin(marketId, SEED_MARGIN_X18);
-            vm.stopBroadcast();
-        }
+        _seedSideBase(ch, marketId, seedVamm, spec.priceX18, liveImr, seedLongPk, seedLong, true);
+        _seedSideBase(ch, marketId, seedVamm, spec.priceX18, liveImr, seedShortPk, seedShort, false);
 
         console.log("Seeded/skipped:", spec.name);
+    }
+
+    function _seedSideBase(
+        ClearingHouse ch,
+        bytes32 marketId,
+        address seedVamm,
+        uint256 refPriceX18,
+        uint256 liveImr,
+        uint256 seedPk,
+        address seedAddr,
+        bool isLong
+    ) internal {
+        IClearingHouse.PositionView memory pos = ch.getPosition(seedAddr, marketId);
+        uint256 target = SafeOiCaps.seedMarginTarget(pos, isLong, refPriceX18, liveImr, SEED_MARGIN_X18);
+        bool needOpen = pos.size == 0;
+        bool needMargin = needOpen || pos.margin < target;
+        if (!needOpen && !needMargin) return;
+
+        ChainGuard.requireChain(ChainGuard.SEPOLIA);
+        vm.startBroadcast(seedPk);
+        if (needOpen) {
+            uint256 feeBps = SeedLimits.feeBpsOf(REGISTRY, marketId);
+            uint256 limit = isLong
+                ? SeedLimits.longMaxQuoteIn(seedVamm, SEED_SIZE, feeBps)
+                : SeedLimits.shortMinQuoteOut(seedVamm, SEED_SIZE, feeBps);
+            ch.openPosition(marketId, isLong, SEED_SIZE, limit, SeedLimits.deadline());
+        }
+        IClearingHouse.PositionView memory afterOpen = ch.getPosition(seedAddr, marketId);
+        uint256 want = needOpen ? afterOpen.margin + SEED_MARGIN_X18 : target;
+        if (afterOpen.margin < want) {
+            ch.addMargin(marketId, want - afterOpen.margin);
+        }
+        vm.stopBroadcast();
     }
 
     function _nonce(bytes32 nonceBase, bytes32 marketId, bytes32 assetId) internal pure returns (bytes32) {
@@ -689,8 +728,21 @@ contract SeedSepoliaMarketFreshByIndex is SepoliaSeedBase {
         require(liveMmr > 0, "SeedSepoliaMarketFreshByIndex: live risk params unset");
         SafeOiCaps.requireSafeIndexOracleStep(market.oracle, liveMmr, livePen);
 
-        bool alreadySeeded = vAMM(market.vamm).totalLongOI() >= SEED_SIZE && vAMM(market.vamm).totalShortOI() >= SEED_SIZE;
-        if (alreadySeeded) {
+        uint256 freshLongPk = _freshPk(nonceBase, index, true);
+        uint256 freshShortPk = _freshPk(nonceBase, index, false);
+        address freshLong = vm.addr(freshLongPk);
+        address freshShort = vm.addr(freshShortPk);
+
+        IClearingHouse.PositionView memory longPos = ch.getPosition(freshLong, marketId);
+        IClearingHouse.PositionView memory shortPos = ch.getPosition(freshShort, marketId);
+        uint256 longTarget = SafeOiCaps.seedMarginTarget(longPos, true, spec.priceX18, liveImr, SEED_MARGIN_X18);
+        uint256 shortTarget = SafeOiCaps.seedMarginTarget(shortPos, false, spec.priceX18, liveImr, SEED_MARGIN_X18);
+        bool needLongOpen = vAMM(market.vamm).totalLongOI() < SEED_SIZE && longPos.size == 0;
+        bool needShortOpen = vAMM(market.vamm).totalShortOI() < SEED_SIZE && shortPos.size == 0;
+        bool needLongMargin = needLongOpen || (longPos.size != 0 && longPos.margin < longTarget);
+        bool needShortMargin = needShortOpen || (shortPos.size != 0 && shortPos.margin < shortTarget);
+
+        if (!needLongOpen && !needShortOpen && !needLongMargin && !needShortMargin) {
             ChainGuard.requireChain(ChainGuard.SEPOLIA);
             vm.startBroadcast();
             SafeOiCaps.reconcileSafeOiCaps(ch, marketId, IVAMM(market.vamm), liveImr, livePen);
@@ -702,16 +754,11 @@ contract SeedSepoliaMarketFreshByIndex is SepoliaSeedBase {
             return;
         }
 
-        uint256 freshLongPk = _freshPk(nonceBase, index, true);
-        uint256 freshShortPk = _freshPk(nonceBase, index, false);
-        address freshLong = vm.addr(freshLongPk);
-        address freshShort = vm.addr(freshShortPk);
-
         ChainGuard.requireChain(ChainGuard.SEPOLIA);
         vm.startBroadcast();
         SafeOiCaps.reconcileSafeOiCaps(ch, marketId, IVAMM(market.vamm), liveImr, livePen);
-        _fundFreshWallet(freshLong);
-        _fundFreshWallet(freshShort);
+        if (needLongOpen || needLongMargin) _fundFreshWallet(freshLong);
+        if (needShortOpen || needShortMargin) _fundFreshWallet(freshShort);
         if (!MarketRegistry(REGISTRY).isActive(marketId)) {
             MarketRegistry(REGISTRY).pauseMarket(marketId, false);
         }
@@ -719,21 +766,29 @@ contract SeedSepoliaMarketFreshByIndex is SepoliaSeedBase {
 
         address seedVamm = SeedLimits.vammOf(REGISTRY, marketId);
 
-        if (vAMM(market.vamm).totalLongOI() < SEED_SIZE) {
+        if (needLongOpen || needLongMargin) {
             ChainGuard.requireChain(ChainGuard.SEPOLIA);
             vm.startBroadcast(freshLongPk);
             _ensureSeedDeposit();
-            ClearingHouse(payable(CH)).openPosition(marketId, true, SEED_SIZE, SeedLimits.longMaxQuoteIn(seedVamm, SEED_SIZE, SeedLimits.feeBpsOf(REGISTRY, marketId)), SeedLimits.deadline());
-            ClearingHouse(payable(CH)).addMargin(marketId, SEED_MARGIN_X18);
+            if (needLongOpen) {
+                ch.openPosition(marketId, true, SEED_SIZE, SeedLimits.longMaxQuoteIn(seedVamm, SEED_SIZE, SeedLimits.feeBpsOf(REGISTRY, marketId)), SeedLimits.deadline());
+            }
+            IClearingHouse.PositionView memory afterLong = ch.getPosition(freshLong, marketId);
+            uint256 wantLong = needLongOpen ? afterLong.margin + SEED_MARGIN_X18 : longTarget;
+            if (afterLong.margin < wantLong) ch.addMargin(marketId, wantLong - afterLong.margin);
             vm.stopBroadcast();
         }
 
-        if (vAMM(market.vamm).totalShortOI() < SEED_SIZE) {
+        if (needShortOpen || needShortMargin) {
             ChainGuard.requireChain(ChainGuard.SEPOLIA);
             vm.startBroadcast(freshShortPk);
             _ensureSeedDeposit();
-            ClearingHouse(payable(CH)).openPosition(marketId, false, SEED_SIZE, SeedLimits.shortMinQuoteOut(seedVamm, SEED_SIZE, SeedLimits.feeBpsOf(REGISTRY, marketId)), SeedLimits.deadline());
-            ClearingHouse(payable(CH)).addMargin(marketId, SEED_MARGIN_X18);
+            if (needShortOpen) {
+                ch.openPosition(marketId, false, SEED_SIZE, SeedLimits.shortMinQuoteOut(seedVamm, SEED_SIZE, SeedLimits.feeBpsOf(REGISTRY, marketId)), SeedLimits.deadline());
+            }
+            IClearingHouse.PositionView memory afterShort = ch.getPosition(freshShort, marketId);
+            uint256 wantShort = needShortOpen ? afterShort.margin + SEED_MARGIN_X18 : shortTarget;
+            if (afterShort.margin < wantShort) ch.addMargin(marketId, wantShort - afterShort.margin);
             vm.stopBroadcast();
         }
 
@@ -786,7 +841,11 @@ contract RevealSepoliaReplacementPrices is SepoliaSeedBase {
     function _revealOne(bytes32 nonceBase, string memory marketName, string memory assetSymbol, uint256 priceX18) internal {
         bytes32 marketId = keccak256(bytes(marketName));
         bytes32 assetId = keccak256(bytes(assetSymbol));
-        CuOracle(CU_ORACLE).updatePrices(assetId, priceX18, _nonce(nonceBase, marketId, assetId));
+        bytes32 nonce = _nonce(nonceBase, marketId, assetId);
+        address adapter = MarketRegistry(REGISTRY).getMarket(marketId).oracle;
+        if (SafeOiCaps.shouldReveal(CuOracle(CU_ORACLE), adapter, assetId, priceX18, nonce)) {
+            CuOracle(CU_ORACLE).updatePrices(assetId, priceX18, nonce);
+        }
     }
 }
 

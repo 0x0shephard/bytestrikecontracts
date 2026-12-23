@@ -9,8 +9,11 @@ import {CutoverFixture} from "../utils/CutoverFixture.sol";
 import {AuditFixesPart2Round33_30eTest} from "../AuditFixesPart2Round33_30e.t.sol";
 import {AuditFixesPart2LiquidationImpactTest} from "../AuditFixesPart2LiquidationImpact.t.sol";
 import {IClearingHouse} from "../../src/Interfaces/IClearingHouse.sol";
+import {ICollateralVault} from "../../src/Interfaces/ICollateralVault.sol";
 import {IMarketRegistry} from "../../src/Interfaces/IMarketRegistry.sol";
 import {IVAMM} from "../../src/Interfaces/IVAMM.sol";
+import {FeeRouter} from "../../src/FeeRouter.sol";
+import {InsuranceFund} from "../../src/InsuranceFund.sol";
 import {CuOracle} from "../../src/Oracle/CuOracle.sol";
 import {CuOracleAdapter} from "../../src/Oracle/CuOracleAdapter.sol";
 import {MultiAssetOracle} from "../../src/Oracle/MultiAssetOracle.sol";
@@ -21,10 +24,15 @@ import {vAMM} from "../../src/vAMM.sol";
 import {DeployConfig} from "../../script/DeployConfig.sol";
 import {IndexWiring} from "../../script/IndexWiring.sol";
 import {SafeOiCaps} from "../../script/SafeOiCaps.sol";
+import {UpgradeClearingHouse} from "../../script/UpgradeClearingHouse.s.sol";
+import {SeedAndUnpauseH100} from "../../script/SeedAndUnpauseH100.s.sol";
+import {ChainGuard} from "../../script/ChainGuard.sol";
 import {MultisigKeyCutover} from "../../script/MultisigKeyCutover.s.sol";
 import {AcceptMultisigOwnership} from "../../script/AcceptMultisigOwnership.s.sol";
 import {VerifyProtocolKeyState} from "../../script/VerifyProtocolKeyState.s.sol";
 import {CutoverBase} from "../../script/CutoverBase.sol";
+import {ERC1967Proxy} from "@openzeppelin/contracts/proxy/ERC1967/ERC1967Proxy.sol";
+import {MockERC20} from "../../script/MockERC20.sol";
 
 // ============================================================================
 // Helpers for L-2 (short / zero-count / runtime-mutating history oracles)
@@ -104,19 +112,19 @@ contract R7MockLegacyUnsignedCH {
 contract R7MockNoGetterCH {}
 
 contract R7ScriptHelperHarness is DeployConfig {
-    function checkSignedHolePreflight(address proxyAddr, address quoteToken, uint128 rawHole) external view {
-        if (rawHole > uint128(type(int128).max)) {
-            (bool okHole, bytes memory retHole) =
-                proxyAddr.staticcall(abi.encodeWithSignature("wipeoutHole(address)", quoteToken));
-            require(
-                okHole && retHole.length == 32 && abi.decode(retHole, (uint256)) == 0,
-                "wipeout hole exceeds int128.max: cannot reinterpret as signed int128"
-            );
-        }
-    }
-
     function requireListable(address oracle_, address reg_) external view {
         IndexWiring.requireListable(oracle_, reg_);
+    }
+
+    function safeMaxNetOI(IVAMM vamm_, uint256 imrBps, uint256 penBps) external view returns (uint128) {
+        return SafeOiCaps.safeMaxNetOI(vamm_, imrBps, penBps);
+    }
+
+    function reconcileSafeOiCaps(ClearingHouse ch_, bytes32 marketId, IVAMM vamm_, uint256 imrBps, uint256 penBps)
+        external
+        returns (bool)
+    {
+        return SafeOiCaps.reconcileSafeOiCaps(ch_, marketId, vamm_, imrBps, penBps);
     }
 
     function requireSafePriceStep(CuOracle cu_, uint256 mmrBps, uint256 penBps) external view {
@@ -192,21 +200,42 @@ contract R7_H1_SafeOiCapsTest is BaseTest {
         assertEq(maxNet, 34482758620689655172, "exact BaseTest net cap");
         assertEq(maxGross, 137931034482758620688, "exact BaseTest gross cap (4x net)");
 
-        // Excess skew beyond maxNet is rejected (use fresh probe account so _migrateSize accounting stays exact)
-        address probe = makeAddr("probe");
-        fundAndDeposit(probe, 30_000e18);
-        setOraclePrice(1_600e18);
-        vm.prank(probe);
-        vm.expectRevert(bytes4(keccak256("ExceedsMaxNetOI()")));
-        clearingHouse.openPosition(ETH_PERP, false, maxNet + 1e18, 0, vm.getBlockTimestamp());
-
-        // Maximum permitted skew migration yields negative net for pair and honest depositor withdraws 100%
+        // Identical initial vault funding to uncapped control (no extra probe deposit buffer!)
         int256 net = _migrateSize(1_600e18, maxNet);
         assertLt(net, 0, "capped migration must lose money");
         assertGe(usdc.balanceOf(address(vault)), 100_000e18, "vault covers honest depositor");
         vm.prank(honest);
         clearingHouse.withdraw(address(usdc), 100_000e18);
         assertEq(usdc.balanceOf(honest), 100_000e18);
+    }
+
+    function test_R7_H1_ExcessNetOIRejectedAndStricterCapsPreserved() public {
+        vm.startPrank(admin);
+        (, uint128 maxNet) =
+            SafeOiCaps.configureSafeOiCaps(clearingHouse, ETH_PERP, IVAMM(address(vamm)), 500, 150);
+        vm.stopPrank();
+
+        fundAndDeposit(alice, 30_000e18);
+        setOraclePrice(1_600e18);
+        vm.prank(alice);
+        vm.expectRevert(bytes4(keccak256("ExceedsMaxNetOI()")));
+        clearingHouse.openPosition(ETH_PERP, false, maxNet + 1e18, 0, vm.getBlockTimestamp());
+
+        // reconcileSafeOiCaps preserves stricter gross-only caps (gross < safeGross, net == 0)
+        vm.startPrank(admin);
+        clearingHouse.setOpenInterestCaps(ETH_PERP, 20e18, 0);
+        assertTrue(SafeOiCaps.reconcileSafeOiCaps(clearingHouse, ETH_PERP, IVAMM(address(vamm)), 500, 150));
+        (uint128 g1, uint128 n1) = clearingHouse.openInterestCaps(ETH_PERP);
+        assertEq(g1, 20e18, "stricter grossCap < safeNet must not be loosened");
+        assertEq(n1, 20e18, "netCap clamped to stricter grossCap");
+
+        clearingHouse.setOpenInterestCaps(ETH_PERP, 80e18, 0);
+        assertTrue(SafeOiCaps.reconcileSafeOiCaps(clearingHouse, ETH_PERP, IVAMM(address(vamm)), 500, 150));
+        (uint128 g2, uint128 n2) = clearingHouse.openInterestCaps(ETH_PERP);
+        assertEq(g2, 80e18, "stricter grossCap < safeGross must not be loosened");
+        assertEq(n2, maxNet, "netCap tightened to safeNet");
+        assertFalse(SafeOiCaps.reconcileSafeOiCaps(clearingHouse, ETH_PERP, IVAMM(address(vamm)), 500, 150), "already safe -> noop");
+        vm.stopPrank();
     }
 
     function test_R7_H1_OwnerOffsettingForResetReservesAndDepegSafeNet() public {
@@ -236,12 +265,21 @@ contract R7_H1_SafeOiCapsTest is BaseTest {
         assertEq(n, maxNet);
     }
 
-    function test_R7_H1_ExactH100CapFormula() public {
-        // Verify exact Sepolia H100 formula: 10,000e18 base, 10% IMR, 2% penalty -> 784.3137... / 3,137.2549...
-        uint256 x0 = 10_000e18;
-        uint256 expectedNet = (x0 * (1_000 - 200)) / (10_000 + 200);
-        assertEq(expectedNet, 784313725490196078431);
-        assertEq(expectedNet * 4, 3137254901960784313724);
+    function test_R7_H1_ExactH100CapFormulaViaSafeOiCaps() public {
+        // Deploy a real vAMM with Sepolia H100 reserves (10,000e18 base, 42,200e18 quote) and call SafeOiCaps directly
+        vAMM h100Impl = new vAMM();
+        vAMM h100Vamm = vAMM(
+            address(
+                new ERC1967Proxy(
+                    address(h100Impl),
+                    abi.encodeCall(vAMM.initialize, (address(clearingHouse), address(oracle), 422e16, 10_000e18, 1e18, 0, FUNDING_MAX_BPS_PER_HOUR, FUNDING_K))
+                )
+            )
+        );
+        R7ScriptHelperHarness helper = new R7ScriptHelperHarness();
+        uint128 maxNet = helper.safeMaxNetOI(IVAMM(address(h100Vamm)), 1_000, 200);
+        assertEq(maxNet, 784313725490196078431, "exact H100 safeMaxNetOI");
+        assertEq(maxNet * 4, 3137254901960784313724, "exact H100 maxGrossOI");
     }
 }
 
@@ -359,6 +397,29 @@ contract R7_L1_CuOracleSuspendedShieldTest is Test {
         cu.commitPrice(A, _h(2_002e18, "b"), t0 + 60);
         assertEq(cu.commitOwners(A), p2);
     }
+
+    function test_R7_L1_PostLockoutLeftoverSlotEvictableWithoutHanging() public {
+        _setup(60, false);
+        uint256 t0 = vm.getBlockTimestamp() + 10;
+        vm.warp(t0);
+        // p1 commits at t0 (shielded hold = 180s), then anchor reveals at t0 + 60 -> lockout active
+        vm.prank(p1);
+        cu.commitPrice(A, _h(2_001e18, "a"), t0);
+        vm.prank(key);
+        cu.commitPrice(A, _h(2_000e18, "k"), t0);
+        vm.warp(t0 + 60);
+        vm.prank(key);
+        cu.updatePrices(A, 2_000e18, "k");
+        assertTrue(cu.publisherSuspended(p1, A));
+
+        // Lockout lapses after handoverPriceBound (1h): p1's old commit at t0 is well past 180s hold
+        // (even though < 3600s maxCommitAge if within 1h), so p2 can still evict immediately!
+        vm.warp(t0 + cu.handoverPriceBound() + 1);
+        assertFalse(cu.publisherSuspended(p1, A));
+        vm.prank(p2);
+        cu.commitPrice(A, _h(2_002e18, "b"), vm.getBlockTimestamp());
+        assertEq(cu.commitOwners(A), p2);
+    }
 }
 
 // ============================================================================
@@ -391,23 +452,34 @@ contract R7_L2_IndexHistoryProbeTest is Issue1LedgerBase {
         vm.expectRevert(bytes("IndexWiring: index oracle has empty price history (reveal initial price first)"));
         helper.requireListable(address(bad0), address(marketRegistry));
 
-        // Defense-in-depth: even if an accepted 3-word oracle later mutates to return 2 words or 0 bytes,
-        // vAMM._indexHistory / _indexUpdateAt never panic, so pauseMarket(true) and setOracle repair succeed.
+        // Defense-in-depth: even if an accepted 3-word oracle later mutates to return 2 words or 0 bytes
+        // while the market is ACTIVE (unpaused) and funding time has elapsed, vAMM._indexHistory / _indexUpdateAt
+        // never panic, so BOTH live setOracle repair AND pauseMarket(true) succeed cleanly.
         R7ShortHistoryOracle mutableOracle = new R7ShortHistoryOracle(INITIAL_ETH_PRICE, 3, 1, address(marketRegistry));
         vm.prank(admin);
         marketRegistry.setOracle(ETH_PERP, address(mutableOracle));
 
+        // Active market + elapsed funding + 0-byte history mutation -> setOracle repair exercises vAMM._indexHistory!
+        uint256 snap = vm.snapshotState();
+        vm.warp(vm.getBlockTimestamp() + 1 hours);
+        mutableOracle.setMalformed(0, 0);
+        address good0 = address(new MockOracle(INITIAL_ETH_PRICE, 18));
+        vm.prank(admin);
+        marketRegistry.setOracle(ETH_PERP, good0);
+        assertEq(marketRegistry.getMarket(ETH_PERP).oracle, good0);
+
+        // Active market + elapsed funding + 2-word priceUpdateAt mutation -> pauseMarket AND setOracle succeed!
+        vm.revertToState(snap);
         vm.warp(vm.getBlockTimestamp() + 1 hours);
         mutableOracle.setMalformed(2, 1);
         vm.prank(admin);
         marketRegistry.pauseMarket(ETH_PERP, true);
         assertTrue(marketRegistry.isPaused(ETH_PERP));
 
-        mutableOracle.setMalformed(0, 0);
-        address good = address(new MockOracle(INITIAL_ETH_PRICE, 18));
+        address good2 = address(new MockOracle(INITIAL_ETH_PRICE, 18));
         vm.prank(admin);
-        marketRegistry.setOracle(ETH_PERP, good);
-        assertEq(marketRegistry.getMarket(ETH_PERP).oracle, good);
+        marketRegistry.setOracle(ETH_PERP, good2);
+        assertEq(marketRegistry.getMarket(ETH_PERP).oracle, good2);
     }
 }
 
@@ -520,8 +592,17 @@ contract R7_L4_ShortPriceStepTest is AuditFixesPart2LiquidationImpactTest {
         assertEq(cu.DEFAULT_MAX_PRICE_MOVE_BPS(), 190);
         assertEq(cu.maxPriceMoveBps(), 190);
 
-        // 190 bps default draws 0 from insurance fund on prompt short liquidation at MMR edge
+        // Exact short-side zero-shortfall boundary at 5% MMR / 2% penalty:
+        // 190 bps (default) & 194 bps (exact floor) draw 0; 195 bps & 200 bps (old default) draw > 0!
+        uint256 snap = vm.snapshotState();
         assertEq(_shortDraw(190), 0, "190 bps step must draw 0");
+        vm.revertToState(snap);
+        assertEq(_shortDraw(194), 0, "194 bps exact bound must draw 0");
+        vm.revertToState(snap);
+        assertGt(_shortDraw(195), 0, "195 bps exceeds short-side bound and draws from fund");
+        vm.revertToState(snap);
+        assertGt(_shortDraw(200), 0, "old 200 bps default draws from fund");
+        vm.revertToState(snap);
 
         R7ScriptHelperHarness helper = new R7ScriptHelperHarness();
         // 5%/2% -> bound 194 bps: 190 passes, 194 passes, 200 reverts
@@ -585,22 +666,22 @@ contract R7_InfoAndScriptHelpersTest is BaseTest {
     }
 
     function test_R7_I5_SignedNegativeHolePreflight() public {
-        R7ScriptHelperHarness helper = new R7ScriptHelperHarness();
+        UpgradeClearingHouse upgrader = new UpgradeClearingHouse();
         uint128 negHole = uint128(int128(-500e6)); // bit 127 set
 
-        // Signed proxy returns 0 for negative credit -> passes
+        // Signed proxy returns 0 for negative credit -> passes real UpgradeClearingHouse preflight
         R7MockLegacyUnsignedCH signedProxy = new R7MockLegacyUnsignedCH(0);
-        helper.checkSignedHolePreflight(address(signedProxy), address(usdc), negHole);
+        upgrader.verifySignedHolePreflight(address(signedProxy), address(usdc), negHole);
 
         // Legacy unsigned proxy returns raw > int128.max -> reverts
         R7MockLegacyUnsignedCH legacyProxy = new R7MockLegacyUnsignedCH(uint256(negHole));
         vm.expectRevert(bytes("wipeout hole exceeds int128.max: cannot reinterpret as signed int128"));
-        helper.checkSignedHolePreflight(address(legacyProxy), address(usdc), negHole);
+        upgrader.verifySignedHolePreflight(address(legacyProxy), address(usdc), negHole);
 
         // Unknown proxy without getter -> reverts
         R7MockNoGetterCH unknownProxy = new R7MockNoGetterCH();
         vm.expectRevert(bytes("wipeout hole exceeds int128.max: cannot reinterpret as signed int128"));
-        helper.checkSignedHolePreflight(address(unknownProxy), address(usdc), negHole);
+        upgrader.verifySignedHolePreflight(address(unknownProxy), address(usdc), negHole);
     }
 
     function test_R7_I7_I8_DeployConfigFee20_LaunchReady_And_ShouldReveal() public {
@@ -651,6 +732,10 @@ contract R7_InfoAndScriptHelpersTest is BaseTest {
         bytes32 n2 = keccak256("n2");
         cu.commitPrice(asset, keccak256(abi.encodePacked(uint256(422e16), n2)), vm.getBlockTimestamp());
         assertTrue(helper.shouldReveal(cu, address(ad), asset, 422e16, n2), "pending refresh commit MUST reveal");
+
+        // Unlisted replacement market (adapter == address(0)): consumed fresh price skips, unrevealed reveals
+        assertFalse(helper.shouldReveal(cu, address(0), asset, 422e16, n1), "unlisted already-revealed skips");
+        assertTrue(helper.shouldReveal(cu, address(0), keccak256("UNLISTED"), 500e16, n1), "unlisted unrevealed reveals");
     }
 }
 
@@ -749,5 +834,169 @@ contract R7_I6_L3_CutoverScriptTest is CutoverFixture {
         assertEq(cuOracle.owner(), deployer);
         assertEq(cuOracle2.owner(), deployer);
         verifier.execute(c);
+    }
+}
+
+
+// ============================================================================
+// 8. I-7: SeedAndUnpauseH100 end-to-end fresh run, 0-tx idempotent rerun,
+//    paused-market + stale-JSON live oracle + stricter cap preservation,
+//    and interrupted open-without-addMargin recovery
+// ============================================================================
+contract R7_I7_SeedAndUnpauseH100Test is BaseTest {
+    bytes32 internal constant H100_PERP = keccak256("H100-PERP");
+    bytes32 internal constant H100_ASSET = keccak256("H100");
+    uint256 internal constant H100_PX = 422e16;
+    uint256 internal constant LONG_PK = 0xA11CE;
+    uint256 internal constant SHORT_PK = 0xB0B;
+
+    MockERC20 internal usdc6;
+    CuOracle internal cuH100;
+    CuOracleAdapter internal adH100;
+    vAMM internal vammH100;
+    InsuranceFund internal fund6;
+    FeeRouter internal router6;
+    address internal seedLong;
+    address internal seedShort;
+
+    function setUp() public override {
+        super.setUp();
+        vm.chainId(ChainGuard.SEPOLIA);
+        seedLong = vm.addr(LONG_PK);
+        seedShort = vm.addr(SHORT_PK);
+
+        // Hand admin/owner control to DEFAULT_SENDER (the script broadcast signer)
+        vm.startPrank(admin);
+        usdc6 = new MockERC20("USD Coin", "USDC", 6);
+        vault.registerCollateral(
+            ICollateralVault.CollateralConfig({
+                token: address(usdc6),
+                baseUnit: 1e6,
+                haircutBps: 0,
+                liqIncentiveBps: 200,
+                cap: type(uint256).max,
+                accountCap: type(uint256).max,
+                enabled: true,
+                depositPaused: false,
+                withdrawPaused: false,
+                oracleSymbol: "USDC"
+            })
+        );
+        fund6 = new InsuranceFund(address(usdc6), address(clearingHouse));
+        router6 = new FeeRouter(address(usdc6), address(fund6), treasury, address(clearingHouse), 5000, 5000);
+        fund6.setFeeRouter(address(router6), true);
+        fund6.setAuthorized(address(clearingHouse), true);
+
+        marketRegistry.grantRole(marketRegistry.MARKET_ADMIN_ROLE(), DEFAULT_SENDER);
+        marketRegistry.grantRole(marketRegistry.PARAM_ADMIN_ROLE(), DEFAULT_SENDER);
+        marketRegistry.grantRole(marketRegistry.PAUSE_GUARDIAN_ROLE(), DEFAULT_SENDER);
+        clearingHouse.transferOwnership(DEFAULT_SENDER);
+        vm.stopPrank();
+
+        vm.startPrank(DEFAULT_SENDER);
+        clearingHouse.acceptOwnership();
+        cuH100 = new CuOracle(DEFAULT_SENDER, 1);
+        cuH100.setMarketRegistry(address(marketRegistry));
+        cuH100.registerAsset(H100_ASSET);
+        adH100 = new CuOracleAdapter(address(cuH100), H100_ASSET, 12 hours);
+
+        vAMM vammImpl = new vAMM();
+        vammH100 = vAMM(
+            address(
+                new ERC1967Proxy(
+                    address(vammImpl),
+                    abi.encodeCall(vAMM.initialize, (address(clearingHouse), address(adH100), H100_PX, 10_000e18, 1e18, 0, FUNDING_MAX_BPS_PER_HOUR, FUNDING_K))
+                )
+            )
+        );
+        vammH100.setRegistry(address(marketRegistry));
+        vm.stopPrank();
+
+        usdc6.mint(seedLong, 5_000e6);
+        usdc6.mint(seedShort, 5_000e6);
+    }
+
+    function _baseCtx() internal view returns (SeedAndUnpauseH100.RunCtx memory ctx) {
+        ctx.cuOracle = address(cuH100);
+        ctx.h100Adapter = address(adH100);
+        ctx.registryAddr = address(marketRegistry);
+        ctx.chAddr = address(clearingHouse);
+        ctx.vault = address(vault);
+        ctx.usdc = address(usdc6);
+        ctx.feeRouter = address(router6);
+        ctx.insuranceFund = address(fund6);
+        ctx.targetVamm = address(vammH100);
+        ctx.minPosSize = 1e18;
+        ctx.keepAllowlist = false;
+    }
+
+    function test_R7_I7_FreshRun_IdempotentRerun_PausedStaleJsonAndPartialMarginRecovery() public {
+        bytes32 nonce = keccak256("h100-r7");
+        vm.prank(DEFAULT_SENDER);
+        cuH100.commitPrice(H100_ASSET, keccak256(abi.encodePacked(H100_PX, nonce)), vm.getBlockTimestamp());
+        vm.warp(vm.getBlockTimestamp() + 2);
+
+        SeedAndUnpauseH100 script = new SeedAndUnpauseH100();
+        SeedAndUnpauseH100.RunCtx memory ctx = _baseCtx();
+
+        // 1. Fresh public run: lists H100-PERP, sets SafeOiCaps & reserve floors, seeds both sides, opens public
+        script.execute(ctx, DEFAULT_SENDER, LONG_PK, SHORT_PK, nonce);
+        assertFalse(clearingHouse.allowlistEnforced(), "public trading must be open");
+        assertFalse(marketRegistry.isPaused(H100_PERP), "market must be unpaused");
+        (uint128 gCap, uint128 nCap) = clearingHouse.openInterestCaps(H100_PERP);
+        assertEq(nCap, 784313725490196078431, "exact H100 net cap");
+        assertEq(gCap, 3137254901960784313724, "exact H100 gross cap");
+        assertGt(vammH100.minReserveBase(), 0);
+        assertGt(vammH100.minReserveQuote(), 0);
+
+        IClearingHouse.PositionView memory longBefore = clearingHouse.getPosition(seedLong, H100_PERP);
+        IClearingHouse.PositionView memory shortBefore = clearingHouse.getPosition(seedShort, H100_PERP);
+        assertEq(longBefore.size, int256(uint256(100e18)));
+        assertEq(shortBefore.size, -int256(uint256(100e18)));
+
+        // 2. Immediate rerun: MUST leave both seedLong and seedShort margins completely unchanged (0 extra addMargin!)
+        script.execute(ctx, DEFAULT_SENDER, LONG_PK, SHORT_PK, nonce);
+        assertEq(clearingHouse.getPosition(seedLong, H100_PERP).margin, longBefore.margin, "seedLong rerun must be 0-tx");
+        assertEq(clearingHouse.getPosition(seedShort, H100_PERP).margin, shortBefore.margin, "seedShort rerun must be 0-tx");
+
+        // 3. Paused-market + stale-JSON oracle + stricter gross-only cap (500e18, 0) rerun
+        vm.startPrank(DEFAULT_SENDER);
+        marketRegistry.pauseMarket(H100_PERP, true);
+        clearingHouse.setOpenInterestCaps(H100_PERP, 500e18, 0);
+        vm.stopPrank();
+        SeedAndUnpauseH100.RunCtx memory staleCtx = _baseCtx();
+        staleCtx.cuOracle = makeAddr("staleJsonCuOracle");
+        staleCtx.h100Adapter = makeAddr("staleJsonAdapter");
+        script.execute(staleCtx, DEFAULT_SENDER, LONG_PK, SHORT_PK, nonce);
+        assertFalse(marketRegistry.isPaused(H100_PERP), "paused rerun must unpause");
+        (uint128 gPreserved, uint128 nPreserved) = clearingHouse.openInterestCaps(H100_PERP);
+        assertEq(gPreserved, 500e18, "stricter gross cap preserved");
+        assertEq(nPreserved, 500e18, "net cap clamped to stricter gross cap");
+
+        // 4. Interrupted run recovery: seedLong opened WITHOUT addMargin, seedShort not yet opened
+        uint256 snap = vm.snapshotState();
+        uint256 long2Pk = 0xA11CE2;
+        uint256 short2Pk = 0xB0B2;
+        address long2 = vm.addr(long2Pk);
+        address short2 = vm.addr(short2Pk);
+        usdc6.mint(long2, 5_000e6);
+        usdc6.mint(short2, 5_000e6);
+        // Simulate partial run: long2 deposited and opened 100e18 WITHOUT addMargin
+        vm.startPrank(long2);
+        usdc6.approve(address(vault), 1_000e6);
+        clearingHouse.deposit(address(usdc6), 1_000e6);
+        clearingHouse.openPosition(H100_PERP, true, 100e18, type(uint256).max, vm.getBlockTimestamp());
+        vm.stopPrank();
+        uint256 long2MarginBefore = clearingHouse.getPosition(long2, H100_PERP).margin;
+        assertLt(long2MarginBefore, 200e18, "long2 lacks SEED_MARGIN_X18 top-up");
+
+        script.execute(staleCtx, DEFAULT_SENDER, long2Pk, short2Pk, nonce);
+        IClearingHouse.PositionView memory long2After = clearingHouse.getPosition(long2, H100_PERP);
+        IClearingHouse.PositionView memory short2After = clearingHouse.getPosition(short2, H100_PERP);
+        assertEq(long2After.size, int256(uint256(100e18)), "long2 not double-opened");
+        assertGe(long2After.margin, 242e18, "long2 margin recovered on rerun");
+        assertEq(short2After.size, -int256(uint256(100e18)), "short2 opened on rerun");
+        assertGe(short2After.margin, 242e18, "short2 margined on rerun");
+        vm.revertToState(snap);
     }
 }

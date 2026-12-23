@@ -196,6 +196,7 @@ contract PostDeploymentSetup is Script, DeployConfig {
         TradingParams memory tradingParams = getDefaultTradingParams();
         bytes32 marketId = keccak256("ETH-PERP");
         IndexWiring.requireListable(indexOracle, address(registry));
+        SafeOiCaps.requireSafeIndexOracleStep(indexOracle, 500, 200);
         registry.addMarket(IMarketRegistry.AddMarketConfig({
             marketId: marketId,
             vamm: vammProxy,
@@ -215,6 +216,7 @@ contract PostDeploymentSetup is Script, DeployConfig {
                 )
         ) {
             registry.pauseMarket(marketId, true);
+            console.log("  NOTE: ETH-PERP paused until liquidator and vAMM reserve floors are configured");
         }
         SafeOiCaps.configureSafeOiCaps(ch, marketId, IVAMM(vammProxy), 1000, 200);
         ch.setRiskParams(marketId, 1000, 500, 200, 1000e18, 0, 1e15);

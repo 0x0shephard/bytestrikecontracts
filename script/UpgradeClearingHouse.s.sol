@@ -162,16 +162,7 @@ contract UpgradeClearingHouse is Script {
                 quoteTokens[quoteCount++] = m.quoteToken;
                 uint256 wipeWord = uint256(vm.load(proxyAddr, keccak256(abi.encode(m.quoteToken, WIPEOUT_STATE_SLOT))));
                 uint128 rawHole = uint128(wipeWord >> 128);
-                if (rawHole > uint128(type(int128).max)) {
-                    // Already-signed implementations return 0 from wipeoutHole() for negative haircut credits;
-                    // legacy unsigned implementations return the raw value > int128.max.
-                    (bool okHole, bytes memory retHole) =
-                        proxyAddr.staticcall(abi.encodeWithSignature("wipeoutHole(address)", m.quoteToken));
-                    require(
-                        okHole && retHole.length == 32 && abi.decode(retHole, (uint256)) == 0,
-                        "wipeout hole exceeds int128.max: cannot reinterpret as signed int128"
-                    );
-                }
+                verifySignedHolePreflight(proxyAddr, m.quoteToken, rawHole);
             }
             // 2. Every market reads an index the new vAMM can price, through a registry that pokes it.
             IndexWiring.requireWired(vamms[i], registry);
@@ -220,6 +211,19 @@ contract UpgradeClearingHouse is Script {
             console.log("  to:", proxyAddr);
             console.logBytes(abi.encodeCall(UUPSUpgradeable.upgradeToAndCall, (address(newImpl), "")));
             console.log("Then call settleFunding(marketId, address(0)) on the proxy for every market.");
+        }
+    }
+
+    /// @notice Verifies that a raw wipeout-hole word with bit 127 set is an already-signed negative
+    ///         haircut credit (`wipeoutHole(quoteToken) == 0`) rather than a legacy unsigned overflow.
+    function verifySignedHolePreflight(address proxyAddr, address quoteToken, uint128 rawHole) public view {
+        if (rawHole > uint128(type(int128).max)) {
+            (bool okHole, bytes memory retHole) =
+                proxyAddr.staticcall(abi.encodeWithSignature("wipeoutHole(address)", quoteToken));
+            require(
+                okHole && retHole.length == 32 && abi.decode(retHole, (uint256)) == 0,
+                "wipeout hole exceeds int128.max: cannot reinterpret as signed int128"
+            );
         }
     }
 }

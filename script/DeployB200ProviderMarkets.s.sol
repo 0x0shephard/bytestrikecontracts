@@ -288,34 +288,46 @@ contract SeedB200ProviderMarkets is B200ProviderBase {
 
         address seedLong = vm.addr(seedLongPk);
         address seedShort = vm.addr(seedShortPk);
+        ClearingHouse ch = ClearingHouse(payable(CH));
+        (uint256 liveImr,,,,,) = ch.marketRiskParams(marketId);
 
-        IClearingHouse.PositionView memory longPos = ClearingHouse(payable(CH)).getPosition(seedLong, marketId);
-        if (longPos.size == 0) {
-            ChainGuard.requireChain(ChainGuard.SEPOLIA);
-            vm.startBroadcast(seedLongPk);
-            _ensureSeedDeposit(seedLong);
-            // Limit read right before the trade, a few bps from the fill expected at the current reserves
-            ClearingHouse(payable(CH)).openPosition(
-                marketId, true, SEED_SIZE, SeedLimits.longMaxQuoteIn(market.vamm, SEED_SIZE, market.feeBps), SeedLimits.deadline()
-            );
-            ClearingHouse(payable(CH)).addMargin(marketId, SEED_MARGIN_X18);
-            vm.stopBroadcast();
-        }
-
-        IClearingHouse.PositionView memory shortPos = ClearingHouse(payable(CH)).getPosition(seedShort, marketId);
-        if (shortPos.size == 0) {
-            ChainGuard.requireChain(ChainGuard.SEPOLIA);
-            vm.startBroadcast(seedShortPk);
-            _ensureSeedDeposit(seedShort);
-            // Read after the long seed, which moved the reserves
-            ClearingHouse(payable(CH)).openPosition(
-                marketId, false, SEED_SIZE, SeedLimits.shortMinQuoteOut(market.vamm, SEED_SIZE, market.feeBps), SeedLimits.deadline()
-            );
-            ClearingHouse(payable(CH)).addMargin(marketId, SEED_MARGIN_X18);
-            vm.stopBroadcast();
-        }
+        _seedSide(ch, marketId, market, spec.priceX18, liveImr, seedLongPk, seedLong, true);
+        _seedSide(ch, marketId, market, spec.priceX18, liveImr, seedShortPk, seedShort, false);
 
         console.log("Seeded/skipped:", spec.name);
+    }
+
+    function _seedSide(
+        ClearingHouse ch,
+        bytes32 marketId,
+        IMarketRegistry.Market memory market,
+        uint256 refPriceX18,
+        uint256 liveImr,
+        uint256 seedPk,
+        address seedAddr,
+        bool isLong
+    ) internal {
+        IClearingHouse.PositionView memory pos = ch.getPosition(seedAddr, marketId);
+        uint256 target = SafeOiCaps.seedMarginTarget(pos, isLong, refPriceX18, liveImr, SEED_MARGIN_X18);
+        bool needOpen = pos.size == 0;
+        bool needMargin = needOpen || pos.margin < target;
+        if (!needOpen && !needMargin) return;
+
+        ChainGuard.requireChain(ChainGuard.SEPOLIA);
+        vm.startBroadcast(seedPk);
+        _ensureSeedDeposit(seedAddr);
+        if (needOpen) {
+            uint256 limit = isLong
+                ? SeedLimits.longMaxQuoteIn(market.vamm, SEED_SIZE, market.feeBps)
+                : SeedLimits.shortMinQuoteOut(market.vamm, SEED_SIZE, market.feeBps);
+            ch.openPosition(marketId, isLong, SEED_SIZE, limit, SeedLimits.deadline());
+        }
+        IClearingHouse.PositionView memory afterOpen = ch.getPosition(seedAddr, marketId);
+        uint256 want = needOpen ? afterOpen.margin + SEED_MARGIN_X18 : target;
+        if (afterOpen.margin < want) {
+            ch.addMargin(marketId, want - afterOpen.margin);
+        }
+        vm.stopBroadcast();
     }
 
     function _ensureSeedDeposit(address user) internal {
