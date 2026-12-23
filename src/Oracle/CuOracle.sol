@@ -110,7 +110,9 @@ contract CuOracle is HandoverOwnable {
     /// @notice Largest maxCommitAge the owner can set. A commit's expiry is commitTime + maxCommitAge,
     ///         so the age must stay far below what would overflow that sum.
     uint256 public constant MAX_COMMIT_AGE = 30 days;
-    uint256 public constant DEFAULT_MAX_PRICE_MOVE_BPS = 200; // 2%, at or below deployed liquidationPenaltyBps
+    uint256 public constant DEFAULT_MAX_PRICE_MOVE_BPS = 190; // 1.9%, <= short-side bound 194 bps at 5% MMR / 2% penalty
+    /// @notice Largest publishable price (1e18 scale), keeping downstream funding and notional products overflow-safe.
+    uint256 public constant MAX_PRICE = type(uint128).max;
 
     // --- State Variables ---
     uint256 public maxPriceMoveBps; // Largest move a publisher can make from the last and the owner's price
@@ -179,14 +181,20 @@ contract CuOracle is HandoverOwnable {
     ///         so only an address that proved it can sign ever holds the role. Its right is not an owner
     ///         lever: it keeps it while an ownership transfer is pending or cooling down, when the owner's
     ///         own price rights are frozen, so the anchor can follow the market through any handover; but
-    ///         in that window it is bounded (see _checkHandoverAnchorStep). Naming, accepting and removing
-    ///         it are frozen in that window. It must not be the owner when a transfer starts, so the
-    ///         outgoing owner keeps no price right through the handover.
+    ///         in that window it is bounded (see _checkHandoverAnchorStep). After ownership acceptance,
+    ///         an inherited anchor publisher's unrestricted rights stay inactive once the handover window
+    ///         ends (`anchorInherited`) until the new active owner confirms, replaces, or removes it.
+    ///         Naming, accepting and removing it are frozen in a handover window. It must not be the
+    ///         owner when a transfer starts, so the outgoing owner keeps no price right through the handover.
     address public anchorPublisher;
     /// @notice The address the owner nominated as anchor publisher, until it accepts (zero: none). Cleared
     ///         when removeAnchorPublisher() is called or when a transfer starts or is taken back, so a
     ///         nomination never outlives a removal or the owner that made it.
     address public pendingAnchorPublisher;
+    /// @notice True when `anchorPublisher` was inherited across an ownership transfer and has not yet
+    ///         been confirmed (`confirmAnchorPublisher`), replaced (`acceptAnchorPublisher`), or removed
+    ///         (`removeAnchorPublisher`) by the active owner.
+    bool public anchorInherited;
     /// @notice When each asset's anchor last moved
     mapping(bytes32 => uint256) public anchorMovedAt;
 
@@ -194,9 +202,10 @@ contract CuOracle is HandoverOwnable {
     ///         this interval, and by at most maxPriceMoveBps of its current value. A real move of X beyond
     ///         the band therefore takes n = ceil(ln(1 - X) / ln(1 - maxPriceMoveBps)) steps down (with
     ///         ln(1 + X) and ln(1 + maxPriceMoveBps) up), and the index reaches the new price n - 1
-    ///         intervals after the first step: with the default 2% band (200 bps), a 40% fall takes 26 steps
-    ///         (0.98^26 = 0.591), reached 4 h 10 min after the first, and a 40% rise 17 steps
-    ///         (1.02^17 = 1.400), reached after 2 h 40 min. Until then the index (the ClearingHouse risk
+    ///         intervals after the first step: with the default 1.9% band (190 bps), a 40% fall takes 27 steps
+    ///         (0.981^27 = 0.596), reached 4 h 20 min after the first, and a 40% rise 18 steps
+    ///         (1.019^18 = 1.403), reached after 2 h 50 min (36 full downward steps fit inside the 50%
+    ///         default drift cap; a clipped 37th step reaches 50%). Until then the index (the ClearingHouse risk
     ///         price) trails the real price by up to the remaining gap, so a position underwater only at
     ///         the real price becomes liquidatable that much later. The anchor publisher's slot is exempt
     ///         from minTimeInterval in a window and a suspended publisher's price does not bound it, so this
@@ -287,6 +296,7 @@ contract CuOracle is HandoverOwnable {
     error DeadlineExpired();
     event AnchorPublisherNominated(address indexed nominee);
     event AnchorPublisherSet(address indexed anchorPublisher);
+    event AnchorPublisherConfirmed(address indexed anchorPublisher);
     event MaxHandoverDriftBpsUpdated(uint256 indexed newMaxHandoverDriftBps);
     error AnchorPublisherRequired();
     error NotPendingAnchorPublisher();
@@ -310,7 +320,7 @@ contract CuOracle is HandoverOwnable {
         if (allowedRoles[currentOwner]) revert OwnerIsPublisher();
         address anchor = anchorPublisher;
         if (publisherCount == (allowedRoles[anchor] ? 1 : 0)) revert OnlyAllowedRole();
-        if (anchor == address(0) || anchor == currentOwner) revert AnchorPublisherRequired();
+        if (anchor == address(0) || anchor == currentOwner || anchorInherited) revert AnchorPublisherRequired();
         // The anchor publisher must be able to reveal within handoverPriceBound() (updatePrices), which
         // the setters and MarketRegistry already keep above twice the delay; re-checked as the window opens
         uint256 delay = minCommitRevealDelay;
@@ -414,9 +424,22 @@ contract CuOracle is HandoverOwnable {
     }
 
     /// @dev Whether `account` may reveal outside the band and move the anchor: the owner while its levers
-    ///      are live, and the anchor publisher at any time (bounded in a handover window)
+    ///      are live, and the anchor publisher while confirmed (`!anchorInherited`) or bounded inside a
+    ///      handover window (`_handoverFrozen()`).
     function _setsAnchor(address account) internal view returns (bool) {
-        return account != address(0) && (account == _activeOwner() || account == anchorPublisher);
+        return account != address(0)
+            && (account == _activeOwner() || (account == anchorPublisher && (!anchorInherited || _handoverFrozen())));
+    }
+
+    /// @dev Short eviction-protection window for a re-admitted suspended publisher's commitment:
+    ///      2 * minCommitRevealDelay + 60s, capped at handoverPriceBound() - minCommitRevealDelay
+    ///      (always > minCommitRevealDelay because 2 * minCommitRevealDelay < handoverPriceBound()).
+    function _suspendedCommitHold() internal view returns (uint256) {
+        uint256 d = minCommitRevealDelay;
+        uint256 want = 2 * d + 60;
+        uint256 bound = handoverPriceBound();
+        uint256 cap = bound > d ? bound - d : 0;
+        return want < cap ? want : cap;
     }
 
     // --- Modifiers ---
@@ -481,12 +504,15 @@ contract CuOracle is HandoverOwnable {
         // anchor publisher left in it is not live, and no one has precedence over a publisher's.
         address maker = commitOwners[_assetId];
         bool senderSetsAnchor = _setsAnchor(msg.sender);
-        bool makerAuthorized = _handoverFrozen()
-            ? allowedRoles[maker] && maker != anchorPublisher && !_suspendedInWindow(maker)
+        bool inWindow = _handoverFrozen();
+        bool makerAuthorized = inWindow
+            ? allowedRoles[maker] && maker != anchorPublisher && !publisherSuspended(maker, _assetId)
             : _setsAnchor(maker) || allowedRoles[maker];
         bool live = priceCommits[_assetId] != 0 && block.timestamp <= slotTimestamps[_assetId] + maxCommitAge
             && makerAuthorized;
-        if (live && msg.sender != maker && !senderSetsAnchor) {
+        bool shielded = live
+            && (!_suspendedInWindow(maker) || block.timestamp < slotTimestamps[_assetId] + _suspendedCommitHold());
+        if (shielded && msg.sender != maker && !senderSetsAnchor) {
             revert CommitPendingFromAnotherPublisher();
         }
 
@@ -514,7 +540,7 @@ contract CuOracle is HandoverOwnable {
     function updatePrices(bytes32 _assetId, uint256 _price, bytes32 _nonce) external onlyAllowedRole {
         if (!supportedAssets[_assetId]) revert AssetNotSupported();
         if (_nonce == 0) revert InvalidNonce();
-        if (_price == 0) revert InvalidPrice();
+        if (_price == 0 || _price > MAX_PRICE) revert InvalidPrice();
 
         // In a handover window the anchor publisher reveals only its own slot's commitment
         bool anchorSlot = _usesAnchorSlot(msg.sender);
@@ -657,7 +683,20 @@ contract CuOracle is HandoverOwnable {
         if (_handoverFrozen()) revert OwnershipHandoverPending();
         delete pendingAnchorPublisher;
         anchorPublisher = msg.sender;
+        anchorInherited = false;
         emit AnchorPublisherSet(msg.sender);
+    }
+
+    /**
+     * @dev Confirms an inherited anchor publisher so its unrestricted anchor-setting rights resume
+     *      after the handover window has ended, and allows a subsequent ownership handover. Reverts
+     *      unless `expected` matches the current nonzero `anchorPublisher`.
+     */
+    function confirmAnchorPublisher(address expected) external onlyActiveOwner {
+        address current = anchorPublisher;
+        if (current == address(0) || current != expected) revert AnchorPublisherRequired();
+        anchorInherited = false;
+        emit AnchorPublisherConfirmed(current);
     }
 
     /**
@@ -667,6 +706,7 @@ contract CuOracle is HandoverOwnable {
     function removeAnchorPublisher() external onlyActiveOwner {
         delete anchorPublisher;
         delete pendingAnchorPublisher;
+        anchorInherited = false;
         emit AnchorPublisherSet(address(0));
     }
 
@@ -688,10 +728,12 @@ contract CuOracle is HandoverOwnable {
     }
 
     /// @dev A publisher cannot become the owner (grantRole is frozen while a transfer is pending, so this
-    ///      only backs up the check when the transfer starts)
+    ///      only backs up the check when the transfer starts). Marks any distinct inherited anchorPublisher
+    ///      as `anchorInherited` so its unrestricted rights stay inactive post-window until confirmed.
     function acceptOwnership() public override {
         if (allowedRoles[msg.sender]) revert OwnerIsPublisher();
         super.acceptOwnership();
+        anchorInherited = (anchorPublisher != address(0) && anchorPublisher != msg.sender);
     }
 
     /**

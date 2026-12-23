@@ -31,6 +31,8 @@ contract UpdatableETHOracle is IOracle, IOracleHistory, IIndexSource, HandoverOw
 
     uint256 public constant DEFAULT_MAX_AGE = 1 hours;
     uint256 public constant MAX_MAX_AGE = 30 days;
+    /// @notice Largest publishable price (1e18 scale), keeping downstream funding and notional products overflow-safe.
+    uint256 public constant MAX_PRICE = type(uint128).max;
 
     uint256 public ethPrice; // Price in 1e18 format
     uint256 public maxAge = DEFAULT_MAX_AGE;
@@ -54,7 +56,7 @@ contract UpdatableETHOracle is IOracle, IOracleHistory, IIndexSource, HandoverOw
     event MaxAgeUpdated(uint256 newMaxAge);
 
     constructor(uint256 _initialPrice) Ownable(msg.sender) {
-        if (_initialPrice == 0) revert InvalidPrice();
+        if (_initialPrice == 0 || _initialPrice > MAX_PRICE) revert InvalidPrice();
         publisher = msg.sender;
         emit PublisherSet(msg.sender);
         ethPrice = _initialPrice;
@@ -141,7 +143,7 @@ contract UpdatableETHOracle is IOracle, IOracleHistory, IIndexSource, HandoverOw
     /// @param deadline Latest block.timestamp at which this publication may land
     function updatePrice(uint256 _newPrice, uint256 deadline) external onlyPublisher {
         if (block.timestamp > deadline) revert DeadlineExpired();
-        if (_newPrice == 0) revert InvalidPrice();
+        if (_newPrice == 0 || _newPrice > MAX_PRICE) revert InvalidPrice();
         // The markets reading this oracle accrue funding up to now at the price being replaced
         address registry = marketRegistry;
         if (registry != address(0)) IIndexPublishListener(registry).onIndexPublish(bytes32(0));

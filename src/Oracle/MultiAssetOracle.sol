@@ -33,6 +33,9 @@ contract MultiAssetOracle is HandoverOwnable {
     error AssetInUse();
     error DeadlineExpired();
 
+    /// @notice Largest publishable price (1e18 scale), keeping downstream funding and notional products overflow-safe.
+    uint256 public constant MAX_PRICE = type(uint128).max;
+
     // --- State Variables ---
     /// @notice Mapping from assetId to price in 1e18 format
     mapping(bytes32 => uint256) public prices;
@@ -121,7 +124,7 @@ contract MultiAssetOracle is HandoverOwnable {
     function registerAsset(bytes32 assetId, uint256 initialPrice) external onlyActiveOwner {
         if (assetId == bytes32(0)) revert InvalidAssetId();
         if (registeredAssets[assetId]) revert AssetAlreadyRegistered();
-        if (initialPrice == 0) revert InvalidPrice();
+        if (initialPrice == 0 || initialPrice > MAX_PRICE) revert InvalidPrice();
 
         registeredAssets[assetId] = true;
         prices[assetId] = initialPrice;
@@ -177,7 +180,7 @@ contract MultiAssetOracle is HandoverOwnable {
         assetExists(assetId)
     {
         if (block.timestamp > deadline) revert DeadlineExpired();
-        if (newPrice == 0) revert InvalidPrice();
+        if (newPrice == 0 || newPrice > MAX_PRICE) revert InvalidPrice();
 
         _notifyPublish(assetId);
         prices[assetId] = newPrice;
@@ -203,7 +206,7 @@ contract MultiAssetOracle is HandoverOwnable {
             uint256 newPrice = newPrices[i];
 
             if (!registeredAssets[assetId]) revert AssetNotRegistered();
-            if (newPrice == 0) revert InvalidPrice();
+            if (newPrice == 0 || newPrice > MAX_PRICE) revert InvalidPrice();
 
             _notifyPublish(assetId);
             prices[assetId] = newPrice;

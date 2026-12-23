@@ -336,6 +336,10 @@ contract MarketRegistry is IMarketRegistry, IIndexPublishListener, AdminHandover
         require(binding.publisher != address(0), "Index oracle unsupported");
         (ok, ret) = oracle.staticcall(abi.encodeCall(IOracleHistory.priceUpdateCount, ()));
         require(ok && ret.length == 32, "Index oracle unsupported");
+        uint256 count = abi.decode(ret, (uint256));
+        require(count != 0, "Index oracle unsupported");
+        (ok, ret) = oracle.staticcall(abi.encodeCall(IOracleHistory.priceUpdateAt, (count - 1)));
+        require(ok && ret.length == 96, "Index oracle unsupported");
         (ok, ret) = binding.publisher.staticcall(abi.encodeCall(IIndexPublisher.marketRegistry, ()));
         require(ok && ret.length == 32 && abi.decode(ret, (address)) == address(this), "Oracle registry mismatch");
 

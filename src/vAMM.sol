@@ -829,11 +829,18 @@ contract vAMM is Initializable, UUPSUpgradeable, HandoverOwnableUpgradeable, IVA
 	/// @dev The index oracle's update count, and whether it answers priceUpdateCount at all.
 	function _indexHistory() internal view returns (uint256 count, bool listed) {
 		uint256 g = gasleft();
-		try IOracleHistory(oracle).priceUpdateCount() returns (uint256 c) {
-			(count, listed) = (c, true);
-		} catch {
-			_probeGas(g);
+		address o = oracle;
+		bytes4 sel = IOracleHistory.priceUpdateCount.selector;
+		bool ok;
+		assembly ("memory-safe") {
+			mstore(0x00, sel)
+			ok := staticcall(gas(), o, 0x00, 4, 0x00, 32)
+			if and(ok, eq(returndatasize(), 32)) {
+				count := mload(0x00)
+				listed := 1
+			}
 		}
+		if (!ok) _probeGas(g);
 	}
 
 	/// @notice Reverts unless the index oracle lists its price history (IOracleHistory), without which
@@ -848,11 +855,21 @@ contract vAMM is Initializable, UUPSUpgradeable, HandoverOwnableUpgradeable, IVA
 	/// @dev Update `i` of the index oracle's history; all zero (no seconds) if it cannot be read.
 	function _indexUpdateAt(uint256 i) internal view returns (uint256 at, uint256 price, uint256 readableUntil) {
 		uint256 g = gasleft();
-		try IOracleHistory(oracle).priceUpdateAt(i) returns (uint256 a, uint256 p, uint256 r) {
-			(at, price, readableUntil) = (a, p, r);
-		} catch {
-			_probeGas(g);
+		address o = oracle;
+		bytes4 sel = IOracleHistory.priceUpdateAt.selector;
+		bool ok;
+		assembly ("memory-safe") {
+			let ptr := mload(0x40)
+			mstore(ptr, sel)
+			mstore(add(ptr, 4), i)
+			ok := staticcall(gas(), o, ptr, 36, ptr, 96)
+			if and(ok, eq(returndatasize(), 96)) {
+				at := mload(ptr)
+				price := mload(add(ptr, 32))
+				readableUntil := mload(add(ptr, 64))
+			}
 		}
+		if (!ok) _probeGas(g);
 	}
 
 	/// @dev The funding `segs` (newest first) add, the live seconds they use and the funding run they

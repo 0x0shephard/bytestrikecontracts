@@ -75,8 +75,12 @@ library IndexWiring {
         (bool ok, bytes memory ret) = indexOracle.staticcall(abi.encodeCall(IIndexSource.indexSource, ()));
         require(ok && ret.length == 64, "IndexWiring: index oracle names no publisher (IIndexSource)");
         (publisher, assetId) = abi.decode(ret, (address, bytes32));
-        (ok,) = indexOracle.staticcall(abi.encodeCall(IOracleHistory.priceUpdateCount, ()));
-        require(ok, "IndexWiring: index oracle lists no price history (IOracleHistory)");
+        (ok, ret) = indexOracle.staticcall(abi.encodeCall(IOracleHistory.priceUpdateCount, ()));
+        require(ok && ret.length == 32, "IndexWiring: index oracle lists no price history (IOracleHistory)");
+        uint256 count = abi.decode(ret, (uint256));
+        require(count != 0, "IndexWiring: index oracle has empty price history (reveal initial price first)");
+        (ok, ret) = indexOracle.staticcall(abi.encodeCall(IOracleHistory.priceUpdateAt, (count - 1)));
+        require(ok && ret.length == 96, "IndexWiring: index oracle priceUpdateAt malformed");
         require(
             IIndexPublisher(publisher).marketRegistry() == registry,
             "IndexWiring: the index publisher must name the registry first (setMarketRegistry)"
