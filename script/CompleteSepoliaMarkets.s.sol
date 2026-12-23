@@ -591,10 +591,10 @@ abstract contract SepoliaSeedBase is Script {
         }
     }
 
-    function _ensureSeedDeposit() internal {
+    function _ensureSeedDeposit(address user) internal {
         uint256 currentX18 = ICollateralVault(VAULT).getTokenValueX18(
             USDC,
-            ICollateralVault(VAULT).balanceOf(msg.sender, USDC)
+            ICollateralVault(VAULT).balanceOf(user, USDC)
         );
         if (currentX18 >= TARGET_SEED_COLLATERAL_X18) return;
 
@@ -769,7 +769,7 @@ contract SeedSepoliaMarketFreshByIndex is SepoliaSeedBase {
         if (needLongOpen || needLongMargin) {
             ChainGuard.requireChain(ChainGuard.SEPOLIA);
             vm.startBroadcast(freshLongPk);
-            _ensureSeedDeposit();
+            _ensureSeedDeposit(freshLong);
             if (needLongOpen) {
                 ch.openPosition(marketId, true, SEED_SIZE, SeedLimits.longMaxQuoteIn(seedVamm, SEED_SIZE, SeedLimits.feeBpsOf(REGISTRY, marketId)), SeedLimits.deadline());
             }
@@ -782,7 +782,7 @@ contract SeedSepoliaMarketFreshByIndex is SepoliaSeedBase {
         if (needShortOpen || needShortMargin) {
             ChainGuard.requireChain(ChainGuard.SEPOLIA);
             vm.startBroadcast(freshShortPk);
-            _ensureSeedDeposit();
+            _ensureSeedDeposit(freshShort);
             if (needShortOpen) {
                 ch.openPosition(marketId, false, SEED_SIZE, SeedLimits.shortMinQuoteOut(seedVamm, SEED_SIZE, SeedLimits.feeBpsOf(REGISTRY, marketId)), SeedLimits.deadline());
             }
@@ -802,8 +802,17 @@ contract SeedSepoliaMarketFreshByIndex is SepoliaSeedBase {
             (bool ok,) = payable(wallet).call{value: GAS_FLOAT - wallet.balance}("");
             require(ok, "eth fund failed");
         }
-        if (IERC20(USDC).balanceOf(wallet) < 10_000e6) {
-            IMintableERC20(USDC).mint(wallet, 10_000e6);
+        uint256 currentVaultX18 = ICollateralVault(VAULT).getTokenValueX18(
+            USDC,
+            ICollateralVault(VAULT).balanceOf(wallet, USDC)
+        );
+        if (currentVaultX18 < TARGET_SEED_COLLATERAL_X18) {
+            uint256 needUsdc = ((TARGET_SEED_COLLATERAL_X18 - currentVaultX18) * 1e6) / 1e18;
+            if (needUsdc == 0) needUsdc = 1;
+            uint256 walletBal = IERC20(USDC).balanceOf(wallet);
+            if (walletBal < needUsdc) {
+                IMintableERC20(USDC).mint(wallet, needUsdc - walletBal);
+            }
         }
     }
 
@@ -937,12 +946,12 @@ contract PrepareSepoliaSeedWallets is SepoliaSeedBase {
 
         ChainGuard.requireChain(ChainGuard.SEPOLIA);
         vm.startBroadcast(seedLongPk);
-        _ensureSeedDeposit();
+        _ensureSeedDeposit(vm.addr(seedLongPk));
         vm.stopBroadcast();
 
         ChainGuard.requireChain(ChainGuard.SEPOLIA);
         vm.startBroadcast(seedShortPk);
-        _ensureSeedDeposit();
+        _ensureSeedDeposit(vm.addr(seedShortPk));
         vm.stopBroadcast();
     }
 }

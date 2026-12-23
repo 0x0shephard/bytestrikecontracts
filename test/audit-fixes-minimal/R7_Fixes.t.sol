@@ -402,20 +402,23 @@ contract R7_L1_CuOracleSuspendedShieldTest is Test {
         _setup(60, false);
         uint256 t0 = vm.getBlockTimestamp() + 10;
         vm.warp(t0);
-        // p1 commits at t0 (shielded hold = 180s), then anchor reveals at t0 + 60 -> lockout active
-        vm.prank(p1);
-        cu.commitPrice(A, _h(2_001e18, "a"), t0);
+        // Anchor commits at t0, p1 commits at t0 + 59 (shielded hold = 180s), anchor reveals at t0 + 60 -> lockout active
         vm.prank(key);
         cu.commitPrice(A, _h(2_000e18, "k"), t0);
+        vm.warp(t0 + 59);
+        vm.prank(p1);
+        cu.commitPrice(A, _h(2_001e18, "a"), t0 + 59);
         vm.warp(t0 + 60);
         vm.prank(key);
         cu.updatePrices(A, 2_000e18, "k");
         assertTrue(cu.publisherSuspended(p1, A));
 
-        // Lockout lapses after handoverPriceBound (1h): p1's old commit at t0 is well past 180s hold
-        // (even though < 3600s maxCommitAge if within 1h), so p2 can still evict immediately!
+        // Lockout lapses at t0 + handoverPriceBound + 1 (3601s after anchor commit):
+        // p1's leftover commit at t0 + 59 is STILL live under 3600s maxCommitAge (age = 3542s <= 3600s),
+        // yet past the 180s bounded hold, so p2 evicts it cleanly via _suspendedCommitHold()!
         vm.warp(t0 + cu.handoverPriceBound() + 1);
         assertFalse(cu.publisherSuspended(p1, A));
+        assertLe(vm.getBlockTimestamp() - cu.slotTimestamps(A), cu.maxCommitAge(), "commit still live under maxCommitAge");
         vm.prank(p2);
         cu.commitPrice(A, _h(2_002e18, "b"), vm.getBlockTimestamp());
         assertEq(cu.commitOwners(A), p2);
@@ -954,10 +957,14 @@ contract R7_I7_SeedAndUnpauseH100Test is BaseTest {
         assertEq(longBefore.size, int256(uint256(100e18)));
         assertEq(shortBefore.size, -int256(uint256(100e18)));
 
-        // 2. Immediate rerun: MUST leave both seedLong and seedShort margins completely unchanged (0 extra addMargin!)
+        // 2. Immediate rerun: MUST leave both seedLong and seedShort margins and vault balances unchanged
+        uint256 longVaultBefore = vault.balanceOf(seedLong, address(usdc6));
+        uint256 shortVaultBefore = vault.balanceOf(seedShort, address(usdc6));
         script.execute(ctx, DEFAULT_SENDER, LONG_PK, SHORT_PK, nonce);
-        assertEq(clearingHouse.getPosition(seedLong, H100_PERP).margin, longBefore.margin, "seedLong rerun must be 0-tx");
-        assertEq(clearingHouse.getPosition(seedShort, H100_PERP).margin, shortBefore.margin, "seedShort rerun must be 0-tx");
+        assertEq(clearingHouse.getPosition(seedLong, H100_PERP).margin, longBefore.margin, "seedLong margin unchanged on rerun");
+        assertEq(clearingHouse.getPosition(seedShort, H100_PERP).margin, shortBefore.margin, "seedShort margin unchanged on rerun");
+        assertEq(vault.balanceOf(seedLong, address(usdc6)), longVaultBefore, "seedLong vault balance unchanged on rerun");
+        assertEq(vault.balanceOf(seedShort, address(usdc6)), shortVaultBefore, "seedShort vault balance unchanged on rerun");
 
         // 3. Paused-market + stale-JSON oracle + stricter gross-only cap (500e18, 0) rerun
         vm.startPrank(DEFAULT_SENDER);
@@ -988,6 +995,7 @@ contract R7_I7_SeedAndUnpauseH100Test is BaseTest {
         clearingHouse.openPosition(H100_PERP, true, 100e18, type(uint256).max, vm.getBlockTimestamp());
         vm.stopPrank();
         uint256 long2MarginBefore = clearingHouse.getPosition(long2, H100_PERP).margin;
+        uint256 long2VaultBefore = vault.balanceOf(long2, address(usdc6));
         assertLt(long2MarginBefore, 200e18, "long2 lacks SEED_MARGIN_X18 top-up");
 
         script.execute(staleCtx, DEFAULT_SENDER, long2Pk, short2Pk, nonce);
@@ -995,6 +1003,7 @@ contract R7_I7_SeedAndUnpauseH100Test is BaseTest {
         IClearingHouse.PositionView memory short2After = clearingHouse.getPosition(short2, H100_PERP);
         assertEq(long2After.size, int256(uint256(100e18)), "long2 not double-opened");
         assertGe(long2After.margin, 242e18, "long2 margin recovered on rerun");
+        assertEq(vault.balanceOf(long2, address(usdc6)), long2VaultBefore, "long2 not double-deposited on margin recovery");
         assertEq(short2After.size, -int256(uint256(100e18)), "short2 opened on rerun");
         assertGe(short2After.margin, 242e18, "short2 margined on rerun");
         vm.revertToState(snap);
