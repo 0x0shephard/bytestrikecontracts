@@ -369,11 +369,13 @@ contract Round32Finding1FeeSweepTest is BaseTest {
         assertGt(live, t);
 
         uint256 before = insuranceFund.totalReceived();
+        // the router carries the fund's sub-unit share of earlier trade fees (issue 96)
+        uint256 carried = feeRouter.tradeFundRemainder();
         clearingHouse.sweepFees(address(feeRouter), address(usdc));
         uint256 fundGot = insuranceFund.totalReceived() - before;
 
         uint256 tLive = live * t / (t + p);
-        uint256 proRataFund = tLive * 2000 / 10000 + (live - tLive);
+        uint256 proRataFund = (tLive * 2000 + carried) / 10000 + (live - tLive);
         assertEq(fundGot, proRataFund, "cut was not applied pro rata");
         assertEq(vault.balanceOf(address(feeRouter), address(usdc)), 0);
         assertEq(clearingHouse.pendingTradeFees(address(feeRouter), address(usdc)), 0);
