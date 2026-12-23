@@ -97,7 +97,7 @@ abstract contract ClearingHouseLogicBase {
         if (m.insuranceFund == address(0)) return 0;
         IInsuranceFund fund = IInsuranceFund(m.insuranceFund);
         if (fund.quoteToken() != m.quoteToken) return 0;
-        uint256 tracked = fund.totalReceived() - fund.totalPaid();
+        uint256 tracked = fund.trackedBalance();
         // payout refuses a fund holding no tokens; capping at what it holds leaves only a failed
         // transfer to revert.
         uint256 held = IERC20(m.quoteToken).balanceOf(address(fund));

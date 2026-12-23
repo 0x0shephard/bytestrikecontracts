@@ -49,7 +49,7 @@ contract FundInsuranceFund is Script {
         console.log("InsuranceFund balance:", ifBalance);
         console.log(
             "InsuranceFund tracked balance:",
-            IInsuranceFund(INSURANCE_FUND).totalReceived() - IInsuranceFund(INSURANCE_FUND).totalPaid()
+            IInsuranceFund(INSURANCE_FUND).trackedBalance()
         );
         console.log("");
         console.log("=========================================");

@@ -55,7 +55,7 @@ interface IInsuranceFund {
     function setFeeRouter(address router, bool allowed) external;
 
     /// @notice Book quote tokens sent to the fund by plain transfer into the tracked balance.
-    /// @dev Owner-only. Returns the amount booked (token balance minus tracked balance, or 0).
+    /// @dev Owner-only. Returns the amount booked (token balance minus trackedBalance, or 0).
     function sync() external returns (uint256 booked);
 
     /// @notice Rescue arbitrary tokens mistakenly sent to this contract.
@@ -76,13 +76,19 @@ interface IInsuranceFund {
     function isAuthorized(address caller) external view returns (bool);
 
     /// @notice Raw quote token balance held by the fund.
-    /// @dev Can exceed the payable amount (`totalReceived() - totalPaid()`) after a plain transfer;
+    /// @dev Can exceed the payable amount (`trackedBalance()`) after a plain transfer;
     /// size payouts by the tracked balance, not by this value.
     function balance() external view returns (uint256);
 
-    /// @notice Cumulative accounting: total fees and donations received.
+    /// @notice The live tracked reserve payouts may spend: every booked inflow less what every payout
+    ///         cost the fund.
+    function trackedBalance() external view returns (uint256);
+
+    /// @notice Cumulative accounting, for reporting: total fees, donations, surplus and synced
+    ///         amounts received. Saturates at type(uint256).max; size payouts by trackedBalance.
     function totalReceived() external view returns (uint256);
 
-    /// @notice Cumulative accounting: total payouts sent.
+    /// @notice Cumulative accounting, for reporting: total the fund lost to payouts. Saturates at
+    ///         type(uint256).max; size payouts by trackedBalance.
     function totalPaid() external view returns (uint256);
 }

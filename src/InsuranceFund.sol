@@ -52,8 +52,14 @@ contract InsuranceFund is IInsuranceFund, IBudgetedSender, HandoverOwnable, Reen
     EnumerableSet.AddressSet private _authorized;
 
     // ========= Accounting =========
+    /// @dev Lifetime inflows and outflows: reporting only, saturating at type(uint256).max, so their
+    ///      growth across recycled inflows and payouts can never make an inflow revert.
     uint256 private _totalReceived;
     uint256 private _totalPaid;
+    /// @dev The live spendable reserve: raised by every booked inflow, lowered by what every payout
+    ///      cost the fund. It never exceeds what the fund has received and kept, so it stays below the
+    ///      token's supply. Every reserve check reads it, never the lifetime counters.
+    uint256 private _tracked;
 
     /// @param quoteToken_ ERC20 token used for all accounting and payouts (e.g., USDC/WETH).
     /// @param clearinghouse_ Core clearinghouse authorized to request payouts. There is no later setter and
@@ -84,7 +90,7 @@ contract InsuranceFund is IInsuranceFund, IBudgetedSender, HandoverOwnable, Reen
         // FeeRouter matches this exact reason to keep a share delivered as nothing with the treasury.
         require(received > 0, "IF: no tokens received");
         
-        _totalReceived += received;
+        _bookInflow(received);
         emit FeeReceived(msg.sender, received);
     }
 
@@ -109,14 +115,16 @@ contract InsuranceFund is IInsuranceFund, IBudgetedSender, HandoverOwnable, Reen
         require(_authorized.contains(msg.sender), "IF: not authorized");
         require(to != address(0), "IF: to=0");
         require(amount > 0, "IF: amount=0");
-        uint256 budget = _totalReceived - _totalPaid;
+        uint256 budget = _tracked;
         require(amount <= budget, "IF: payout exceeds tracked");
         uint256 held = IERC20(_quoteToken).balanceOf(address(this));
         if (held < budget) budget = held;
         require(budget > 0, "IF: no balance");
         uint256 loss;
         (paid, loss) = BudgetedTransfer.sendWithin(IERC20(_quoteToken), to, amount, budget);
-        _totalPaid += loss;
+        // loss <= budget <= _tracked (sendWithin never loses more than its budget)
+        _tracked -= loss;
+        _totalPaid = _saturatingAdd(_totalPaid, loss);
         emit Payout(to, paid);
     }
 
@@ -143,7 +151,7 @@ contract InsuranceFund is IInsuranceFund, IBudgetedSender, HandoverOwnable, Reen
         uint256 received = IERC20(_quoteToken).balanceOf(address(this)) - balanceBefore;
         require(received > 0, "IF: no tokens received");
 
-        _totalReceived += received;
+        _bookInflow(received);
         emit Donated(msg.sender, received);
     }
 
@@ -186,11 +194,11 @@ contract InsuranceFund is IInsuranceFund, IBudgetedSender, HandoverOwnable, Reen
     function onSurplusReceived(uint256 amount) external override nonReentrant returns (uint256 booked) {
         require(_authorized.contains(msg.sender), "IF: not authorized");
         uint256 tokenBalance = IERC20(_quoteToken).balanceOf(address(this));
-        uint256 tracked = _totalReceived - _totalPaid;
+        uint256 tracked = _tracked;
         if (amount > 0 && tokenBalance > tracked) {
             booked = tokenBalance - tracked;
             if (booked > amount) booked = amount;
-            _totalReceived += booked;
+            _bookInflow(booked);
             emit Donated(msg.sender, booked);
         }
     }
@@ -200,10 +208,10 @@ contract InsuranceFund is IInsuranceFund, IBudgetedSender, HandoverOwnable, Reen
     /// transfers) into `_totalReceived`, so they become available for payouts.
     function sync() external override onlyActiveOwner nonReentrant returns (uint256 booked) {
         uint256 tokenBalance = IERC20(_quoteToken).balanceOf(address(this));
-        uint256 tracked = _totalReceived - _totalPaid;
+        uint256 tracked = _tracked;
         if (tokenBalance > tracked) {
             booked = tokenBalance - tracked;
-            _totalReceived += booked;
+            _bookInflow(booked);
             emit Synced(booked);
         }
     }
@@ -214,6 +222,20 @@ contract InsuranceFund is IInsuranceFund, IBudgetedSender, HandoverOwnable, Reen
         require(to != address(0), "IF: to=0");
         IERC20(token).safeTransfer(to, amount);
         emit TokenRescued(token, to, amount);
+    }
+
+    /// @dev Books an inflow: the live reserve rises by `amount` (checked; it is bounded by the token's
+    ///      supply), the lifetime counter saturates.
+    function _bookInflow(uint256 amount) internal {
+        _tracked += amount;
+        _totalReceived = _saturatingAdd(_totalReceived, amount);
+    }
+
+    function _saturatingAdd(uint256 a, uint256 b) internal pure returns (uint256) {
+        unchecked {
+            uint256 c = a + b;
+            return c < a ? type(uint256).max : c;
+        }
     }
 
     /// @dev The registry read by the fund's ClearingHouse, or zero when the fund has none.
@@ -270,6 +292,11 @@ contract InsuranceFund is IInsuranceFund, IBudgetedSender, HandoverOwnable, Reen
     /// @inheritdoc IInsuranceFund
     function balance() external view override returns (uint256) {
         return IERC20(_quoteToken).balanceOf(address(this));
+    }
+
+    /// @inheritdoc IInsuranceFund
+    function trackedBalance() external view override returns (uint256) {
+        return _tracked;
     }
 
     /// @inheritdoc IInsuranceFund
