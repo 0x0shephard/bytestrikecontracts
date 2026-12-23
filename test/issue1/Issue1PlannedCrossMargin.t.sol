@@ -92,6 +92,8 @@ abstract contract Issue1PlannedBase is Test {
         quoteOracle.setSymbolPrice("USDC", 1e18);
         cuA = new CuOracle(admin, 1);
         cuA.registerAsset(ETH_PERP);
+        // the price paths here step up to 3% at a time (the default band is 1%)
+        cuA.updateMaxPriceMoveBps(300);
         bytes32 initialNonce = bytes32(uint256(1));
         cuA.commitPrice(ETH_PERP, keccak256(abi.encodePacked(INITIAL_ETH_PRICE, initialNonce)));
         vm.warp(block.timestamp + 1);
@@ -530,6 +532,7 @@ contract Issue1PlannedCrossMarginTest is Issue1PlannedBase {
         gpu = new MockERC20("H100 GPU", "H100", 18);
         cuB = new CuOracle(admin, 1);
         cuB.registerAsset(ASSET_B);
+        cuB.updateMaxPriceMoveBps(300);
         cuB.setMarketRegistry(address(marketRegistry));
         cuB.grantRole(publisher);
         bytes32 initialNonce = bytes32(uint256(1));
