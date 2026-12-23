@@ -188,7 +188,7 @@ bytes32[] public marketIds;   // every registered id, in registration order (mar
 
 **Access Control** (`AccessControlDefaultAdminRules` + `AccessControlEnumerable`):
 - `addMarket`, `setOracle`, unpausing: `MARKET_ADMIN_ROLE` or `DEFAULT_ADMIN_ROLE`
-- `setMarketParams` (fee, fee router, insurance fund): `PARAM_ADMIN_ROLE` only
+- `setMarketParams`: the trade fee rate by `PARAM_ADMIN_ROLE` or `DEFAULT_ADMIN_ROLE`; a change of the fee router or the insurance fund by `DEFAULT_ADMIN_ROLE` only (frozen during a default admin handover and its cooldown)
 - pausing: `PAUSE_GUARDIAN_ROLE` or `DEFAULT_ADMIN_ROLE`
 - `setClearingHouse` (once) and role administration: `DEFAULT_ADMIN_ROLE` (single holder, delayed two-step transfer)
 

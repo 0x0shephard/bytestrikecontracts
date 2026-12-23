@@ -431,7 +431,12 @@ contract MarketRegistry is IMarketRegistry, IIndexPublishListener, AdminHandover
     }
 
     /// @notice Update fee params and routing for an existing market.
-    /// @dev The router and the fund move together: the router's fund must be `insuranceFund`. To rotate
+    /// @dev PARAM_ADMIN_ROLE (or the active default admin) may change the trade fee rate. Changing the
+    ///      fee router or the insurance fund needs DEFAULT_ADMIN_ROLE itself, frozen while a default
+    ///      admin handover is pending or cooling down (AdminHandoverRules): the registry's checks on
+    ///      the pair read getters the contracts report themselves, so a parameter key could otherwise
+    ///      point a live market at stub contracts and take its funding surplus, fees and payouts.
+    ///      The router and the fund move together: the router's fund must be `insuranceFund`. To rotate
     ///      a live market's fee destination, deploy a new fund and a new router that names it, wire
     ///      them (fund.setAuthorized / fund.setFeeRouter), then switch the pair here in one call. Keep
     ///      the old router authorized in the old fund until ClearingHouse.sweepFees has drained the
@@ -441,11 +446,13 @@ contract MarketRegistry is IMarketRegistry, IIndexPublishListener, AdminHandover
         uint16 feeBps,
         address feeRouter,
         address insuranceFund
-    ) external override onlyRole(PARAM_ADMIN_ROLE) {
+    ) external override {
+        if (!_isActiveAdmin(msg.sender)) _checkRole(PARAM_ADMIN_ROLE);
         Market storage market = markets[marketId];
         require(market.vamm != address(0), "No such market");
         address oldFeeRouter = market.feeRouter;
         address oldInsuranceFund = market.insuranceFund;
+        if (feeRouter != oldFeeRouter || insuranceFund != oldInsuranceFund) _checkRole(DEFAULT_ADMIN_ROLE);
         require(feeBps <= MAX_FEE_BPS, "Fee too high");
         require(feeRouter != address(0), "FeeRouter addr(0)");
         require(insuranceFund != address(0), "IF addr(0)");
