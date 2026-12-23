@@ -149,11 +149,11 @@ contract AuditFixesPart2Round33_30fTest is BaseTest {
                 firstLiquidatableAt = vm.getBlockTimestamp();
             }
         }
-        assertEq(steps, 26, "26 steps for a 40% fall");
-        assertLe(vm.getBlockTimestamp() - start, 25 * interval + 60, "reached within 4h11m of the first step");
+        assertEq(steps, 27, "27 steps for a 40% fall");
+        assertLe(vm.getBlockTimestamp() - start, 26 * interval + 60, "reached within 4h21m of the first step");
         assertLt(vm.getBlockTimestamp(), until, "inside the cooldown");
         assertTrue(clearingHouse.isLiquidatable(carol, ETH_PERP), "carol liquidatable");
-        assertTrue(firstLiquidatableAt != 0 && firstLiquidatableAt - start <= 25 * interval + 60);
+        assertTrue(firstLiquidatableAt != 0 && firstLiquidatableAt - start <= 26 * interval + 60);
         vm.prank(liquidator);
         clearingHouse.liquidate(carol, ETH_PERP, ethQty(2), 0);
 
@@ -213,6 +213,8 @@ contract AuditFixesPart2Round33_30fTest is BaseTest {
 
         // a later window starts with no publisher suspended, and the publisher's price pins again
         vm.prank(newOwner);
+        cu.confirmAnchorPublisher(ms);
+        vm.prank(newOwner);
         cu.transferOwnership(makeAddr("next"));
         assertFalse(cu.publisherSuspended(pub, ASSET));
         vm.warp(vm.getBlockTimestamp() + 10 minutes);
@@ -270,7 +272,7 @@ contract AuditFixesPart2Round33_30fTest is BaseTest {
             _reveal(ms, next);
             steps++;
         }
-        assertEq(steps, 34, "34 band steps before the cap");
+        assertEq(steps, 36, "36 band steps before the cap");
         uint256 a2 = cu.ownerAnchorPrices(ASSET);
         uint256 over = a2 - a2 * bps / 10_000;
         bytes32 nonce = _commit(ms, over);

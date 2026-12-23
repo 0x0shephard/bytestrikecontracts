@@ -1175,7 +1175,7 @@ contract R3_PeripheralsOraclesTest is BaseTest {
 
         // --- Case 1: Eligible superseded anchor reveal moves anchor, preserves _windowAnchors, & locks out pub (R4-L-18) ---
         uint256 tA = vm.getBlockTimestamp();
-        bytes32 ancNonce = _cuCommit(cu, anc, R3_CU_ASSET, 98e18);
+        bytes32 ancNonce = _cuCommit(cu, anc, R3_CU_ASSET, 98.1e18);
 
         vm.warp(tA + 1);
         bytes32 pubNonce = _cuCommit(cu, pub, R3_CU_ASSET, 100e18);
@@ -1187,11 +1187,11 @@ contract R3_PeripheralsOraclesTest is BaseTest {
 
         // Anchor reveals superseded commit (commitTime = tA < prevTime = tA + 1)
         vm.expectEmit(true, true, false, true, address(cu));
-        emit CuOracle.PriceRevealSuperseded(R3_CU_ASSET, anc, 98e18, tA, true);
+        emit CuOracle.PriceRevealSuperseded(R3_CU_ASSET, anc, 98.1e18, tA, true);
         vm.prank(anc);
-        cu.updatePrices(R3_CU_ASSET, 98e18, ancNonce);
+        cu.updatePrices(R3_CU_ASSET, 98.1e18, ancNonce);
 
-        assertEq(cu.ownerAnchorPrices(R3_CU_ASSET), 98e18, "eligible superseded anchor step moved anchor");
+        assertEq(cu.ownerAnchorPrices(R3_CU_ASSET), 98.1e18, "eligible superseded anchor step moved anchor");
         assertEq(cu.handoverWindowAnchor(R3_CU_ASSET), 100e18, "_windowAnchors preserved window-start anchor");
         assertEq(cu.anchorMovedAt(R3_CU_ASSET), tA + 2, "anchorMovedAt updated");
         assertEq(cu.getLatestPrice(R3_CU_ASSET).price, 100e18, "live price not mutated");
@@ -1220,7 +1220,7 @@ contract R3_PeripheralsOraclesTest is BaseTest {
         vm.prank(anc);
         cu.updatePrices(R3_CU_ASSET, 97e18, ancNonce2);
 
-        assertEq(cu.ownerAnchorPrices(R3_CU_ASSET), 98e18, "ineligible superseded reveal left anchor untouched");
+        assertEq(cu.ownerAnchorPrices(R3_CU_ASSET), 98.1e18, "ineligible superseded reveal left anchor untouched");
         assertEq(cu.handoverWindowAnchor(R3_CU_ASSET), 100e18, "_windowAnchors preserved");
         assertEq(cu.getLatestPrice(R3_CU_ASSET).price, 99e18, "live price untouched");
         assertEq(adapter.priceUpdateCount(), histCountBefore2, "history untouched");

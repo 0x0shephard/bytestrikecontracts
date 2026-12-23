@@ -1359,6 +1359,9 @@ contract R4_FixesTest is BaseTest {
         assertEq(mmr, 500);
         assertEq(pen, 200);
         assertEq(minSz, 1e15);
+        (uint128 maxGross, uint128 maxNet) = ch2.openInterestCaps(ethId);
+        assertEq(maxNet, 78431372549019607843, "H-1: safe net OI cap set");
+        assertEq(maxGross, 313725490196078431372, "H-1: safe gross OI cap set (4x net)");
     }
 
     // =========================================================================
@@ -1977,12 +1980,18 @@ contract R4_FixesTest is BaseTest {
         vm.prank(pub1);
         cu.commitPrice(asset, c1, vm.getBlockTimestamp() + 10);
 
-        // pub2 (non-suspended) MUST be able to replace pub1's pending commit after minTimeInterval
+        // L-1 + I-2: pub1's commitment is protected inside the short hold window (62s at D=1s),
+        // then replaceable by pub2 once the short hold lapses (far below maxCommitAge = 1h).
         vm.warp(vm.getBlockTimestamp() + 2);
         bytes32 c2 = keccak256(abi.encodePacked(uint256(2_005e18), keccak256("c2")));
         vm.prank(pub2);
+        vm.expectRevert(CuOracle.CommitPendingFromAnotherPublisher.selector);
         cu.commitPrice(asset, c2, vm.getBlockTimestamp() + 10);
-        assertEq(cu.commitOwners(asset), pub2, "I-2: non-suspended publisher replaced suspended publisher's commit");
+
+        vm.warp(vm.getBlockTimestamp() + 60); // t0 + 62s: short hold expired
+        vm.prank(pub2);
+        cu.commitPrice(asset, c2, vm.getBlockTimestamp() + 10);
+        assertEq(cu.commitOwners(asset), pub2, "I-2: non-suspended publisher replaced abandoned commit after short hold");
 
         // --- L-5: price-only resetReserves succeeds when balanced OI >= reserveBase ---
         fundAndDeposit(alice, 5_000_000 * USDC_UNIT);

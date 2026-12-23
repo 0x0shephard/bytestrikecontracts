@@ -14,6 +14,7 @@ import {CuOracle} from "../../src/Oracle/CuOracle.sol";
 import {CuOracleAdapter} from "../../src/Oracle/CuOracleAdapter.sol";
 import {IClearingHouse} from "../../src/Interfaces/IClearingHouse.sol";
 import {ICollateralVault} from "../../src/Interfaces/ICollateralVault.sol";
+import {Calculations} from "../../src/Libraries/Calculations.sol";
 import {Sys} from "./InvariantTypes.sol";
 
 /// @notice Stateful fuzzing handler for the issue-1 redesign (shortfall waterfall, funding pots,
@@ -45,6 +46,9 @@ contract InvariantHandler is Test {
     address[6] internal traders;
     bool public funded;
     bool public noGap;
+    bool public capped;
+    uint256 public nTerminalShortened;
+    uint256 public nTerminalTopUps;
 
     address[] internal actors; // traders 0-5, depositor 6, keeper 7, arb 8
     address[] internal holders; // actors + routers + clearing house (every possible vault balance holder)
@@ -236,6 +240,7 @@ contract InvariantHandler is Test {
         traders = s.traders;
         funded = s.funded;
         noGap = s.noGap;
+        capped = s.capped;
         strictLedger = vm.envOr("INV_STRICT_LEDGER", false);
         sym[0] = "USDC";
         sym[1] = "QT2";
@@ -271,6 +276,7 @@ contract InvariantHandler is Test {
         uint256 t = tSeed % 2;
         uint256 amount = _bound(amtSeed, unit[t], 100_000 * unit[t]);
         tok[t].mint(a, amount);
+        if (inTerminal) nTerminalTopUps++;
         vm.prank(a);
         tok[t].approve(address(vault), amount);
         _reopenDepositsIfClosed(t);
@@ -476,6 +482,7 @@ contract InvariantHandler is Test {
         uint256 t = mTok[m];
         uint256 amount = _bound(amtSeed, unit[t], 20_000 * unit[t]);
         tok[t].mint(a, amount);
+        if (inTerminal) nTerminalTopUps++;
         vm.prank(a);
         tok[t].approve(address(vault), amount);
         _pre();
@@ -526,11 +533,13 @@ contract InvariantHandler is Test {
         _afterAction();
     }
 
-    /// @dev Publisher-bounded index step (CuOracle maxPriceMoveBps; NOGAP mode: at most the penalty rate).
+    /// @dev Publisher-bounded index step (CuOracle maxPriceMoveBps; NOGAP mode: <= min(short-side bound, maxPriceMoveBps)).
     function indexStep(uint256 mSeed, uint256 bpsSeed, bool up) external {
         _count(11);
         uint256 m = mSeed % 3;
-        uint256 maxBps = noGap ? PEN : cu.maxPriceMoveBps();
+        uint256 cuMax = cu.maxPriceMoveBps();
+        uint256 shortBound = (PEN * 10_000) / (10_000 + MMR - PEN);
+        uint256 maxBps = noGap ? (cuMax < shortBound ? cuMax : shortBound) : cuMax;
         uint256 bps = _bound(bpsSeed, 1, maxBps);
         if (_moveIndex(m, bps, up, false)) {
             _ok(11);
@@ -539,11 +548,12 @@ contract InvariantHandler is Test {
         _afterAction();
     }
 
-    /// @dev Owner reveal: an index gap of up to 40% (NOGAP mode: at most the penalty rate).
+    /// @dev Owner reveal: an index gap of up to 40% (NOGAP mode: <= exact L-4 short-side bound).
     function indexGap(uint256 mSeed, uint256 bpsSeed, bool up) external {
         _count(12);
         uint256 m = mSeed % 3;
-        uint256 maxBps = noGap ? PEN : 4000;
+        uint256 shortBound = (PEN * 10_000) / (10_000 + MMR - PEN);
+        uint256 maxBps = noGap ? shortBound : 4000;
         uint256 bps = _bound(bpsSeed, 1, maxBps);
         if (_moveIndex(m, bps, up, true)) {
             _ok(12);
@@ -797,6 +807,7 @@ contract InvariantHandler is Test {
                 // Known dust shortfall (trader-favouring price rounding on an 18-decimal quote token,
                 // see test/invariant/regressions): recorded, and the actor withdraws what is there.
                 nDustShort++;
+                nTerminalShortened++;
                 dustShortUnits[t] += bal - T0;
                 bal = T0;
                 if (bal == 0) {
@@ -1044,6 +1055,7 @@ contract InvariantHandler is Test {
         uint256 deficit = owed > bal ? owed - bal : 0;
         uint256 amount = deficit + (reserved * 2 * unit[t] + 1e18 - 1) / 1e18 + 10 * unit[t];
         tok[t].mint(a, amount);
+        if (inTerminal) nTerminalTopUps++;
         vm.prank(a);
         tok[t].approve(address(vault), amount);
         _pre();
@@ -1063,6 +1075,9 @@ contract InvariantHandler is Test {
 
     function _trade(address a, uint256 m, bool isLong, uint256 size) internal returns (bool ok) {
         if (size == 0 || size > type(uint128).max) return false;
+        int256 sizeBefore = capped ? ch.getPosition(a, ids[m]).size : int256(0);
+        uint256 longBefore = capped ? ch.totalLongOI(ids[m]) : 0;
+        uint256 shortBefore = capped ? ch.totalShortOI(ids[m]) : 0;
         _pre();
         vm.prank(a);
         try ch.openPosition(ids[m], isLong, uint128(size), 0, block.timestamp) {
@@ -1071,6 +1086,22 @@ contract InvariantHandler is Test {
             _rev(a == arb ? 22 : 2, err);
         }
         _post(K_TRADE, a, address(0));
+        if (ok && capped) {
+            int256 sizeAfter = ch.getPosition(a, ids[m]).size;
+            bool pureReduction = (sizeBefore > 0 && sizeAfter >= 0 && sizeAfter <= sizeBefore)
+                || (sizeBefore < 0 && sizeAfter <= 0 && sizeAfter >= sizeBefore);
+            if (!pureReduction) {
+                (, uint128 maxNet) = ch.openInterestCaps(ids[m]);
+                uint256 longAfter = ch.totalLongOI(ids[m]);
+                uint256 shortAfter = ch.totalShortOI(ids[m]);
+                uint256 netBefore = longBefore > shortBefore ? longBefore - shortBefore : shortBefore - longBefore;
+                uint256 netAfter = longAfter > shortAfter ? longAfter - shortAfter : shortAfter - longAfter;
+                bool sideChanged = (longAfter > shortAfter) != (longBefore > shortBefore);
+                if (maxNet != 0 && netAfter > maxNet && (netAfter > netBefore || sideChanged)) {
+                    _fail("H1-CAP: non-reduction open exceeded maxNetOI");
+                }
+            }
+        }
     }
 
     function _settle(address caller, address a, uint256 m, bool countIt) internal {
@@ -1286,11 +1317,34 @@ contract InvariantHandler is Test {
         (uint256 x, uint256 y) = vamms[m].getReserves();
         uint256 index = adapters[m].getPrice();
         uint256 xT = _sqrt(x * y / index * 1e18);
+        bool isBuy = xT < x;
+        if (capped && isBuy) {
+            // Exact ceiling target so markAfter <= index (avoids ExceedsMaxGrossOI rounding rejects).
+            xT = Calculations.sqrtRatio(x, y * 1e18, index, true) + Calculations.mulDivRoundingUp(1e18, 1, index) + 2;
+            if (xT >= x) return true;
+        }
         uint256 diff = xT > x ? xT - x : x - xT;
         if (diff * 1e7 < x) return true;
+        if (capped) {
+            (, uint128 maxNet) = ch.openInterestCaps(ids[m]);
+            if (maxNet != 0) {
+                uint256 lOI = ch.totalLongOI(ids[m]);
+                uint256 sOI = ch.totalShortOI(ids[m]);
+                if (isBuy) {
+                    uint256 maxLong = sOI + uint256(maxNet);
+                    if (lOI >= maxLong) return true;
+                    if (lOI + diff > maxLong) diff = maxLong - lOI;
+                } else {
+                    uint256 maxShort = lOI + uint256(maxNet);
+                    if (sOI >= maxShort) return true;
+                    if (sOI + diff > maxShort) diff = maxShort - sOI;
+                }
+                if (diff == 0) return true;
+            }
+        }
         vm.roll(vm.getBlockNumber() + 1);
         _count(22);
-        ok = _trade(arb, m, xT < x, diff);
+        ok = _trade(arb, m, isBuy, diff);
         if (ok) _ok(22);
         IClearingHouse.PositionView memory p = ch.getPosition(arb, ids[m]);
         if (p.size != 0) {
@@ -1322,9 +1376,18 @@ contract InvariantHandler is Test {
         // NOGAP mode: small steps follow a per-market trend (flipped at the price bounds) so positions
         // actually reach maintenance; three in four steps follow it.
         if (noGap && bps % 4 != 0) up = trendUp[m];
-        uint256 next = up ? cur * (10_000 + bps) / 10_000 : cur * (10_000 - bps) / 10_000;
-        if (noGap && (next < initIndex[m] / 2 || next > initIndex[m] * 2)) trendUp[m] = !trendUp[m];
-        if (next < initIndex[m] * 3 / 10 || next > initIndex[m] * 3) return false;
+        uint256 next = up ? cur + cur * bps / 10_000 : cur - cur * bps / 10_000;
+        if (capped) {
+            uint256 lo = initIndex[m] * 87 / 100;
+            uint256 hi = initIndex[m] * 116 / 100;
+            if (next < lo || next > hi) {
+                trendUp[m] = !trendUp[m];
+                return false;
+            }
+        } else {
+            if (noGap && (next < initIndex[m] / 2 || next > initIndex[m] * 2)) trendUp[m] = !trendUp[m];
+            if (next < initIndex[m] * 3 / 10 || next > initIndex[m] * 3) return false;
+        }
         if (next == cur) return false;
         address signer = asOwner ? admin : publisher;
         _pre();

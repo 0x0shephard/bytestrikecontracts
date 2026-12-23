@@ -181,7 +181,11 @@ abstract contract Issue1Deploy is Test {
         }
         _depositBoth(sys.depositor, 100_000);
         _depositBoth(sys.arb, 20_000_000);
+        _afterDeploy();
     }
+
+    /// @dev Optional post-deploy hook for derived suites (e.g., configuring H-1 safe OI caps).
+    function _afterDeploy() internal virtual {}
 
     function _depositBoth(address who, uint256 whole) internal {
         for (uint256 t = 0; t < 2; t++) {

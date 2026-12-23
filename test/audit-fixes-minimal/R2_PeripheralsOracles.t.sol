@@ -1362,34 +1362,34 @@ contract R2_PeripheralsOraclesTest is BaseTest {
         // or block the anchor publisher from refreshing its own live price within handover.
         vm.warp(tCommit + 1810);
         bytes32 stalePubNonce = bytes32(uint256(4));
-        // Publisher2 commits $100.50 before anchor commits & reveals $102.00 (within 2% full band)
+        // Publisher2 commits $100.50 before anchor commits & reveals $101.90 (within 1.9% full band)
         vm.prank(pub2);
         cu.commitPrice(CL55_ASSET, keccak256(abi.encodePacked(uint256(100.5e18), stalePubNonce)), block.timestamp);
         vm.warp(tCommit + 1812);
         bytes32 anchorMoveNonce = bytes32(uint256(5));
         vm.prank(anchor);
-        cu.commitPrice(CL55_ASSET, keccak256(abi.encodePacked(uint256(102e18), anchorMoveNonce)), block.timestamp);
+        cu.commitPrice(CL55_ASSET, keccak256(abi.encodePacked(uint256(101.9e18), anchorMoveNonce)), block.timestamp);
         vm.warp(tCommit + 1814);
         vm.prank(anchor);
-        cu.updatePrices(CL55_ASSET, 102e18, anchorMoveNonce);
-        assertEq(cu.getLatestPrice(CL55_ASSET).price, 102e18, "anchor published $102");
+        cu.updatePrices(CL55_ASSET, 101.9e18, anchorMoveNonce);
+        assertEq(cu.getLatestPrice(CL55_ASSET).price, 101.9e18, "anchor published $101.90");
 
         // Publisher2 reveals stale $100.50 commit (commitTime < anchor commitTime -> !publish):
         // must clear slot without pinning half-band reference to $100.50
         vm.warp(tCommit + 1815);
         vm.prank(pub2);
         cu.updatePrices(CL55_ASSET, 100.5e18, stalePubNonce);
-        assertEq(cu.getLatestPrice(CL55_ASSET).price, 102e18, "stale publisher reveal did not overwrite $102");
+        assertEq(cu.getLatestPrice(CL55_ASSET).price, 101.9e18, "stale publisher reveal did not overwrite $101.90");
 
-        // Anchor can immediately refresh $102 (would have reverted PriceMoveTooLarge if $100.50 pinned half-band!)
+        // Anchor can immediately refresh $101.90 (would have reverted PriceMoveTooLarge if $100.50 pinned half-band!)
         vm.warp(tCommit + 1816);
         bytes32 anchorRefreshNonce = bytes32(uint256(6));
         vm.prank(anchor);
-        cu.commitPrice(CL55_ASSET, keccak256(abi.encodePacked(uint256(102e18), anchorRefreshNonce)), block.timestamp);
+        cu.commitPrice(CL55_ASSET, keccak256(abi.encodePacked(uint256(101.9e18), anchorRefreshNonce)), block.timestamp);
         vm.warp(tCommit + 1818);
         vm.prank(anchor);
-        cu.updatePrices(CL55_ASSET, 102e18, anchorRefreshNonce);
-        assertEq(cu.getLatestPrice(CL55_ASSET).price, 102e18, "anchor refresh at $102 succeeded cleanly");
+        cu.updatePrices(CL55_ASSET, 101.9e18, anchorRefreshNonce);
+        assertEq(cu.getLatestPrice(CL55_ASSET).price, 101.9e18, "anchor refresh at $101.90 succeeded cleanly");
     }
 
     function _cuReveal(CuOracle cu, address who, bytes32 assetId, uint256 px, bytes32 nonce) internal {

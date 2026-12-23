@@ -80,12 +80,12 @@ contract KeyManagementCutoverTest is Test {
     function testPublisherCanMoveExactlyToTheLimit() external {
         _publish(owner, price);
 
-        // Default bound is 2% of both the last price and the owner's anchor (audit finding 18).
-        _publish(publisher, 4.08e18);
-        assertEq(_latestPrice(), 4.08e18);
+        // Default bound is 1.9% of both the last price and the owner's anchor (audit finding 18 / L-4).
+        _publish(publisher, 4.076e18);
+        assertEq(_latestPrice(), 4.076e18);
 
-        _publish(publisher, 3.9984e18);
-        assertEq(_latestPrice(), 3.9984e18);
+        _publish(publisher, 3.998556e18);
+        assertEq(_latestPrice(), 3.998556e18);
     }
 
     function testPublisherCannotMovePriceUpPastTheLimit() external {

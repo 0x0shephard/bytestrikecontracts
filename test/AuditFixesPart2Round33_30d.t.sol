@@ -221,8 +221,8 @@ contract AuditFixesPart2Round33_30dTest is BaseTest {
         closePosition(bob, ethQty(1), type(uint256).max);
 
         uint256 start = vm.getBlockTimestamp();
-        assertEq(_stepAnchorTo(ms, down), 26);
-        assertLe(vm.getBlockTimestamp() - start, 25 * cu.HANDOVER_ANCHOR_STEP_INTERVAL() + 60, "40% fall in < 4h11m");
+        assertEq(_stepAnchorTo(ms, down), 27);
+        assertLe(vm.getBlockTimestamp() - start, 26 * cu.HANDOVER_ANCHOR_STEP_INTERVAL() + 60, "40% fall in < 4h21m");
         assertEq(adapter.getPrice(), down);
 
         closePosition(bob, ethQty(1), type(uint256).max);
@@ -237,8 +237,8 @@ contract AuditFixesPart2Round33_30dTest is BaseTest {
         vm.warp(cu.anchorMovedAt(ASSET) + cu.HANDOVER_ANCHOR_STEP_INTERVAL());
         start = vm.getBlockTimestamp();
         uint256 up = down * 14 / 10;
-        assertEq(_stepAnchorTo(ms, up), 17);
-        assertLe(vm.getBlockTimestamp() - start, 16 * cu.HANDOVER_ANCHOR_STEP_INTERVAL() + 60, "40% rise in < 2h41m");
+        assertEq(_stepAnchorTo(ms, up), 18);
+        assertLe(vm.getBlockTimestamp() - start, 17 * cu.HANDOVER_ANCHOR_STEP_INTERVAL() + 60, "40% rise in < 2h51m");
         closePosition(bob, ethQty(1), type(uint256).max);
     }
 

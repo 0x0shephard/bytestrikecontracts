@@ -61,7 +61,7 @@ contract R3RevertingOracle is IOracle, IOracleHistory, IIndexSource, IIndexPubli
     }
 
     function priceUpdateCount() external pure override returns (uint256) {
-        return 0;
+        return 1;
     }
 
     function priceUpdateAt(uint256) external pure override returns (uint256, uint256, uint256) {

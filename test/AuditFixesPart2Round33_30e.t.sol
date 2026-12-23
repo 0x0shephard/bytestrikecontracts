@@ -193,7 +193,7 @@ contract AuditFixesPart2Round33_30eTest is BaseTest {
             steps++;
             assertEq(cu.handoverWindowAnchor(ASSET), p0, "window-start anchor recorded");
         }
-        assertEq(steps, 34, "34 full 2% steps fit in the 50% cap");
+        assertEq(steps, 36, "36 full 1.9% steps fit in the 50% cap");
         vm.warp(vm.getBlockTimestamp() + 1);
         _reveal(second, floor);
         assertEq(adapter.getPrice(), floor);
@@ -241,6 +241,8 @@ contract AuditFixesPart2Round33_30eTest is BaseTest {
         o.transferOwnership(carl);
         vm.prank(carl);
         o.acceptOwnership();
+        vm.prank(carl);
+        o.confirmAnchorPublisher(ms);
         vm.prank(carl);
         o.transferOwnership(ms);
 
@@ -325,10 +327,10 @@ contract AuditFixesPart2Round33_30eTest is BaseTest {
             steps++;
             closePosition(bob, ethQty(1) / 10, type(uint256).max);
         }
-        assertEq(steps, 26, "26 steps for a 40% fall");
-        assertLe(vm.getBlockTimestamp() - start, 25 * interval + 60, "reached within 4h11m");
+        assertEq(steps, 27, "27 steps for a 40% fall");
+        assertLe(vm.getBlockTimestamp() - start, 26 * interval + 60, "reached within 4h21m");
         assertTrue(firstLiquidatableAt != 0, "carol liquidatable once the index caught up");
-        assertLe(firstLiquidatableAt - start, 25 * interval + 60, "liquidation delay within the documented bound");
+        assertLe(firstLiquidatableAt - start, 26 * interval + 60, "liquidation delay within the documented bound");
         vm.prank(liquidator);
         clearingHouse.liquidate(carol, ETH_PERP, ethQty(2), 0);
     }

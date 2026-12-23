@@ -41,7 +41,7 @@ contract AuditFixesPart2CuOracleTest is Test {
     }
 
     function test_Finding18_defaultMoveBoundIsTight() public view {
-        assertEq(cu.maxPriceMoveBps(), 200, "default publisher bound is 2%");
+        assertEq(cu.maxPriceMoveBps(), 190, "default publisher bound is 1.9%");
         assertEq(cu.ownerAnchorPrices(ASSET), 100e18, "owner reveal sets the anchor");
     }
 

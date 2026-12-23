@@ -352,6 +352,12 @@ abstract contract CutoverFixture is BaseTest {
         vm.stopPrank();
         vm.startPrank(oracleMs);
         for (uint256 i = 0; i < oracles.length; i++) IOwnable2StepT(oracles[i]).acceptOwnership();
+        if (cuOracle.anchorInherited() && cuOracle.handoverCooldownUntil() <= block.timestamp) {
+            cuOracle.confirmAnchorPublisher(cuOracle.anchorPublisher());
+        }
+        if (cuOracle2.anchorInherited() && cuOracle2.handoverCooldownUntil() <= block.timestamp) {
+            cuOracle2.confirmAnchorPublisher(cuOracle2.anchorPublisher());
+        }
         vm.stopPrank();
     }
 }

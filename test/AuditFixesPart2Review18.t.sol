@@ -61,12 +61,12 @@ contract AuditFixesPart2Review18Test is Test {
         assertEq(_price(), 97e18, "owner price not published");
         assertEq(cu.ownerAnchorPrices(ASSET), 97e18, "owner reveal did not re-centre");
 
-        // The band now follows the owner's price, so the publisher cannot climb to 100.9
-        _commitAndReveal(publisher, 98.94e18);
-        bytes32 n = _commit(publisher, 100.9e18);
+        // The band now follows the owner's price, so the publisher cannot climb to 100.5
+        _commitAndReveal(publisher, 98.84e18);
+        bytes32 n = _commit(publisher, 100.5e18);
         vm.prank(publisher);
-        vm.expectRevert(abi.encodeWithSelector(CuOracle.PriceMoveTooLarge.selector, 97e18, 100.9e18));
-        cu.updatePrices(ASSET, 100.9e18, n);
+        vm.expectRevert(abi.encodeWithSelector(CuOracle.PriceMoveTooLarge.selector, 97e18, 100.5e18));
+        cu.updatePrices(ASSET, 100.5e18, n);
     }
 
     function test_PublisherCannotRevealAnotherPublishersCommitment() public {
@@ -83,8 +83,8 @@ contract AuditFixesPart2Review18Test is Test {
 
     function test_PublisherRevealNeverMovesAnchor() public {
         // A publisher's own in-band reveal publishes but leaves the owner's anchor where it was
-        _commitAndReveal(publisher, 102e18);
-        assertEq(_price(), 102e18, "publisher reveal failed");
+        _commitAndReveal(publisher, 101.9e18);
+        assertEq(_price(), 101.9e18, "publisher reveal failed");
         assertEq(cu.ownerAnchorPrices(ASSET), 100e18, "publisher reveal moved the anchor");
     }
 }

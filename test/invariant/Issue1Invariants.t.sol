@@ -137,9 +137,10 @@ abstract contract Issue1InvariantBase is Issue1Deploy {
         }
     }
 
-    /// NOGAP-1 (NOGAP mode only): with every index step at most the penalty rate and the keeper
-    /// liquidating every liquidatable position after each action with the mark restored inside the
-    /// band, no shortfall is ever recognized: the fund is never drawn and nothing is socialized.
+    /// NOGAP-1 (NOGAP mode only): with every index step within the exact short-side zero-shortfall bound
+    /// `floor(penalty * 10_000 / (10_000 + MMR - penalty))` and the keeper liquidating every liquidatable
+    /// position after each action with the mark restored inside the band, no shortfall is ever recognized:
+    /// the fund is never drawn and nothing is socialized.
     function invariant_NOGAP1_fundNeverDrawn() public view {
         if (!_noGap()) return;
         for (uint256 t = 0; t < 2; t++) {
@@ -222,8 +223,12 @@ abstract contract Issue1InvariantBase is Issue1Deploy {
             for (uint256 i = 0; i < f.length; i++) console.log(f[i]);
         }
         assertEq(handler.failCount(), 0, handler.firstFailure());
+        _afterTerminal();
         _vacuity();
     }
+
+    /// @dev Optional post-terminal hook for derived invariant suites.
+    function _afterTerminal() internal virtual {}
 
     // =====================================================================================
     //                                     VACUITY GUARD
@@ -460,9 +465,9 @@ contract Issue1InvariantEmptyFundTest is Issue1InvariantBase {
     }
 }
 
-/// @notice NOGAP-1: index moves only by steps no larger than the penalty rate (publisher or owner), warps
-///         at most one hour, no pauses, and the keeper liquidates every liquidatable position after each
-///         action with the mark restored inside the band first.
+/// @notice NOGAP-1: index moves only by steps within the exact L-4 short-side zero-shortfall bound
+///         (publisher or owner), warps at most one hour, no pauses, and the keeper liquidates every
+///         liquidatable position after each action with the mark restored inside the band first.
 contract Issue1InvariantNoGapTest is Issue1InvariantBase {
     function _funded() internal pure override returns (bool) {
         return true;

@@ -99,6 +99,9 @@ contract AuditFixesPart2KeyCutoverTest is BaseTest {
         vm.stopPrank();
         vm.startPrank(oracleAdmin);
         cuOracle.acceptOwnership();
+        if (cuOracle.anchorInherited() && cuOracle.handoverCooldownUntil() <= block.timestamp) {
+            cuOracle.confirmAnchorPublisher(cuOracle.anchorPublisher());
+        }
         collateralOracle.acceptOwnership();
         vm.stopPrank();
     }

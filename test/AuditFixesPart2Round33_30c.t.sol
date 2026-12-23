@@ -112,10 +112,10 @@ contract AuditFixesPart2Round33_30cTest is BaseTest {
         vm.expectRevert(abi.encodeWithSelector(CuOracle.PriceMoveTooLarge.selector, INITIAL_ETH_PRICE, newPrice));
         cu.updatePrices(ASSET, newPrice, nonce);
 
-        // ...but it trails the price: 26 steps of 2%, 10 minutes apart, reach it within 4 h 11 min
+        // ...but it trails the price: 27 steps of 1.9%, 10 minutes apart, reach it within 4 h 21 min
         uint256 start = vm.getBlockTimestamp();
-        assertEq(_stepAnchorTo(ms, newPrice), 26, "26 steps");
-        assertLe(vm.getBlockTimestamp() - start, 25 * cu.HANDOVER_ANCHOR_STEP_INTERVAL() + 60, "within 4h11m");
+        assertEq(_stepAnchorTo(ms, newPrice), 27, "27 steps");
+        assertLe(vm.getBlockTimestamp() - start, 26 * cu.HANDOVER_ANCHOR_STEP_INTERVAL() + 60, "within 4h21m");
         assertEq(cu.ownerAnchorPrices(ASSET), newPrice, "anchor followed the price in the window");
 
         // the publisher keeps the index fresh within the new band

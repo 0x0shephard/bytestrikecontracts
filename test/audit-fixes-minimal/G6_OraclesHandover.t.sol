@@ -289,7 +289,7 @@ contract G6OraclesHandoverTest is BaseTest {
 
         vm.startPrank(admin);
         CuOracle cu = new CuOracle(admin, 1);
-        assertEq(cu.maxPriceMoveBps(), 200, "#18 default 200 bps");
+        assertEq(cu.maxPriceMoveBps(), 190, "L-4 default 190 bps");
         // I-3 #6: zero commit-reveal delay rejected
         vm.expectRevert(CuOracle.InvalidInterval.selector);
         cu.updateCommitRevealDelay(0);
@@ -482,6 +482,8 @@ contract G6CutoverScriptTest is CutoverFixture {
             if (oracles[i] == address(collateralOracle)) continue;
             HandoverOwnable(oracles[i]).acceptOwnership(expected);
         }
+        cuOracle.confirmAnchorPublisher(anchorMs);
+        cuOracle2.confirmAnchorPublisher(anchorMs);
         // Collateral oracle was NOT transferred (stays owned by deployer!)
         vm.stopPrank();
 

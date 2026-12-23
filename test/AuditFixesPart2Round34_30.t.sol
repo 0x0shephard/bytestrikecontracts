@@ -40,6 +40,13 @@ contract MutableMaxAgeAdapter {
         return CuOracle(cuOracle).priceUpdateCount(assetId);
     }
 
+    function priceUpdateAt(uint256 i) external view returns (uint256 at, uint256 price, uint256 readableUntil) {
+        (uint256 revealedAt, uint256 p, uint256 stampedAt) = CuOracle(cuOracle).priceUpdateAt(assetId, i);
+        uint256 until =
+            maxAge == 0 || stampedAt > type(uint256).max - maxAge ? type(uint256).max : stampedAt + maxAge;
+        return (revealedAt, p, until);
+    }
+
     function getPrice() external view returns (uint256) {
         return CuOracle(cuOracle).getLatestPrice(assetId).price;
     }
@@ -143,29 +150,29 @@ contract AuditFixesPart2Round34_30Test is BaseTest {
         uint256 t = vm.getBlockTimestamp();
         bytes32 nonce = keccak256("step1");
         vm.prank(anchorPub);
-        cu.commitPrice(ASSET, keccak256(abi.encodePacked(uint256(98e18), nonce)), block.timestamp);
+        cu.commitPrice(ASSET, keccak256(abi.encodePacked(uint256(98.1e18), nonce)), block.timestamp);
         vm.warp(t + 20 minutes - 1);
         vm.prank(anchorPub);
         vm.expectRevert(CuOracle.CommitRevealDelayNotMet.selector);
-        cu.updatePrices(ASSET, 98e18, nonce);
+        cu.updatePrices(ASSET, 98.1e18, nonce);
         vm.warp(t + 20 minutes);
         vm.prank(anchorPub);
-        cu.updatePrices(ASSET, 98e18, nonce);
-        assertEq(cu.ownerAnchorPrices(ASSET), 98e18);
+        cu.updatePrices(ASSET, 98.1e18, nonce);
+        assertEq(cu.ownerAnchorPrices(ASSET), 98.1e18);
 
         // A second step at the last second of the bound; one second later it would have expired
         t = vm.getBlockTimestamp();
         nonce = keccak256("step2");
         vm.prank(anchorPub);
-        cu.commitPrice(ASSET, keccak256(abi.encodePacked(uint256(96.04e18), nonce)), block.timestamp);
+        cu.commitPrice(ASSET, keccak256(abi.encodePacked(uint256(96.2361e18), nonce)), block.timestamp);
         vm.warp(t + 1 hours + 1);
         vm.prank(anchorPub);
         vm.expectRevert(CuOracle.CommitExpired.selector);
-        cu.updatePrices(ASSET, 96.04e18, nonce);
+        cu.updatePrices(ASSET, 96.2361e18, nonce);
         vm.warp(t + 1 hours);
         vm.prank(anchorPub);
-        cu.updatePrices(ASSET, 96.04e18, nonce);
-        assertEq(cu.ownerAnchorPrices(ASSET), 96.04e18);
+        cu.updatePrices(ASSET, 96.2361e18, nonce);
+        assertEq(cu.ownerAnchorPrices(ASSET), 96.2361e18);
     }
 
     /// @notice Listing an adapter is the only way the bound shrinks, and the registry checks the bound as
@@ -251,11 +258,11 @@ contract AuditFixesPart2Round34_30Test is BaseTest {
         uint256 t = vm.getBlockTimestamp();
         bytes32 nonce = keccak256("step");
         vm.prank(anchorPub);
-        cu.commitPrice(ASSET, keccak256(abi.encodePacked(uint256(98e18), nonce)), block.timestamp);
+        cu.commitPrice(ASSET, keccak256(abi.encodePacked(uint256(98.1e18), nonce)), block.timestamp);
         vm.warp(t + 20 minutes);
         vm.prank(anchorPub);
-        cu.updatePrices(ASSET, 98e18, nonce);
-        assertEq(cu.ownerAnchorPrices(ASSET), 98e18);
+        cu.updatePrices(ASSET, 98.1e18, nonce);
+        assertEq(cu.ownerAnchorPrices(ASSET), 98.1e18);
 
         // Pointing the adapter at another CuOracle afterwards does not move the record either
         fake.setCuOracle(address(0xdead));
