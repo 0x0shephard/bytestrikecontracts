@@ -141,6 +141,10 @@ contract vAMM is Initializable, UUPSUpgradeable, HandoverOwnableUpgradeable, IVA
 	event MinReservesSet(uint256 minBase, uint256 minQuote);
 	event ReservesReset(uint256 newPrice, uint256 newBaseReserve, uint256 newQuoteReserve);
 	event FundingSkipped(uint64 timestamp);
+	/// @notice Emitted when an `onIndexPublish` funding accrual defers because the quote oracle read
+	///         budget was exhausted; `lastFundingTimestamp` stays at `accruedUntil` so the next
+	///         settlement catches up with full parity.
+	event FundingPublishDeferred(uint64 accruedUntil, uint64 timestamp);
 	/// @notice The index oracle answers getPrice() but lists no price history (IOracleHistory), so the
 	///         accrual found no stretch to price: no funding and no holding fee seconds were booked. A
 	///         market in this state must be moved to an index MarketRegistry accepts (setOracle).
@@ -1012,7 +1016,10 @@ contract vAMM is Initializable, UUPSUpgradeable, HandoverOwnableUpgradeable, IVA
 		if (nowTs <= last) return true;
 		if (to > last) {
 			(IndexSegment[] memory segs, bool deferred) = _fundingSegments(to, price > 0, fromPublish);
-			if (deferred) return false;
+			if (deferred) {
+				emit FundingPublishDeferred(lastFundingTimestamp, nowTs);
+				return false;
+			}
 			(FundingDeltas memory d, uint256 live, uint192 runKey, uint64 runSeconds) = _fundingDeltas(segs);
 			(_fundingRunKey, _fundingRunSeconds) = (runKey, runSeconds);
 			// Part of the interval was an index or quote outage: its seconds are left out
@@ -1178,6 +1185,7 @@ contract vAMM is Initializable, UUPSUpgradeable, HandoverOwnableUpgradeable, IVA
 		// target fixed when the call was built cannot move the mark away from an index that has since
 		// moved. While the index cannot be read, the mark is kept and only the depth changes.
 		uint256 currentPrice = getMarkPrice();
+		uint256 requested = newPriceX18;
 		{
 			uint256 indexNow = _indexPrice();
 			uint256 lo = indexNow < currentPrice ? indexNow : currentPrice;
@@ -1198,6 +1206,10 @@ contract vAMM is Initializable, UUPSUpgradeable, HandoverOwnableUpgradeable, IVA
 				? currentPrice + maxAllowedChange
 				: currentPrice - maxAllowedChange;
 		}
+		require(
+			newPriceX18 != currentPrice || newBaseReserve != reserveBase || requested == currentPrice,
+			"target clamped to mark"
+		);
 
 		// New quote reserve Y for the price. The mark the stored reserves give, floor(Y * 1e18 / X), must
 		// lie between the current mark and the target (so between the mark and the live index, and
@@ -1209,7 +1221,9 @@ contract vAMM is Initializable, UUPSUpgradeable, HandoverOwnableUpgradeable, IVA
 			uint256 lo = newPriceX18 < currentPrice ? newPriceX18 : currentPrice;
 			uint256 hi = newPriceX18 > currentPrice ? newPriceX18 : currentPrice;
 			uint256 newMark = Calculations.mulDiv(newQuoteReserve, 1e18, newBaseReserve);
-			if (newMark < lo) newMark = Calculations.mulDiv(++newQuoteReserve, 1e18, newBaseReserve);
+			if (newMark < lo || (newPriceX18 > currentPrice && newMark == currentPrice)) {
+				newMark = Calculations.mulDiv(++newQuoteReserve, 1e18, newBaseReserve);
+			}
 			require(
 				newMark >= lo && newMark <= hi && newMark > 0
 					&& (newPriceX18 == currentPrice || newMark != currentPrice),

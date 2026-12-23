@@ -26,6 +26,9 @@ interface IOracleLiveTime {
 
 /// @notice Optional batch extension of IOracleLiveTime evaluating multiple non-overlapping intervals
 ///         under explicit price-round and uptime-round read budgets.
+/// @dev Intervals MUST be strictly descending and non-overlapping: `starts[i] <= ends[i]` for every
+///      `i`, and `ends[i] <= starts[i - 1]` for every `i > 0` (validated before clamping `ends[i]` to
+///      `block.timestamp`).
 interface IOracleLiveTimeBatch {
     function priceLiveSecondsBatch(
         string calldata symbol,
