@@ -177,7 +177,8 @@ contract Oracle is HandoverOwnable {
         // ended an outage cannot be read from the rounds, so it counts as a recovery now
         uint16 phase = _feedPhase(priceFeeds[_tokenSymbol]);
         uint16 seen = lastSeenPhase[_tokenSymbol];
-        if (phase != seen) {
+        // an unreadable phase (0) is never stored, so a momentarily reverting feed cannot erase it
+        if (phase != 0 && phase != seen) {
             if (seen != 0 && phase > seen && _priceReadable(_tokenSymbol)) restoredAt = block.timestamp;
             lastSeenPhase[_tokenSymbol] = phase;
         }
