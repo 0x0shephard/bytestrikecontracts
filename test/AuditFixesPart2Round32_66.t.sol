@@ -348,6 +348,8 @@ contract AuditFixesPart2Round32_66SweepTest is BaseTest {
             .with_key(address(usdc)).checked_write(uint256(2));
 
         uint256 routerTokens = usdc.balanceOf(router);
+        // the token takes a surcharge, so only the owner sweeps (finding 66, round 38)
+        vm.prank(admin);
         clearingHouse.sweepFees(router, address(usdc));
         assertGt(usdc.balanceOf(router) + insuranceFund.totalReceived(), routerTokens, "trade fees not swept");
         assertEq(clearingHouse.pendingLiqPenalties(router, address(usdc)), 2, "the dust penalty stays booked");

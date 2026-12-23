@@ -13,6 +13,7 @@ import {ClearingHouseLogicBase} from "./ClearingHouseLogicBase.sol";
 
 interface IClearingHouseSelfCalls {
     function endPenaltyEpisode(address account, bytes32 marketId, uint256 kind) external;
+    function owner() external view returns (address);
 }
 
 /// @notice Funding settlement of ClearingHouse (per market and per account), the holding fee rate
@@ -45,6 +46,13 @@ contract ClearingHouseFunding is ClearingHouseLogicBase {
     error MinExceedsMax();
     error InvalidLiquidationPriceBand();
     error InvalidOpenInterestCaps();
+    /// @notice A sweep or fee push whose transfer lost part of the amount to a token fee was not made by
+    ///         the owner.
+    error LossySweepNotOwner();
+
+    /// @dev Transient slot holding the caller of the sweepFees in progress, read by the pushes it makes
+    ///      (ClearingHouse.pushFee runs as a self-call, whose msg.sender is the ClearingHouse itself).
+    bytes32 private constant _SWEEPER_SLOT = keccak256("ClearingHouseFunding.sweeper");
 
     /// @notice Sets a market's holding fee rate, in bps of notional per year.
     /// @dev Delegatecall target of ClearingHouse.setHoldingFeeRate (owner only). The market's funding
@@ -70,6 +78,11 @@ contract ClearingHouseFunding is ClearingHouseLogicBase {
 
     /// @notice Moves a market's booked funding surplus out of the vault to the market's insurance fund.
     /// @dev Delegatecall target of ClearingHouse.sweepFundingSurplus (which holds the reentrancy guard).
+    ///      Anyone may sweep while the transfer delivers all it costs the vault. A transfer that loses
+    ///      part of the amount to a token fee (a sender surcharge, or a fee taken from the recipient)
+    ///      may only be made by the owner (_requireLosslessOrOwner): with a flat fee per transfer, a
+    ///      sweep every time the surplus reaches a few units would burn most of it, so only the owner
+    ///      chooses when such a surplus is large enough to move.
     function sweepFundingSurplus(bytes32 marketId) external {
         IMarketRegistry.Market memory m = IMarketRegistry(marketRegistry).getMarket(marketId);
         if (!(m.vamm != address(0))) revert MarketNotFound();
@@ -86,6 +99,7 @@ contract ClearingHouseFunding is ClearingHouseLogicBase {
         (uint256 received, uint256 debited) =
             ICollateralVault(vault).withdrawWithin(address(0), m.quoteToken, amount, m.insuranceFund);
         fundingSurplus[marketId] = amount - debited;
+        _requireLosslessOrOwner(received, debited, msg.sender);
         // The fund must book all of it: one that cannot (it holds another token) is not paid.
         if (IInsuranceFund(m.insuranceFund).onSurplusReceived(received) != received) revert SurplusNotBooked();
         emit FundingSurplusSwept(marketId, m.insuranceFund, received);
@@ -539,7 +553,16 @@ contract ClearingHouseFunding is ClearingHouseLogicBase {
     ///      that push does not touch the fund and goes through, and the ledger the fund refused stays
     ///      booked and backed, reported by FeeSweepFailed: nothing is lost. The event carries what left
     ///      the vault balance for each ledger.
+    ///      Anyone may sweep a ledger whose transfer to the router delivers all it costs the vault; one
+    ///      that loses part of it to a token fee (sender surcharge or recipient fee) is pushed only in
+    ///      the owner's sweep and otherwise stays booked (_sendFee), so no caller can burn booked fees
+    ///      in many small transfers under a flat fee.
     function sweepFees(address feeRouter, address token) external {
+        bytes32 slot = _SWEEPER_SLOT;
+        address sweeper = msg.sender;
+        assembly ("memory-safe") {
+            tstore(slot, sweeper)
+        }
         (uint256 tradeFees, uint256 liqPenalties,) = _livePending(feeRouter, token, 0);
         delete pendingTradeFees[feeRouter][token];
         delete pendingLiqPenalties[feeRouter][token];
@@ -552,6 +575,9 @@ contract ClearingHouseFunding is ClearingHouseLogicBase {
         if ((tradeFailed || liqFailed) && tradeFees + liqPenalties == 0) {
             bytes memory err = tradeFailed ? tradeErr : liqErr;
             assembly ("memory-safe") { revert(add(err, 32), mload(err)) }
+        }
+        assembly ("memory-safe") {
+            tstore(slot, 0)
         }
         emit FeesSwept(feeRouter, token, tradeFees, liqPenalties);
     }
@@ -590,6 +616,10 @@ contract ClearingHouseFunding is ClearingHouseLogicBase {
     ///      shortfall cuts that balance pro rata like any other (CollateralVault.socializeLoss), and
     ///      the part of the booked fees it took is dropped instead of making the push revert.
     ///      A receipt of zero skips the router hook. Returns the amount debited.
+    ///      A withdrawal that lost part of what it cost the vault to a token fee reverts unless it runs
+    ///      in the owner's sweepFees (_requireLosslessOrOwner): the caller then keeps the whole fee
+    ///      booked (a trade's or liquidation's push books it as pending, sweepFees books it again), so
+    ///      fees under such a token leave the vault only in amounts the owner chooses.
     function _sendFee(address feeRouter, address token, uint256 amount, bool isLiquidationPenalty)
         internal
         returns (uint256 debited)
@@ -599,6 +629,14 @@ contract ClearingHouseFunding is ClearingHouseLogicBase {
         if (amount == 0) return 0;
         uint256 received;
         (received, debited) = ICollateralVault(vault).withdrawWithin(feeRouter, token, amount, feeRouter);
+        if (received != debited) {
+            bytes32 slot = _SWEEPER_SLOT;
+            address sweeper;
+            assembly ("memory-safe") {
+                sweeper := tload(slot)
+            }
+            _requireLosslessOrOwner(received, debited, sweeper);
+        }
         if (debited < amount) _bookPending(feeRouter, token, amount - debited, isLiquidationPenalty);
         // A ledger the token delivers to the router as nothing (dust under a fee taken from the
         // recipient) has nothing to split: the hook is skipped, so it cannot revert the push or the
@@ -606,5 +644,16 @@ contract ClearingHouseFunding is ClearingHouseLogicBase {
         if (received == 0) return debited;
         if (isLiquidationPenalty) IFeeRouter(feeRouter).onLiquidationPenalty(received);
         else IFeeRouter(feeRouter).onTradeFee(received);
+    }
+
+    /// @dev Reverts when a transfer out of the vault delivered less than it cost the vault (`received`
+    ///      below `debited`: a sender surcharge or a fee taken from the recipient) and `caller` is not
+    ///      the owner. Under a flat fee per transfer, sweeping whenever a booked amount reaches a few
+    ///      units would burn most of it (a fee of `s` on a sweep of `s + 1` delivers one unit), so
+    ///      amounts under such a token move only when the owner sweeps them.
+    function _requireLosslessOrOwner(uint256 received, uint256 debited, address caller) internal view {
+        if (received != debited && caller != IClearingHouseSelfCalls(address(this)).owner()) {
+            revert LossySweepNotOwner();
+        }
     }
 }

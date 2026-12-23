@@ -1354,6 +1354,13 @@ non-privileged seed wallets (`SEED_LONG_PK`, `SEED_SHORT_PK`) from the environme
   token stay within what they hold for it: fee pushes, `sweepFees` and `sweepFundingSurplus` withdraw
   through `CollateralVault.withdrawWithin`, which sends less so that the vault's whole debit fits the
   booked amount (what was not debited stays booked and backed, and goes out with a later sweep);
+  a transfer out of the vault that delivers less than it costs the vault (a sender surcharge, or a
+  fee taken from the recipient) is only made by the ClearingHouse owner: anyone may call `sweepFees`
+  and `sweepFundingSurplus`, but under such a token a non-owner sweep of the surplus reverts
+  (`LossySweepNotOwner`), a non-owner fee sweep leaves the ledger booked (`FeeSweepFailed`), and a
+  trade's or liquidation's own push books its fee as pending. Under a flat fee per transfer a sweep
+  made whenever a booked amount reaches a few units would burn most of it (a fee of `s` on a sweep of
+  `s + 1` delivers one unit), so the owner sweeps such amounts once they are large enough;
   `InsuranceFund.payout` books what the fund actually lost and pays what fits its balance; and the
   fee router sends the fund's share within the fee being routed when the treasury's share of that fee
   cannot absorb the surcharge (the budget is the fee the push delivered, never the router's balance,

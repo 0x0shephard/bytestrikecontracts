@@ -134,6 +134,14 @@ contract ReexpressedAuditFixesPart2Round15_66FeesTest is ReexpressedRound15Surch
         uint256 fee = aliceBefore - vault.balanceOf(alice, address(usdc));
         assertGt(fee, 0, "no fee charged");
 
+        // the trade's own push would pay the surcharge on every fee: under a surcharge token the fee
+        // stays booked and backed, and only the owner's sweep moves it (finding 66, round 38)
+        assertEq(_pending(router), fee, "fee not booked");
+        assertEq(usdc.balanceOf(router), 0, "fee pushed by the trade");
+        assertEq(vault.balanceOf(router, address(usdc)), fee, "booked fee not backed");
+        vm.prank(admin);
+        clearingHouse.sweepFees(router, address(usdc));
+
         // the fee was pushed: the router holds tokens and split them with the fund. The surcharge came
         // out of the fee itself, and the few units it left no room to send stay booked and backed
         assertGt(usdc.balanceOf(router), 0, "fee was not pushed");
@@ -148,12 +156,14 @@ contract ReexpressedAuditFixesPart2Round15_66FeesTest is ReexpressedRound15Surch
 
         // sweeping sends the rest, if the push left any
         uint256 routerTokens = usdc.balanceOf(router);
+        vm.startPrank(admin);
         if (_pending(router) != 0) {
             clearingHouse.sweepFees(router, address(usdc));
             assertGt(usdc.balanceOf(router), routerTokens, "sweep sent nothing");
         }
         assertEq(vault.balanceOf(router, address(usdc)), _pending(router), "booked fee not backed after the sweep");
         while (_pending(router) != 0) clearingHouse.sweepFees(router, address(usdc));
+        vm.stopPrank();
         assertEq(vault.balanceOf(router, address(usdc)), 0, "router balance left");
     }
 
@@ -178,8 +188,9 @@ contract ReexpressedAuditFixesPart2Round15_66FeesTest is ReexpressedRound15Surch
         assertGe(clearingHouse.pendingTradeFees(router, address(usdc)), booked, "booked fee lost");
         assertEq(vault.balanceOf(router, address(usdc)), _pending(router), "booked fee no longer backed");
 
-        // so the booked fee can be swept
+        // so the booked fee can be swept (by the owner: the token takes a surcharge)
         uint256 routerTokens = usdc.balanceOf(router);
+        vm.prank(admin);
         clearingHouse.sweepFees(router, address(usdc));
         assertGe(usdc.balanceOf(router) - routerTokens, booked * 95 / 100 / 2, "booked fee not swept");
         assertEq(vault.balanceOf(router, address(usdc)), _pending(router), "booked fee not backed after the sweep");
@@ -213,6 +224,7 @@ contract ReexpressedAuditFixesPart2Round15_66FeesTest is ReexpressedRound15Surch
         assertEq(_pending(address(router2)), pending);
         assertEq(vault.balanceOf(address(router2), address(usdc)), pending, "rerouted fees not backed");
 
+        vm.prank(admin);
         clearingHouse.sweepFees(address(router2), address(usdc));
         assertGt(usdc.balanceOf(address(router2)), 0, "rerouted fees not swept");
         assertEq(vault.balanceOf(address(router2), address(usdc)), _pending(address(router2)));
@@ -228,6 +240,9 @@ contract ReexpressedAuditFixesPart2Round15_66FeesTest is ReexpressedRound15Surch
         vm.prank(alice);
         clearingHouse.openPosition(ETH_PERP, true, 10e18, 0, block.timestamp);
         uint256 fee = aliceBefore - vault.balanceOf(alice, address(usdc));
+        // booked by the trade under a surcharge token; the owner sweeps it (finding 66, round 38)
+        vm.prank(admin);
+        clearingHouse.sweepFees(address(feeRouter), address(usdc));
 
         assertLt(_pending(address(feeRouter)), fee / 100, "fee stayed booked");
         assertGe(insuranceFund.totalReceived(), fee * 94 / 100, "fund did not get the fee");
@@ -265,6 +280,8 @@ contract ReexpressedAuditFixesPart2Round15_66FeesTest is ReexpressedRound15Surch
         uint256 trackedBefore = _tracked();
         uint256 fundTokens = insuranceFund.balance();
         uint256 vaultTokens = usdc.balanceOf(address(vault));
+        // the token takes a surcharge, so only the owner sweeps (finding 66, round 38)
+        vm.prank(admin);
         clearingHouse.sweepFundingSurplus(ETH_PERP);
 
         // the fund received and booked the surplus less the surcharge; the vault lost no more than

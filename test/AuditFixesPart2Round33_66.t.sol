@@ -397,6 +397,8 @@ contract AuditFixesPart2Round33_66SweepTest is BaseTest {
             .with_key(address(usdc)).checked_write(uint256(1_000));
         assertEq(usdc.balanceOf(router), 0, "router holds no treasury tokens");
 
+        // the token takes a surcharge, so only the owner sweeps (finding 66, round 38)
+        vm.prank(admin);
         clearingHouse.sweepFees(router, address(usdc));
         assertEq(clearingHouse.pendingTradeFees(router, address(usdc)), 0, "trade ledger swept");
         assertEq(clearingHouse.pendingLiqPenalties(router, address(usdc)), 0, "penalty ledger swept");

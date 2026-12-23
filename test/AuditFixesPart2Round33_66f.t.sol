@@ -332,6 +332,8 @@ contract AuditFixesPart2Round33_66fSweepTest is BaseTest {
         address router = _bookLedgers(4, 1_000);
 
         vm.recordLogs();
+        // the token takes a surcharge, so only the owner sweeps (finding 66, round 38)
+        vm.prank(admin);
         clearingHouse.sweepFees(router, address(usdc));
         Vm.Log[] memory logs = vm.getRecordedLogs();
         bool reported;
@@ -351,6 +353,7 @@ contract AuditFixesPart2Round33_66fSweepTest is BaseTest {
         assertGt(insuranceFund.totalReceived(), 0, "the fund got the penalty share");
 
         // the dust ledger alone still reverts the sweep (nothing moved), keeping it booked
+        vm.prank(admin);
         vm.expectRevert(bytes("ERC20: transfer amount exceeds balance"));
         clearingHouse.sweepFees(router, address(usdc));
         assertEq(clearingHouse.pendingTradeFees(router, address(usdc)), 4);

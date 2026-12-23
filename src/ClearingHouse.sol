@@ -943,8 +943,9 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
 
     /// @notice Moves a market's booked funding surplus out of the vault to the market's insurance fund.
     /// @dev Callable by anyone: the amount can only go to the insurance fund, and only surplus that
-    ///      payers have already paid into the vault is booked. Reverts while withdrawals are paused.
-    ///      Runs in ClearingHouseFunding.
+    ///      payers have already paid into the vault is booked. Reverts while withdrawals are paused,
+    ///      and, for any caller but the owner, when the transfer loses part of the amount to a token
+    ///      fee (ClearingHouseFunding._requireLosslessOrOwner). Runs in ClearingHouseFunding.
     function sweepFundingSurplus(bytes32 marketId) external nonReentrant {
         _delegateTo(_funding, abi.encodeWithSignature("sweepFundingSurplus(bytes32)", marketId));
     }
@@ -1113,7 +1114,9 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
 
     /// @notice Pushes trade fees and liquidation penalty shares that stayed booked in the vault to
     ///         their fee router, which splits them.
-    /// @dev Callable by anyone: the amounts can only go to the router. Each ledger is pushed on its
+    /// @dev Callable by anyone: the amounts can only go to the router. A ledger whose transfer loses
+    ///      part of the amount to a token fee is pushed only in the owner's sweep and otherwise stays
+    ///      booked (ClearingHouseFunding._sendFee). Each ledger is pushed on its
     ///      own, so one that fails (kept booked, FeeSweepFailed) cannot hold back the other; reverts,
     ///      keeping both booked, when nothing moved and a push failed (e.g. withdrawals of the token
     ///      paused). With a quote token
