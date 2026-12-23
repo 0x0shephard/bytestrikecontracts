@@ -144,6 +144,13 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
     /// @dev Deprecated: markets whose closed position once kept an owed protocol share. A closing
     ///      position's share is now collected or forgiven when it closes. Never read or written.
     mapping(address account => mapping(address quoteToken => bytes32[] marketIds)) internal _deprecatedClosedShareMarkets; // slot 30
+    /// @notice Units of each quote token's uncovered liquidation shortfalls (ShortfallStats.uncovered)
+    ///         not yet taken off realized profits: a winner's realized profit is credited only
+    ///         beyond what is left here, so closes cannot mint balances the vault holds no tokens for.
+    mapping(address quoteToken => uint256 units) public uncoveredLeft; // slot 31
+    /// @dev CollateralVault.lossEpoch of the quote token when the position's owed penalty share units
+    ///      were booked: a wipe-out since voids them (liquidationPenaltyOwedUnits).
+    mapping(address account => mapping(bytes32 marketId => uint256 epoch)) internal liquidationPenaltyOwedEpoch; // slot 32
 
     /// @notice Band used when a market has none set: 5%.
     uint256 public constant DEFAULT_LIQUIDATION_PRICE_BAND_BPS = 500;
@@ -224,6 +231,8 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
     error RemainingBelowMinCloseFull();
     error RemainingBelowMinLiquidateFull();
     error RiskParamsNotSet();
+    error NotInsolventDust();
+    error BookInsolvent();
     error SizeZero();
     error TraderNotAllowed();
     error WouldBeLiquidatable();
@@ -507,12 +516,19 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
     ///      shortfall waterfall. Both read the account's funding settlement as
     ///      ClearingHouseViews.settledMargin replays it.
     function _isLiquidatable(address account, bytes32 marketId) internal view returns (bool) {
+        (bool underMargin, bool inDebt) = _liquidatableBy(account, marketId);
+        return underMargin || inDebt;
+    }
+
+    /// @dev Why the position is liquidatable: its effective margin (net of the funding debt left) is
+    ///      below maintenance, and/or settling its funding now would leave it funding debt.
+    function _liquidatableBy(address account, bytes32 marketId) internal view returns (bool underMargin, bool inDebt) {
         PositionView storage position = positions[account][marketId];
-        if (position.size == 0) return false;
+        if (position.size == 0) return (false, false);
         (uint256 debtLeft, int256 margin) = _settledMargin(account, marketId);
         (int256 effectiveMargin, uint256 maintenanceMargin) =
             _marginAt(position, marketId, margin, _getRiskPrice(_getMarketInfo(marketId)));
-        return effectiveMargin < int256(maintenanceMargin) || debtLeft != 0;
+        return (effectiveMargin < int256(maintenanceMargin), debtLeft != 0);
     }
 
     /// @dev The position's backed margin as settling the account's funding now would leave it, net of
@@ -769,7 +785,17 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
         // fails below)
         if (m.vamm != address(0)) _delegate(abi.encodeWithSignature("checkQuoteLive(address)", m.quoteToken));
         _settleAccountFunding(msg.sender, marketId, 1);
-        if (_isLiquidatable(msg.sender, marketId)) revert PositionLiquidatable();
+        // A position liquidatable only for funding debt it could not pay (its margin still covers
+        // maintenance) may still be closed in full: the close pays the debt from the balance in full
+        // or reverts (ClearingHouseLogic._settleFundingDebt), so a healthy trader whose collateral
+        // cannot be topped up (deposits paused after a wipe-out) is not forced into a liquidation.
+        {
+            (bool underMargin, bool inDebt) = _liquidatableBy(msg.sender, marketId);
+            int256 held = positions[msg.sender][marketId].size;
+            if (underMargin || (inDebt && uint256(size) < uint256(held > 0 ? held : -held))) {
+                revert PositionLiquidatable();
+            }
+        }
         // A sibling no keeper can liquidate now (its index unreadable, or its market paused) does not
         // block the close, but the close's fill is then held inside the liquidation price band.
         uint256 siblings = _hasLiquidatable(msg.sender, m.quoteToken, marketId, 2);
@@ -1124,13 +1150,54 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
         }
     }
 
+    /// @notice Units of `quoteToken` the vault holds for the protocol rather than any account: the
+    ///         funding pots and funding surplus of the token's markets.
+    function protocolHeld(address quoteToken) public view returns (uint256 held) {
+        bytes32[] memory ids = IMarketRegistry(marketRegistry).marketIdsForQuote(quoteToken);
+        for (uint256 i = 0; i < ids.length; i++) {
+            held += fundingPot[ids[i]] + fundingSurplus[ids[i]];
+        }
+    }
+
+    /// @notice Reverts (BookInsolvent) unless deposits of `quoteToken` may reopen after a wipe-out:
+    ///         the vault must hold at least every balance (CollateralVault.totalBalances) and the
+    ///         units it holds for the protocol (protocolHeld). Called by CollateralVault.setPause,
+    ///         which keeps a wiped-out book whose uncovered shortfall left it insolvent closed to new
+    ///         deposits (they would pay out the old book's claims) until the gap is made good.
+    function checkReopen(address quoteToken) external view {
+        ICollateralVault v = ICollateralVault(vault);
+        if (v.totalOf(quoteToken) < v.totalBalances(quoteToken) + protocolHeld(quoteToken)) revert BookInsolvent();
+    }
+
+    /// @notice Wipes out the book of `quoteToken` (CollateralVault.socializeLoss of the whole
+    ///         liability, which pauses its deposits) when a socialized loss has left less than one
+    ///         whole token of balances in all behind open interest. Holders that each round to
+    ///         nothing can keep the pooled liability above the vault's dust threshold, so its own
+    ///         check never fires while no one can withdraw anything; deposits must not reopen into
+    ///         that book. Owner only, and only in that state (NotInsolventDust otherwise).
+    function wipeOutQuote(address quoteToken) external onlyAdmin nonReentrant {
+        ICollateralVault v = ICollateralVault(vault);
+        if (
+            v.wipedOut(quoteToken) || (v.lossIndex(quoteToken) == 1e27 && v.lossEpoch(quoteToken) == 0)
+                || v.totalBalances(quoteToken) >= v.getConfig(quoteToken).baseUnit || !hasOpenInterest(quoteToken)
+        ) revert NotInsolventDust();
+        v.socializeLoss(quoteToken, type(uint256).max);
+    }
+
+    /// @notice Converts `account`'s vault shares of `token` into the current loss epoch (anyone may
+    ///         call it), so a stale holder whose balance rounds to nothing stops counting in the
+    ///         vault's stale liability (CollateralVault.settlePnL of 0).
+    function syncShares(address account, address token) external nonReentrant {
+        ICollateralVault(vault).settlePnL(account, token, 0);
+    }
+
     /// @notice Whether any market quoted in `quoteToken` (MarketRegistry.marketIdsForQuote, paused
     ///         ones included) has an open position, long or short.
     /// @dev Read by CollateralVault only in socializeLoss, when a liquidation shortfall would leave
     ///      the token's total below 1e-4 of a whole token: open positions with only that dust behind
     ///      them make the token's book a wipe-out (CollateralVault.wipedOut). Ordinary debits never
     ///      read it.
-    function hasOpenInterest(address quoteToken) external view returns (bool) {
+    function hasOpenInterest(address quoteToken) public view returns (bool) {
         bytes32[] memory ids = IMarketRegistry(marketRegistry).marketIdsForQuote(quoteToken);
         for (uint256 i = 0; i < ids.length; i++) {
             if (totalLongOI[ids[i]] != 0 || totalShortOI[ids[i]] != 0) return true;

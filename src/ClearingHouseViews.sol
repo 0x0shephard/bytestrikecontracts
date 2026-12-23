@@ -254,7 +254,10 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
                 - int256(p.fundingDebt) + int256(p.fundingDebtSurplus);
             credit[i] = p.fundingRoundCreditX18;
             if (x > 0) {
-                surplus = _replayPotPayment(r, i, uint256(x), surplus, fundingPot[markets[i]]);
+                uint256 claimLeft;
+                (surplus, claimLeft) = _replayPotPayment(r, i, uint256(x), surplus, fundingPot[markets[i]]);
+                // The uncovered surplus share is set off against the claim left first.
+                surplus = surplus > claimLeft ? surplus - claimLeft : 0;
                 if (surplus != 0) debt[i] = _replayCreditedDebit(r, i, surplus, credit);
             } else if (uint256(-x) + surplus != 0) {
                 debt[i] = _replayCreditedDebit(r, i, uint256(-x) + surplus, credit);
@@ -271,30 +274,32 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
     }
 
     /// @dev True if every open position of the account on `quoteToken` was settled at this timestamp
-    ///      earlier in this transaction (_settledNow) and carries no funding debt and no claim.
+    ///      earlier in this transaction (_settledNow) and carries no funding debt and no claim the
+    ///      market's pot could pay now: a claim below one token unit, or with an empty pot, is paid
+    ///      nothing by a settlement, so it changes nothing replayed.
     function _nothingToReplay(address account, address quoteToken) internal view returns (bool) {
         bytes32[] memory markets = _userActiveMarkets[account];
         if (markets.length == 0) return false;
         for (uint256 i = 0; i < markets.length; i++) {
             bytes32 id = markets[i];
             if (_quoteOf(id) != quoteToken) continue;
-            if (!_settledNow(account, id) || positions[account][id].fundingDebt != 0 || fundingClaims[account][id] != 0) {
-                return false;
-            }
+            if (!_settledNow(account, id) || positions[account][id].fundingDebt != 0) return false;
+            uint256 claim = fundingClaims[account][id];
+            if (claim != 0 && fundingPot[id] != 0 && _pnlToQuoteUnits(claim, quoteToken, false) != 0) return false;
         }
         return true;
     }
 
     /// @dev Replays ClearingHouseFunding._payFromPot of `dueX18` against market `i` with pot `pot`:
-    ///      returns the surplus share the payment leaves uncovered.
+    ///      returns the surplus share the payment leaves uncovered and the claim it leaves.
     function _replayPotPayment(FundingReplay memory r, uint256 i, uint256 dueX18, uint256 surplusX18, uint256 pot)
         internal
         view
-        returns (uint256)
+        returns (uint256, uint256)
     {
         uint256 paid = Calculations.mulDiv(dueX18, r.baseUnit, 1e18);
         if (paid > pot) paid = pot;
-        if (paid == 0) return surplusX18;
+        if (paid == 0) return (surplusX18, dueX18);
         uint256 paidX18 = Calculations.mulDiv(paid, 1e18, r.baseUnit);
         // The surplus share in whole units, rounded down; the fraction left stays uncovered.
         uint256 toSurplus = Calculations.mulDiv(paidX18 < surplusX18 ? paidX18 : surplusX18, r.baseUnit, 1e18);
@@ -308,7 +313,7 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
             r.margin[i] += v;
             r.reserved += v;
         }
-        return surplusX18 - toSurplusX18;
+        return (surplusX18 - toSurplusX18, dueX18 - paidX18);
     }
 
     /// @dev Funding surplus share accrued on the position since its last settlement (the surplus
@@ -389,27 +394,34 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
     }
 
     /// @dev Replays ClearingHouseLogicBase._chargeFunding of `debit` against market `i` (repeated while a
-    ///      capped debit still pays) and returns the part left unpaid: the same cap on what the balance
-    ///      keeps (_capUnits) bounds the drop, which share rounding can make a unit larger than the
-    ///      debit (Calculations.fitDebit); the debit is paid in tokens at par; the margin is cut by
-    ///      the nominal margin of the value the debit removed (_marginUsed), or wholly when the cap
-    ///      bounds the debit.
+    ///      capped debit still pays and the margin's own share binds) and returns the part left
+    ///      unpaid: the same cap on what the unowed part of the balance keeps (_capUnits) bounds the
+    ///      drop, which share rounding can make a unit larger than the debit
+    ///      (Calculations.fitDebit); the debit is paid in tokens at par; the margin is cut by the
+    ///      nominal margin of the value the debit removed (_marginUsed), or wholly when the cap
+    ///      bounds the debit and the owed units do not leave the rest short of the reserved margin.
     function _replayDebit(FundingReplay memory r, uint256 i, uint256 debit) internal view returns (uint256) {
         uint256 balanceValue = r.bal == 0 ? 0 : _quoteValueX18(r.quote, r.bal);
-        uint256 value = _netOfOwed(r.quote, r.bal, balanceValue, r.reserved, r.owed);
+        uint256 value = _netOfOwed(r.quote, r.bal, balanceValue, r.owed);
         uint256 units = Calculations.mulDivRoundingUp(debit, r.baseUnit, 1e18);
         (uint256 paid,) = Calculations.fitDebit(
-            r.sh, r.idx, units, _capUnits(r.quote, _capX18(r.margin[i], value, r.reserved), r.bal, balanceValue, r.owed)
+            r.sh, r.idx, units, _capUnits(r.quote, _capX18(r.margin[i], value, r.reserved), r.bal, value, r.owed)
         );
         if (paid == 0) return debit;
         _replayVaultMove(r, paid, false);
-        uint256 cut = paid < units ? r.margin[i] : _marginUsed(balanceValue, _quoteValueX18(r.quote, r.bal), r.reserved);
+        bool shared = r.owed != 0 && value < r.reserved;
+        uint256 cut = paid < units && !shared
+            ? r.margin[i]
+            : _marginUsed(balanceValue, r.bal == 0 ? 0 : _quoteValueX18(r.quote, r.bal), r.reserved);
         if (cut > r.margin[i]) cut = r.margin[i];
         r.margin[i] -= cut;
         r.reserved = r.reserved > cut ? r.reserved - cut : 0;
         uint256 paidX18 = Calculations.mulDiv(paid, 1e18, r.baseUnit);
-        // A capped debit that paid something is charged again on the backing it left.
-        if (paid < units) return _replayDebit(r, i, debit - paidX18);
+        if (paid < units) {
+            // A capped debit that paid something is charged again on the backing it left, unless the
+            // owed units bound it (it then pays once, as _chargeFunding).
+            return shared ? debit - paidX18 : _replayDebit(r, i, debit - paidX18);
+        }
         // The units paid beyond the debit (ClearingHouseLogicBase._roundingExcessX18)
         r.excess = paidX18 > debit ? paidX18 - debit : 0;
         return 0;
@@ -702,6 +714,8 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
             fundingPot[marketId] += units - uncovered;
         } else {
             st.uncovered += uncovered;
+            // Taken off the realized profits of the wiped-out book (ClearingHouseLogic._settleTradePnL).
+            if (uncovered != 0) uncoveredLeft[m.quoteToken] += uncovered;
         }
         totalBadDebt += socialized + uncovered;
         emit IClearingHouse.ShortfallCovered(

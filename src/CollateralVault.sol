@@ -287,11 +287,20 @@ contract CollateralVault is ICollateralVault, IBudgetedSender, AdminHandoverRule
     }
 
     /// @notice Update per-token deposit/withdraw pause flags.
+    /// @dev Reopening deposits after a wipe-out (wipedOut) requires the vault to hold at least what
+    ///      it owes: every balance and the units the clearing house holds in it for no account
+    ///      (funding pots and surplus; ClearingHouse.checkReopen), and reverts "CV: insolvent" otherwise. A book whose uncovered shortfall
+    ///      left it insolvent stays closed to new deposits, which would otherwise pay out the old
+    ///      book's claims, until the gap is made good.
     function setPause(address token, bool depositsPaused, bool withdrawalsPaused) external onlyAllowed override {
+        if (!depositsPaused && wipedOut[token]) {
+            (bool ok,) = _chView(abi.encodeWithSignature("checkReopen(address)", token));
+            require(ok, "CV: insolvent");
+            wipedOut[token] = false;
+        }
         CollateralConfig storage cfg = collateralConfigs[token];
         cfg.depositPaused = depositsPaused;
         cfg.withdrawPaused = withdrawalsPaused;
-        if (!depositsPaused) wipedOut[token] = false;
         emit PauseUpdated(token, depositsPaused, withdrawalsPaused);
     }
 
@@ -369,22 +378,25 @@ contract CollateralVault is ICollateralVault, IBudgetedSender, AdminHandoverRule
         require(amount > 0, "CV: amount=0");
         require(user != address(0), "CV: zero address");
         require(to != address(0), "CV: to zero address");
-        _debit(user, token, amount);
+        require(_balanceOf(user, token) >= amount, "CV: insufficient balance");
 
         // Balance deltas: what the destination received and what the vault actually lost
         uint256 balanceBefore = IERC20(token).balanceOf(to);
         uint256 vaultBefore = IERC20(token).balanceOf(address(this));
         IERC20(token).safeTransfer(to, amount);
         received = IERC20(token).balanceOf(to) - balanceBefore;
-        uint256 vaultAfter = IERC20(token).balanceOf(address(this));
+        uint256 lost = vaultBefore - IERC20(token).balanceOf(address(this));
 
-        // Sender-side surcharge: the vault lost more than `amount`; the withdrawing account pays it
-        if (vaultAfter + amount < vaultBefore) {
-            uint256 surcharge = vaultBefore - vaultAfter - amount;
-            require(_balanceOf(user, token) >= surcharge, "CV: surcharge exceeds balance");
-            _debit(user, token, surcharge);
-            emit WithdrawSurcharge(user, token, surcharge);
+        // Sender-side surcharge: the vault lost more than `amount`; the withdrawing account pays it.
+        // The amount and the surcharge are debited as one (one share burn rounded up), so a
+        // withdrawal of the whole balance less the surcharge is not refused for a second rounding.
+        if (lost > amount) {
+            require(_balanceOf(user, token) >= lost, "CV: surcharge exceeds balance");
+            emit WithdrawSurcharge(user, token, lost - amount);
+        } else {
+            lost = amount;
         }
+        _debit(user, token, lost);
 
         emit Withdraw(msg.sender, user, token, amount, to, received);
     }
@@ -407,7 +419,9 @@ contract CollateralVault is ICollateralVault, IBudgetedSender, AdminHandoverRule
         require(budget > 0, "CV: amount=0");
         require(to != address(0), "CV: to zero address");
         // `user` 0 sends tokens the vault holds for no account (a market's funding surplus, which the
-        // clearing house books): no balance is checked or debited, and the caller keeps the booking.
+        // clearing house books): no balance is checked or debited, and the caller keeps the booking
+        // (ClearingHouseFunding.sweepFundingSurplus sends only what the vault holds beyond every
+        // balance).
         if (user != address(0)) require(_balanceOf(user, token) >= budget, "CV: insufficient balance");
 
         uint256 balanceBefore = IERC20(token).balanceOf(to);
@@ -458,6 +472,11 @@ contract CollateralVault is ICollateralVault, IBudgetedSender, AdminHandoverRule
             _credit(user, token, uint256(amount));
         } else if (amount < 0) {
             _debit(user, token, uint256(-amount));
+        } else {
+            // A zero settlement converts the holder's shares into the current loss epoch
+            // (ClearingHouse.syncShares), so a stale holder whose balance rounds to nothing stops
+            // counting in the stale liability.
+            _syncShares(user, token);
         }
         emit PnLSettled(user, token, amount);
     }
@@ -604,10 +623,20 @@ contract CollateralVault is ICollateralVault, IBudgetedSender, AdminHandoverRule
     ///      insolvent, and that dust cannot back what is still open, so the ledger is wiped out. A
     ///      clearing house that does not answer (no code, or no such function) counts as no open
     ///      position.
+    ///      A call that failed for want of gas reverts instead (_chView), so a caller cannot starve
+    ///      the check to skip the wipe-out.
     function _openInterest(address token) internal view returns (bool) {
-        (bool ok, bytes memory ret) =
-            clearinghouse.staticcall(abi.encodeWithSignature("hasOpenInterest(address)", token));
+        (bool ok, bytes memory ret) = _chView(abi.encodeWithSignature("hasOpenInterest(address)", token));
         return ok && ret.length >= 32 && abi.decode(ret, (bool));
+    }
+
+    /// @dev Static call of the clearing house. A call that failed for want of gas (less than half the
+    ///      gas it was given left after it) reverts instead of returning, so a caller cannot starve a
+    ///      check to skip it.
+    function _chView(bytes memory data) internal view returns (bool ok, bytes memory ret) {
+        uint256 g = gasleft();
+        (ok, ret) = clearinghouse.staticcall(data);
+        if (!ok) require(gasleft() >= g / 2, "CV: out of gas");
     }
 
     /// @dev Credits `amount` to the holder: shares minted rounded down, and added to totalShares.

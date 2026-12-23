@@ -347,7 +347,8 @@ Flow:
 9. Calculate required margin: (notionalValue * imrBps / 10000)
 10. Verify: position.margin >= requiredMargin
 11. Route fees to FeeRouter
-12. Track user in _userActiveMarkets if new position
+12. Track user in _userActiveMarkets if new position (at most 20 open positions per account,
+    `TooManyActiveMarkets`, so every loop over them stays bounded)
 ```
 
 #### 2. Closing a Position
@@ -358,7 +359,9 @@ User calls: clearingHouse.closePosition(marketId, size, amountLimit, deadline)
 Flow:
 1. Settle pending funding
 2. Revert if this position, or any other position of the account on the same quote token,
-   is liquidatable (cure it with addMargin first). Another position whose index cannot be read,
+   is liquidatable (cure it with addMargin first). A position liquidatable only because funding
+   debt it could not pay is left (its margin still covers maintenance) may be closed in full:
+   the close pays that debt from the balance in full or reverts. Another position whose index cannot be read,
    or a liquidatable one on a paused market, does not block the close (no keeper can liquidate
    it either), but while one is skipped the close's average fill must stay inside the
    liquidation price band around the index
@@ -525,7 +528,10 @@ Flow:
        positions' surplus margin;
      - when a liquidation charges its penalty, what free collateral (net of the owed units) does
        not cover is released from the other positions' surplus margin, then taken from the
-       liquidated position's margin; while size stays open the release also covers what an
+       liquidated position's margin, but only for the penalty units the call collects or books:
+       the protocol's share while size stays open, and what the loss room (read before the
+       charge) lets be paid of the rest; a penalty the room lets nobody collect releases no
+       margin and spends no depositMargin lock; while size stays open the release also covers what an
        underbacked balance (worth less than the reserved margin) is short of it;
      - when a liquidation pays its keeper, what free collateral above the owed units does not
        cover is released from the surplus margin of the account's other open positions on the
@@ -599,10 +605,19 @@ Flow:
    spend: a later penalty (the keeper's share of a later call included), addMargin, a voluntary trade's realized loss, fee or margin
    reservation, a withdrawal, and a funding or holding-fee debit (including the funding debt a
    voluntary close settles) on any position on the same quote token use only the balance without
-   the owed units: the value caps value the balance without them (floored at the reserved margin,
-   so a margin's backing ratio is measured as before), and the units any of these may move are
-   bounded, as units, by the balance less the owed units, so the floor never makes an owed unit
-   spendable. A liquidation's own funding settlement and the debt a partial liquidation pays
+   the owed units: the value caps value the balance without them, not floored at the reserved
+   margin, so a funding or holding-fee debit takes at most the paying margin's share of that
+   value (margin * value / reserved while it is below the reserved margin) and the other margins
+   keep theirs for their own exits; the units any of these may move are bounded, as units, by the
+   balance less the owed units, so no owed unit is ever spendable. A funding debit bound by the
+   owed units (rather than by its margin's share while the unowed value covers the reserved
+   margin) uses only the margin of the value it removed: it never wipes the margin or its
+   depositMargin lock for a debit of a few units, and what it cannot pay stays as funding debt.
+   A voluntary reduction's realized loss uses margin at reserved / value of the unowed value, the
+   same ratio its backing check holds, so a healthy partial close at a loss passes it at any fee.
+   Owed units are scoped to the vault's loss epoch: a wipe-out of the quote token's book voids the
+   units booked before it (the balance they were held in is gone), at the account's next
+   settlement. A liquidation's own funding settlement and the debt a partial liquidation pays
    are held to the same cap. Funding the cap leaves unpaid stays on the position as funding
    debt; only a liquidation that closes the position's side may pay that debt from the owed
    shares (a partial liquidation that would need them reverts with `MustLiquidateMore`, so the
@@ -718,7 +733,9 @@ position.lastFundingReceiveIndex = receiveIndex
 **Funding pots and claims.** Funding moves through a per-market pot (`fundingPot(marketId)`, in quote token units), never from the insurance fund:
 - A payer's settled debit goes into the pot (its surplus share, owed to the insurance fund, to `fundingSurplus`). A debit rounded up to whole token units credits what it took beyond the debit to the position (`fundingRoundCreditX18`, held in the pot), and the position's next debit, a close or flip paying its funding debt included, is reduced by that credit first. The surplus share is booked in whole units; the fraction of a unit left over stays in the pot and is carried for the market until it adds up to a unit, so settling a position often moves no surplus into the pot.
 - A receiver is paid only from the pot, rounded down to token units; what the pot cannot pay stays the receiver's claim (`fundingClaims(account, marketId)`, quote value 1e18) and is paid at its next settlement (any settlement of the position, a close, or `settleFunding` after the position closed). Payment from a short pot is first come, first served.
-- A position that both owes and is owed (a reversal, or a claim next to new debt) is netted first; only the net amount moves, and netting never credits anyone without tokens.
+- A position that both owes and is owed (a reversal, or a claim next to new debt) is netted first; only the net amount moves, and netting never credits anyone without tokens. A net receiver's surplus share that the pot cannot pay is set off against its own claim (the claim is lowered by it and the share carried on the position), so a healthy receiver is never charged it from margin, the next payment from the pot books it to `fundingSurplus` first, and a liquidation that drops it leaves no gross claim behind; only a share beyond the claim is charged.
+- A closed position's claim needs no price: it is paid from the pot even while the index or quote oracle is down.
+- A claim below one token unit, or one the market's empty pot cannot pay, does not make a settlement in the same transaction replay the account's funding again.
 - The health views (`isLiquidatable`, `getMarginRatio`) replay the settlement exactly, the pot included, so a pending credit counts only as far as the pot can pay it. The balance is replayed as the vault holds it, in shares at the token's loss index: after a socialized loss every debit burns shares rounded up and every credit mints them rounded down, and the balance is read rounded down, so the views agree with `liquidate` to the unit.
 - Every pot is backed by vault tokens at all times: the solvency ledger E(q) = T - L - P - S - U + X (tokens minus balances, pots, unswept surplus, the curve's unrealized PnL, plus uncovered) never falls below zero, and a shortfall writes pots down only once every vault balance in the token is gone.
 
@@ -1119,7 +1136,17 @@ non-privileged seed wallets (`SEED_LONG_PK`, `SEED_SHORT_PK`) from the environme
   pauses deposits, however little it leaves, so no position, healthy or not, can be used to pause
   deposits. Residual: if ordinary withdrawals empty the ledger while a bankrupt position is open, a
   deposit made before that position's liquidation shares its shortfall pro rata like any other
-  depositor; the pause starts when the shortfall reaches the vault. Deposits stay refused until the admin calls `CollateralVault.setPause`;
+  depositor; the pause starts when the shortfall reaches the vault. A probe of
+  `hasOpenInterest` that runs out of gas reverts the liquidation instead of counting as no open
+  interest. An uncovered part is owed by no one: while the book stays wiped out, it is taken off
+  the realized profits of the winners that close (`ClearingHouse.uncoveredLeft`, first closes
+  first), so no close mints a balance the vault holds no tokens for. If holders that each round to
+  nothing keep the pooled total above the dust threshold after a socialization, the admin can wipe
+  the book out explicitly (`ClearingHouse.wipeOutQuote`, only while a socialized loss has left
+  less than one whole token behind open interest), and anyone can convert a stale holder's shares
+  (`ClearingHouse.syncShares`). Deposits stay refused until the admin calls `CollateralVault.setPause`,
+  which reopens a wiped-out book only while the vault holds at least every balance plus the
+  funding pots and surplus (`ClearingHouse.checkReopen`; "CV: insolvent" otherwise);
   reopen once the token's open positions are closed, or earlier on purpose, for instance when a
   capped liquidation fill has left the mark at the edge of the fill band and an arbitrageur must
   deposit to trade it back before the rest can be liquidated (new money then shares the book's
@@ -1388,8 +1415,14 @@ non-privileged seed wallets (`SEED_LONG_PK`, `SEED_SHORT_PK`) from the environme
   and reverts when the remaining balance cannot cover it. The protocol's own transfers of such a
   token stay within what they hold for it: fee pushes, `sweepFees` and `sweepFundingSurplus` withdraw
   through `CollateralVault.withdrawWithin`, which sends less so that the vault's whole debit fits the
-  booked amount (what was not debited stays booked and backed, and goes out with a later sweep);
-  a transfer out of the vault that delivers less than it costs the vault (a sender surcharge, or a
+  booked amount (what was not debited stays booked, as far as the router's balance still backs it,
+  and goes out with a later sweep). A withdrawal debits the amount and its surcharge as one, so a
+  withdrawal of the whole balance less its surcharge is not refused for a second rounding. A
+  surplus sweep (`ClearingHouse.sweepFundingSurplus`) sends only what the vault holds beyond every
+  balance, so depositors stay senior to the protocol's surplus. After a socialization every fee push or booking is the
+  amount the router's vault balance can give back (the shares its credit minted, at the index),
+  never the nominal amount, so no push burns more of the router's shares than the fee minted.
+  A transfer out of the vault that delivers less than it costs the vault (a sender surcharge, or a
   fee taken from the recipient) is only made by the ClearingHouse owner: anyone may call `sweepFees`
   and `sweepFundingSurplus`, but under such a token a non-owner sweep of the surplus reverts
   (`LossySweepNotOwner`), a non-owner fee sweep leaves the ledger booked (`FeeSweepFailed`), and a

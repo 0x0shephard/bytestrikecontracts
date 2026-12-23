@@ -53,11 +53,15 @@ abstract contract ClearingHouseLogicBase {
     mapping(bytes32 => uint256) internal fundingSurplusCarryX18; // slot 28
     mapping(address => mapping(address => address[])) private _deprecatedDeferredKeepers; // slot 29 (never read)
     mapping(address => mapping(address => bytes32[])) private _deprecatedClosedShareMarkets; // slot 30 (never read)
+    mapping(address => uint256) internal uncoveredLeft; // slot 31
+    mapping(address => mapping(bytes32 => uint256)) internal liquidationPenaltyOwedEpoch; // slot 32
 
     uint256 internal constant BPS_DENOMINATOR = 10_000;
     /// @dev Mirrors ClearingHouse.DEFAULT_LIQUIDATION_PRICE_BAND_BPS and MIN_LIQUIDATION_BAND_BPS.
     uint256 internal constant DEFAULT_LIQUIDATION_PRICE_BAND_BPS = 500;
     uint256 internal constant MIN_LIQUIDATION_BAND_BPS = 100;
+    /// @dev Most open positions one account may hold (ClearingHouseLogic._addActiveMarket).
+    uint256 internal constant MAX_ACTIVE_MARKETS = 20;
 
     // =========================================================================
     // Errors — must match ClearingHouse custom errors exactly
@@ -80,6 +84,7 @@ abstract contract ClearingHouseLogicBase {
     error InvalidHoldingFeeRate();
     error BackingRatioLowered();
     error SurplusNotBooked();
+    error TooManyActiveMarkets();
     error InvalidFeeRoute();
     error HasLiquidatablePosition();
     error LiquidationReactionWindow();
@@ -517,20 +522,19 @@ abstract contract ClearingHouseLogicBase {
         );
     }
 
-    /// @dev Token units of a balance of `available` worth `balanceValue` that may leave so that what
-    ///      stays is still worth balanceValue - capX18 (_unitsWorth stays): the backing the cap
-    ///      protects is measured on the balance left, not at the balance's average rate. Never more
-    ///      than the units beyond the `owed` penalty share units (_owedUnits), counted as units: the
-    ///      value cap can count them as backing of the reserved margin (_netOfOwed floors there),
-    ///      this bound never lets them leave.
-    function _capUnits(address quoteToken, uint256 capX18, uint256 available, uint256 balanceValue, uint256 owed)
+    /// @dev Token units a debit of at most `capX18` in value may move out of a balance of `available`
+    ///      units, `owed` of which are penalty share units (_owedUnits) and the rest worth `net`
+    ///      (_netOfOwed). The owed units never leave (counted as units), and the debit is measured on
+    ///      the rest only: what stays of it is still worth net - capX18 (_unitsWorth), so the backing
+    ///      the cap protects is measured on the balance left, not at the balance's average rate.
+    function _capUnits(address quoteToken, uint256 capX18, uint256 available, uint256 net, uint256 owed)
         internal
         view
         returns (uint256)
     {
-        if (balanceValue == 0 || available <= owed) return 0;
-        uint256 keep = _unitsWorth(quoteToken, balanceValue > capX18 ? balanceValue - capX18 : 0);
-        if (keep < owed) keep = owed;
+        if (net == 0 || available <= owed) return 0;
+        available -= owed;
+        uint256 keep = _unitsWorth(quoteToken, net > capX18 ? net - capX18 : 0);
         return available > keep ? available - keep : 0;
     }
 
@@ -593,34 +597,18 @@ abstract contract ClearingHouseLogicBase {
         return balance > owed ? balance - owed : 0;
     }
 
-    /// @dev The value a debit or loss may spend of a balance of `balance` units worth `balanceValue`
-    ///      with `reserved` margin on it, when `owed` of its units are owed penalty shares
-    ///      (_owedUnits): the value of the balance without those units, as the balance is valued
-    ///      (_quoteValueX18), but never below the reserved margin. Below the reserved margin nothing is
-    ///      cut, so a margin's backing ratio is measured as before; the units the debit may move are
-    ///      then bounded separately, as units, to the balance beyond the owed units (_capUnits), so no
-    ///      voluntary loss, funding or holding-fee debit ever spends them. Paying an owed unit
-    ///      therefore never changes this value.
-    function _netOfOwed(address quoteToken, uint256 balance, uint256 balanceValue, uint256 reserved, uint256 owed)
+    /// @dev Value of a balance of `balance` units worth `balanceValue` without the `owed` penalty share
+    ///      units it holds (_owedUnits), as the balance is valued (_quoteValueX18); `balanceValue` when
+    ///      nothing is owed. Not floored at the reserved margin: owed units are not spendable backing,
+    ///      so a debit's cap is the paying margin's share of this value (_capX18), and one position's
+    ///      debit cannot spend the units its siblings' margins hold of it.
+    function _netOfOwed(address quoteToken, uint256 balance, uint256 balanceValue, uint256 owed)
         internal
         view
-        returns (uint256 value)
+        returns (uint256)
     {
-        value = balanceValue;
-        if (owed != 0 && value > reserved) {
-            uint256 net = balance > owed ? _quoteValueX18(quoteToken, balance - owed) : 0;
-            value = net > reserved ? net : reserved;
-        }
-    }
-
-    /// @dev _quoteBacking with the balance valued without the penalty shares still owed on the quote
-    ///      token (_owedUnits, _netOfOwed, floored at the reserved margin).
-    function _unowedBacking(address account, address quoteToken, bytes32 marketId)
-        internal
-        view
-        returns (uint256 value, uint256 reserved)
-    {
-        (, value,, reserved,) = _debitBacking(account, quoteToken, marketId, true);
+        if (owed == 0) return balanceValue;
+        return balance > owed ? _quoteValueX18(quoteToken, balance - owed) : 0;
     }
 
     /// @dev Value of the account's quote-token balance and the margin reserved on that token.
@@ -874,21 +862,26 @@ abstract contract ClearingHouseLogicBase {
     }
 
     /// @dev Debits up to `debitX18` of funding (converted at the fixed PnL rate, rounded up) from the
-    /// account's vault balance, but never more than the backed part of the paying position's margin
-    /// plus the account's free collateral value net of the penalty share units still owed on the
-    /// quote token (_unowedBacking), so one position's funding never takes the collateral that backs
-    /// the account's other positions, nor an owed share's units (counted as units, _capUnits, also
-    /// when the balance without them is worth less than the reserved margin). The cap
-    /// bounds what the balance keeps, measured as the vault values it (_capUnits): the balance left
-    /// is worth at least its value before less the cap, so the other margins stay backed (or keep
-    /// their backing ratio) to the value-wei. The paying margin is cut by the nominal margin the
-    /// value the debit removed used (_marginUsed, on the balance's value before and after); a debit
-    /// the cap bounds uses the whole margin. The drop is what the vault's share rounding takes,
-    /// which after a socialization can be one unit more than the debit; the cap bounds the drop
-    /// (_fitDebit). A capped debit is charged again on the backing it left until it pays nothing
-    /// more, so the valuation's rounding leaves no unit that a later settlement could still pay: one
-    /// settlement is final. Returns the token units debited and the value left unpaid, which the
-    /// caller carries as funding debt.
+    /// account's vault balance, but never more than the paying position's margin's share of the
+    /// balance without the penalty share units still owed on the quote token (_capX18 of its margin
+    /// on that value, _netOfOwed, not floored at the reserved margin): its margin plus the free
+    /// collateral when that value covers the reserved margin, else margin * value / reserved. So one
+    /// position's funding never takes the collateral that backs the account's other positions, nor
+    /// an owed share's units, nor the unowed units the other margins' shares hold, which their own
+    /// voluntary exits need. The cap bounds what the unowed part of the balance keeps, measured as
+    /// the vault values it (_capUnits). The paying margin is cut by the nominal margin the value the
+    /// debit removed used (_marginUsed, on the balance's value before and after). A debit the cap
+    /// bounds while the margin's own share is what binds (nothing is owed, or the balance without
+    /// the owed units still covers the reserved margin) has spent everything backing the margin and
+    /// uses the whole margin; it is charged again on the backing it left until it pays nothing
+    /// more, so the valuation's rounding leaves no unit that a later settlement could still pay:
+    /// one settlement is final. A debit bound instead by the owed units (they leave the rest worth
+    /// less than the reserved margin) uses only the margin of the value it removed, pays once, and
+    /// leaves the rest as funding debt: the margin and its depositMargin lock are not wiped for a
+    /// debit that took a few units. The drop is what the vault's share rounding takes, which after
+    /// a socialization can be one unit more than the debit; the cap bounds the drop (_fitDebit).
+    /// Returns the token units debited and the value left unpaid, which the caller carries as
+    /// funding debt.
     function _chargeFunding(
         address account,
         bytes32 marketId,
@@ -904,23 +897,35 @@ abstract contract ClearingHouseLogicBase {
             // The cap bounds the balance drop, not the units moved: after a socialization the vault
             // burns shares rounded up, and the drop can be one unit more than the debit (_fitDebit).
             (uint256 p,) = _fitDebit(
-                account, quoteToken, units, _capUnits(quoteToken, _capX18(position.margin, value, reserved), available, balanceValue, owed)
+                account,
+                quoteToken,
+                units,
+                _capUnits(quoteToken, _capX18(position.margin, value, reserved), available, value, owed)
             );
             if (p == 0) break;
             bool capped = p < units;
-            uint256 pX18 =
-                capped ? Calculations.mulDiv(p, 1e18, _baseUnitOf(quoteToken)) : unpaidX18;
+            bool shared = owed != 0 && value < reserved;
+            uint256 pX18 = capped ? Calculations.mulDiv(p, 1e18, _baseUnitOf(quoteToken)) : unpaidX18;
             ICollateralVault(vault).settlePnL(account, quoteToken, -int256(p));
             _reduceMargin(
                 account,
                 marketId,
                 position,
-                capped ? position.margin : _marginUsed(balanceValue, _balanceValue(account, quoteToken), reserved)
+                capped && !shared
+                    ? position.margin
+                    : _marginUsed(balanceValue, _balanceValue(account, quoteToken), reserved)
             );
             paid += p;
             unpaidX18 -= pX18;
-            if (!capped) break;
+            if (!capped || shared) break;
         }
+    }
+
+    /// @dev Value of the account's `quoteToken` balance without the `owed` penalty share units
+    ///      (_netOfOwed).
+    function _unowedValue(address account, address quoteToken, uint256 owed) internal view returns (uint256) {
+        uint256 bal = ICollateralVault(vault).balanceOf(account, quoteToken);
+        return bal <= owed ? 0 : _quoteValueX18(quoteToken, bal - owed);
     }
 
     /// @dev Value (1e18) by which the `paid` token units a debit of `debitX18` took exceed the part of
@@ -937,11 +942,10 @@ abstract contract ClearingHouseLogicBase {
         return paidX18 > settledX18 ? paidX18 - settledX18 : 0;
     }
 
-    /// @dev The account's quote-token balance, its value (_quoteValueX18) and the backing a debit
-    ///      may spend (as _unowedBacking: the value of the balance without the owed penalty share units,
-    ///      not below the reserved margin, when `netOwed`, and the reserved margin), read before the
-    ///      debit. Without `netOwed` `value` only tells whether the balance covers the reserved margin,
-    ///      which the owed shares never change.
+    /// @dev The account's quote-token balance, its value (_quoteValueX18), the value a debit may
+    ///      spend (the balance without the owed penalty share units when `netOwed`, _netOfOwed; the
+    ///      whole value otherwise), the reserved margin and the owed units (0 without `netOwed`),
+    ///      read before the debit.
     function _debitBacking(address account, address quoteToken, bytes32 marketId, bool netOwed)
         internal
         view
@@ -951,7 +955,7 @@ abstract contract ClearingHouseLogicBase {
         balanceValue = available == 0 ? 0 : _quoteValueX18(quoteToken, available);
         reserved = _reservedMarginForToken(account, quoteToken);
         if (netOwed) owed = _owedUnits(account, quoteToken, marketId);
-        value = netOwed ? _netOfOwed(quoteToken, available, balanceValue, reserved, owed) : balanceValue;
+        value = _netOfOwed(quoteToken, available, balanceValue, owed);
     }
 
     /// @dev Value of the account's balance in `quoteToken` now (after a debit).
@@ -1066,6 +1070,38 @@ abstract contract ClearingHouseLogicBase {
             pendingTradeFees[feeRouter][token] = tradeFees;
             pendingLiqPenalties[feeRouter][token] = liqPenalties;
         }
+    }
+
+    /// @dev Drops the position's owed penalty share units when they were booked before a wipe-out of
+    ///      the quote token's book (CollateralVault.lossEpoch moved since): the balance they were
+    ///      held in is gone, and they may not claim the balance of the new epoch.
+    function _voidStaleOwed(address account, bytes32 marketId) internal {
+        if (
+            liquidationPenaltyOwedUnits[account][marketId] != 0
+                && liquidationPenaltyOwedEpoch[account][marketId] != ICollateralVault(vault).lossEpoch(_quoteOfCaching(marketId))
+        ) liquidationPenaltyOwedUnits[account][marketId] = 0;
+    }
+
+    /// @dev The quote token's loss index and, below RAY, `router`'s vault shares, read before a
+    ///      credit to it (_creditedUnits).
+    function _sharesBefore(address router, address token) internal view returns (uint256 idx, uint256 sh) {
+        idx = ICollateralVault(vault).lossIndex(token);
+        if (idx != 1e27) sh = ICollateralVault(vault).sharesOf(router, token);
+    }
+
+    /// @dev Units of a credit of `units` to `router` that the router can withdraw again, given its
+    ///      shares `sh` before the credit at index `idx` (_sharesBefore): `units` at the full index;
+    ///      below it, the shares minted (rounded down by the vault) at the index rounded down, so a
+    ///      push or booking of them never burns more shares than the credit minted (CollateralVault
+    ///      burns rounded up) and no ledger holds a unit the balance did not gain.
+    function _creditedUnits(address router, address token, uint256 idx, uint256 sh, uint256 units)
+        internal
+        view
+        returns (uint256)
+    {
+        if (idx == 1e27) return units;
+        uint256 got = Calculations.mulDiv(ICollateralVault(vault).sharesOf(router, token) - sh, idx, 1e27);
+        return got < units ? got : units;
     }
 
     /// @dev Books `amount` units, already credited to `feeRouter`'s vault balance, on its penalty

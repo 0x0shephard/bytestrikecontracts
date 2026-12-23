@@ -114,6 +114,17 @@ contract EmptyLedgerReopenAfterCappedFillTest is BaseTest {
         clearingHouse.deposit(address(usdc), 100_000e18);
         vm.stopPrank();
 
+        // The wiped-out book is short of what the protocol holds in it (the uncovered shortfall), so
+        // the reopen is refused until the gap is made good
+        uint256 owedAll = vault.totalBalances(address(usdc)) + clearingHouse.protocolHeld(address(usdc));
+        uint256 held = usdc.balanceOf(address(vault));
+        if (held < owedAll) {
+            vm.prank(admin);
+            vm.expectRevert(bytes("CV: insolvent"));
+            vault.setPause(address(usdc), false, false);
+            usdc.mint(address(vault), owedAll - held);
+        }
+
         // The admin reopens deposits on purpose; the arbitrageur deposits and buys the mark back up
         vm.prank(admin);
         vault.setPause(address(usdc), false, false);

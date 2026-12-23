@@ -162,6 +162,10 @@ interface ICollateralVault {
     function lossIndex(address token) external view returns (uint256);
     /// @notice A holder's shares in `token`; balanceOf is shares * lossIndex / 1e27, rounded down.
     function sharesOf(address user, address token) external view returns (uint256);
+    /// @notice Number of wipe-outs of the token's book so far (each starts a new share epoch).
+    function lossEpoch(address token) external view returns (uint256);
+    /// @notice Whether the token's book was wiped out and deposits have not reopened since.
+    function wipedOut(address token) external view returns (bool);
     function totalOf(address token) external view returns (uint256);
     function getConfig(address token) external view returns (CollateralConfig memory);
 

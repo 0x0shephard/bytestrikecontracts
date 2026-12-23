@@ -88,9 +88,19 @@ contract ClearingHouseFunding is ClearingHouseLogicBase {
     function sweepFundingSurplus(bytes32 marketId) external {
         IMarketRegistry.Market memory m = IMarketRegistry(marketRegistry).getMarket(marketId);
         if (!(m.vamm != address(0))) revert MarketNotFound();
-        uint256 amount = fundingSurplus[marketId];
-        if (amount == 0) revert AmountZero();
+        uint256 booked = fundingSurplus[marketId];
+        if (booked == 0) revert AmountZero();
         if (m.insuranceFund == address(0)) revert ZeroAddress();
+        // Only what the vault holds beyond every balance (CollateralVault.totalBalances) is sent, so
+        // depositors stay senior to the protocol's surplus: with nothing beyond them nothing moves
+        // and the whole amount stays booked.
+        uint256 amount;
+        {
+            uint256 held = ICollateralVault(vault).totalOf(m.quoteToken);
+            uint256 owed = ICollateralVault(vault).totalBalances(m.quoteToken);
+            amount = held > owed ? held - owed : 0;
+            if (amount > booked) amount = booked;
+        }
         fundingSurplus[marketId] = 0;
 
         // The payers' excess debits sit in the vault with no owner: they are sent straight to the
@@ -98,12 +108,15 @@ contract ClearingHouseFunding is ClearingHouseLogicBase {
         // arrived (onSurplusReceived). The transfer stays within the booked amount: with a quote
         // token that takes a surcharge from the sender less is sent, and what the vault did not lose
         // stays booked as surplus.
-        (uint256 received, uint256 debited) =
-            ICollateralVault(vault).withdrawWithin(address(0), m.quoteToken, amount, m.insuranceFund);
-        fundingSurplus[marketId] = amount - debited;
+        (uint256 received, uint256 debited) = amount == 0
+            ? (uint256(0), uint256(0))
+            : ICollateralVault(vault).withdrawWithin(address(0), m.quoteToken, amount, m.insuranceFund);
+        fundingSurplus[marketId] = booked - debited;
         _requireLosslessOrOwner(received, debited, msg.sender);
-        // The fund must book all of it: one that cannot (it holds another token) is not paid.
-        if (IInsuranceFund(m.insuranceFund).onSurplusReceived(received) != received) revert SurplusNotBooked();
+        // The fund must book all it receives: one that cannot (it holds another token) is not paid.
+        if (received != 0 && IInsuranceFund(m.insuranceFund).onSurplusReceived(received) != received) {
+            revert SurplusNotBooked();
+        }
         emit FundingSurplusSwept(marketId, m.insuranceFund, received);
     }
 
@@ -151,9 +164,16 @@ contract ClearingHouseFunding is ClearingHouseLogicBase {
         bytes32[] memory markets = _userActiveMarkets[account];
         uint256 n = markets.length;
         bool[] memory settled = new bool[](n);
+        // Owed penalty share units booked before a wipe-out are void (_voidStaleOwed), before any
+        // settlement below keeps them out of what funding may spend.
         for (uint256 i = 0; i < n; i++) {
-            // Each market's quote token is cached for the rest of the transaction (_quoteOf).
-            if (mode == 0 || _quoteOfCaching(markets[i]) == quote) {
+            _voidStaleOwed(account, markets[i]);
+        }
+        if (marketId != bytes32(0)) _voidStaleOwed(account, marketId);
+        for (uint256 i = 0; i < n; i++) {
+            // Each market's quote token is cached for the rest of the transaction (_quoteOf), in
+            // every mode, so the reserved margin sums the settlements read find it cached.
+            if (_quoteOfCaching(markets[i]) == quote || mode == 0) {
                 _settleFundingInternal(markets[i], account);
                 settled[i] = true;
             }
@@ -261,8 +281,10 @@ contract ClearingHouseFunding is ClearingHouseLogicBase {
         if (m.feeRouter == address(0)) {
             fundingSurplus[marketId] += units;
         } else {
+            // Booked as what the router's balance can give back (_creditedUnits).
+            (uint256 idx, uint256 sh) = _sharesBefore(m.feeRouter, m.quoteToken);
             ICollateralVault(vault).settlePnL(m.feeRouter, m.quoteToken, int256(units));
-            _bookPending(m.feeRouter, m.quoteToken, units, false);
+            _bookPending(m.feeRouter, m.quoteToken, _creditedUnits(m.feeRouter, m.quoteToken, idx, sh, units), false);
         }
     }
 
@@ -293,9 +315,17 @@ contract ClearingHouseFunding is ClearingHouseLogicBase {
 
         (uint256 longPay, uint256 longReceive, uint256 shortPay, uint256 shortReceive) = vamm.pokeFunding();
         uint256 feeIndex = _accrueHoldingFee(marketId, m.vamm);
-        if (down) return;
-
         IClearingHouse.PositionView storage position = positions[account][marketId];
+        if (down) {
+            // A claim left from a closed position needs no price: it is paid from the pot at par to
+            // the free balance (_payFromPot values nothing for a closed position), so an outage
+            // does not hold it.
+            if (position.size == 0) {
+                uint256 claimLeft = fundingClaims[account][marketId];
+                if (claimLeft != 0) _payFromPot(account, marketId, position, m.quoteToken, claimLeft, 0);
+            }
+            return;
+        }
 
         uint256 currentPay;
         uint256 currentReceive;
@@ -351,7 +381,24 @@ contract ClearingHouseFunding is ClearingHouseLogicBase {
                 // A receiver is paid only from the pot (F3); the rest stays a claim. The payment first
                 // covers the position's surplus share; what it cannot is charged as a debit below.
                 surplusX18 = _payFromPot(account, marketId, position, m.quoteToken, uint256(net), surplusX18);
-                if (surplusX18 != 0) _chargeToPot(account, marketId, position, m.quoteToken, surplusX18, surplusX18);
+                // The surplus share the payment did not cover is set off against the position's own
+                // claim, which the pot owes it gross of that share: the claim is lowered by it and
+                // the share is carried (fundingDebtSurplus, with no funding debt), so the next
+                // payment from the pot books it to fundingSurplus first and a liquidation that
+                // forgives it leaves no gross claim behind. Only a share beyond the claim is
+                // charged to the balance.
+                if (surplusX18 != 0) {
+                    uint256 claimLeft = fundingClaims[account][marketId];
+                    uint256 off = surplusX18 < claimLeft ? surplusX18 : claimLeft;
+                    if (off != 0) {
+                        fundingClaims[account][marketId] = claimLeft - off;
+                        position.fundingDebtSurplus = off;
+                        surplusX18 -= off;
+                    }
+                    if (surplusX18 != 0) {
+                        _chargeToPot(account, marketId, position, m.quoteToken, surplusX18, surplusX18);
+                    }
+                }
             } else {
                 if (claim != 0) fundingClaims[account][marketId] = 0;
                 // A payer's debit goes into the pot (F2), the surplus share being the last part paid;
@@ -639,7 +686,12 @@ contract ClearingHouseFunding is ClearingHouseLogicBase {
             }
             _requireLosslessOrOwner(received, debited, sweeper);
         }
-        if (debited < amount) _bookPending(feeRouter, token, amount - debited, isLiquidationPenalty);
+        // What was not debited stays booked, as far as the router's balance still holds it (the last
+        // share's burn can take a sub-unit remainder with it), so no booking is left unbacked.
+        if (debited < amount) {
+            uint256 rest = ICollateralVault(vault).balanceOf(feeRouter, token);
+            _bookPending(feeRouter, token, amount - debited < rest ? amount - debited : rest, isLiquidationPenalty);
+        }
         // A ledger the token delivers to the router as nothing (dust under a fee taken from the
         // recipient) has nothing to split: the hook is skipped, so it cannot revert the push or the
         // sweep of the router's other ledger.

@@ -173,24 +173,28 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
         // (a full close drops the market from the reserved total, which would count its margin twice). The cap bounds what the balance keeps
         // (_capUnits), as in _chargeFunding. The realized loss uses the nominal margin of the value
         // the debit removed from the balance (_marginUsed), not its par amount.
+        // A voluntary trade's loss is measured on the balance without the owed penalty share units
+        // (_netOfOwed, not floored at the reserved margin): its cap is the closing margin's share of
+        // that value, and the margin it uses is the value it removed at reserved / value per unit
+        // while that value is below the reserved margin (_marginUsed), the same ratio the
+        // reduction's fee check below holds, so a healthy partial close at a loss passes it.
         uint256 lossCapUnits = type(uint256).max;
         uint256 lossMargin;
         uint256 lossUnits;
         uint256 lossAvailable;
         uint256 lossValue;
         uint256 lossReserved;
+        uint256 lossOwed;
         uint256 backingValue;
         uint256 backingReserved;
         if (realized < 0) {
-            uint256 value;
-            uint256 owed;
-            (lossAvailable, lossValue, value, lossReserved, owed) =
+            (lossAvailable,, lossValue, lossReserved, lossOwed) =
                 _debitBacking(account, m.quoteToken, marketId, !isLiquidation);
             lossUnits = _pnlToQuoteUnits(uint256(-realized), m.quoteToken, true);
             if (!isLiquidation) {
-                (backingValue, backingReserved) = (value, lossReserved);
+                (backingValue, backingReserved) = (lossValue, lossReserved);
                 lossCapUnits = _capUnits(
-                    m.quoteToken, _capX18(position.margin, value, lossReserved), lossAvailable, lossValue, owed
+                    m.quoteToken, _capX18(position.margin, lossValue, lossReserved), lossAvailable, lossValue, lossOwed
                 );
             }
         }
@@ -255,7 +259,7 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
                 // A liquidation's shortfall drops the balance by less than the loss: the loss stands,
                 // at the rate of the balance it empties.
                 lossMargin = moved >= lossUnits && lossValue != 0
-                    ? _marginUsed(lossValue, _balanceValue(account, m.quoteToken), lossReserved)
+                    ? _marginUsed(lossValue, _unowedValue(account, m.quoteToken, lossOwed), lossReserved)
                     : lossAvailable == 0
                         ? uint256(-realized)
                         : Calculations.mulDivRoundingUp(
@@ -371,12 +375,13 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
             }
         }
 
-        // While the account's quote value is below its reserved margin, a voluntary trade that realizes
-        // a loss may not lower value / reserved margin, so it cannot strip the backing of the account's
-        // other positions. The loss is charged to the closing position's own margin at reserved /
-        // balance per token (lossMargin), which keeps the ratio; this check is the backstop.
+        // While the account's quote value without the owed penalty share units is below its reserved
+        // margin, a voluntary trade that realizes a loss may not lower that value / reserved margin,
+        // so it cannot strip the backing of the account's other positions. The loss is charged to the
+        // closing position's own margin at reserved / value per unit of value (lossMargin), which
+        // keeps the ratio; this check is the backstop.
         if (backingValue < backingReserved) {
-            (uint256 valueAfter, uint256 reservedAfter) = _quoteBacking(account, m.quoteToken);
+            (uint256 valueAfter, uint256 reservedAfter) = _reductionBacking(account, m.quoteToken, marketId);
             if (valueAfter * backingReserved < backingValue * reservedAfter) revert BackingRatioLowered();
         }
 
@@ -490,8 +495,11 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
     // Helpers — moved exclusively from ClearingHouse
     // =========================================================================
 
+    /// @dev An account holds at most MAX_ACTIVE_MARKETS open positions, so every loop over them
+    ///      (funding settlement, its replay, the liquidatability scans) stays bounded in gas.
     function _addActiveMarket(address user, bytes32 marketId) internal {
         if (!_isMarketActive[user][marketId]) {
+            if (_userActiveMarkets[user].length >= MAX_ACTIVE_MARKETS) revert TooManyActiveMarkets();
             _userActiveMarkets[user].push(marketId);
             _isMarketActive[user][marketId] = true;
         }
@@ -578,7 +586,7 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
         // (owed is at least one unit), so the balance was worth something.
         _debitOrCover(
             account, marketId, quoteToken, owed,
-            _capUnits(quoteToken, _capX18(position.margin, value, reserved), available, balanceValue, owedUnits),
+            _capUnits(quoteToken, _capX18(position.margin, value, reserved), available, value, owedUnits),
             surplusUnits, true
         );
         marginUsed = _marginUsed(balanceValue, _balanceValue(account, quoteToken), reserved);
@@ -598,7 +606,23 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
         uint256 maxLossUnits
     ) internal returns (uint256 moved) {
         if (realized > 0) {
-            moved = _credit(account, quoteToken, _pnlToQuoteUnits(uint256(realized), quoteToken, false));
+            uint256 units = _pnlToQuoteUnits(uint256(realized), quoteToken, false);
+            // An uncovered liquidation shortfall (only possible once every balance on the token was
+            // wiped out) left the losers' side short of what the winners are owed: while the book
+            // stays wiped out, realized profit is credited only beyond what is left of it, so no
+            // close mints a balance the vault holds no tokens for. Once deposits reopen (which
+            // requires the vault to be solvent) what is left is dropped.
+            uint256 left = uncoveredLeft[quoteToken];
+            if (left != 0) {
+                if (ICollateralVault(vault).wipedOut(quoteToken)) {
+                    uint256 cut = left < units ? left : units;
+                    uncoveredLeft[quoteToken] = left - cut;
+                    units -= cut;
+                } else {
+                    uncoveredLeft[quoteToken] = 0;
+                }
+            }
+            moved = _credit(account, quoteToken, units);
         } else {
             moved = _debitOrCover(account, marketId, quoteToken, _pnlToQuoteUnits(uint256(-realized), quoteToken, true), maxLossUnits, 0, false);
         }
@@ -672,10 +696,14 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
         // The fee never spends the owed penalty share units (_spendableUnits): its balance drop, which
         // share rounding can make a unit larger, stays within the units beyond them, or it reverts.
         uint256 spendable = _spendableUnits(account, m.quoteToken, marketId, ICollateralVault(vault).balanceOf(account, m.quoteToken));
+        // What is pushed or booked is what the router's balance can give back (_creditedUnits): after
+        // a socialization the vault mints the router's shares rounded down and burns rounded up.
+        (uint256 idx, uint256 sh) = _sharesBefore(m.feeRouter, m.quoteToken);
         if (fromBalance) {
             (uint256 take,) = _fitDebit(account, m.quoteToken, feeInQuoteDecimals, spendable);
             if (take < feeInQuoteDecimals) revert InsufficientQuoteCollateral();
             ICollateralVault(vault).seize(account, m.feeRouter, m.quoteToken, feeInQuoteDecimals);
+            feeInQuoteDecimals = _creditedUnits(m.feeRouter, m.quoteToken, idx, sh, feeInQuoteDecimals);
             (bool pushed,) = address(this).call(
                 abi.encodeWithSignature(
                     "pushFee(address,address,uint256,bool)", m.feeRouter, m.quoteToken, feeInQuoteDecimals, false
@@ -692,6 +720,7 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
         (uint256 seized, uint256 shortfall) =
             _collectQuote(account, m.feeRouter, m.quoteToken, feeInQuoteDecimals, spendable);
         if (!(shortfall == 0)) revert InsufficientQuoteForFee();
+        seized = _creditedUnits(m.feeRouter, m.quoteToken, idx, sh, seized);
         (bool ok,) = address(this).call(
             abi.encodeWithSignature("pushFee(address,address,uint256,bool)", m.feeRouter, m.quoteToken, seized, false)
         );

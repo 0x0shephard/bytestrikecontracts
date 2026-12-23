@@ -123,9 +123,11 @@ contract ReexpressedFundingDebtTest is BaseTest {
         settleFunding(alice);
         assertGt(getPosition(alice).fundingDebt, 0, "no debt");
 
-        // A voluntary close is blocked while the debt cannot be paid.
+        // A voluntary close is blocked while the debt cannot be paid. A position liquidatable only
+        // for its funding debt may close in full, but the close must pay the debt from the balance,
+        // so it reverts when the balance cannot.
         vm.prank(alice);
-        vm.expectRevert(ClearingHouse.PositionLiquidatable.selector);
+        vm.expectRevert(ClearingHouse.InsufficientQuoteCollateral.selector);
         clearingHouse.closePosition(ETH_PERP, LONG_SIZE, 0, block.timestamp);
     }
 
