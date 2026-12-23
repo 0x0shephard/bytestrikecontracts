@@ -39,6 +39,13 @@ contract FeeRouter is IFeeRouter, IBudgetedSender, HandoverOwnable {
 	uint16 public tradeToFundBps;           // out of 10000
 	uint16 public liqToFundBps;             // out of 10000
 
+	/// @notice The fund's share of past trade fees still below one token unit, in token units times
+	///         BPS_DENOMINATOR: each push adds it to `amount * tradeToFundBps` before dividing, and keeps
+	///         the new remainder, so splitting fees into small pushes cannot round the fund's share away.
+	uint256 public tradeFundRemainder;
+	/// @notice The same carried remainder for liquidation penalties (liqToFundBps).
+	uint256 public liqFundRemainder;
+
 	modifier onlyCH() {
 		require(msg.sender == clearinghouse, "FR: not CH");
 		_;
@@ -80,42 +87,45 @@ contract FeeRouter is IFeeRouter, IBudgetedSender, HandoverOwnable {
 	/// fee whose transfer delivered less (or tokens already held) bound what is split. A zero amount (a push whose
 	/// sender surcharge left no room to send anything, the fee staying booked in the ClearingHouse)
 	/// routes nothing instead of reverting, so it cannot block the push of another ledger.
+	/// The fund's share carries its sub-unit remainder from push to push (tradeFundRemainder).
 	function onTradeFee(uint256 amount) external override onlyCH {
-
-		// Use actual balance for fee-on-transfer support
-		uint256 actualBalance = IERC20(quoteToken).balanceOf(address(this));
-		uint256 actualAmount = actualBalance < amount ? actualBalance : amount;
-
-		if (actualAmount == 0) {
-			emit TradeFeeRouted(amount, 0, 0);
-			return;
-		}
-
-		(uint256 toFund, uint256 loss) = _payFund((actualAmount * tradeToFundBps) / BPS_DENOMINATOR, actualAmount);
-		uint256 toTreasury = actualAmount - loss;
-
+		(uint256 actualAmount, uint256 toFund, uint256 toTreasury) = _route(amount, false);
 		emit TradeFeeRouted(actualAmount, toFund, toTreasury);
 	}
 
 	/// @inheritdoc IFeeRouter
 	/// @dev Takes no balance delta: it splits `amount` capped at the router's whole token balance (see
-	/// onTradeFee). A zero amount routes nothing
-	/// (see onTradeFee).
+	/// onTradeFee). A zero amount routes nothing (see onTradeFee). The fund's share carries its
+	/// sub-unit remainder from push to push (liqFundRemainder).
 	function onLiquidationPenalty(uint256 amount) external override onlyCH {
+		(uint256 actualAmount, uint256 toFund, uint256 toTreasury) = _route(amount, true);
+		emit LiquidationPenaltyRouted(actualAmount, toFund, toTreasury);
+	}
 
+	/// @dev Splits a fee of `amount` (capped at the router's balance; reported as `amount` when that
+	///      is zero) between the fund and the treasury. The fund's share is
+	///      (fee * split + carried remainder) / BPS_DENOMINATOR, rounded down, and the new remainder is
+	///      carried to the next push of the same ledger: integer division on each push would otherwise
+	///      give the fund nothing for every fee with fee * split below BPS_DENOMINATOR, so fees pushed
+	///      in small pieces (split fills, holding fees swept as they accrue) would all go to the
+	///      treasury. The carried remainder is below one unit, so the share never exceeds the fee.
+	function _route(uint256 amount, bool liq) internal returns (uint256 actualAmount, uint256 toFund, uint256 toTreasury) {
 		// Use actual balance for fee-on-transfer support
 		uint256 actualBalance = IERC20(quoteToken).balanceOf(address(this));
-		uint256 actualAmount = actualBalance < amount ? actualBalance : amount;
+		actualAmount = actualBalance < amount ? actualBalance : amount;
+		if (actualAmount == 0) return (amount, 0, 0);
 
-		if (actualAmount == 0) {
-			emit LiquidationPenaltyRouted(amount, 0, 0);
-			return;
+		uint256 num;
+		if (liq) {
+			num = actualAmount * liqToFundBps + liqFundRemainder;
+			liqFundRemainder = num % BPS_DENOMINATOR;
+		} else {
+			num = actualAmount * tradeToFundBps + tradeFundRemainder;
+			tradeFundRemainder = num % BPS_DENOMINATOR;
 		}
-
-		(uint256 toFund, uint256 loss) = _payFund((actualAmount * liqToFundBps) / BPS_DENOMINATOR, actualAmount);
-		uint256 toTreasury = actualAmount - loss;
-
-		emit LiquidationPenaltyRouted(actualAmount, toFund, toTreasury);
+		uint256 loss;
+		(toFund, loss) = _payFund(num / BPS_DENOMINATOR, actualAmount);
+		toTreasury = actualAmount - loss;
 	}
 
 	/// @dev Lets the insurance fund pull its share of a fee (pull pattern) and returns what it pulled
