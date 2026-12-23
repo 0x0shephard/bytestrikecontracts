@@ -72,15 +72,15 @@ contract vAMM is Initializable, UUPSUpgradeable, HandoverOwnableUpgradeable, IVA
 	uint256 public constant BPS_DENOMINATOR = 10_000;
 
 	// ========= Price Change Protection =========
-	/// @notice Maximum allowed price change per resetReserves call (10% = 1000 bps)
+	/// @notice Maximum allowed price change per resetReserves call (10% = 1000 bps; minimum step is
+	///         1 wei, which can exceed 10% when the current mark is below 10 wei)
 	uint256 public constant MAX_PRICE_CHANGE_BPS = 1000;
 	/// @notice Minimum delay between resetReserves calls to prevent chaining
 	uint256 public constant RESET_COOLDOWN = 1 hours;
 	/// @notice Timestamp of the last resetReserves call
 	uint64 public lastResetTimestamp;
-	/// @notice Depth a reset must leave over open interest unless it keeps the current base reserve or
-	///         more: a one-sided exit of the (balanced) open interest then averages within about a
-	///         tenth of the mark, so the side that exits first cannot be made to pay the other far from it.
+	/// @notice Legacy depth-over-OI constant kept for ABI compatibility; depth-changing resetReserves
+	///         calls require zero open interest (totalLongOI == 0 && totalShortOI == 0).
 	uint256 public constant MIN_RESET_DEPTH_OVER_OI = 10;
 	/// @notice Largest reserve floor, in bps of the live reserve: a floor may take at most half of it,
 	///         so trades keep real headroom above it.
@@ -249,9 +249,12 @@ contract vAMM is Initializable, UUPSUpgradeable, HandoverOwnableUpgradeable, IVA
 	///      closing swap of a flip) only uses it when a fill that leaves the mark inside the market's
 	///      price band around the index (never wider than that) would cross a floor, capped to that
 	///      size (ClearingHouseViews._maxBandMarkBase), which bounds how far the reserves can move.
-	///      Exposure-adding trades are clamped at the floors when reserves are above floor, and may only
-	///      trade through an already-breached floor to restore the mark toward the index
-	///      (ClearingHouseViews._bandSwap).
+	///      Exposure-adding trades are clamped at the floors while sufficient room exists above them,
+	///      and may trade through a floor only to restore the mark strictly toward the index when the
+	///      reserve is at/below floor or within the minimal trade-room band just above it (up to 1 raw
+	///      unit above base floor when buying, or ~the quote value of 2 raw base units above quote
+	///      floor when selling, or up to `minPositionSize` base units' worth of room when larger;
+	///      ClearingHouseViews._bandSwap).
 	/// @param amountLimit maxQuoteIn when buying, minQuoteOut when selling; 0 = no limit.
 	function liquidationSwap(
 		bool buy,
@@ -595,6 +598,12 @@ contract vAMM is Initializable, UUPSUpgradeable, HandoverOwnableUpgradeable, IVA
 		emit ParamsSet(feeBps_, frMaxBpsPerHour_, kFundingX18_);
 	}
 
+	uint256 public constant MAX_FUNDING_ELAPSED = 1 hours; // 1 hour cap per update
+	uint256 internal constant SETTLE_MAX_PRICE_READS = 256;
+	uint256 internal constant PUBLISH_MAX_PRICE_READS = 32;
+	uint256 internal constant SETTLE_MAX_UPTIME_READS = 256;
+	uint256 internal constant PUBLISH_MAX_UPTIME_READS = 8;
+
 	/// @notice Updates the cumulative funding index using the current mark price and oracle index price.
 	/// @dev Funding rate is clamped by frMaxBpsPerHour and accumulated into the long/short cumulative indices.
 	/// @dev Funding accrues only over the time in which ClearingHouse could settle it: the seconds
@@ -608,12 +617,6 @@ contract vAMM is Initializable, UUPSUpgradeable, HandoverOwnableUpgradeable, IVA
 	/// @dev Funding for a gap past the cap is not charged, so a keeper must settle every market at least
 	///      every 30 minutes (script/FundingKeeper.s.sol). The cap stays: it bounds what the first
 	///      settlement after an outage that no settlement observed can charge.
-	uint256 public constant MAX_FUNDING_ELAPSED = 1 hours; // 1 hour cap per update
-	uint256 internal constant SETTLE_MAX_PRICE_READS = 256;
-	uint256 internal constant PUBLISH_MAX_PRICE_READS = 32;
-	uint256 internal constant SETTLE_MAX_UPTIME_READS = 256;
-	uint256 internal constant PUBLISH_MAX_UPTIME_READS = 8;
-
 	function pokeFunding() external onlyCH returns (uint256 longPay, uint256 longReceive, uint256 shortPay, uint256 shortReceive) {
 		_pokeFundingInternal(false);
 		return (
@@ -1113,7 +1116,7 @@ contract vAMM is Initializable, UUPSUpgradeable, HandoverOwnableUpgradeable, IVA
 	function setOracle(address newOracle) external {
 		require(msg.sender == registry, "Not registry");
 		require(newOracle != address(0), "oracle=0");
-		_flushFunding(); // Flush funding at old oracle price; skipped (clock advanced) while it is down
+		_flushFunding(); // Flush funding at old oracle price; readable time before any outage is still charged and unreadable time is skipped
 		uint256 price = IOracle(newOracle).getPrice();
 		require(price > 0, "oracle price=0");
 		oracle = newOracle;
@@ -1125,8 +1128,12 @@ contract vAMM is Initializable, UUPSUpgradeable, HandoverOwnableUpgradeable, IVA
 	/// @dev Each floor may be at most MAX_FLOOR_BPS (half) of the live reserve when it is set. Later trades
 	///      and index moves can still bring a reserve down to its floor, so closes and liquidations do not
 	///      rely on that room: both can trade through the floors within an index band (liquidationSwap).
-	///      Exposure-adding trades are clamped at the floors while reserves are above floor, and may
-	///      only trade through an already-breached floor to restore the mark strictly toward the index.
+	///      Exposure-adding trades are clamped at the floors while sufficient room exists above them,
+	///      and may trade through a floor only to restore the mark strictly toward the index when the
+	///      reserve is at/below floor or within the minimal trade-room band just above it (up to 1 raw
+	///      unit above base floor when buying, or ~the quote value of 2 raw base units above quote
+	///      floor when selling, or up to `minPositionSize` base units' worth of room when larger;
+	///      ClearingHouseViews._bandSwap).
 	///      A reduction takes the floored swap when its band-sized fill would not cross a floor, when the
 	///      index cannot be read, or when the mark is already past the band against the position
 	///      (ClearingHouseViews._bandSwap). A rescue sets the floors after resetReserves, not before.
@@ -1145,16 +1152,20 @@ contract vAMM is Initializable, UUPSUpgradeable, HandoverOwnableUpgradeable, IVA
 	/// The target is first bounded by the mark and the index read at execution, so the step only moves
 	/// the mark toward the live index and never past it, whatever index the target was taken from; while
 	/// the index cannot be read the mark is kept. Price change is then limited to MAX_PRICE_CHANGE_BPS
-	/// (10%) per call to prevent instant liquidations: a target further from the mark at execution is
-	/// clamped to that limit, so the call is one step of at most 10% toward the target (pass the index
-	/// itself) and a trade landing first cannot make it move the mark away from the target. A trade that
-	/// lands first can still revert it through the equal open interest check below, after which the
-	/// owner resubmits.
-	/// Only allowed while long and short open interest are equal: with a net open position, a change
-	/// of depth or price changes what the net side gets back on exit, and no account pays for it.
+	/// (10%) per call (with a 1-wei minimum step, which can exceed 10% at a mark below 10 wei) to
+	/// prevent instant liquidations: a target further from the mark at execution is clamped to that
+	/// limit, so the call is one step toward the target (pass the index itself) and a trade landing
+	/// first cannot make it move the mark away from the target. Any clamped target differing from the
+	/// current mark must also produce a changed mark after reserve rounding (reverts otherwise). A trade
+	/// that lands first can still revert the call through the open interest checks below, after which
+	/// the owner resubmits.
+	/// Price-only resets (`newBaseReserve == reserveBase`) require balanced open interest
+	/// (`totalLongOI == totalShortOI`); any depth change (`newBaseReserve != reserveBase`) requires zero
+	/// open interest (`totalLongOI == 0 && totalShortOI == 0`), so no open side's exit depth or price
+	/// can be altered without a counterparty paying for it.
 	/// Mark is otherwise brought to the index by funding, not by resets.
 	/// @param newPriceX18 Target mark price (quote per base, 1e18); clamped between the mark and the live
-	///        index, then to within 10% of the current mark
+	///        index, then to within max(10% of current mark, 1 wei)
 	/// @param newBaseReserve New base reserve amount (1e18 units)
 	function resetReserves(uint256 newPriceX18, uint256 newBaseReserve) external onlyActiveOwner {
 		require(newPriceX18 > 0, "price=0");
@@ -1205,7 +1216,7 @@ contract vAMM is Initializable, UUPSUpgradeable, HandoverOwnableUpgradeable, IVA
 				"depth cannot hold the price"
 			);
 		}
-		// Deep enough for every open short to buy back (OI is balanced here, so for every long too)
+		// Deep enough for every open short to buy back (OI is balanced here, and zero for depth changes)
 		require(newBaseReserve > totalShortOI, "depth below OI");
 		_checkReserveBounds(newBaseReserve, newQuoteReserve);
 

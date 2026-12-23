@@ -98,10 +98,13 @@ interface IClearingHouse {
 
     /// @notice Running totals of the liquidation shortfall waterfall for one quote token, in token
     ///         units. `fromInsurance`: paid by insurance funds into the vault. `fromSurplus`: taken from
-    ///         unswept funding surplus. `socialized`: removed pro rata from vault balances and funding
-    ///         pots. `uncovered`: a trade loss beyond every balance, pot and surplus in the token (X in
-    ///         the solvency ledger). `unfundedFunding`: a liquidated payer's unpaid funding that nothing
-    ///         covered; it is not a liability of the vault (receivers' claims stay pending).
+    ///         unswept funding surplus. `socialized`: includes pro-rata cuts of vault balances,
+    ///         sequential cuts of funding pots once balances are exhausted, outside `coverWipeoutHole`
+    ///         payments absorbing `uncovered`, and winners' profit haircuts (`ProfitHaircut`) absorbing
+    ///         `uncovered`. `uncovered`: a trade loss beyond every balance, pot and surplus in the token (X in the solvency ledger). `unfundedFunding`:
+    ///         a liquidated payer's unpaid funding that nothing covered; it is not a liability of the
+    ///         vault (receivers' unpaid claims stay pending within the same funding epoch, but can be
+    ///         voided when the market's funding epoch rolls over).
     struct ShortfallStats {
         uint256 fromInsurance;
         uint256 fromSurplus;
@@ -110,7 +113,9 @@ interface IClearingHouse {
         uint256 unfundedFunding;
     }
 
-    /// @notice Wipe-out epoch and unfunded wipe-out hole (token units) per quote token.
+    /// @notice Wipe-out epoch and signed wipe-out hole (token units) per quote token: `hole > 0` is an
+    ///         uncovered wipe-out hole (blocks early reopen while OI remains); `hole < 0` is an
+    ///         over-haircut credit absorbed by subsequent losses or cleared once OI reaches 0.
     struct WipeoutState {
         uint128 epoch;
         int128 hole;
@@ -189,6 +194,9 @@ interface IClearingHouse {
     event LiquidationPriceBandSet(bytes32 indexed marketId, uint256 bandBps);
     event VaultUpdated(address indexed oldVault, address indexed newVault);
     event LegacyVaultWithdrawal(address indexed user, address indexed legacyVault, address indexed token, uint256 amount, uint256 received);
+    /// @notice Emitted on liquidation execution. `penalty`, `liquidatorReward`, and `protocolFee` report
+    ///         the charged amounts computed from the fill; actual collected keeper and protocol amounts
+    ///         may be lower under bad debt or shortfall room caps.
     event LiquidationExecuted(
         bytes32 indexed marketId,
         address indexed liquidator,

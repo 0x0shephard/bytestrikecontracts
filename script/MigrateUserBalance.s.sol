@@ -10,7 +10,8 @@ import {ChainGuard} from "./ChainGuard.sol";
 
 /**
  * @title MigrateUserBalance
- * @notice Migrates user's balance from old vault to new vault
+ * @notice DEPRECATED (legacy testnet maintenance script — incompatible with current protocol ABI / wrong approval target; do not run on live deployments).
+ *         Migrates user's balance from old vault to new vault
  *   1. Withdraws from old vault via ClearingHouse
  *   2. Approves new vault
  *   3. Deposits into new vault via ClearingHouse

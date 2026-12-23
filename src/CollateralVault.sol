@@ -66,7 +66,8 @@ contract CollateralVault is ICollateralVault, IBudgetedSender, AdminHandoverRule
     }
     mapping(address token => Stale) internal _stale;
     /// @dev Share index per token (RAY = 1e27, stored as 0 until the first socialization). Never rises
-    ///      except back to RAY when a new epoch starts.
+    ///      except back to RAY when a new epoch starts, or when a wipe-out of an empty ledger resets it
+    ///      without advancing `lossEpoch`.
     mapping(address token => uint256 index) internal _lossIndex;
     /// @notice Epoch counter per token. A socialization that would take the index below MIN_INDEX
     ///         starts a new epoch at RAY, so the index never loses precision; a wipe-out (nothing
@@ -92,10 +93,13 @@ contract CollateralVault is ICollateralVault, IBudgetedSender, AdminHandoverRule
     ///         An ordinary debit (a withdrawal, a loss or funding debit, a fee sweep) never wipes the
     ///         ledger out or pauses deposits, however little it leaves: until a shortfall reaches the
     ///         vault, a deposit shares later losses pro rata like any other balance.
-    ///         setPause(token, false, ...) clears the flag: reopening while positions are still open
-    ///         is the admin's explicit choice (for instance to let an arbitrageur deposit and trade
-    ///         the mark back so the book can be liquidated), and a later shortfall that empties the
-    ///         ledger again sets it again.
+    ///         setPause(token, false, ...) clears the flag via ClearingHouse.pokeQuoteMarkets:
+    ///         recognized custody must cover all liabilities, pots, and surplus, and reopening while
+    ///         open interest remains also requires `wipeoutHole == 0` (reverts `WipeoutHoleUnfunded`
+    ///         otherwise, until winners' haircuts or `coverWipeoutHole` clear the hole). Once those
+    ///         conditions hold, reopening while positions are still open is the admin's explicit
+    ///         choice (for instance to let an arbitrageur deposit and trade the mark back so the book
+    ///         can be liquidated), and a later shortfall that empties the ledger again sets it again.
     mapping(address token => bool) public wipedOut;
     /// @notice Additional admin role besides DEFAULT_ADMIN_ROLE.
     bytes32 public constant VAULT_ADMIN_ROLE = keccak256("VAULT_ADMIN_ROLE");
@@ -563,8 +567,10 @@ contract CollateralVault is ICollateralVault, IBudgetedSender, AdminHandoverRule
             // A wipe-out (nothing, less than one unit in 1e18, or dust behind open interest left):
             // every balance goes, and deposits pause, because the token's open positions now have
             // no collateral and a new deposit would bear their later losses. The admin reopens
-            // deposits (setPause) once that book is closed. The whole total is removed; what that
-            // takes beyond `amount` is owned by no one (ClearingHouse books it as surplus).
+            // deposits (setPause) once that book is closed or any wipeout hole is funded. The whole
+            // total is removed; what that takes beyond `amount` stays in recognized vault custody
+            // without an owner (not immediately booked as surplus; allocated on zero-OI reopen or
+            // reclaimVaultExcess).
             removed = total;
             left = 0;
             wipedOut[token] = true;

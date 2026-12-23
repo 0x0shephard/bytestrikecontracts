@@ -22,13 +22,19 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
     error MarginBelowPenalty();
     error MarginTopUpLocked();
 
-    /// @notice 1 if a position of the account on `quoteToken`, other than the one in `skip`, is
-    ///         liquidatable (ClearingHouse.isLiquidatable); otherwise 2 if `mode` skipped a position,
-    ///         else 0.
+    /// @notice Bitmask describing liquidatable siblings of `account` on `quoteToken` (excluding `skip`):
+    ///         returns `1` immediately if a blocking liquidatable sibling exists; otherwise a bitmask of
+    ///         bit `2` (a sibling was skipped as unreadable/paused, or in mode 4 had a nonzero quote
+    ///         balance while liquidatable solely due to `fundingDebt`, requiring a band-checked fill)
+    ///         and bit `4` (in mode 4, a sibling was liquidatable solely due to `fundingDebt`, requiring
+    ///         a full close — returning `4` if quote balance is 0, or `6` if nonzero); else `0`.
     /// @dev Delegatecall target of ClearingHouse._hasLiquidatable. Mode 0 (withdraw, openPosition)
     ///      reads every position and reverts if an index cannot be read. Mode 1 (addMargin) skips a
     ///      position whose index cannot be read; mode 2 (closePosition) also skips a liquidatable
-    ///      position on a paused market. No keeper can liquidate a skipped position until its index or
+    ///      position on a paused market. Mode 4 (full closePosition during a quote-token wipe-out)
+    ///      behaves like mode 2 and additionally admits a sibling that is liquidatable solely due to
+    ///      `fundingDebt` (`getMarginRatio >= mmrBps * 1e14`), setting bit 4 (`4` when balance == 0,
+    ///      `6` when balance != 0). No keeper can liquidate a skipped position until its index or
     ///      market is back, so it does not block the call.
     ///      Mode 3 (withdraw, after the vault call) is mode 0 after a backing check: the balance left
     ///      must still hold the penalty share units the account owes on the token (_owedUnits) and,
@@ -504,6 +510,12 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
 
     // Trade and margin steps moved from ClearingHouse and ClearingHouseLogic for size.
 
+    function _towardIndex(uint256 markBefore, uint256 markAfter, uint256 index) internal pure returns (bool) {
+        return markBefore > index
+            ? markAfter < markBefore && markAfter >= index
+            : markAfter > markBefore && markAfter <= index;
+    }
+
     /// @notice Fills an openPosition or closePosition trade on the vAMM; ClearingHouse then applies it
     ///         with applyTrade.
     /// @dev Delegatecall target of ClearingHouse.openPosition and closePosition (a close is a trade
@@ -511,11 +523,14 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
     ///      than the position) is filled as two swaps, the closing size first and then the rest, so
     ///      the closed position is realized at the closing swap's price and the new position entered
     ///      at the opening swap's price, as closePosition followed by openPosition would; if the
-    ///      closing swap is clamped or crosses a reserve floor, the opening one is skipped. A
-    ///      reduction (a close, or the closing swap of a flip) may cross the vAMM reserve floors as
-    ///      far as the mark stays inside the market's price band around the index (_bandSwap); a
-    ///      trade that adds exposure never crosses a floor from above, and may only trade through an
-    ///      already-breached floor to restore the mark toward the index.
+    ///      closing swap is clamped or leaves no room above the reserve floor for an opening swap, the
+    ///      opening one is skipped. A reduction (a close, or the closing swap of a flip) may cross the
+    ///      vAMM reserve floors as far as the mark stays inside the market's price band around the
+    ///      index (_bandSwap); a trade that adds exposure may trade through a floor only to restore the
+    ///      mark strictly toward the index when the reserve is at/below floor or within the minimal
+    ///      `needRoom` band just above it (for small/zero `minPositionSize`, up to 1 raw unit above
+    ///      `minReserveBase` when buying or up to ~the quote value of 2 raw base units above
+    ///      `minReserveQuote` when selling; up to `minPositionSize` base units' worth when larger).
     ///      The caller's amountLimit bounds what the trader pays or gets all in: buying base, the
     ///      quote plus the market's trade fee may not exceed it; selling base, the quote less the
     ///      trade fee may not fall below it. The fee is the one applyTrade charges on the summed quote
@@ -523,12 +538,6 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
     ///      executes refuses it instead of charging past the limit. A limit is a total for `size`,
     ///      scaled to the filled size if a reserve floor clamps the fill, as the vAMM scales it.
     ///      Returns the trade deltas, the closing swap quote of a flip (else 0) and the average price.
-    function _towardIndex(uint256 markBefore, uint256 markAfter, uint256 index) internal pure returns (bool) {
-        return markBefore > index
-            ? markAfter < markBefore && markAfter >= index
-            : markAfter > markBefore && markAfter <= index;
-    }
-
     function fillOpen(address account, bytes32 marketId, bool isLong, uint128 size, uint256 amountLimit)
         external
         returns (int256 baseDelta, int256 quoteDelta, uint256 closeQuote, uint256 avgPriceX18)
@@ -584,11 +593,15 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
         (b, q,) = isLong ? vamm.buyBase(size, limit) : vamm.sellBase(size, limit);
     }
 
-    /// @dev Unified band-bounded swap for reductions and below-floor mark-restoring adds (#43).
+    /// @dev Unified band-bounded swap for reductions and floor-pinned mark-restoring adds (#43).
     ///      For reductions (`!adds`), trades up to `_maxBandMarkBase(..., band)` through a reserve floor
-    ///      when the fill would cross it. For exposure-adding trades (`adds`), only bypasses the floor
-    ///      when the target reserve is already strictly below its floor (`x < floor` buying / `y < floor`
-    ///      selling) AND moves the mark strictly toward the index without crossing it (`band == 0`).
+    ///      when the fill would cross it. For exposure-adding trades (`adds`), bypasses the floor only
+    ///      when the target reserve is at/below its floor or has less than `needRoom` base units of room
+    ///      above it (`x <= floor || x - floor < needRoom` buying; `y <= floor || (needRoom * y) /
+    ///      (x + needRoom) > y - floor` selling, where `needRoom = min(size, max(minPositionSize, 2))`,
+    ///      so for small/zero `minPositionSize` up to 1 raw unit above base floor buying or ~the quote
+    ///      value of 2 raw base units above quote floor selling) AND moves the mark strictly toward the
+    ///      index without crossing it (`band == 0`).
     function _bandSwap(
         IVAMM vamm,
         address indexOracle,
@@ -720,7 +733,9 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
     ///      its unpaid funding owed to the market's receivers):
     ///      1. the market's insurance fund pays into the vault, counted by the vault's balance delta
     ///         (_drawInsurance, which reverts the liquidation if the fund's transfer fails);
-    ///      2. the quote token's unswept funding surplus is taken (protocol income is junior to users);
+    ///      2. the quote token's unswept funding surplus is taken (protocol income is junior to users),
+    ///         and for `toPot` shortfalls any whole-unit unbooked funding surplus carry in
+    ///         `fundingSurplusCarryX18[marketId]` is cancelled before touching user balances;
     ///      3. the rest is spread pro rata over every vault balance in the token
     ///         (CollateralVault.socializeLoss lowers the token's share index);
     ///      4. only once every balance is gone, the funding pots of the token's markets are taken in

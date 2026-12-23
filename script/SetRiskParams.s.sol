@@ -8,7 +8,8 @@ import {ChainGuard} from "./ChainGuard.sol";
 
 /**
  * @title SetRiskParams
- * @notice Script to set risk parameters for markets in the ClearingHouse
+ * @notice DEPRECATED (legacy testnet maintenance script — hardcoded Sepolia addresses / deprecated market IDs; do not run on live deployments).
+ *         Script to set risk parameters for markets in the ClearingHouse
  * @dev Run with: forge script script/SetRiskParams.s.sol --rpc-url $SEPOLIA_RPC_URL --broadcast --verify
  */
 contract SetRiskParams is Script {
@@ -20,7 +21,7 @@ contract SetRiskParams is Script {
     bytes32 constant ETH_PERP_MARKET_ID = 0x352291f10e3a0d4a9f7beb3b623eac0b06f735c95170f956bc68b2f8b504a35d;
 
     // Risk Parameters - TESTNET ONLY: Minimal values to bypass margin checks
-    // WARNING: DO NOT USE ON MAINNET - Allows about 99x leverage
+    // WARNING: DO NOT USE ON MAINNET - Allows 50x leverage (2.00% IMR)
     uint256 constant IMR_BPS = 200;               // 2.00% initial margin requirement (must be > MMR)
     uint256 constant MMR_BPS = 101;               // 1.01%: lowest MMR allowed with a 1 bps penalty
                                                   // (MMR - penalty >= MIN_LIQUIDATION_BAND_BPS = 1%)
@@ -103,11 +104,11 @@ contract SetRiskParams is Script {
         console.log("=== Risk Parameters Set Successfully! ===");
         console.log("TESTNET ONLY - Minimal margin requirements enabled");
         console.log("Frontend will now display:");
-        console.log("  IMR: 1.01% (about 99x leverage)");
+        console.log("  IMR: 2.00% (50x leverage)");
         console.log("  MMR: 1.01% (lowest allowed with the 0.01% penalty)");
         console.log("  Liquidation Penalty: 0.01%");
         console.log("");
-        console.log("WARNING: These settings allow about 99x leverage!");
+        console.log("WARNING: These settings allow 50x leverage!");
         console.log("Remember to restore proper values before mainnet deployment.");
     }
 }

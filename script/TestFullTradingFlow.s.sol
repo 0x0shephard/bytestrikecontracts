@@ -17,7 +17,8 @@ interface IERC20Mintable {
 
 /**
  * @title TestFullTradingFlow
- * @notice Test the complete trading flow: approve → deposit → open position
+ * @notice DEPRECATED (legacy testnet maintenance script — incompatible with current protocol ABI / wrong approval target; do not run on live deployments).
+ *         Test the complete trading flow: approve → deposit → open position
  */
 contract TestFullTradingFlow is Script {
     address constant MUSDC = 0x8C68933688f94BF115ad2F9C8c8e251AE5d4ade7;

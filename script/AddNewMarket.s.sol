@@ -35,7 +35,8 @@ interface IMarketRegistry {
 }
 
 /// @title AddNewMarketWithNewVAMM
-/// @notice Add ETH-PERP-V2 market with new vAMM at $3.75
+/// @notice DEPRECATED (legacy testnet maintenance script — incompatible with current protocol ABI; do not run on live deployments).
+///         Add ETH-PERP-V2 market with new vAMM at $3.75
 contract AddNewMarketWithNewVAMM is Script {
     
     function run() external {

@@ -57,11 +57,14 @@ contract Oracle is HandoverOwnable {
 
     /// @notice Latest recorded time at which a token's price became readable again: found on the feed
     ///         by recordPriceResume or before an owner change, or the time of an owner change (new
-    ///         feed, longer stale period) that itself made the price readable.
+    ///         feed, longer stale period) that itself made the price readable. On an unacknowledged
+    ///         aggregator phase mismatch, `priceResumedAt` (and `recordPriceResume`) reports
+    ///         `block.timestamp` even if the price is currently unreadable.
     mapping(string => uint256) public priceRestoredAt;
     /// @notice Latest recorded end of a sequencer grace period that the current uptime feed no longer
     ///         shows: the grace end the replaced feed reported, or the time of an uptime feed change
-    ///         that itself made prices readable.
+    ///         that itself made prices readable. On an unacknowledged sequencer phase mismatch,
+    ///         `sequencerGraceEndsAt` returns at least `block.timestamp` even if prices are unreadable.
     uint256 public sequencerRestoredAt;
 
     /// @dev The feed and stale period a token's price was read with from `from` until the next entry.
@@ -141,6 +144,8 @@ contract Oracle is HandoverOwnable {
      * @dev ClearingHouse keeps liquidations closed for a reaction window after it, so traders can top
      *      up positions the index moved while getPrice reverted. The later of the current uptime
      *      feed's grace end and sequencerRestoredAt, which keeps the time across uptime feed changes.
+     *      On an unacknowledged sequencer phase mismatch, returns at least `block.timestamp` even if
+     *      the sequencer is down or the price is unreadable.
      * @return The end of the grace period, or 0 when no uptime feed is or was set.
      */
     function sequencerGraceEndsAt() external view returns (uint256) {
@@ -182,9 +187,10 @@ contract Oracle is HandoverOwnable {
      *         when that was less than `_within` seconds ago.
      * @dev ClearingHouse keeps liquidations closed for a reaction window after it, as after the
      *      sequencer grace period, so traders can top up positions the index moved while getPrice
-     *      reverted. The later of the recovery found on the current feed (_scanResume) and
+     *      reverted. The later of the recovery found on the current feed (_resumeTime) and
      *      priceRestoredAt, which keeps a recovery across feed and stale period changes and past the
-     *      scan's round limit.
+     *      scan's round limit. On an unacknowledged phase mismatch (`_latestPhase != feedPhase`),
+     *      returns `block.timestamp` (when `_within != 0`) even if the price is currently unreadable.
      * @param _tokenSymbol The symbol of the token (e.g., "USDC").
      * @param _within How far back, in seconds, a recovery is still reported.
      * @return The time of the latest recovery within `_within`, or 0.
@@ -510,13 +516,17 @@ contract Oracle is HandoverOwnable {
      *        aggregator's bounds, was complete, and was at most the stale period old;
      *      - the sequencer uptime feed, when one was set, reported the sequencer up for more than
      *        the grace period.
-     *      Rounds are walked back from the latest one, at most RESUME_LOOKBACK_ROUNDS per setting;
-     *      time the walk does not reach within that limit counts as unreadable. Where a previous
-     *      round cannot be fetched (e.g. the first round of a new aggregator phase), the time before
-     *      the oldest round seen counts as readable when that round is readable and as unreadable
-     *      otherwise; for the uptime feed, the time before a "down" round whose predecessor cannot
-     *      be fetched counts as up. The count stops once it reaches `_cap`, so a caller that uses at
-     *      most `_cap` seconds does not pay for a longer walk; the result can exceed `_cap`.
+     *      Rounds are walked back from the latest one under a shared read budget (at most
+     *      RESUME_LOOKBACK_ROUNDS price and uptime reads and MAX_PHASE_TRANSITIONS phase steps); time
+     *      the walk does not reach within that limit counts as unreadable. Time in an unacknowledged
+     *      phase upgrade (`curPhase > feedMaxObservedPhase`) does not count as readable (contributes 0
+     *      and steps back to the latest acknowledged phase bounded by the new phase's first round);
+     *      historical acknowledged phases are walked via `feedPrevPhase` (`_loadPhaseEndRound`). Within
+     *      a phase where no earlier round can be fetched, the remaining time before the oldest round
+     *      seen counts as readable when that round is readable and as unreadable otherwise; for the
+     *      uptime feed, the time before a "down" round whose predecessor cannot be fetched counts as
+     *      up. The count stops once it reaches `_cap`, so a caller that uses at most `_cap` seconds
+     *      does not pay for a longer walk; the result can exceed `_cap`.
      * @param _tokenSymbol The symbol of the token (e.g., "USDC").
      * @param _from Start of the interval (exclusive).
      * @param _to End of the interval; taken as now when later.

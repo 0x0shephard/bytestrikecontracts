@@ -23,6 +23,7 @@ interface IMarketRegistryOracle {
     function setOracle(bytes32 marketId, address newOracle) external;
 }
 
+/// @notice DEPRECATED (legacy one-off Sepolia testnet script — hardcoded historical Sepolia addresses; do not run on live deployments).
 contract FixIndexPrice is Script {
     address constant CU_ORACLE = 0x7d1cc77Cb9C0a30a9aBB3d052A5542aB5E254c9c;
     address constant VAMM = 0x3f9b634b9f09e7F8e84348122c86d3C2324841b5;

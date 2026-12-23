@@ -20,14 +20,20 @@ interface IMarketCount {
  * @title UpgradeClearingHouse
  * @notice Upgrades a live ClearingHouse proxy, and every listed market's vAMM before it, to the
  *         current source. Every ClearingHouse upgrade script runs this procedure.
+ * @dev Scope limit (I-32): a live ClearingHouse proxy's `vault` and `marketRegistry` bindings are
+ *      immutable after `initialize` and CANNOT be replaced in-place by an upgrade. If the bound
+ *      `CollateralVault` lacks required functions (such as `accounted`/`quoteOracleRestoredAt`) or
+ *      if `vault` or `marketRegistry` must be replaced, a fresh ClearingHouse proxy deployment is
+ *      required instead of an in-place upgrade.
  * @dev Order and checks:
- *  1. Refuses the upgrade if any listed market has ever had a holding fee rate or accrual
- *     (ClearingHouse.holdingFees, slot 18, read raw because older implementations have no getter).
- *     The holding fee index changed units: it was a fraction of notional (rate times live seconds,
- *     the price applied at settlement), and it is now quote value per unit of base (rate times the
- *     index integrated over live seconds). A position's stored snapshot in the old units would be
- *     charged against the new index, so an implementation that ever accrued a fee needs a migration
- *     this script does not do. With every market at zero the snapshots are zero in both units.
+ *  1. Preflights legacy holding-fee storage (`holdingFees` slot 18, `holdingFeeLiveSecondsAt` slot 19,
+ *     and `holdingFeeIndexSecondsAt` slot 24, read raw because older implementations lack getters):
+ *     refuses legacy v1 holding-fee state where slot 24 is 0 and either `cumulativeX18 != 0` or
+ *     (`rateBpsPerYear != 0 && slot 19 != 0`), while allowing v2 markets (`slot 24 != 0`) and unused
+ *     markets (`slot 24 == 0 && cumulativeX18 == 0 && (rateBpsPerYear == 0 || slot 19 == 0)`). Also
+ *     refuses any market whose vAMM still carries a nonzero `feeBps` (S-20; clear via `setParams`
+ *     first) and refuses any quote token whose legacy unsigned `WipeoutState.hole` (slot 32 upper
+ *     128 bits) exceeds `type(int128).max` before switching to signed `int128`.
  *  2. Refuses the upgrade unless every market reads an index the current vAMM can price: one that
  *     lists its price history, whose publisher names the registry, and a registry that pokes the
  *     market's vAMM on every publish (IndexWiring.requireWired). A market listed before index

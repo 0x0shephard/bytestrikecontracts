@@ -24,7 +24,8 @@ interface IClearingHouse {
 }
 
 /// @title Close Stuck Position
-/// @notice Close the large short position that was stuck due to vAMM depletion
+/// @notice DEPRECATED (legacy testnet maintenance script — incompatible with current protocol ABI; do not run on live deployments).
+///         Close the large short position that was stuck due to vAMM depletion
 contract CloseStuckPosition is Script {
 
     address constant CLEARING_HOUSE = 0x445Fa8890562Ec6220A60b3911C692DffaD49AcB;

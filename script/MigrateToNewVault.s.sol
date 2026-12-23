@@ -14,7 +14,8 @@ import {ChainGuard} from "./ChainGuard.sol";
 
 /**
  * @title MigrateToNewVault
- * @notice Complete migration script that:
+ * @notice DEPRECATED (legacy testnet maintenance script — incompatible with current protocol ABI; do not run on live deployments).
+ *         Complete migration script that:
  *   1. Deploys new ClearingHouse V4 implementation with setVault() function
  *   2. Deploys new CollateralVault with only correct mUSDC token
  *   3. Migrates user balances from old vault to new vault

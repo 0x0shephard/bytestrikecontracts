@@ -14,7 +14,8 @@ import {ChainGuard} from "./ChainGuard.sol";
 import {IndexWiring} from "./IndexWiring.sol";
 
 /// @title DeployH100Market
-/// @notice Deploys an H100-PERP perpetual market on BattleChain testnet.
+/// @notice DEPRECATED (legacy testnet maintenance script — hardcoded codeless quote token / stale BattleChain addresses; do not run on live deployments).
+///         Deploys an H100-PERP perpetual market on BattleChain testnet.
 ///
 /// Uses the existing CuOracle, MarketRegistry, ClearingHouse, InsuranceFund,
 /// FeeRouter, and vAMM implementation — only new contracts are the H100 token,

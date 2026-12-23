@@ -9,7 +9,7 @@ interface IInsuranceFund {
     /// @notice Emitted when fees are routed in by the fee router (accounting hook).
     event FeeReceived(address indexed from, uint256 amount);
 
-    /// @notice Emitted when someone voluntarily tops up the fund.
+    /// @notice Emitted when someone voluntarily tops up the fund or when protocol surplus is swept into it (`onSurplusReceived`).
     event Donated(address indexed from, uint256 amount);
 
     /// @notice Emitted on successful payout from the fund.

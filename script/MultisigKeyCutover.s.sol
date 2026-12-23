@@ -77,8 +77,8 @@ interface IClearingHouseAdmin is IOwnableDirect {
 ///      no role changes hands through a window. The multisig then runs AcceptMultisigOwnership, which
 ///      accepts the pending ownerships and, once its delay has passed, the default admin transfer, and
 ///      proves it holds DEFAULT_ADMIN_ROLE by sweeping the roles again (audit finding 29). If the
-///      multisig addresses were wrong, the old admin can cancel the default admin transfer, but its
-///      powers stay frozen until a week after the transfer's schedule.
+///      multisig addresses were wrong, the old admin can cancel the default admin transfer at once,
+///      but its powers stay frozen for a week (HANDOVER_CANCEL_DELAY) from the cancellation.
 ///
 /// Sign with the current privileged wallet via `--account <keystore-name> --sender <address>`
 /// (or `--ledger`); no private key is read from the environment.
@@ -104,9 +104,12 @@ interface IClearingHouseAdmin is IOwnableDirect {
 ///
 /// - EXPECT_CH_IMPL, EXPECT_VAMM_IMPL, EXPECT_CH_LOGIC, EXPECT_CH_FUNDING, EXPECT_CH_LIQUIDATION,
 ///   EXPECT_CH_VIEWS and, for each, <NAME>_CODEHASH: the audited build, obtained independently of the
-///   deployed state (see README, "Key cutover"). The ClearingHouse proxy, every vAMM proxy and every
-///   ClearingHouse module must match by address and runtime code hash, here, on acceptance and in the
-///   verifier; a missing pin stops the run.
+///   deployed state (see README, "Key cutover"). These pins verify ONLY the ClearingHouse UUPS
+///   implementation, every listed market's vAMM UUPS implementation, and the four ClearingHouse
+///   delegatecall modules (logic, funding, liquidation, views) by address and runtime code hash, here,
+///   on acceptance and in the verifier (a missing pin stops the run). Non-proxy contracts
+///   (MarketRegistry, CollateralVault, FeeRouter, InsuranceFund, CuOracle, adapters/oracles, collateral
+///   Oracle) and proxy shells themselves are NOT covered by these pins and must be verified separately.
 ///
 /// No incoming key (the multisigs, ORACLE_PUBLISHER, NEW_LIQUIDATOR, ALLOWLIST_MANAGER) may equal
 /// OLD_ADMIN, OLD_ORACLE_PUBLISHER, an OLD_ORACLE_PUBLISHERS address, OLD_LIQUIDATOR or an
@@ -159,9 +162,10 @@ interface IClearingHouseAdmin is IOwnableDirect {
 /// (ClearingHouse and every vAMM included, upgrades included, the collateral Oracle, funds, routers and
 /// oracles) freezes its owner levers while its transfer is pending (HandoverOwnable /
 /// HandoverOwnableUpgradeable), and the registry and vault freeze their default admin powers while the
-/// default admin transfer is pending (AdminHandoverRules). The retiring key cannot redirect a transfer for
-/// 7 days; it can take one back at once (for a mistyped address), but the levers then stay frozen until
-/// 7 days after its start, unless the address that finally accepts is the one whose transfer was taken
+/// default admin transfer is pending (AdminHandoverRules). The retiring key cannot redirect a pending
+/// transfer directly to another address (it must cancel first); it can cancel a transfer at once (for a
+/// mistyped address), after which levers stay frozen for 7 days (HANDOVER_CANCEL_DELAY) from the
+/// cancellation, unless the address that finally accepts is the one whose transfer was taken
 /// back (a cancel and a restart to the same multisig leaves the multisig nothing frozen once it
 /// accepts; the acceptance and the verifier require every accepted contract to have no transfer
 /// pending and no cooldown left). Prices keep flowing: CuOracle publishers and the ORACLE_PUBLISHER this run
@@ -204,11 +208,17 @@ interface IClearingHouseAdmin is IOwnableDirect {
 /// publishers and parameters, vault collateral configs, collateral feeds and stale periods) and writes
 /// it to CUTOVER_SNAPSHOT (default deployments/cutover-snapshot-<chainid>.json). AcceptMultisigOwnership
 /// and VerifyProtocolKeyState require it and fail on any difference. The snapshot only proves nothing
-/// changed after the cutover; the EXPECT_* implementation pins prove the proxy implementations
-/// (ClearingHouse, vAMMs) and ClearingHouse modules run the audited build (non-proxy contracts are
-/// verified by deployment codehash separately).
-/// S-16: Operators should independently verify the handover nonces and default-admin schedules written by
-/// recordHandoverPins() against the mined cutover transaction receipts before signing AcceptMultisigOwnership.
+/// changed after the cutover. S-18: the EXPECT_* build pins ONLY cover the ClearingHouse UUPS
+/// implementation, every listed market's vAMM UUPS implementation, and the four ClearingHouse
+/// delegatecall modules (logic, funding, liquidation, views); they do NOT cover ERC1967Proxy shells or
+/// non-proxy contracts (MarketRegistry, CollateralVault, FeeRouter, InsuranceFund, CuOracle, index
+/// adapters/oracles, collateral Oracle), which operators must verify separately by deployment codehash.
+/// S-16: recordHandoverPins() checks each pending recipient but accepts any live nonce/schedule on-chain
+/// (it does not detect a transfer that was cancelled and restarted before pins were recorded). Note that
+/// HandoverStarted does not emit the nonce itself, so operators must independently verify the recorded
+/// handover nonces and default-admin schedules against historical on-chain state (`handoverNonce()` /
+/// `pendingDefaultAdmin()`) or transaction execution data alongside the mined cutover receipts before
+/// signing AcceptMultisigOwnership.
 ///
 /// The run ends with end-state checks and reverts unless every handed-over contract (each market's
 /// vAMM, router, fund and index oracle owner included) is owned by, or pending to, its new owner and
@@ -381,6 +391,12 @@ contract MultisigKeyCutover is CutoverBase {
 
     /// @notice Read-only post-broadcast step: records live mined handover nonces and default-admin
     ///         schedules to CUTOVER_HANDOVER_PINS (used by AcceptMultisigOwnership to pin acceptance).
+    /// @dev S-16: This helper verifies that each pending handover names the expected recipient
+    ///      (`pendingOwner` / `pendingAdmin`) with a nonzero nonce/schedule, NOT that no cancel/restart
+    ///      changed the nonce or schedule before recording. Because `HandoverStarted` does not emit the
+    ///      nonce, operators MUST cross-check the written nonces and schedules against historical
+    ///      on-chain state (`handoverNonce()` / `pendingDefaultAdmin()`) or transaction execution data
+    ///      alongside mined cutover receipts before signing AcceptMultisigOwnership.
     function recordHandoverPins() external returns (HandoverPin[] memory pins) {
         return recordHandoverPins(loadConfig(msg.sender));
     }

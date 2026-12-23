@@ -77,6 +77,8 @@
 
 ## Oracle Status
 
+> When seeding via `script/SeedCuOracle.s.sol`, the script resolves the target oracle from `CU_ORACLE` (if set), otherwise `.cuOracle` in `DEPLOYMENT_FILE` (default `./deployments/battlechain-testnet-deployment.json`), falling back to `DEFAULT_ORACLE` (`0x2E3f3D9aC763C3c7D8F5A9D6A94dD745D76D9e8f`) only when `DEPLOYMENT_FILE=""` is explicitly set. If targeting the live CuOracle address in the table above when the checked-in JSON differs, pass `CU_ORACLE=0x2E3f3D9aC763C3c7D8F5A9D6A94dD745D76D9e8f` explicitly. Never commit `deployments/*.json` containing unrevealed commit nonces before the reveal transaction is mined.
+
 CuOracle seeded on 2026-03-27:
 
 **CU-PERP:**

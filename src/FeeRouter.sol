@@ -87,16 +87,17 @@ contract FeeRouter is IFeeRouter, IBudgetedSender, HandoverOwnable {
 	}
 
 	/// @inheritdoc IFeeRouter
-	/// @dev Takes no balance delta: it splits `amount` capped at the router's whole token balance, so a
-	/// fee whose transfer delivered less (or tokens already held) bound what is split. A zero amount (a push whose
-	/// sender surcharge left no room to send anything, the fee staying booked in the ClearingHouse)
-	/// routes nothing instead of reverting, so it cannot block the push of another ledger.
+	/// @dev Takes no balance delta: it splits `amount` capped at the router's unreserved token balance
+	/// (`actualBalance - tradePool - liqPool`), so a fee whose transfer delivered less (or tokens already held)
+	/// bounds what is split. A zero amount (a push whose sender surcharge left no room to send anything,
+	/// the fee staying booked in the ClearingHouse) routes nothing instead of reverting, so it cannot
+	/// block the push of another ledger.
 	function onTradeFee(uint256 amount) external override onlyCH {
 		_route(amount, false);
 	}
 
 	/// @inheritdoc IFeeRouter
-	/// @dev Takes no balance delta: it splits `amount` capped at the router's whole token balance (see
+	/// @dev Takes no balance delta: it splits `amount` capped at the router's unreserved token balance (see
 	/// onTradeFee). A zero amount routes nothing (see onTradeFee).
 	function onLiquidationPenalty(uint256 amount) external override onlyCH {
 		_route(amount, true);
@@ -105,7 +106,9 @@ contract FeeRouter is IFeeRouter, IBudgetedSender, HandoverOwnable {
 	/// @dev Splits `amount` (capped at the router's unreserved balance) using per-ledger numerator carry
 	///      and sends the fund's share via BudgetedTransfer.sendWithinEx bounded by `min(avail, oldPool + actualAmount)`,
 	///      preserving both deferred fund shares and their paired treasury catch-up budget (`tradePool`/`liqPool`).
-	///      Emits newly released treasury funds as `toTreasury` and tracks deferrals/write-offs explicitly.
+	///      Emits newly released treasury funds as `toTreasury` (excluding any deferred fund share and
+	///      its paired deferred pool), and tracks deferrals/write-offs explicitly (`FundShareDeferred`'s
+	///      3rd argument emits that ledger's updated owed balance, not the combined `totalOwed()`).
 	function _route(uint256 amount, bool isLiq) internal {
 		IERC20 token = IERC20(quoteToken);
 		uint256 actualBalance = BudgetedTransfer.tokenBalance(quoteToken, address(this));
@@ -262,6 +265,8 @@ contract FeeRouter is IFeeRouter, IBudgetedSender, HandoverOwnable {
 	}
 
 	/// @inheritdoc IFeeRouter
+	/// @dev Callable by `treasuryAdmin` or `_activeOwner()` (the owner cannot call during an active
+	///      ownership handover).
 	function withdrawTreasury(address to, uint256 amount) external override {
 		require(msg.sender == treasuryAdmin || msg.sender == _activeOwner(), "FR: not treasury admin");
 		require(to != address(0), "FR: to=0");

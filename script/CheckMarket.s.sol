@@ -20,6 +20,7 @@ interface IOracle {
 }
 
 /// @title Check Market Status
+/// @notice DEPRECATED (legacy testnet maintenance script — incompatible with current protocol ABI; do not run on live deployments).
 contract CheckMarket is Script {
     
     // Deployed addresses from VerifyContracts.sh

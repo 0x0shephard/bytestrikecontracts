@@ -26,8 +26,9 @@ import {IndexWiring} from "./IndexWiring.sol";
 /// @title DeploySepoliaH100
 /// @notice End-to-end Sepolia deployment for the ByteStrike H100-PERP market.
 ///         Phases 1-4 of the deployment plan: tokens, oracles, core protocol, wiring,
-///         market registration, risk params, and oracle commit. Phase 5 (reveal +
-///         seed trades + unpause) runs in a separate script after a 1-block delay.
+///         collateral registration, oracle commit, and insurance fund seeding. Phase 5
+///         (SeedAndUnpauseH100: oracle reveal + addMarket [starts unpaused] + risk params +
+///         seed trades) runs in a separate script after a 1-block delay.
 ///
 /// @dev Sign with the deployer EOA (must have >= 0.5 Sepolia ETH) via
 ///      `--account <keystore-name> --sender <address>` or `--ledger`.
@@ -39,11 +40,12 @@ import {IndexWiring} from "./IndexWiring.sol";
 ///                             (e.g. `cast keccak $(openssl rand -hex 32)`)
 ///
 /// @dev Audit-driven invariants enforced here:
-///        L-05 markets default to paused; risk params set before unpause (Phase 5)
+///        L-14 market listing (addMarket, which starts markets unpaused), risk params, and seed
+///             trades run in Phase 5 (SeedAndUnpauseH100) right after the oracle price is revealed
 ///        L-17 mark price non-zero (1000 H100-hr * $4.22 = $42_200 reserveQuote)
 ///        L-18 frMaxBpsPerHour = 100, kFundingX18 = 1e18 (both non-zero)
 ///        I-12 nonce sourced from env var, never hard-coded
-///        M-12 seed long+short opened in Phase 5 before unpause
+///        M-12 seed long+short opened in Phase 5 (SeedAndUnpauseH100) under trader allowlist
 contract DeploySepoliaH100 is Script {
 
     // ========= Sepolia Chainlink feeds (from DeployConfig.sol) =========
@@ -257,8 +259,8 @@ contract DeploySepoliaH100 is Script {
     }
 
     // ============================================================================
-    // Phase 4: wire dependencies, register collateral & market, set risk params,
-    //          commit oracle price, fund insurance fund.
+    // Phase 4: wire dependencies, register collateral, commit oracle price,
+    //          fund insurance fund (market listing & risk params run in Phase 5).
     // ============================================================================
     function _phase4_wireAndConfigure(bytes32 nonce) internal {
         // 4.1 wire mutual references

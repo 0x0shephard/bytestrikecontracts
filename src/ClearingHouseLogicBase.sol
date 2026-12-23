@@ -910,21 +910,6 @@ abstract contract ClearingHouseLogicBase {
 
     // Funding debit helpers shared by ClearingHouseLogic (trade) and ClearingHouseFunding (settlement).
 
-    /// @dev Charges a funding debit of `debitX18` (of which `surplusX18` is the surplus share, the
-    ///      last part paid) like any funding debit (_chargeFunding): the paid surplus share is booked
-    ///      to fundingSurplus and the rest of what was paid goes into the market's pot; the unpaid
-    ///      part is carried as funding debt with up to its size of the surplus share.
-    ///      The position's funding rounding credit (what earlier debits' rounding up to whole token
-    ///      units took beyond them, held in the pot) is taken off the debit first, and what this
-    ///      debit's rounding takes beyond it becomes the credit (_roundingExcessX18). The surplus share
-    ///      the credit covers is booked to fundingSurplus out of the pot. So repeated settlements of a
-    ///      position take the round-up once in total, and no caller can charge it once per call.
-    ///      The surplus share is booked in whole units from unprotected pot capacity above aggregate
-    ///      rounding credits; unbooked surplus stays carried for the market (_bookPot).
-    /// @dev State-free consumed-weight un-owed debit cap (Slot 34 _unowedSpend.marginSpent = x_i)
-    ///      with gross cross-margin bound: u_i = max(m_i - x_i, 0) references nothing external, so
-    ///      owed increases, lossIndex cuts, depegs, or sibling closes can never make it stale.
-    ///      Conservative <= 1 raw unit/split rounding ensures splitting never exceeds a combined debit.
     function _clearUnowedSpend(address account, address quoteToken) internal {
         bytes32[] memory markets = _userActiveMarkets[account];
         for (uint256 i = 0; i < markets.length; i++) {
@@ -935,6 +920,10 @@ abstract contract ClearingHouseLogicBase {
         }
     }
 
+    /// @dev State-free consumed-weight un-owed debit cap (Slot 34 _unowedSpend.marginSpent = x_i)
+    ///      with gross cross-margin bound: u_i = max(m_i - x_i, 0) references nothing external, so
+    ///      owed increases, lossIndex cuts, depegs, or sibling closes can never make it stale.
+    ///      Conservative <= 1 raw unit/split rounding ensures splitting never exceeds a combined debit.
     function _debitCapUnits(
         address account,
         bytes32 marketId,
@@ -998,6 +987,17 @@ abstract contract ClearingHouseLogicBase {
         _unowedSpend[account][marketId].marginSpent = _subFloor(newMargin, uAfter);
     }
 
+    /// @dev Charges a funding debit of `debitX18` (of which `surplusX18` is the surplus share, the
+    ///      last part paid) like any funding debit (_chargeFunding): the paid surplus share is booked
+    ///      to fundingSurplus and the rest of what was paid goes into the market's pot; the unpaid
+    ///      part is carried as funding debt with up to its size of the surplus share.
+    ///      The position's funding rounding credit (what earlier debits' rounding up to whole token
+    ///      units took beyond them, held in the pot) is taken off the debit first, and what this
+    ///      debit's rounding takes beyond it becomes the credit (_roundingExcessX18). The surplus share
+    ///      the credit covers is booked to fundingSurplus out of the pot. So repeated settlements of a
+    ///      position take the round-up once in total, and no caller can charge it once per call.
+    ///      The surplus share is booked in whole units from unprotected pot capacity above aggregate
+    ///      rounding credits; unbooked surplus stays carried for the market (_bookPot).
     function _chargeToPot(
         address account,
         bytes32 marketId,

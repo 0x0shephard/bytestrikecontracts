@@ -49,10 +49,10 @@ interface IAcceptClearingHouse {
 /// @notice Acceptance phase after MultisigKeyCutover: the multisigs accept what was handed to them and the
 ///         main multisig revokes the old admin's MarketRegistry / CollateralVault roles itself.
 /// @dev Must be executed by the pending owner. For a Safe, submit these calls from the Safe UI/transaction builder.
-///      Revoking the old admin is the acceptance step for the AccessControl contracts: only a holder of
-///      DEFAULT_ADMIN_ROLE can do it, so the old admin keeps its roles until the multisig proves control.
-///      On a registry/vault deployed with AccessControlDefaultAdminRules, the pending default admin
-///      transfer is accepted first; run after its delay (INITIAL_DEFAULT_ADMIN_DELAY) has passed.
+///      MultisigKeyCutover already revokes the old admin's operational roles before starting the default
+///      admin transfer; this script accepts the pending default admin transfer (once its delay,
+///      INITIAL_DEFAULT_ADMIN_DELAY, has passed) on AccessControlDefaultAdminRules contracts and then
+///      sweeps/revokes any remaining old-admin or foreign roles to prove DEFAULT_ADMIN_ROLE control.
 ///
 /// Required env:
 /// - MAIN_ADMIN_MULTISIG
@@ -75,9 +75,10 @@ interface IAcceptClearingHouse {
 ///   EXPECT_CU_MIN_TIME_INTERVAL, EXPECT_CU_MIN_COMMIT_REVEAL_DELAY and EXPECT_CU_MAX_COMMIT_AGE (and, when
 ///   set, EXPECT_CU_MAX_HANDOVER_DRIFT_BPS); either way
 ///   they are printed before anything is accepted. Every router, CuOracle and index oracle pending to a
-///   multisig must freeze its owner levers during the handover (HandoverOwnable): the retiring key can
-///   then neither change its splits, parameters, publishers or prices nor cancel the transfer for a week,
-///   so the values printed are the values accepted. A contract without that freeze stops the run.
+///   multisig must freeze its owner levers during the handover (HandoverOwnable): the retiring key cannot
+///   change its splits, parameters, publishers or prices while pending, and although it can cancel the
+///   transfer at once, its levers then stay frozen for a week (HANDOVER_CANCEL_DELAY) from the
+///   cancellation, so the values printed are the values accepted. A contract without that freeze stops the run.
 /// - ORACLE_ADMIN_MULTISIG defaults to MAIN_ADMIN_MULTISIG
 /// - ORACLE_ANCHOR_PUBLISHER (required, distinct from ORACLE_ADMIN_MULTISIG and ORACLE_PUBLISHER): every
 ///   CuOracle's accepted anchor publisher
@@ -138,8 +139,9 @@ contract AcceptMultisigOwnership is CutoverBase {
         if (t.cuOracles.length != 0) anchorPublisherOf(c);
 
         // The retiring key cannot have changed a router or an oracle since the cutover started their
-        // transfers (their owner levers freeze while a transfer is pending, and the transfer cannot be
-        // cancelled for a week): require that freeze, and the settings the signers expect
+        // transfers (their owner levers freeze while a transfer is pending; a transfer can be cancelled
+        // at once, which keeps levers frozen for a week from cancellation): require that freeze, and
+        // the settings the signers expect
         if (c.acceptMain) {
             _requireAdminFreeze(c.registry, "MarketRegistry");
             _requireAdminFreeze(c.vault, "CollateralVault");

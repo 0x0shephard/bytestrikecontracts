@@ -8,7 +8,8 @@ import {ChainGuard} from "./ChainGuard.sol";
 
 /**
  * @title RevertToOldVault
- * @notice Reverts ClearingHouse to point back to old vault
+ * @notice DEPRECATED (legacy testnet maintenance script — incompatible with current protocol ABI; do not run on live deployments).
+ *         Reverts ClearingHouse to point back to old vault
  *
  * Run with:
  * forge script script/RevertToOldVault.s.sol:RevertToOldVault --rpc-url sepolia --broadcast -vvv

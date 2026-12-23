@@ -23,12 +23,18 @@ interface IFeeRouter {
     event SplitsSet(uint16 tradeToFundBps, uint16 liqToFundBps);
 
     /// @notice Emitted when a trade fee is split and routed.
+    /// @dev `toTreasury` is the newly released treasury share and excludes any deferred fund share
+    ///      (and its paired deferred treasury pool).
     event TradeFeeRouted(uint256 totalAmount, uint256 toInsuranceFund, uint256 toTreasury);
 
     /// @notice Emitted when a liquidation penalty is split and routed.
+    /// @dev `toTreasury` is the newly released treasury share and excludes any deferred fund share
+    ///      (and its paired deferred treasury pool).
     event LiquidationPenaltyRouted(uint256 totalAmount, uint256 toInsuranceFund, uint256 toTreasury);
 
     /// @notice Emitted when a fund share is deferred due to budget exhaustion on a surcharge token.
+    /// @dev The 3rd argument (`totalOwed`) emits that ledger's updated owed balance (`tradeFundOwed`
+    ///      or `liqFundOwed`), not the combined sum `totalOwed()`.
     event FundShareDeferred(bool indexed isLiquidationPenalty, uint256 fundShare, uint256 totalOwed);
 
     /// @notice Emitted when part of a fund share cannot be backed after a partial send or undeliverable transfer.
@@ -68,7 +74,8 @@ interface IFeeRouter {
     function setTreasuryAdmin(address treasuryAdmin) external;
 
     /// @notice Withdraws accumulated treasury fees to a specified address.
-    /// @dev Callable by the treasury admin or the contract owner.
+    /// @dev Callable by the treasury admin or the active contract owner (the owner cannot call during
+    ///      an active ownership handover).
     /// @param to Destination address for the withdrawal; must not be zero.
     /// @param amount Quote-token amount to withdraw; must be greater than zero.
     function withdrawTreasury(address to, uint256 amount) external;

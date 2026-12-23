@@ -92,7 +92,7 @@ interface IVAMM {
     function setLiquidity(uint128 newLiquidity) external;
 
     /// @notice Update protocol parameters for fees and funding.
-    /// @param feeBps Trade fee in basis points.
+    /// @param feeBps Swap fee in basis points; must be 0 (trade fees are configured in MarketRegistry).
     /// @param frMaxBpsPerHour Funding clamp per hour in bps.
     /// @param kFundingX18 Funding scaling factor (1e18 = 1.0).
     function setParams(
@@ -131,7 +131,7 @@ interface IVAMM {
     /// @notice liveIndexSeconds including what the next accrual would add now.
     function currentLiveIndexSeconds() external view returns (uint256);
 
-    /// @notice Optional trading pause (e.g., after lastTradeTimestamp for dated futures). Closing-only is enforced by CH.
+    /// @notice Optional trading pause (e.g., after lastTradeTimestamp for dated futures). Blocks all swaps, including closes and liquidations.
     function pauseSwaps(bool paused) external;
 
     /// @notice Registry-only: moves the funding index oracle (MarketRegistry.setOracle / addMarket).

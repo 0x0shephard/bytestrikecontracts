@@ -8,7 +8,8 @@ import {ChainGuard} from "./ChainGuard.sol";
 
 /**
  * @title SwitchToNewVault
- * @notice Switches ClearingHouse to point to new vault
+ * @notice DEPRECATED (legacy testnet maintenance script — incompatible with current protocol ABI; do not run on live deployments).
+ *         Switches ClearingHouse to point to new vault
  *
  * Run with:
  * forge script script/SwitchToNewVault.s.sol:SwitchToNewVault --rpc-url sepolia --broadcast -vvv

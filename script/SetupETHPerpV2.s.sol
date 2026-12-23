@@ -11,7 +11,8 @@ import {IndexWiring} from "./IndexWiring.sol";
 
 /**
  * @title SetupETHPerpV2
- * @notice Complete setup for ETH-PERP-V2 market
+ * @notice DEPRECATED (legacy testnet maintenance script — incompatible with current protocol ABI; do not run on live deployments).
+ *         Complete setup for ETH-PERP-V2 market
  * Steps:
  * 1. Add market to registry
  * 2. Set risk parameters in ClearingHouse

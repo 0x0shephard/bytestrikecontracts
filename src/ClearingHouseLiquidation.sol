@@ -193,6 +193,9 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
 
         if (!early) _endPenaltyEpisode(account, marketId, 0, m, room, position.size != 0 ? 0 : routeUnits);
 
+        // Note: `penalty`, `liqIncentive` (`liquidatorReward`), and `routeAmount` (`protocolFee`)
+        // report the charged amounts computed from the fill; actual collected keeper and protocol
+        // amounts may be lower under bad debt or shortfall room caps.
         emit IClearingHouse.LiquidationExecuted(
             marketId,
             msg.sender,
@@ -268,15 +271,15 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
         }
     }
 
-    /// @notice Reverts while liquidations of positions on `quoteToken` wait for traders to top up:
-    ///         until LIQUIDATION_REACTION_WINDOW after the vault oracle's post-restart sequencer grace
-    ///         period ends (sequencerGraceEndsAt), and after the round that made the token's price
-    ///         readable again after it was stale (priceResumedAt). addMargin and depositMargin cannot
-    ///         value collateral while the quote price is unreadable, so they need that time first.
-    /// @dev Step of liquidate. Each time is probed with a low-level
-    ///      staticcall: a failed call or short return data (an oracle without the function) reads as
-    ///      0, which leaves liquidation open. A call that fails for lack of gas reverts instead.
-    /// @notice External entry point for ClearingHouse.openPosition and removeMargin reaction-window checks.
+    /// @notice Reverts while liquidations (and non-pure-reduction `ClearingHouse.openPosition` /
+    ///         `removeMargin`) on `quoteToken` wait for traders to top up: until LIQUIDATION_REACTION_WINDOW after the
+    ///         vault oracle's post-restart sequencer grace period ends (sequencerGraceEndsAt), and
+    ///         after the round that made the token's price readable again after it was stale
+    ///         (priceResumedAt). addMargin and depositMargin cannot value collateral while the quote
+    ///         price is unreadable, so they need that time first.
+    /// @dev Delegates to `_checkLiquidationWindow`. Each time is probed with a low-level staticcall:
+    ///      a failed call or short return data (an oracle without the function) reads as 0, which
+    ///      leaves liquidation open. A call that fails for lack of gas reverts instead.
     function checkLiquidationWindow(address quoteToken) external view {
         _checkLiquidationWindow(quoteToken);
     }
@@ -570,8 +573,10 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
 
     /// @notice Total account equity in true USD (1e18): vault collateral net of owed penalties + open
     ///         positions' uPnL, claims, pending funding (net of holding fee) and funding debt converted
-    ///         at the uncapped quote oracle price. Reverts QuoteOracleUnavailable if a nonzero position
-    ///         delta cannot be priced in USD. Never subtracts reserved margin.
+    ///         at the uncapped quote oracle price. Omits unrealized PnL for any open position whose
+    ///         market index oracle is currently unreadable (`_tryPrice == 0`). Reverts
+    ///         QuoteOracleUnavailable if a nonzero position delta cannot be priced in USD. Never
+    ///         subtracts reserved margin.
     function accountValue(address account) external view returns (int256 v) {
         v = SafeCast.toInt256(ICollateralVault(vault).getAccountCollateralValueX18(account));
         bytes32[] memory ids = _userActiveMarkets[account];
@@ -681,7 +686,8 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
     ///        only what the balance does not hold: no other position's state enters the amount;
     ///      - a liquidation that closes the position pays what the room allows and forgives the
     ///        rest, also during a same-quote sibling's index outage (no room: nothing is paid). The
-    ///        moment is a whitelisted keeper's, never the owner's; this is the outage trade-off.
+    ///        moment is chosen by a whitelisted keeper (note that a whitelisted liquidator can
+    ///        self-liquidate its own position or act via a second wallet); this is the outage trade-off.
     ///      An open position keeps its share.
     ///      `extraUnits` are the units of a share the caller's liquidation has charged but not booked on
     ///      the position, because the call closed it; they join the owed units first. Without a fee
@@ -804,11 +810,6 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
         r.need = _pnlToQuoteUnits(lossX18, quoteToken, true);
     }
 
-    /// @dev Attempt to seize quote collateral up to `amount` for a recipient, capped at the balance
-    ///      above `need` + `keepUnits` token units (read from the same balance; `keepUnits` are the
-    ///      penalty share units the account still owes elsewhere, which stay in the balance until
-    ///      paid). Returns what was received and what is left of `amount`. Free collateral beyond
-    ///      `keepUnits` pays first, then surplus margin, within the same cap.
     function _releaseReserved(
         address account,
         address quoteToken,
@@ -835,6 +836,12 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
         }
     }
 
+    /// @dev Attempt to seize quote collateral up to `amount` for a recipient, capped at the balance
+    ///      above `need` + `keepUnits` token units (read from the same balance; `keepUnits` are the
+    ///      penalty share units the account still owes elsewhere, which stay in the balance until
+    ///      paid). Returns `(seized, drop)`: the tokens transferred to `recipient` and the payer's
+    ///      actual vault balance decrease (`drop >= seized` under share rounding). Free collateral
+    ///      beyond `keepUnits` pays first, then surplus margin, within the same cap.
     function _collectQuote(
         address account,
         address recipient,

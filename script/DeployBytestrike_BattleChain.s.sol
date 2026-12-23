@@ -234,7 +234,9 @@ contract DeployBytestrike_BattleChain is BCScript {
         console.log("NOTE: Reveal CU_ASSET_ID price on CuOracle, then list CU-PERP in MarketRegistry and call setRiskParams.");
 
         // ===== 14. Grant MarketRegistry sub-roles to deployer =====
-        // PARAM_ADMIN_ROLE is required by setMarketParams (onlyRole — DEFAULT_ADMIN alone is not enough).
+        // PARAM_ADMIN_ROLE is required by setMarketParams when updating only feeBps (DEFAULT_ADMIN alone
+        // is not enough for that path), whereas changing feeRouter or insuranceFund requires
+        // DEFAULT_ADMIN_ROLE (MarketRegistry.setMarketParams).
         // PAUSE_GUARDIAN_ROLE and MARKET_ADMIN_ROLE are covered by DEFAULT_ADMIN but granted
         // explicitly so the deployer holds the canonical roles rather than relying on the admin bypass.
         marketRegistry.grantRole(marketRegistry.PARAM_ADMIN_ROLE(), deployer);

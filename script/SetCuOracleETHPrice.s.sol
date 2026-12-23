@@ -12,7 +12,8 @@ interface ICuOracle {
 
 /**
  * @title SetCuOracleETHPrice
- * @notice Sets ETH index price in CuOracle to $3.79
+ * @notice DEPRECATED (legacy testnet maintenance script — incompatible with current protocol ABI; do not run on live deployments).
+ *         Sets ETH index price in CuOracle to $3.79
  */
 contract SetCuOracleETHPrice is Script {
     address constant CU_ORACLE = 0x7d1cc77Cb9C0a30a9aBB3d052A5542aB5E254c9c;

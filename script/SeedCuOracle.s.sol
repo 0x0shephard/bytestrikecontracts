@@ -9,12 +9,18 @@ import {ChainGuard} from "./ChainGuard.sol";
 /// @title SeedCuOracle
 /// @notice Two-phase commit/reveal seeding of an initial price for the CU-PERP market oracle.
 ///
+/// Oracle resolution order:
+///   1. `CU_ORACLE=0x...` (explicit address override — use this to target an existing BattleChain
+///      testnet CuOracle directly if the checked-in deployment JSON differs)
+///   2. `DEPLOYMENT_FILE` (default `./deployments/battlechain-testnet-deployment.json`, `.cuOracle`)
+///   3. `DEFAULT_ORACLE` fallback (when `DEPLOYMENT_FILE=""`)
+///
 /// Phase 1 (commit):
-///   CU_SEED_NONCE=0x... forge script script/SeedCuOracle.s.sol \
+///   CU_SEED_NONCE=0x... [CU_ORACLE=0x...] [DEPLOYMENT_FILE=...] forge script script/SeedCuOracle.s.sol \
 ///     --sig "commit()" --rpc-url battlechain_testnet --broadcast --legacy
 ///
 /// Wait >= minCommitRevealDelay on-chain, then Phase 2 (reveal):
-///   CU_SEED_NONCE=0x... forge script script/SeedCuOracle.s.sol \
+///   CU_SEED_NONCE=0x... [CU_ORACLE=0x...] [DEPLOYMENT_FILE=...] forge script script/SeedCuOracle.s.sol \
 ///     --sig "reveal()" --rpc-url battlechain_testnet --broadcast --legacy
 contract SeedCuOracle is Script {
     CuOracle constant DEFAULT_ORACLE = CuOracle(0x2E3f3D9aC763C3c7D8F5A9D6A94dD745D76D9e8f);

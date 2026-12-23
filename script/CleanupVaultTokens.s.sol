@@ -24,6 +24,7 @@ interface ICollateralVault {
     function balanceOf(address user, address token) external view returns (uint256);
 }
 
+/// @notice DEPRECATED (legacy testnet maintenance script — hardcoded Sepolia addresses; do not run on live deployments).
 contract CleanupVaultTokens is Script {
     address constant VAULT = 0xfe2c9c2A1f0c700d88C78dCBc2E7bD1a8BB30DF0;
     address constant TOKEN_1 = 0x37D5154731eE25C83E06E1abC312075AB4B4D8fF; // Old token
@@ -83,7 +84,7 @@ contract CleanupVaultTokens is Script {
         console.log("  COMPLETE");
         console.log("=========================================");
         console.log("");
-        console.log("NOTE: Old token balances still exist but won't");
-        console.log("      count toward account value anymore.");
+        console.log("NOTE: Disabled collateral balances still count as margin and in");
+        console.log("      accountValue for accounts with an open position quoted in that token.");
     }
 }

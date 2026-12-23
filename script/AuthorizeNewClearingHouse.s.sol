@@ -8,7 +8,8 @@ import {ChainGuard} from "./ChainGuard.sol";
 
 /**
  * @title AuthorizeNewClearingHouse
- * @notice Authorize the new ClearingHouse in CollateralVault and MarketRegistry
+ * @notice DEPRECATED (legacy testnet maintenance script — incompatible with current protocol ABI; do not run on live deployments).
+ *         Authorize the new ClearingHouse in CollateralVault and MarketRegistry
  *
  * This script must be run AFTER deploying the new ClearingHouse.
  * It connects the new ClearingHouse to existing infrastructure.
@@ -49,10 +50,12 @@ contract AuthorizeNewClearingHouse is Script {
         console.log("");
 
         // Step 2: Verify MarketRegistry connection
+        // MarketRegistry DOES store `clearingHouse` (set once via one-shot `setClearingHouse`), so a
+        // live registry cannot be re-pointed to a different ClearingHouse in-place.
         console.log("Step 2: Verifying MarketRegistry...");
         MarketRegistry registry = MarketRegistry(MARKET_REGISTRY);
         console.log("MarketRegistry verified at:", MARKET_REGISTRY);
-        console.log("Note: MarketRegistry doesn't store ClearingHouse reference");
+        console.log("Note: MarketRegistry stores clearingHouse via one-shot setClearingHouse()");
         console.log("");
 
         console.log("=== AUTHORIZATION COMPLETE ===");

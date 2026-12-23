@@ -92,7 +92,8 @@ interface ICutoverFundBindings {
 }
 
 /// @dev HandoverOwnable (FeeRouter, CuOracle, MultiAssetOracle, UpdatableETHOracle): the owner's levers
-///      freeze while a transfer is pending, and the transfer cannot be cancelled for a week
+///      freeze while a transfer is pending; the transfer can be cancelled at once, and levers then stay
+///      frozen for a week (HANDOVER_CANCEL_DELAY) from the cancellation
 interface ICutoverHandover {
     function handoverStartedAt() external view returns (uint256);
     function handoverCooldownUntil() external view returns (uint256);
@@ -1034,9 +1035,11 @@ abstract contract CutoverBase is Script {
         }
     }
 
-    /// @dev While `target` is pending to `newOwner`, the retiring key can neither change it nor cancel
-    ///      the transfer (HandoverOwnable), so what `newOwner` accepts is what the cutover handed over.
-    ///      Refuses a contract without that freeze: the retiring key could change it during the window.
+    /// @dev While `target` is pending to `newOwner`, the retiring key's owner levers are frozen
+    ///      (HandoverOwnable); it can cancel the transfer at once, which keeps levers frozen for
+    ///      HANDOVER_CANCEL_DELAY (7 days) from the cancellation, so what `newOwner` accepts is what
+    ///      the cutover handed over. Refuses a contract without that freeze: the retiring key could
+    ///      change it during the window.
     function _requireFrozenHandover(address target, address newOwner, string memory label) internal view {
         if (ICutoverOwnable(target).owner() == newOwner) return;
         try ICutoverHandover(target).handoverStartedAt() returns (uint256 startedAt) {

@@ -64,7 +64,7 @@ Deployed: 2026-05-06 (UTC) via `script/DeploySepoliaH100.s.sol` and `script/Seed
 | Seed long wallet | `0x5618343fce114678a99Cf1Bb214b3E7271D48818` |
 | Seed short wallet | `0xc29D6094F96E7Fd30F18AF95C6A550c40fe85C27` |
 
-> Seed wallet private keys + the H100 oracle nonce are stored in `.env` (gitignored). The same nonce **must not be reused** for any future commit on this CuOracle instance — generate a fresh `openssl rand -hex 32` each cycle (audit I-12).
+> Seed wallet private keys + the H100 oracle nonce are stored in `.env` (gitignored). The same nonce **must not be reused** for any future commit on this CuOracle instance — generate a fresh `openssl rand -hex 32` each cycle (audit I-12). **Never commit `deployments/*.json` files containing unrevealed commit nonces to git before the reveal transaction is mined.**
 
 ## Initial state (verified post-deployment)
 
@@ -85,18 +85,18 @@ Deployed: 2026-05-06 (UTC) via `script/DeploySepoliaH100.s.sol` and `script/Seed
 
 | Caveat | Action required |
 |---|---|
-| **M-16** USD/USDC unit mixing | Keeper must submit prices in USDC-denominated terms during any USDC depeg. Margin valuation keeps the par-capped USD discount policy (`_parValueX18`, Issue #7 SW-04b acknowledged), while fees, penalties, funding, and PnL all settle at 1:1 quote-token par. |
-| **L-10** stale `isLiquidatable` view | Liquidator bot must use `eth_call` simulation: settleFunding → isLiquidatable → liquidate. |
-| **L-25** instant risk param activation | Announce `setRiskParams` changes ≥ 24h in advance. Move admin behind multi-sig + timelock for mainnet. |
-| **I-12** predictable nonce | Always generate `H100_NONCE` via CSPRNG. Already enforced in deployment script via env var. |
+| **M-16** USD/USDC unit mixing (`SW-04b` / `L-32`) | Quote denomination must be chosen when a market is listed, and a live market's index must **NEVER** be re-denominated (re-denominating reprices every open position by the depeg ratio and can liquidate one side). During a sustained USDC depeg, limit new exposure with `setOpenInterestCaps(marketId, 1, 0)` (gross cap = `1`, net cap = `0` — do **not** set gross cap = `0` which disables it, do **not** set a small net cap which blocks mark-restoring opens, and keep the market **unpaused** so closes and liquidations continue to work). Margin valuation keeps the par-capped USD discount policy (`_parValueX18`, Issue #7 SW-04b acknowledged), while fees, penalties, funding, and PnL all settle at 1:1 quote-token par. |
+| **L-10** stale `isLiquidatable` view | Liquidator bot must use `eth_call` simulation: settleFunding → isLiquidatable → liquidate. Keepers should also watch for Chainlink phase upgrades and call permissionless `Oracle.recordPriceResume(symbol)` (and `Oracle.recordSequencerResume()` on L2). |
+| **L-25 / I-33 / I-34** instant risk & collateral param activation | Announce `setRiskParams` and `CollateralVault.setCollateralParams` changes ≥ 24h in advance — raising `haircutBps` also takes effect immediately with no warning window and can make accounts liquidatable in the same block (`I-33`). Re-read live on-chain `CollateralConfig` before executing queued `setCollateralParams` updates, as it overwrites all fields except `depositPaused` and `withdrawPaused` (`I-34`). Move admin behind multi-sig + timelock for mainnet. |
+| **I-12** predictable nonce | Always generate `H100_NONCE` via CSPRNG. Already enforced in deployment script via env var. Never commit `deployments/*.json` containing unrevealed commit nonces before reveal. |
 | **I-21** unbounded markets per account | Add per-account market cap before launching the 5th market. |
 
 ## Reproducing this deployment
 
 Scripts:
 
-- `script/DeploySepoliaH100.s.sol` — Phases 1–4 (tokens, oracles, core, market, commit).
-- `script/SeedAndUnpauseH100.s.sol` — Phase 5 (reveal + seed long/short + unpause).
+- `script/DeploySepoliaH100.s.sol` — Phases 1–4 (tokens, oracles, core, vAMM proxy, commit).
+- `script/SeedAndUnpauseH100.s.sol` — Phase 5 (reveal + `addMarket` [starts unpaused] + `setRiskParams` + seed long/short).
 
 Required env vars (sign deployer broadcasts with `--account <keystore>` / `--ledger` rather than storing a raw deployer private key in `.env`; Phase 5 still reads the two non-privileged seed-wallet keys `SEED_LONG_PK` and `SEED_SHORT_PK`):
 

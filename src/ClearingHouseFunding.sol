@@ -286,7 +286,8 @@ contract ClearingHouseFunding is ClearingHouseLogicBase {
             feeX18 -= used;
         }
         // The fee's destination is credited the token units the payer was debited (rounded up, and
-        // clamped to its balance), so no unit leaves the payer without reaching the destination.
+        // clamped to its balance); after a socialization, vault share rounding can still leave up to
+        // 1 raw unit per charge unowned in custody.
         (uint256 units, uint256 unpaidX18) = _chargeFunding(account, marketId, position, m.quoteToken, feeX18);
         credit += _roundingExcessX18(units, feeX18, unpaidX18, m.quoteToken);
         if (credit != position.holdingFeeRoundCreditX18) position.holdingFeeRoundCreditX18 = credit;
@@ -570,9 +571,11 @@ contract ClearingHouseFunding is ClearingHouseLogicBase {
     /// @notice Pushes trade fees and liquidation penalty shares that stayed booked in the vault to
     ///         their fee router, which splits them.
     /// @dev Delegatecall target of ClearingHouse.sweepFees (which holds the reentrancy guard).
-    ///      Permissionless on lossless quote tokens; non-activeOwner callers revert `SweepBurnsRevenue()`
-    ///      when transit loss exceeds received tokens on sender-surcharge / fee-burning tokens. Callable
-    ///      by anyone: the amounts can only go to the router. A socialized cut of the router's vault
+    ///      Permissionless when no tokens are burned in transit (`vaultLoss == received`); the amounts
+    ///      can only go to the router. When transit burn is nonzero (`vaultLoss > received`, e.g., on
+    ///      sender-surcharge / fee-burning tokens), only `activeOwner()` may sweep (others revert
+    ///      `SweepBurnsRevenue()`); during an ownership handover `activeOwner()` is zero, so nobody
+    ///      can sweep such tokens until the handover ends. A socialized cut of the router's vault
     ///      balance is shared pro rata by the ledgers it cut (_livePending, _bookPending). With a quote
     ///      token that takes a surcharge from the sender, the part of the booked amount the surcharge
     ///      did not leave room to send stays booked (_sendFee).

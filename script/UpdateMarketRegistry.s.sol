@@ -24,7 +24,8 @@ interface IMarketRegistry {
 }
 
 /// @title UpdateMarketRegistry
-/// @notice Update MarketRegistry to use new vAMM
+/// @notice DEPRECATED (legacy testnet maintenance script — incompatible with current protocol ABI; do not run on live deployments).
+///         Update MarketRegistry to use new vAMM
 contract UpdateMarketRegistry is Script {
     
     function run() external {
