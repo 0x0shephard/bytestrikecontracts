@@ -53,6 +53,7 @@ contract AuditFixesPart2Round32_86bTest is CutoverFixture {
         vm.startPrank(mainMs);
         for (uint256 i = 0; i < main.length; i++) IOwnable2StepT(main[i]).transferOwnership(deployer);
         marketRegistry.grantRole(marketRegistry.MARKET_ADMIN_ROLE(), deployer);
+        marketRegistry.grantRole(marketRegistry.PARAM_ADMIN_ROLE(), deployer);
         marketRegistry.revokeRole(marketRegistry.MARKET_ADMIN_ROLE(), mainMs);
         marketRegistry.revokeRole(marketRegistry.PARAM_ADMIN_ROLE(), mainMs);
         vault.grantRole(vault.VAULT_ADMIN_ROLE(), deployer);

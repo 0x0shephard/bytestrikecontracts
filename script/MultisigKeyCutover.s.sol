@@ -259,16 +259,6 @@ contract MultisigKeyCutover is CutoverBase {
         _requireNonZero(c.newLiquidator, "NEW_LIQUIDATOR");
         // No incoming key may be a retiring one
         requireFreshKeys(c);
-        if (ICutoverLiquidators(c.clearingHouse).allowlistEnforced()) {
-            require(c.allowlistManager != address(0), "ALLOWLIST_MANAGER required while allowlistEnforced");
-        }
-        if (c.oldLiquidator == address(0) && c.oldLiquidators.length == 0) {
-            console.log(
-                "WARNING: OLD_LIQUIDATOR and OLD_LIQUIDATORS are empty; pre-upgrade liquidators not in roster will not be checked."
-            );
-        }
-        _requireNoPendingAdminDelay(c.registry, "MarketRegistry");
-        _requireNoPendingAdminDelay(c.vault, "CollateralVault");
 
         console.log("Multisig key cutover");
         console.log("old admin:", c.oldAdmin);
@@ -279,11 +269,21 @@ contract MultisigKeyCutover is CutoverBase {
         console.log("oracle publisher:", c.oraclePublisher);
         console.log("oracle anchor publisher:", c.anchorPublisher);
         console.log("treasury multisig:", c.treasury);
-        console.log("MarketRegistry defaultAdminDelay:", ICutoverAdminHandover(c.registry).defaultAdminDelay());
-        console.log("CollateralVault defaultAdminDelay:", ICutoverAdminHandover(c.vault).defaultAdminDelay());
 
         Targets memory t = cutoverTargets(c);
         requireConsistent(c, t);
+        if (ICutoverLiquidators(c.clearingHouse).allowlistEnforced()) {
+            require(c.allowlistManager != address(0), "ALLOWLIST_MANAGER required while allowlistEnforced");
+        }
+        if (c.oldLiquidator == address(0) && c.oldLiquidators.length == 0) {
+            console.log(
+                "WARNING: OLD_LIQUIDATOR and OLD_LIQUIDATORS are empty; pre-upgrade liquidators not in roster will not be checked."
+            );
+        }
+        _requireNoPendingAdminDelay(c.registry, "MarketRegistry");
+        _requireNoPendingAdminDelay(c.vault, "CollateralVault");
+        console.log("MarketRegistry defaultAdminDelay:", ICutoverAdminHandover(c.registry).defaultAdminDelay());
+        console.log("CollateralVault defaultAdminDelay:", ICutoverAdminHandover(c.vault).defaultAdminDelay());
         // ORACLE_ANCHOR_PUBLISHER set and apart from the new owner and the publisher, and the publisher apart
         // from the new owner, before anything is sent (as AcceptMultisigOwnership and VerifyProtocolKeyState)
         if (t.cuOracles.length != 0) anchorPublisherOf(c);

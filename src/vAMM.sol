@@ -723,77 +723,75 @@ contract vAMM is Initializable, UUPSUpgradeable, HandoverOwnableUpgradeable, IVA
 		returns (IndexSegment[] memory segs, bool deferred)
 	{
 		uint256 last = lastFundingTimestamp;
-		segs = new IndexSegment[](MAX_INDEX_UPDATES_PER_ACCRUAL);
+		if (to <= last) return (new IndexSegment[](0), false);
+		uint256 count = _indexUpdateCount();
+		if (count == 0) return (new IndexSegment[](0), false);
+		QuoteSource memory q = _quoteSource();
+		if (q.wiped) return (new IndexSegment[](0), false);
+
+		// Fast-path single update (common onIndexPublish case: avoids 32 words of heap zeroing)
+		(uint256 at0, uint256 price0, uint256 readableUntil0) = _indexUpdateAt(count - 1);
+		uint256 capN = (at0 <= last || count == 1) ? 1 : MAX_INDEX_UPDATES_PER_ACCRUAL;
+		uint256[] memory starts = new uint256[](capN);
+		uint256[] memory ends = new uint256[](capN);
+		uint256[] memory prices = new uint256[](capN);
+		uint256 m;
+		uint256 end = to;
+		for (uint256 k = 0; k < count && k < capN; k++) {
+			(uint256 at, uint256 price, uint256 readableUntil) = k == 0 ? (at0, price0, readableUntil0) : _indexUpdateAt(count - 1 - k);
+			uint256 start = at > last ? at : last;
+			uint256 hi = readableUntil < end ? readableUntil : end;
+			if (k == 0 && !liveNow && readableUntil >= block.timestamp) hi = start;
+			if (price != 0 && hi > start) {
+				starts[m] = start;
+				ends[m] = hi;
+				prices[m] = price;
+				m++;
+			}
+			if (at <= last) break;
+			if (at < end) end = at;
+		}
+		if (m == 0) return (new IndexSegment[](0), false);
+
+		segs = new IndexSegment[](m);
 		uint256 n;
-		if (to > last) {
-			uint256 count = _indexUpdateCount();
-			QuoteSource memory q = _quoteSource();
-			if (!q.wiped) {
-				uint256[] memory starts = new uint256[](MAX_INDEX_UPDATES_PER_ACCRUAL);
-				uint256[] memory ends = new uint256[](MAX_INDEX_UPDATES_PER_ACCRUAL);
-				uint256[] memory prices = new uint256[](MAX_INDEX_UPDATES_PER_ACCRUAL);
-				uint256 m;
-				uint256 end = to;
-				for (uint256 k = 0; k < count && k < MAX_INDEX_UPDATES_PER_ACCRUAL; k++) {
-					(uint256 at, uint256 price, uint256 readableUntil) = _indexUpdateAt(count - 1 - k);
-					uint256 start = at > last ? at : last;
-					uint256 hi = readableUntil < end ? readableUntil : end;
-					if (k == 0 && !liveNow && readableUntil >= block.timestamp) hi = start;
-					if (price != 0 && hi > start) {
-						starts[m] = start;
-						ends[m] = hi;
-						prices[m] = price;
-						m++;
+		uint256 budget = MAX_FUNDING_ELAPSED;
+		if (!q.bound) {
+			for (uint256 j = 0; j < m && budget != 0; j++) {
+				uint256 live = ends[j] - starts[j];
+				segs[n++] = IndexSegment(live, prices[j]);
+				budget = live < budget ? budget - live : 0;
+			}
+		} else {
+			assembly ("memory-safe") {
+				mstore(starts, m)
+				mstore(ends, m)
+			}
+			uint256 maxP = fromPublish ? PUBLISH_MAX_PRICE_READS : SETTLE_MAX_PRICE_READS;
+			bool batchOk;
+			uint256 g = gasleft();
+			try IOracleLiveTimeBatch(q.oracle).priceLiveSecondsBatch(
+				q.symbol, starts, ends, MAX_FUNDING_ELAPSED, maxP, MAX_UPTIME_READS
+			) returns (uint256[] memory lives, bool exhausted) {
+				batchOk = true;
+				if (fromPublish && exhausted) return (new IndexSegment[](0), true);
+				for (uint256 j = 0; j < m && j < lives.length && budget != 0; j++) {
+					uint256 span = ends[j] - starts[j];
+					uint256 live = lives[j] < span ? lives[j] : span;
+					if (live != 0) {
+						segs[n++] = IndexSegment(live, prices[j]);
+						budget = live < budget ? budget - live : 0;
 					}
-					if (at <= last) break;
-					if (at < end) end = at;
 				}
-				if (m != 0) {
-					uint256 budget = MAX_FUNDING_ELAPSED;
-					if (!q.bound) {
-						for (uint256 j = 0; j < m && budget != 0; j++) {
-							uint256 live = ends[j] - starts[j];
-							segs[n++] = IndexSegment(live, prices[j]);
-							budget = live < budget ? budget - live : 0;
-						}
-					} else {
-						assembly ("memory-safe") {
-							mstore(starts, m)
-							mstore(ends, m)
-						}
-						uint256 maxP = fromPublish ? PUBLISH_MAX_PRICE_READS : SETTLE_MAX_PRICE_READS;
-						bool batchOk;
-						uint256 g = gasleft();
-						try IOracleLiveTimeBatch(q.oracle).priceLiveSecondsBatch(
-							q.symbol, starts, ends, MAX_FUNDING_ELAPSED, maxP, MAX_UPTIME_READS
-						) returns (uint256[] memory lives, bool exhausted) {
-							batchOk = true;
-							if (fromPublish && exhausted) {
-								assembly ("memory-safe") {
-									mstore(segs, 0)
-								}
-								return (segs, true);
-							}
-							for (uint256 j = 0; j < m && j < lives.length && budget != 0; j++) {
-								uint256 span = ends[j] - starts[j];
-								uint256 live = lives[j] < span ? lives[j] : span;
-								if (live != 0) {
-									segs[n++] = IndexSegment(live, prices[j]);
-									budget = live < budget ? budget - live : 0;
-								}
-							}
-						} catch {
-							_probeGas(g);
-						}
-						if (!batchOk) {
-							for (uint256 j = 0; j < m && budget != 0; j++) {
-								uint256 live = _quoteLiveSeconds(q, starts[j], ends[j], budget);
-								if (live != 0) {
-									segs[n++] = IndexSegment(live, prices[j]);
-									budget = live < budget ? budget - live : 0;
-								}
-							}
-						}
+			} catch {
+				_probeGas(g);
+			}
+			if (!batchOk) {
+				for (uint256 j = 0; j < m && budget != 0; j++) {
+					uint256 live = _quoteLiveSeconds(q, starts[j], ends[j], budget);
+					if (live != 0) {
+						segs[n++] = IndexSegment(live, prices[j]);
+						budget = live < budget ? budget - live : 0;
 					}
 				}
 			}
