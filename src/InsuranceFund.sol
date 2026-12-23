@@ -327,6 +327,14 @@ contract InsuranceFund is IInsuranceFund, IBudgetedSender, HandoverOwnable, Reen
         return _totalPaid;
     }
 
+    function transferOwnership(address newOwner) public override {
+        _checkOwner();
+        if (newOwner != address(0) && newOwner != owner()) {
+            require(!_authorized.contains(newOwner) && !_routers[newOwner], "IF: new owner has role");
+        }
+        super.transferOwnership(newOwner);
+    }
+
     function _requireHandoverReady() internal view override {
         address currentOwner = owner();
         require(!_authorized.contains(currentOwner) && !_routers[currentOwner], "IF: owner has role");

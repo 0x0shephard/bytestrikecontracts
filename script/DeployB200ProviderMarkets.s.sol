@@ -22,6 +22,9 @@ interface IMintableToken is IERC20 {
     function mint(address to, uint256 amount) external;
 }
 
+/// @dev NOTE (R4-S-8): The hardcoded Sepolia constants below point at an older Sepolia deployment whose
+///      CuOracle predates 3-arg `commitPrice`. Before running against a fresh Sepolia stack, redeploy
+///      with current `DeploySepoliaH100` and update these constants from the refreshed `deployments/sepolia.json`.
 abstract contract B200ProviderBase is Script {
     address constant CU_ORACLE = 0x97f557594bA32e51c0eA215B1886111F24E957af;
     address constant REGISTRY = 0x236b75D39203506ee3180Ef2E1c7460a188C43c6;
@@ -215,7 +218,7 @@ contract SeedB200ProviderMarkets is B200ProviderBase {
             CuOracle(CU_ORACLE).updatePrices(assetId, specs[i].priceX18, _nonce(nonceBase, marketId, assetId));
             console.log("Revealed:", specs[i].name);
             if (MarketRegistry(REGISTRY).getMarket(marketId).vamm == address(0)) {
-                string memory p = string.concat(".\"", vm.toString(i), "\"");
+                string memory p = string.concat("$['", vm.toString(i), "']");
                 address adapter = vm.parseJsonAddress(b200Json, string.concat(p, ".adapter"));
                 address vammProxy = vm.parseJsonAddress(b200Json, string.concat(p, ".vamm"));
                 IndexWiring.requireListable(adapter, REGISTRY);

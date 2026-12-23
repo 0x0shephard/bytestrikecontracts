@@ -55,9 +55,9 @@ interface ICuOracleFreshness {
  * to pin the anchor near a stale price for the whole window. So in a window the accepted anchor publisher
  * may suspend a publisher (suspendPublisher; suspend only, never grant): the suspension lasts until the
  * window ends, its price bounds the anchor publisher in no way (neither as the last price nor for the
- * half-band rule), and it cannot commit or reveal only while the
- * asset's price is the anchor publisher's and younger than handoverPriceBound() (see publisherSuspended),
- * a bound that leaves it time to publish before any market's index goes stale. This gives a hostile anchor
+ * half-band rule), and it cannot commit or reveal while the anchor publisher has revealed in the open
+ * window (whether published or superseded) with a commit timestamp younger than handoverPriceBound()
+ * (see publisherSuspended), a bound that leaves it time to publish before any market's index goes stale. This gives a hostile anchor
  * publisher nothing new: suspending a publisher only puts it where it already was with a silent or
  * colluding publisher, bounded by the band, the step interval and maxHandoverDriftBps.
  * A real move beyond the band is therefore followed in steps of maxPriceMoveBps per interval (the index
@@ -246,8 +246,8 @@ contract CuOracle is HandoverOwnable {
     ///         counts while that window is still open, so it ends with the window, and a later window starts
     ///         with no publisher suspended.
     mapping(address => uint256) public suspendedInWindow;
-    /// @dev Whether the asset's current price was revealed from the anchor publisher's handover slot
-    mapping(bytes32 => bool) internal _priceFromAnchorSlot;
+    /// @dev Handover window in which the anchor publisher last revealed for `_assetId` (published or superseded).
+    mapping(bytes32 => uint256) internal _lastAnchorRevealWindow;
     /// @dev The last price revealed by anyone not suspended in the open window when revealing, and who
     ///      revealed it
     struct ReferencePrice {
@@ -310,8 +310,8 @@ contract CuOracle is HandoverOwnable {
     ///         re-reveal a stale price within HANDOVER_PUBLISHER_PRICE_TTL and, through the half-band rule,
     ///         keep the anchor publisher from following a real move for the whole window. A suspended
     ///         publisher's price no longer bounds the anchor publisher, and it cannot commit or reveal an
-    ///         asset only while the asset's price is the anchor publisher's and younger than
-    ///         handoverPriceBound() (publisherSuspended). Suspension
+    ///         asset while the anchor publisher has revealed in the open window (published or superseded)
+    ///         with a commit timestamp younger than handoverPriceBound() (publisherSuspended). Suspension
     ///         grants nothing: the anchor publisher stays bounded by the band, the step interval and
     ///         maxHandoverDriftBps, its worst case with a silent or colluding publisher. It cannot be lifted
     ///         by anyone (the suspended publisher included) and ends with the window; outside a window the
@@ -333,20 +333,22 @@ contract CuOracle is HandoverOwnable {
     }
 
     /// @notice Whether `account` is kept from committing and revealing `_assetId`: suspended in the open
-    ///         window, while the asset's current price was revealed from the anchor publisher's slot and its
-    ///         stamp (lastUpdatedAt, the commit time) is younger than handoverPriceBound(). The lockout runs
-    ///         on the freshness clock the adapters read, not on when the anchor publisher last revealed:
-    ///         as soon as the price is handoverPriceBound() old (or another publisher's), the suspended
-    ///         publisher may commit and reveal within the band again, but its price still does not bound the
-    ///         anchor publisher: an anchor publisher reveal is checked against `_referencePrices`
-    ///         (overwritten by every non-suspended revealer, including the anchor) only when that writer
-    ///         currently holds `allowedRoles` and is not suspended, as well as against the anchor, and the
-    ///         half-band rule ignores a publisher that is suspended or lacks `allowedRoles`
-    ///         (_checkHandoverAnchorStep). The anchor publisher cannot land a price already older than that bound
-    ///         in a window (updatePrices), so it cannot hold the lockout with pre-aged prices.
+    ///         window, while the anchor publisher has revealed in this window (whether published or
+    ///         superseded) and `_lastAnchorCommitTime[_assetId]` is younger than handoverPriceBound().
+    ///         Because `_lastAnchorCommitTime[_assetId] <= latestPrices[_assetId].lastUpdatedAt`, the
+    ///         lockout never outlives the freshness clock the adapters read: as soon as the anchor's
+    ///         latest commit timestamp is handoverPriceBound() old, the suspended publisher may commit
+    ///         and reveal within the band again, but its price still does not bound the anchor publisher:
+    ///         an anchor publisher reveal is checked against `_referencePrices` (overwritten by every
+    ///         non-suspended revealer, including the anchor) only when that writer currently holds
+    ///         `allowedRoles` and is not suspended, as well as against the anchor, and the half-band rule
+    ///         ignores a publisher that is suspended or lacks `allowedRoles` (_checkHandoverAnchorStep).
+    ///         The anchor publisher cannot land a price already older than that bound in a window
+    ///         (updatePrices), so it cannot hold the lockout with pre-aged prices.
     function publisherSuspended(address account, bytes32 _assetId) public view returns (bool) {
-        return _suspendedInWindow(account) && _priceFromAnchorSlot[_assetId]
-            && block.timestamp < latestPrices[_assetId].lastUpdatedAt + handoverPriceBound();
+        uint256 stamp = _lastAnchorCommitTime[_assetId];
+        return _suspendedInWindow(account) && _lastAnchorRevealWindow[_assetId] == handoverWindow && stamp != 0
+            && block.timestamp < stamp + handoverPriceBound();
     }
 
     /// @notice How old a price the anchor publisher reveals in a handover window may be when it lands, and
@@ -561,6 +563,7 @@ contract CuOracle is HandoverOwnable {
             else anchorMoved = _tryHandoverAnchorStep(_assetId, _price);
             delete _anchorCommits[_assetId].commit;
             delete _anchorCommits[_assetId].committedAt;
+            _lastAnchorRevealWindow[_assetId] = handoverWindow;
             if (commitTime > _lastAnchorCommitTime[_assetId]) _lastAnchorCommitTime[_assetId] = commitTime;
         } else {
             if (publish) {
@@ -593,7 +596,6 @@ contract CuOracle is HandoverOwnable {
         // the new one becomes visible.
         _notifyPublish(_assetId);
         _recordPriceUpdate(_assetId, _price, commitTime);
-        _priceFromAnchorSlot[_assetId] = anchorSlot;
         if (!_suspendedInWindow(msg.sender)) _referencePrices[_assetId] = ReferencePrice(_price, msg.sender);
 
         latestPrices[_assetId] = PriceData({
@@ -823,7 +825,9 @@ contract CuOracle is HandoverOwnable {
         delete ownerAnchorPrices[_assetId];
         delete _lastPublisherPrices[_assetId];
         delete _anchorCommits[_assetId];
-        delete _priceFromAnchorSlot[_assetId];
+        delete _lastAnchorRevealWindow[_assetId];
+        delete _lastAnchorCommitTime[_assetId];
+        delete _lastPublisherCommitTime[_assetId];
         delete _referencePrices[_assetId];
         _priceUpdatesFrom[_assetId] = _priceUpdates[_assetId].length;
 

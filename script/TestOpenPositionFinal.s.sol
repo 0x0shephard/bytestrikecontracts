@@ -13,7 +13,7 @@ import {SeedLimits} from "./SeedLimits.sol";
 
 /**
  * @title TestOpenPositionFinal
- * @notice Deposit USDC and test opening a long position on ETH-PERP-V2
+ * @notice DEPRECATED (legacy Sepolia test script targeting retired deployment addresses; do not run on live deployments).
  */
 contract TestOpenPositionFinal is Script {
     address constant CLEARING_HOUSE = 0x0BE85ed0948779a01efFB6b017ae87A4E9EB7FD6;

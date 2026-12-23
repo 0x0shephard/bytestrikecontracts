@@ -743,6 +743,21 @@ abstract contract CutoverBase is Script {
         require(routerFound, "FEE_ROUTER is not a market router");
         require(fundFound, "INSURANCE_FUND is not a market fund");
         // S-1: validate optional retired/standby routers and insurance funds belong to this ClearingHouse
+        if (c.extraFeeRouters.length == 0) {
+            console.log(
+                "WARNING: EXTRA_FEE_ROUTERS is empty; any retired/standby FeeRouter not listed on a market will not be cut over or verified."
+            );
+        }
+        if (c.extraInsuranceFunds.length == 0) {
+            console.log(
+                "WARNING: EXTRA_INSURANCE_FUNDS is empty; any retired/standby InsuranceFund not listed on a market will not be cut over or verified."
+            );
+        }
+        if (c.oldLiquidator == address(0) && c.oldLiquidators.length == 0) {
+            console.log(
+                "WARNING: OLD_LIQUIDATOR and OLD_LIQUIDATORS are empty; pre-upgrade liquidators not in roster will not be checked."
+            );
+        }
         for (uint256 i = 0; i < c.extraFeeRouters.length; i++) {
             _requireCode(c.extraFeeRouters[i], "EXTRA_FEE_ROUTERS");
             require(

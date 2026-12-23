@@ -100,6 +100,13 @@ abstract contract AdminHandoverRules is AccessControlDefaultAdminRules {
         }
     }
 
+    /// @notice Renounces `role` for `account`. Refused while a default admin handover is frozen if
+    ///         doing so would leave no emergency role holder (`_hasEmergencyRoleHolder()`).
+    function renounceRole(bytes32 role, address account) public virtual override {
+        super.renounceRole(role, account);
+        if (_adminHandoverFrozen() && !_hasEmergencyRoleHolder()) revert AdminHandoverPending();
+    }
+
     /// @dev DEFAULT_ADMIN_ROLE does not pass while a default admin transfer is pending or cooling down
     function _checkRole(bytes32 role, address account) internal view virtual override {
         if (role == DEFAULT_ADMIN_ROLE && _adminHandoverFrozen()) revert AdminHandoverPending();

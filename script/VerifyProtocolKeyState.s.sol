@@ -45,7 +45,9 @@ interface IVerifyClearingHouse is IVerifyOwnable {
 /// @dev Required env: OLD_ADMIN, MAIN_ADMIN_MULTISIG, ORACLE_ADMIN_MULTISIG, CLEARING_HOUSE, MARKET_REGISTRY,
 ///      COLLATERAL_VAULT, FEE_ROUTER, INSURANCE_FUND, CU_ORACLE (zero when no market reads a CuOracle),
 ///      COLLATERAL_ORACLE. No address has a default, and the set must agree with itself and with the
-///      registry's markets (CutoverBase.requireConsistent). Markets are read from
+///      registry's markets (CutoverBase.requireConsistent). Pass EXTRA_FEE_ROUTERS and
+///      EXTRA_INSURANCE_FUNDS (comma-separated) for any retired/standby routers or funds bound to
+///      CLEARING_HOUSE that are no longer referenced by an active market. Markets are read from
 ///      MarketRegistry.marketIds and resolved as in MultisigKeyCutover (CutoverBase.cutoverTargets;
 ///      MARKET_IDS and OWNERLESS_ORACLES are optional as there). Asserts ClearingHouse and every
 ///      market's vAMM, fee router and insurance fund are owned by MAIN_ADMIN_MULTISIG, every CuOracle,

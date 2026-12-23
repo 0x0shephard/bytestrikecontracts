@@ -6,6 +6,7 @@ import "../src/ClearingHouse.sol";
 import {ChainGuard} from "./ChainGuard.sol";
 import {SeedLimits} from "./SeedLimits.sol";
 
+/// @notice DEPRECATED (legacy Sepolia diagnostic script targeting retired deployment addresses; do not run on live deployments).
 contract TestOpenPositionTrace is Script {
     address constant CLEARING_HOUSE = 0x18F863b1b0A3Eca6B2235dc1957291E357f490B0;
     bytes32 constant HYPERSCALERS = 0xf4aa47cc83b0d01511ca8025a996421dda6fbab1764466da4b0de6408d3db2e2;

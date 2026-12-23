@@ -10,6 +10,7 @@ import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {ChainGuard} from "./ChainGuard.sol";
 import {SeedLimits} from "./SeedLimits.sol";
 
+/// @notice DEPRECATED (legacy Sepolia test script targeting retired deployment addresses; do not run on live deployments).
 contract TestOpenPositionSimple is Script {
     address constant CLEARING_HOUSE = 0x0BE85ed0948779a01efFB6b017ae87A4E9EB7FD6;
     address constant COLLATERAL_VAULT = 0xfe2c9c2A1f0c700d88C78dCBc2E7bD1a8BB30DF0;

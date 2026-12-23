@@ -43,6 +43,10 @@ interface IFeeRouter {
     /// @notice Emitted when deferred fund debt is explicitly settled by the owner via `settleOwed`.
     event FundOwedSettled(uint256 toInsuranceFund, uint256 routerLoss);
 
+    /// @notice Emitted when deferred treasury reserves (`tradePool`/`liqPool` above `totalOwed()`) are
+    ///         released by `settleOwed` or trimmed by an active-owner `withdrawTreasury` call.
+    event DeferredTreasuryReleased(uint256 amount);
+
     // ========= Views =========
 
     /// @notice The ERC20 this router splits and withdraws; it cannot route any other token.

@@ -10,7 +10,7 @@ import {ChainGuard} from "./ChainGuard.sol";
 
 /**
  * @title TestMarketAccess
- * @notice Test script to diagnose why HyperScalers and non-HyperScalers markets aren't accessible
+ * @notice DEPRECATED (legacy Sepolia diagnostic script targeting retired deployment addresses; do not run on live deployments).
  */
 contract TestMarketAccess is Script {
     // Contracts

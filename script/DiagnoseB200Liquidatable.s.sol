@@ -14,8 +14,7 @@ interface IPriceOracleView {
     function getPrice() external view returns (uint256);
 }
 
-/// @notice Read-only Sepolia diagnostic for B200 markets whose longs can revert
-///         with ImmediatelyLiquidatable due to mark/oracle divergence.
+/// @notice DEPRECATED (legacy Sepolia diagnostic targeting retired deployment addresses; read-only).
 /// @dev Run without --broadcast:
 ///      forge script script/DiagnoseB200Liquidatable.s.sol:DiagnoseB200Liquidatable --rpc-url "$SEPOLIA_RPC_URL"
 contract DiagnoseB200Liquidatable is Script {

@@ -15,6 +15,7 @@ import {FeeRouter} from "../src/FeeRouter.sol";
 import {vAMM} from "../src/vAMM.sol";
 import {ICollateralVault} from "../src/Interfaces/ICollateralVault.sol";
 import {IMarketRegistry} from "../src/Interfaces/IMarketRegistry.sol";
+import {IOracle} from "../src/Interfaces/IOracle.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {ERC1967Proxy} from "@openzeppelin/contracts/proxy/ERC1967/ERC1967Proxy.sol";
 import {SeedLimits} from "./SeedLimits.sol";
@@ -128,12 +129,14 @@ contract SetupH100Live is Script {
         insuranceFund.setFeeRouter(address(feeRouter), true);
         console.log("FeeRouter deployed:", address(feeRouter));
 
-        // ── 7. Deploy new vAMM proxy for H100-PERP-LIVE ──────────────────────
+        // ── 7. Deploy new vAMM proxy for H100-PERP-LIVE (R4-S-5: live index price) ──
+        uint256 livePriceX18 = IOracle(H100_ADAPTER).getPrice();
+        require(livePriceX18 > 0, "H100_ADAPTER price=0");
         bytes memory vammInit = abi.encodeWithSelector(
             vAMM.initialize.selector,
             CH,
             H100_ADAPTER,
-            INITIAL_PRICE,
+            livePriceX18,
             INITIAL_BASE_RESERVE,
             LIQUIDITY,
             0, // vAMM fee is fixed at 0; the trading fee is the market fee (FEE_BPS)

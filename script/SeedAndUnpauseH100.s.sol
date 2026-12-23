@@ -23,8 +23,8 @@ import {ChainGuard} from "./ChainGuard.sol";
 ///
 /// @dev The market is listed unpaused, so it is open from the price reveal. The seed trades run with
 ///      the trader allowlist enforced and only the seed wallets listed (nobody else trades yet), and
-///      with slippage limits a few bps from the expected fill (SeedLimits). Enforcement is switched
-///      back off at the end if it was off before.
+///      with slippage limits a few bps from the expected fill (SeedLimits). Set KEEP_ALLOWLIST_ENFORCED=true
+///      to keep the allowlist enforced after seeding (defaults to false, opening public trading).
 ///
 /// @dev Sepolia only (ChainGuard): it acts on the addresses in deployments/sepolia.json.
 /// @dev Sign as the deployer (oracle owner, ClearingHouse owner; unpauses market) via `--account <keystore-name>`.
@@ -93,7 +93,7 @@ contract SeedAndUnpauseH100 is Script {
         console.log("");
 
         ClearingHouse ch = ClearingHouse(payable(chAddr));
-        bool allowlistWasEnforced = ch.allowlistEnforced();
+        bool keepAllowlist = vm.envOr("KEEP_ALLOWLIST_ENFORCED", false);
 
         // ── Step 0: only the seed wallets may deposit or open until both seeds land ──
         ChainGuard.requireChain(ChainGuard.SEPOLIA);
@@ -102,14 +102,17 @@ contract SeedAndUnpauseH100 is Script {
         seeds[0] = seedLong;
         seeds[1] = seedShort;
         ch.setAllowedTraders(seeds, true);
-        if (!allowlistWasEnforced) ch.setAllowlistEnforced(true);
+        if (!ch.allowlistEnforced()) ch.setAllowlistEnforced(true);
         vm.stopBroadcast();
         console.log("Step 0: trader allowlist enforced with the seed wallets listed");
 
-        // ── Step 1: deployer reveals oracle price, then lists market & sets risk params (L-14) ──
+        // ── Step 1: deployer reveals oracle price (skipped on rerun if already at target), then lists market & sets risk params (L-14) ──
         ChainGuard.requireChain(ChainGuard.SEPOLIA);
         vm.startBroadcast();
-        CuOracle(cuOracle).updatePrices(H100_ASSET_ID, INITIAL_PRICE_X18, nonce);
+        CuOracle.PriceData memory curPrice = CuOracle(cuOracle).getLatestPrice(H100_ASSET_ID);
+        if (curPrice.lastUpdatedAt == 0 || curPrice.price != INITIAL_PRICE_X18) {
+            CuOracle(cuOracle).updatePrices(H100_ASSET_ID, INITIAL_PRICE_X18, nonce);
+        }
         if (MarketRegistry(registryAddr).getMarket(H100_PERP).vamm == address(0)) {
             IndexWiring.requireListable(h100Adapter, registryAddr);
             MarketRegistry(registryAddr).addMarket(IMarketRegistry.AddMarketConfig({
@@ -176,9 +179,9 @@ contract SeedAndUnpauseH100 is Script {
         if (MarketRegistry(registryAddr).isPaused(H100_PERP)) {
             MarketRegistry(registryAddr).pauseMarket(H100_PERP, false);
         }
-        if (!allowlistWasEnforced) ch.setAllowlistEnforced(false);
+        if (!keepAllowlist && ch.allowlistEnforced()) ch.setAllowlistEnforced(false);
         vm.stopBroadcast();
-        console.log("Step 4: H100-PERP open for public trading");
+        console.log("Step 4: H100-PERP ready; allowlistEnforced:", ch.allowlistEnforced());
 
         console.log("");
         console.log("============================================");

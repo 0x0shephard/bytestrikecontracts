@@ -70,6 +70,8 @@ interface IAcceptClearingHouse {
 /// Optional env:
 /// - MARKET_IDS: if set, must name exactly the registry's markets
 /// - OWNERLESS_ORACLES: as in MultisigKeyCutover
+/// - EXTRA_FEE_ROUTERS: comma-separated retired/standby FeeRouter addresses bound to CLEARING_HOUSE
+/// - EXTRA_INSURANCE_FUNDS: comma-separated retired/standby InsuranceFund addresses bound to CLEARING_HOUSE
 /// - EXPECT_PARAMS (default false): when true, every router's splits must equal EXPECT_TRADE_TO_FUND_BPS /
 ///   EXPECT_LIQ_TO_FUND_BPS and every CuOracle's parameters EXPECT_CU_MAX_PRICE_MOVE_BPS,
 ///   EXPECT_CU_MIN_TIME_INTERVAL, EXPECT_CU_MIN_COMMIT_REVEAL_DELAY and EXPECT_CU_MAX_COMMIT_AGE (and, when

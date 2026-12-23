@@ -15,7 +15,7 @@ interface IVAMM {
 }
 
 /// @title CheckMarketPrices
-/// @notice Verify Oracle and vAMM prices match
+/// @notice DEPRECATED (legacy Sepolia diagnostic targeting retired deployment addresses; do not run on live deployments).
 contract CheckMarketPrices is Script {
     
     function run() external view {

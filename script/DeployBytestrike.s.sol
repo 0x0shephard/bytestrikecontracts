@@ -14,6 +14,7 @@ import {ClearingHouseLogic} from "../src/ClearingHouseLogic.sol";
 import {ClearingHouseFunding} from "../src/ClearingHouseFunding.sol";
 import {ICollateralVault} from "../src/Interfaces/ICollateralVault.sol";
 import {IMarketRegistry} from "../src/Interfaces/IMarketRegistry.sol";
+import {IOracle} from "../src/Interfaces/IOracle.sol";
 import {ERC1967Proxy} from "@openzeppelin/contracts/proxy/ERC1967/ERC1967Proxy.sol";
 
 /// @title DeployBytestrike
@@ -136,13 +137,15 @@ contract DeployBytestrike is Script, DeployConfig {
         vammImplementation = new vAMM();
         console.log("vAMM implementation deployed at:", address(vammImplementation));
 
-        // Prepare initialization data (S-6: vAMM uses a listable IOracle/IOracleHistory index adapter,
-        // NOT the collateral Oracle)
+        // Prepare initialization data (S-6 / R4-S-5: vAMM uses a listable IOracle/IOracleHistory index
+        // adapter initialized at the adapter's live index price so addMarket sees <= 5% mark/index gap)
+        uint256 initialPriceX18 = IOracle(indexOracle).getPrice();
+        require(initialPriceX18 > 0, "INDEX_ORACLE price=0");
         bytes memory initData = abi.encodeWithSelector(
             vAMM.initialize.selector,
             address(clearingHouse),
             indexOracle,
-            vammParams.initialPriceX18,
+            initialPriceX18,
             vammParams.initialBaseReserve,
             vammParams.liquidity,
             0, // vAMM fee is fixed at 0; the trading fee is the market fee
@@ -161,7 +164,7 @@ contract DeployBytestrike is Script, DeployConfig {
         vammProxied = vAMM(address(vammProxy));
         vammProxied.setRegistry(address(marketRegistry));
         console.log("vAMM initialized with:");
-        console.log("  - Initial price: 3000 ETH/USD");
+        console.log("  - Initial price (1e18):", initialPriceX18);
         console.log("  - Base reserve: 1000 ETH");
         console.log("  - vAMM fee: 0 (trading fee is the market fee)");
 
@@ -187,7 +190,7 @@ contract DeployBytestrike is Script, DeployConfig {
         console.log("  Pause Guardian:   ", config.pauseGuardian);
         console.log("\n IMPORTANT POST-DEPLOYMENT STEPS:");
         console.log("1. Register collateral tokens in CollateralVault");
-        console.log("2. Set risk params on the ClearingHouse and add markets to MarketRegistry");
+        console.log("2. Add markets to MarketRegistry (addMarket), then set risk params and liquidation price band on ClearingHouse");
         console.log("3. WARNING: No liquidator is whitelisted yet; call setWhitelistedLiquidator or run MultisigKeyCutover");
         console.log("4. Hand admin authority to the multisigs (MultisigKeyCutover)");
         console.log("========================================\n");

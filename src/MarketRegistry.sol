@@ -153,7 +153,7 @@ contract MarketRegistry is IMarketRegistry, IIndexPublishListener, AdminHandover
 
     function renounceRole(bytes32 role, address account)
         public
-        override(AccessControl, AccessControlDefaultAdminRules, IAccessControl)
+        override(AccessControl, AdminHandoverRules, IAccessControl)
     {
         super.renounceRole(role, account);
     }
@@ -184,7 +184,7 @@ contract MarketRegistry is IMarketRegistry, IIndexPublishListener, AdminHandover
     }
 
     function _hasEmergencyRoleHolder() internal view override returns (bool) {
-        return getRoleMemberCount(PAUSE_GUARDIAN_ROLE) != 0;
+        return getRoleMemberCount(PAUSE_GUARDIAN_ROLE) != 0 && getRoleMemberCount(MARKET_ADMIN_ROLE) != 0;
     }
 
     function _setRoleAdmin(bytes32 role, bytes32 adminRole) internal override(AccessControl, AccessControlDefaultAdminRules) {

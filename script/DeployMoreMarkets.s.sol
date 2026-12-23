@@ -15,19 +15,19 @@ import {ChainGuard} from "./ChainGuard.sol";
 import {IndexWiring} from "./IndexWiring.sol";
 
 /// @title DeployMoreMarkets
-/// @notice Batch-deploys the additional GPU-compute perpetual markets on top of the
-///         existing Sepolia ByteStrike protocol. For each market it:
-///           1. Registers a fresh asset in the shared CuOracle.
+/// @notice Phase A: batch-deploys additional GPU-compute perpetual markets on top of an existing
+///         Sepolia ByteStrike protocol. For each market it:
+///           1. Checks CuOracle.maxPriceMoveBps <= liqPenaltyBps and registers the asset in CuOracle.
 ///           2. Deploys a per-market CuOracleAdapter.
-///           3. Deploys a per-market vAMM ERC1967 proxy (reusing the shared impl).
-///           4. Calls MarketRegistry.addMarket — which leaves the market UNPAUSED.
-///           5. Calls registry.pauseMarket(id, true) to close the front-running
-///              window until the seed long+short land in Phase B (audit M-12).
-///           6. Calls ClearingHouse.setRiskParams (audit L-05 — mmrBps > 0).
-///           7. Commits the index price via CuOracle (audit I-12 — derived nonce
-///              from a single unpredictable NONCE_BASE env var).
-///         Writes per-market addresses + nonces to `deployments/sepolia-batch.json`
-///         for the seed/unpause script to consume.
+///           3. Deploys a per-market vAMM ERC1967 proxy (reusing the shared impl) and wires its registry.
+///           4. Commits the initial index price via CuOracle (audit I-12 — derived nonce from NONCE_BASE).
+///         Market listing (`MarketRegistry.addMarket`), pausing (`pauseMarket`), risk parameter setup
+///         (`ClearingHouse.setRiskParams`), and paired seeding run in Phase B (`SeedMoreMarkets`)
+///         immediately after `CuOracle.updatePrices` reveals each price so `addMarket` sees a live index.
+///         Writes per-market addresses + nonces to `deployments/sepolia-batch.json`.
+/// @dev NOTE (R4-S-8): The hardcoded Sepolia constants below point at an older Sepolia deployment whose
+///      CuOracle predates 3-arg `commitPrice`. Before running against a fresh Sepolia stack, redeploy
+///      with current `DeploySepoliaH100` and update these constants from the refreshed `deployments/sepolia.json`.
 contract DeployMoreMarkets is Script {
 
     // ========= Existing Sepolia deployment (sepolia.json) =========
@@ -64,17 +64,20 @@ contract DeployMoreMarkets is Script {
         uint256 penaltyCap;    // 1e18 USD
     }
 
+    struct Deployed {
+        bytes32 marketId;
+        bytes32 assetId;
+        bytes32 nonce;
+        address adapter;
+        address vammProxy;
+    }
+
     function run() external {
         ChainGuard.requireChain(ChainGuard.SEPOLIA);
         bytes32 nonceBase  = vm.envBytes32("NONCE_BASE");
 
         Spec[] memory s = _buildSpecs();
-
-        bytes32[] memory marketIds = new bytes32[](s.length);
-        bytes32[] memory assetIds  = new bytes32[](s.length);
-        bytes32[] memory nonces    = new bytes32[](s.length);
-        address[] memory adapters  = new address[](s.length);
-        address[] memory vammProxies = new address[](s.length);
+        Deployed[] memory d = new Deployed[](s.length);
 
         console.log("============================================");
         console.log(" Batch deploy: ", s.length, "markets");
@@ -84,42 +87,32 @@ contract DeployMoreMarkets is Script {
         vm.startBroadcast();
 
         for (uint256 i = 0; i < s.length; i++) {
-            (marketIds[i], assetIds[i], nonces[i], adapters[i], vammProxies[i]) =
-                _deployOne(s[i], nonceBase);
+            d[i] = _deployOne(s[i], nonceBase);
         }
 
         vm.stopBroadcast();
 
-        _writeArtifacts(s, marketIds, assetIds, nonces, adapters, vammProxies);
+        _writeArtifacts(s, d);
     }
 
-    function _deployOne(Spec memory s, bytes32 nonceBase)
-        internal
-        returns (
-            bytes32 marketId,
-            bytes32 assetId,
-            bytes32 nonce,
-            address adapter,
-            address vammProxy
-        )
-    {
-        marketId = keccak256(bytes(s.name));
-        assetId  = keccak256(bytes(s.assetSymbol));
-        nonce    = keccak256(abi.encode(nonceBase, assetId));
+    function _deployOne(Spec memory s, bytes32 nonceBase) internal returns (Deployed memory d) {
+        d.marketId = keccak256(bytes(s.name));
+        d.assetId  = keccak256(bytes(s.assetSymbol));
+        d.nonce    = keccak256(abi.encode(nonceBase, d.assetId));
 
         // 1. CuOracle: enforce S-8 price-move <= liquidation penalty, then register asset.
         require(CuOracle(CU_ORACLE).maxPriceMoveBps() <= s.liqPenaltyBps, "CuOracle maxPriceMoveBps exceeds liqPenaltyBps");
-        CuOracle(CU_ORACLE).registerAsset(assetId);
+        CuOracle(CU_ORACLE).registerAsset(d.assetId);
 
         // 2. Per-market CuOracleAdapter.
-        adapter = address(new CuOracleAdapter(CU_ORACLE, assetId, CU_ORACLE_MAX_AGE));
+        d.adapter = address(new CuOracleAdapter(CU_ORACLE, d.assetId, CU_ORACLE_MAX_AGE));
 
         // 3. Per-market vAMM (UUPS proxy reusing shared impl).
         bytes memory init = abi.encodeCall(
             vAMM.initialize,
             (
                 CH,
-                adapter,
+                d.adapter,
                 s.priceX18,
                 INITIAL_BASE_RESERVE,
                 LIQUIDITY,
@@ -128,29 +121,22 @@ contract DeployMoreMarkets is Script {
                 K_FUNDING_X18
             )
         );
-        vammProxy = address(new ERC1967Proxy(VAMM_IMPL, init));
+        d.vammProxy = address(new ERC1967Proxy(VAMM_IMPL, init));
 
         // 4. Wire vAMM to registry so SeedMoreMarkets can list + pause after reveal (L-14).
-        vAMM(vammProxy).setRegistry(REGISTRY);
+        vAMM(d.vammProxy).setRegistry(REGISTRY);
 
         // 5. Commit oracle price with derived per-market nonce; listing & risk params run in
         //    SeedMoreMarkets right after updatePrices reveal so addMarket sees a live index price.
-        bytes32 commitment = keccak256(abi.encodePacked(s.priceX18, nonce));
-        CuOracle(CU_ORACLE).commitPrice(assetId, commitment, block.timestamp + 15 minutes);
+        bytes32 commitment = keccak256(abi.encodePacked(s.priceX18, d.nonce));
+        CuOracle(CU_ORACLE).commitPrice(d.assetId, commitment, block.timestamp + 15 minutes);
 
         console.log(s.name);
-        console.log("  vAMM:    ", vammProxy);
-        console.log("  Adapter: ", adapter);
+        console.log("  vAMM:    ", d.vammProxy);
+        console.log("  Adapter: ", d.adapter);
     }
 
-    function _writeArtifacts(
-        Spec[] memory s,
-        bytes32[] memory marketIds,
-        bytes32[] memory assetIds,
-        bytes32[] memory nonces,
-        address[] memory adapters,
-        address[] memory vamms
-    ) internal {
+    function _writeArtifacts(Spec[] memory s, Deployed[] memory d) internal {
         string memory key = "batch";
         string memory all;
 
@@ -158,16 +144,16 @@ contract DeployMoreMarkets is Script {
             string memory inner = string(abi.encodePacked("m", vm.toString(i)));
             vm.serializeString(inner, "name", s[i].name);
             vm.serializeString(inner, "assetSymbol", s[i].assetSymbol);
-            vm.serializeBytes32(inner, "marketId", marketIds[i]);
-            vm.serializeBytes32(inner, "assetId", assetIds[i]);
-            vm.serializeBytes32(inner, "nonce", nonces[i]);
+            vm.serializeBytes32(inner, "marketId", d[i].marketId);
+            vm.serializeBytes32(inner, "assetId", d[i].assetId);
+            vm.serializeBytes32(inner, "nonce", d[i].nonce);
             vm.serializeUint(inner, "priceX18", s[i].priceX18);
             vm.serializeUint(inner, "imrBps", s[i].imrBps);
             vm.serializeUint(inner, "mmrBps", s[i].mmrBps);
             vm.serializeUint(inner, "liqPenaltyBps", s[i].liqPenaltyBps);
             vm.serializeUint(inner, "penaltyCap", s[i].penaltyCap);
-            vm.serializeAddress(inner, "adapter", adapters[i]);
-            string memory innerJson = vm.serializeAddress(inner, "vamm", vamms[i]);
+            vm.serializeAddress(inner, "adapter", d[i].adapter);
+            string memory innerJson = vm.serializeAddress(inner, "vamm", d[i].vammProxy);
             all = vm.serializeString(key, vm.toString(i), innerJson);
         }
         vm.writeJson(all, "./deployments/sepolia-batch.json");

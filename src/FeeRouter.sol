@@ -31,6 +31,8 @@ interface IRouterDependencies {
 contract FeeRouter is IFeeRouter, IBudgetedSender, HandoverOwnable {
 	using SafeERC20 for IERC20;
 
+	error UneconomicCatchUp();
+
 	uint256 public constant BPS_DENOMINATOR = 10_000;
 
 	address public immutable quoteToken;    // ERC20 this router handles
@@ -140,7 +142,21 @@ contract FeeRouter is IFeeRouter, IBudgetedSender, HandoverOwnable {
 			if (budget > availOtherPool) budget = availOtherPool;
 			uint256 loss;
 			bool budgetExhausted;
-			(toFund, loss, budgetExhausted) = BudgetedTransfer.sendWithinEx(token, insuranceFund, target, budget);
+			if (oldPool != 0) {
+				try this.sendCatchUp(target, budget, actualAmount) returns (
+					uint256 sent, uint256 spent, bool exh
+				) {
+					(toFund, loss, budgetExhausted) = (sent, spent, exh);
+				} catch (bytes memory err) {
+					if (err.length == 4 && bytes4(err) == UneconomicCatchUp.selector) {
+						budgetExhausted = true;
+					} else {
+						_bubble(err);
+					}
+				}
+			} else {
+				(toFund, loss, budgetExhausted) = BudgetedTransfer.sendWithinEx(token, insuranceFund, target, budget);
+			}
 
 			if (toFund == 0 && !budgetExhausted && target > 0 && budget > 0) {
 				// NothingDelivered (recipient-side fee consumed entire pull): keep prior owed/pool intact,
@@ -173,6 +189,20 @@ contract FeeRouter is IFeeRouter, IBudgetedSender, HandoverOwnable {
 
 		if (isLiq) emit LiquidationPenaltyRouted(actualAmount, toFund, toTreasury);
 		else emit TradeFeeRouted(actualAmount, toFund, toTreasury);
+	}
+
+	/// @dev Router-only self-call wrapping BudgetedTransfer.sendWithinEx for deferred-pool catch-up:
+	///      reverts UneconomicCatchUp (undoing the transfer so `_route` defers instead) when the transfer
+	///      surcharge drawn from the reserved pool exceeds `toFund` delivered to the insurance fund.
+	function sendCatchUp(uint256 target, uint256 budget, uint256 actualAmount)
+		external
+		returns (uint256 toFund, uint256 loss, bool budgetExhausted)
+	{
+		if (msg.sender != address(this)) revert BudgetedTransfer.NotSelf();
+		(toFund, loss, budgetExhausted) =
+			BudgetedTransfer.sendWithinEx(IERC20(quoteToken), insuranceFund, target, budget);
+		uint256 surcharge = loss > toFund ? loss - toFund : 0;
+		if (surcharge > actualAmount && surcharge - actualAmount > toFund) revert UneconomicCatchUp();
 	}
 
 	/// @inheritdoc IBudgetedSender
@@ -250,11 +280,14 @@ contract FeeRouter is IFeeRouter, IBudgetedSender, HandoverOwnable {
 		uint256 bal = BudgetedTransfer.tokenBalance(quoteToken, address(this));
 		(uint256 sent, uint256 loss,) = BudgetedTransfer.sendWithinEx(IERC20(quoteToken), insuranceFund, owed, bal);
 		require(sent == owed, "FR: settle short");
+		uint256 pooled = tradePool + liqPool;
+		uint256 released = pooled > loss ? pooled - loss : 0;
 		tradeFundOwed = 0;
 		liqFundOwed = 0;
 		tradePool = 0;
 		liqPool = 0;
 		emit FundOwedSettled(sent, loss);
+		if (released != 0) emit DeferredTreasuryReleased(released);
 	}
 
 	/// @inheritdoc IFeeRouter
@@ -265,17 +298,37 @@ contract FeeRouter is IFeeRouter, IBudgetedSender, HandoverOwnable {
 	}
 
 	/// @inheritdoc IFeeRouter
-	/// @dev Callable by `treasuryAdmin` or `_activeOwner()` (the owner cannot call during an active
-	///      ownership handover).
+	/// @dev Callable by `_activeOwner()` (down to `totalOwed()`, deterministically trimming deferred
+	///      treasury pools `tradePool` then `liqPool` and emitting `DeferredTreasuryReleased`) or by
+	///      `treasuryAdmin` (floored at `tradePool + liqPool`). If one address holds both active owner
+	///      and `treasuryAdmin`, the active-owner floor applies.
 	function withdrawTreasury(address to, uint256 amount) external override {
-		require(msg.sender == treasuryAdmin || msg.sender == _activeOwner(), "FR: not treasury admin");
+		bool isActiveOwner = msg.sender == _activeOwner();
+		require(isActiveOwner || msg.sender == treasuryAdmin, "FR: not treasury admin");
 		require(to != address(0), "FR: to=0");
 		require(amount > 0, "FR: amount=0");
 		IERC20(quoteToken).safeTransfer(to, amount);
-		require(
-			BudgetedTransfer.tokenBalance(quoteToken, address(this)) >= tradePool + liqPool,
-			"FR: owed to fund"
-		);
+		uint256 postBal = BudgetedTransfer.tokenBalance(quoteToken, address(this));
+		uint256 pools = tradePool + liqPool;
+		if (isActiveOwner) {
+			require(postBal >= totalOwed(), "FR: owed to fund");
+			if (postBal < pools) {
+				uint256 released = pools - postBal;
+				uint256 rem = released;
+				uint256 tradeExcess = tradePool > tradeFundOwed ? tradePool - tradeFundOwed : 0;
+				uint256 cutTrade = rem < tradeExcess ? rem : tradeExcess;
+				if (cutTrade != 0) {
+					tradePool -= cutTrade;
+					rem -= cutTrade;
+				}
+				if (rem != 0) {
+					liqPool -= rem;
+				}
+				emit DeferredTreasuryReleased(released);
+			}
+		} else {
+			require(postBal >= pools, "FR: owed to fund");
+		}
 		emit TreasuryWithdrawn(to, amount);
 	}
 
@@ -304,6 +357,14 @@ contract FeeRouter is IFeeRouter, IBudgetedSender, HandoverOwnable {
 		if (tradeBps > 0 || liqBps > 0) {
 			require(IInsuranceFund(fund).isRouter(address(this)), "FR: fund does not accept router");
 		}
+	}
+
+	function transferOwnership(address newOwner) public override {
+		_checkOwner();
+		if (newOwner != address(0) && newOwner != owner()) {
+			require(newOwner != treasuryAdmin, "FR: new owner is treasury admin");
+		}
+		super.transferOwnership(newOwner);
 	}
 
 	function _requireHandoverReady() internal view override {

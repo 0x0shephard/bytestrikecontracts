@@ -24,6 +24,9 @@ interface IMintableERC20 is IERC20 {
 
 /// @notice Phase A: repair/complete Sepolia market registration and recommit prices.
 /// @dev Run this first, wait at least one block, then run CompleteSepoliaMarketsSeed.
+/// @dev NOTE (R4-S-8): The hardcoded Sepolia constants below point at an older Sepolia deployment whose
+///      CuOracle predates 3-arg `commitPrice`. Before running against a fresh Sepolia stack, redeploy
+///      with current `DeploySepoliaH100` and update these constants from the refreshed `deployments/sepolia.json`.
 contract CompleteSepoliaMarkets is Script {
     address constant CU_ORACLE      = 0x97f557594bA32e51c0eA215B1886111F24E957af;
     address constant REGISTRY       = 0x236b75D39203506ee3180Ef2E1c7460a188C43c6;

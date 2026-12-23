@@ -36,7 +36,8 @@ import {SeedLimits} from "./SeedLimits.sol";
 ///
 /// Usage:
 ///      forge script script/SeedMarket.s.sol --rpc-url $RPC_URL --account <admin-keystore> --sender <admin> --broadcast
-///      (the admin wallet funds both seed wallets via vault.deposit onBehalfOf)
+///      (the admin wallet transfers USDC to both seed wallets, and each seed wallet approves the vault
+///       and deposits via ClearingHouse.deposit before opening its paired position)
 contract SeedMarket is Script {
 
     // =========== Configure before running ===========

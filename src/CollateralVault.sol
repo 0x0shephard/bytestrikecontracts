@@ -167,7 +167,7 @@ contract CollateralVault is ICollateralVault, IBudgetedSender, AdminHandoverRule
 
     function renounceRole(bytes32 role, address account)
         public
-        override(AccessControl, AccessControlDefaultAdminRules, IAccessControl)
+        override(AccessControl, AdminHandoverRules, IAccessControl)
     {
         super.renounceRole(role, account);
     }
@@ -289,7 +289,7 @@ contract CollateralVault is ICollateralVault, IBudgetedSender, AdminHandoverRule
     ///      lift it.
     function _storeConfig(CollateralConfig calldata cfg) internal returns (bool dp, bool wp) {
         CollateralConfig storage slot = collateralConfigs[cfg.token];
-        _validateConfig(slot, cfg);
+        _validateAndPreserveRecovery(slot, cfg);
         if (slot.token == address(0)) {
             registeredTokens.push(cfg.token);
             dp = cfg.depositPaused;
@@ -297,12 +297,6 @@ contract CollateralVault is ICollateralVault, IBudgetedSender, AdminHandoverRule
         } else {
             dp = slot.depositPaused;
             wp = slot.withdrawPaused;
-            if (
-                oracle != address(0)
-                    && keccak256(bytes(slot.oracleSymbol)) != keccak256(bytes(cfg.oracleSymbol))
-            ) {
-                _preserveRecovery(cfg.token, oracle, slot.oracleSymbol, oracle, cfg.oracleSymbol);
-            }
         }
         slot.token = cfg.token;
         slot.baseUnit = cfg.baseUnit;
@@ -763,9 +757,9 @@ contract CollateralVault is ICollateralVault, IBudgetedSender, AdminHandoverRule
         }
     }
 
-    /// @dev Validate collateral config parameters to prevent division-by-zero
-    /// and underflow in valuation helpers.
-    function _validateConfig(CollateralConfig storage existing, CollateralConfig calldata cfg) internal view {
+    /// @dev Validate collateral config parameters and preserve quote-oracle recovery state when
+    ///      changing an existing token's oracleSymbol.
+    function _validateAndPreserveRecovery(CollateralConfig storage existing, CollateralConfig calldata cfg) internal {
         require(cfg.baseUnit > 0, "CV: baseUnit zero");
         require(bytes(cfg.oracleSymbol).length > 0, "CV: oracle cannot price");
         // The unit every raw balance is read in: set from the token's decimals at first registration
@@ -779,11 +773,16 @@ contract CollateralVault is ICollateralVault, IBudgetedSender, AdminHandoverRule
         // A 100% haircut would value every balance at 0 and freeze positions quoted in the token
         require(cfg.haircutBps < BPS_DENOMINATOR, "CV: haircutBps exceeds max");
         require(cfg.liqIncentiveBps <= BPS_DENOMINATOR, "CV: liqIncentiveBps exceeds max");
-        if (
-            oracle != address(0)
-                && (registeredUnit == 0 || keccak256(bytes(existing.oracleSymbol)) != keccak256(bytes(cfg.oracleSymbol)))
-        ) {
-            _requirePrice(oracle, cfg.oracleSymbol);
+        address o = oracle;
+        if (o != address(0)) {
+            bool symChanged = registeredUnit != 0
+                && keccak256(bytes(existing.oracleSymbol)) != keccak256(bytes(cfg.oracleSymbol));
+            if (registeredUnit == 0 || symChanged) {
+                _requirePrice(o, cfg.oracleSymbol);
+                if (symChanged) {
+                    _preserveRecovery(cfg.token, o, existing.oracleSymbol, o, cfg.oracleSymbol);
+                }
+            }
         }
     }
 

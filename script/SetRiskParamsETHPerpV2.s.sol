@@ -8,7 +8,8 @@ import {ChainGuard} from "./ChainGuard.sol";
 
 /**
  * @title SetRiskParamsETHPerpV2
- * @notice Sets risk parameters for ETH-PERP-V2 market
+ * @notice DEPRECATED: legacy Sepolia maintenance script targeting an old ETH-PERP-V2 deployment.
+ *         Do not run against fresh deployments; use current deployment/cutover scripts instead.
  */
 contract SetRiskParamsETHPerpV2 is Script {
     address constant CLEARING_HOUSE = 0x0BE85ed0948779a01efFB6b017ae87A4E9EB7FD6;
@@ -20,7 +21,7 @@ contract SetRiskParamsETHPerpV2 is Script {
     uint256 constant LIQ_PENALTY_BPS = 250; // 2.5% Liquidation Penalty
     uint256 constant PENALTY_CAP = 1000 * 1e18; // $1000 cap in 1e18
     uint256 constant MAX_POSITION_SIZE = 0; // 0 = unlimited
-    uint256 constant MIN_POSITION_SIZE = 0; // 0 = no minimum
+    uint256 constant MIN_POSITION_SIZE = 1e15; // R4-S-11: nonzero dust-protection floor
 
     function run() external {
         ChainGuard.requireChain(ChainGuard.SEPOLIA);

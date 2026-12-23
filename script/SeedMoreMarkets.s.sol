@@ -26,6 +26,9 @@ import {ChainGuard} from "./ChainGuard.sol";
 ///        4. For each market: deployer.unpause -> seed_long opens long -> seed_short opens short.
 ///
 /// @dev Sign as the deployer via `--account <keystore-name>`. Required env: SEED_LONG_PK, SEED_SHORT_PK, NONCE_BASE
+/// @dev NOTE (R4-S-8): The hardcoded Sepolia constants below point at an older Sepolia deployment whose
+///      CuOracle predates 3-arg `commitPrice`. Before running against a fresh Sepolia stack, redeploy
+///      with current `DeploySepoliaH100` and update these constants from the refreshed `deployments/sepolia.json`.
 contract SeedMoreMarkets is Script {
 
     address constant CU_ORACLE       = 0x97f557594bA32e51c0eA215B1886111F24E957af;
@@ -74,7 +77,7 @@ contract SeedMoreMarkets is Script {
 
             bytes32 marketId = keccak256(bytes(s[i].name));
             if (MarketRegistry(REGISTRY).getMarket(marketId).vamm == address(0)) {
-                string memory p = string.concat(".\"", vm.toString(i), "\"");
+                string memory p = string.concat("$['", vm.toString(i), "']");
                 address adapter = vm.parseJsonAddress(batchJson, string.concat(p, ".adapter"));
                 address vammProxy = vm.parseJsonAddress(batchJson, string.concat(p, ".vamm"));
                 uint256 imrBps = vm.parseJsonUint(batchJson, string.concat(p, ".imrBps"));

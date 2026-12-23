@@ -12,7 +12,7 @@ import {SeedLimits} from "./SeedLimits.sol";
 
 /**
  * @title TestDecimalFix
- * @notice Tests that the upgraded ClearingHouse correctly converts fees from 1e18 to quote decimals
+ * @notice DEPRECATED (legacy Sepolia test script targeting retired deployment addresses; do not run on live deployments).
  */
 contract TestDecimalFix is Script {
     address constant CLEARING_HOUSE = 0x0BE85ed0948779a01efFB6b017ae87A4E9EB7FD6;

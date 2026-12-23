@@ -4,6 +4,7 @@ pragma solidity 0.8.28;
 import "forge-std/Script.sol";
 import {DeployConfig} from "./DeployConfig.sol";
 import {CollateralVault} from "../src/CollateralVault.sol";
+import {ClearingHouse} from "../src/ClearingHouse.sol";
 import {MarketRegistry} from "../src/MarketRegistry.sol";
 import {vAMM} from "../src/vAMM.sol";
 import {ICollateralVault} from "../src/Interfaces/ICollateralVault.sol";
@@ -117,29 +118,18 @@ contract PostDeploymentSetup is Script, DeployConfig {
         // ===== 3. Add Market (if ClearingHouse and vAMM are deployed) =====
         if (CLEARING_HOUSE != address(0) && VAMM_PROXY != address(0)) {
             console.log("\n=== Adding ETH-PERP Market ===");
-
-            if (vAMM(VAMM_PROXY).registry() == address(0)) {
-                vAMM(VAMM_PROXY).setRegistry(address(registry));
-            }
-            TradingParams memory tradingParams = getDefaultTradingParams();
-
-            // Create ETH perpetual market (index oracle must implement IOracle + IOracleHistory
-            // and report a live price within 5% of initial mark; S-6 / L-14)
             require(INDEX_ORACLE != address(0), "Set INDEX_ORACLE address");
-            bytes32 marketId = keccak256("ETH-PERP");
-            IndexWiring.requireListable(INDEX_ORACLE, address(registry));
-            registry.addMarket(IMarketRegistry.AddMarketConfig({
-                marketId: marketId,
-                vamm: VAMM_PROXY,
-                feeBps: tradingParams.feeBps,
-                oracle: INDEX_ORACLE,
-                feeRouter: FEE_ROUTER,
-                insuranceFund: INSURANCE_FUND,
-                baseAsset: WETH,
-                quoteToken: USDC,
-                baseUnit: 1e18
-            }));
-            console.log("ETH-PERP market added");
+            _setupMarket(
+                registry,
+                ClearingHouse(payable(CLEARING_HOUSE)),
+                VAMM_PROXY,
+                INDEX_ORACLE,
+                FEE_ROUTER,
+                INSURANCE_FUND,
+                WETH,
+                USDC
+            );
+            console.log("ETH-PERP market added with risk params and liquidation price band");
         } else {
             console.log("\n  Skipping market creation - ClearingHouse or vAMM not set");
         }
@@ -165,5 +155,38 @@ contract PostDeploymentSetup is Script, DeployConfig {
         console.log("3. Test trading functionality");
         console.log("4. Transfer ownership/admin roles if needed");
         console.log("========================================\n");
+    }
+
+    /// @dev Wires vAMM, lists ETH-PERP on `registry`, and sets valid risk params (1000/500/200 bps,
+    ///      $1,000 cap, 1e15 min position size) plus 300 bps liquidation price band (300 + 200 <= 500).
+    function _setupMarket(
+        MarketRegistry registry,
+        ClearingHouse ch,
+        address vammProxy,
+        address indexOracle,
+        address feeRouter,
+        address insuranceFund,
+        address weth,
+        address usdc
+    ) internal {
+        if (vAMM(vammProxy).registry() == address(0)) {
+            vAMM(vammProxy).setRegistry(address(registry));
+        }
+        TradingParams memory tradingParams = getDefaultTradingParams();
+        bytes32 marketId = keccak256("ETH-PERP");
+        IndexWiring.requireListable(indexOracle, address(registry));
+        registry.addMarket(IMarketRegistry.AddMarketConfig({
+            marketId: marketId,
+            vamm: vammProxy,
+            feeBps: tradingParams.feeBps,
+            oracle: indexOracle,
+            feeRouter: feeRouter,
+            insuranceFund: insuranceFund,
+            baseAsset: weth,
+            quoteToken: usdc,
+            baseUnit: 1e18
+        }));
+        ch.setRiskParams(marketId, 1000, 500, 200, 1000e18, 0, 1e15);
+        ch.setLiquidationPriceBand(marketId, 300);
     }
 }

@@ -213,6 +213,8 @@ contract DeployWithMocks is Script {
 
         // 6. Set Risk Parameters
         console.log("6. Setting risk parameters...");
+        uint256 minPosSize = vm.envOr("MIN_POSITION_SIZE", uint256(1e15)); // R4-S-11: nonzero dust-protection floor
+        require(minPosSize > 0, "MIN_POSITION_SIZE=0");
         clearingHouse.setRiskParams(
             ETH_PERP_MARKET_ID,
             imrBps,
@@ -220,7 +222,7 @@ contract DeployWithMocks is Script {
             uint256(liquidationPenaltyBps),
             penaltyCap,
             0, // maxPositionSize (unlimited)
-            0  // minPositionSize (no minimum)
+            minPosSize
         );
         console.log("Risk parameters set");
         console.log("");
