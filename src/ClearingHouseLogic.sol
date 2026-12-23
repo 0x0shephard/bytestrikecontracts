@@ -234,7 +234,7 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
         if (realized != 0) {
             // Only a liquidation may realize a loss beyond the account's vault balance or the cap above.
             uint256 moved;
-            (moved, haircutUnits) =
+            (moved, haircutUnits, walletPaid) =
                 _settleTradePnL(account, marketId, m.quoteToken, realized, lossCapUnits, pureReduction);
             if (realized > 0) {
                 creditedUnits = moved;
@@ -243,7 +243,6 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
                 // Voluntary trades settle realized loss completely (vault + optional wallet top-up during
                 // wipe-out). Margin is charged only for the actual vault balance drop (`moved`), never
                 // for tokens pulled directly from the wallet.
-                walletPaid = pureReduction && moved < lossUnits;
                 if (moved == 0) {
                     lossMargin = 0;
                 } else if (pureReduction && pre[1] < pre[2]) {
@@ -437,9 +436,11 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
             // collateral. A trade that only shrinks the position on the same side, with a realized
             // loss its closed slice's margin covers, adds no exposure and leaves the remaining size's
             // margin untouched, so only the maintenance check applies. A reduction whose loss exceeds
-            // the slice's margin takes the excess from the remaining size and is checked in full.
+            // the slice's margin takes the excess from the remaining size and is checked in full,
+            // except when a wipeout pure reduction settled the remainder from the trader's wallet
+            // (`walletPaid`), which still must pass the maintenance check below.
             bool onlyReduces = s0 != 0 && (s0 > 0) == (s1 > 0) && absS1 < absS0
-                && (realized >= 0 || lossMargin <= sliceMargin || walletPaid);
+                && (realized >= 0 || lossMargin <= sliceMargin || (pureReduction && walletPaid));
             int256 shortfall = int256(requiredMargin) - int256(marginValue)
                 - (unrealizedPnL < 0 ? unrealizedPnL : int256(0)) + int256(position.fundingDebt);
             if (shortfall > 0 && !onlyReduces) revert IMRBreach();
@@ -615,7 +616,7 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
         int256 realized,
         uint256 maxLossUnits,
         bool pureReduction
-    ) internal returns (uint256 moved, uint256 haircut) {
+    ) internal returns (uint256 moved, uint256 haircut, bool paidWallet) {
         if (realized > 0) {
             uint256 want = _pnlToQuoteUnits(uint256(realized), quoteToken, false);
             if (want != 0 && _wipedOut(quoteToken)) {
@@ -644,7 +645,7 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
             }
             moved = _credit(account, quoteToken, want);
         } else {
-            moved = _debitOrCover(
+            (moved, paidWallet) = _debitOrCover(
                 account,
                 marketId,
                 quoteToken,
@@ -680,7 +681,7 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
         uint256 owed,
         uint256 maxUnits,
         bool allowPartial
-    ) internal returns (uint256 drop) {
+    ) internal returns (uint256 drop, bool paidWallet) {
         uint256 room = _vaultBalance(account, quoteToken);
         if (room > maxUnits) room = maxUnits;
         uint256 take;
@@ -689,6 +690,7 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
         if (owed > take) {
             if (maxUnits != type(uint256).max) {
                 _payFromWallet(account, marketId, quoteToken, owed - take, allowPartial);
+                paidWallet = true;
                 owed = take;
             } else {
                 shortUnits = owed - take;

@@ -98,7 +98,7 @@ contract CompleteSepoliaMarkets is Script {
         }
 
         console.log("Phase A complete: markets prepared/paused and oracle prices committed.");
-        console.log("Wait at least one Sepolia block, then run CompleteSepoliaMarketsSeed.");
+        console.log("Wait >= CuOracle.minCommitRevealDelay on-chain, then run CompleteSepoliaMarketsSeed.");
     }
 
     function _pauseBrokenOriginals() internal {
@@ -281,8 +281,9 @@ contract CompleteSepoliaMarketsSeed is Script {
         bytes32 marketId = keccak256(bytes(spec.name));
         if (MarketRegistry(REGISTRY).getMarket(marketId).vamm != address(0)) return;
         string memory pendingJson = vm.readFile(PENDING_PATH);
-        address adapter = vm.parseJsonAddress(pendingJson, string.concat(".", spec.name, "_adapter"));
-        address vammProxy = vm.parseJsonAddress(pendingJson, string.concat(".", spec.name, "_vamm"));
+        address adapter = vm.parseJsonAddress(pendingJson, string.concat(".\"", spec.name, "_adapter\""));
+        address vammProxy = vm.parseJsonAddress(pendingJson, string.concat(".\"", spec.name, "_vamm\""));
+        require(adapter.code.length != 0 && vammProxy.code.length != 0, "pending market contract has no code");
         IndexWiring.requireListable(adapter, REGISTRY);
         MarketRegistry(REGISTRY).addMarket(IMarketRegistry.AddMarketConfig({
             marketId: marketId,

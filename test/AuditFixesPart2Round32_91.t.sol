@@ -35,7 +35,9 @@ contract AuditFixesPart2Round32_91Test is Test {
         vm.etch(c.priceFeeds.usdcUsd, feed);
         vm.etch(c.priceFeeds.btcUsd, feed);
         MockERC20 usdc = new MockERC20("USD Coin", "USDC", 6);
+        address indexOracle = address(new LivePriceFeed91());
         vm.setEnv("QUOTE_TOKEN", vm.toString(address(usdc)));
+        vm.setEnv("INDEX_ORACLE", vm.toString(indexOracle));
 
         d.run();
 
@@ -48,6 +50,7 @@ contract AuditFixesPart2Round32_91Test is Test {
         assertEq(d.feeRouter().clearinghouse(), ch, "router not bound");
         assertTrue(d.insuranceFund().isRouter(address(d.feeRouter())), "fund does not accept the router");
         assertEq(d.vammProxied().clearinghouse(), ch, "vAMM not bound");
+        assertEq(d.vammProxied().oracle(), indexOracle, "vAMM index oracle not set");
         assertEq(d.vammProxied().registry(), address(d.marketRegistry()), "vAMM registry not set");
         assertEq(d.collateralVault().oracle(), address(d.oracle()));
     }

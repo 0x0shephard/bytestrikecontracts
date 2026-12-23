@@ -550,7 +550,8 @@ contract Oracle is HandoverOwnable {
         uint256 len = _starts.length;
         require(len == _ends.length, "Oracle: length mismatch");
         lives = new uint256[](len);
-        Budget memory b = Budget(_maxPriceReads, _maxUptimeReads, MAX_PHASE_TRANSITIONS, false, false);
+        uint256 maxTransitions = len == 0 ? MAX_PHASE_TRANSITIONS : MAX_PHASE_TRANSITIONS * len;
+        Budget memory b = Budget(_maxPriceReads, _maxUptimeReads, maxTransitions, false, false);
         uint256 remainingCap = _cap;
         for (uint256 i = 0; i < len && remainingCap != 0 && !b.priceExhausted && !b.uptimeExhausted; i++) {
             uint256 to = _ends[i] > block.timestamp ? block.timestamp : _ends[i];
