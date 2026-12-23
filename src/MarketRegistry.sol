@@ -6,6 +6,7 @@ import {IVAMM} from "./Interfaces/IVAMM.sol";
 import {IInsuranceFund} from "./Interfaces/IInsuranceFund.sol";
 import {IFeeRouter} from "./Interfaces/IFeeRouter.sol";
 import {IClearingHouse} from "./Interfaces/IClearingHouse.sol";
+import {ICollateralVault} from "./Interfaces/ICollateralVault.sol";
 import {IOracleHistory, IIndexSource, IIndexPublishListener, IIndexPublisher} from "./Interfaces/IOracle.sol";
 import {AccessControlDefaultAdminRules} from "@openzeppelin/contracts/access/extensions/AccessControlDefaultAdminRules.sol";
 import {AdminHandoverRules} from "./Libraries/AdminHandoverRules.sol";
@@ -17,6 +18,11 @@ import {IAccessControl} from "@openzeppelin/contracts/access/IAccessControl.sol"
 /// @dev The clearing house a vAMM or fee router is bound to (both expose it under this name).
 interface IClearinghouseBound {
     function clearinghouse() external view returns (address);
+}
+
+/// @dev The ClearingHouse's collateral vault getter.
+interface IClearingHouseVault {
+    function vault() external view returns (address);
 }
 
 /// @dev FeeRouter getters the registry reads when it pairs a router with a fund.
@@ -194,6 +200,10 @@ contract MarketRegistry is IMarketRegistry, IIndexPublishListener, AdminHandover
     ///      another one could never trade and its ID could not be reused.
     ///      The index oracle must be one funding can price exactly (_checkIndexOracle); the vAMM is
     ///      listed to be poked before each of its publishes (onIndexPublish).
+    ///      The quote token must already be registered as collateral in the ClearingHouse's vault
+    ///      (a nonzero baseUnit): a market's quote token can never change and its id and vAMM can
+    ///      never be reused, so a market quoted in a token the vault does not hold could never take
+    ///      a deposit or a trade.
     /// @param config Packed market configuration including routing and metadata.
     function addMarket(AddMarketConfig calldata config) external override onlyAllowed {
         // Uniqueness and basic sanity checks
@@ -205,7 +215,6 @@ contract MarketRegistry is IMarketRegistry, IIndexPublishListener, AdminHandover
         _quoteMarketIds[config.quoteToken].push(config.marketId);
         IVAMM vamm = IVAMM(config.vamm);
         require(vamm.registry() == address(this), "vAMM registry mismatch");
-        require(clearingHouse != address(0), "CH not set");
         require(vamm.clearinghouse() == clearingHouse, "vAMM CH mismatch");
         _bindRouting(address(0), address(0), config.feeRouter, config.insuranceFund);
         if (vamm.oracle() != config.oracle) vamm.setOracle(config.oracle);
@@ -236,6 +245,9 @@ contract MarketRegistry is IMarketRegistry, IIndexPublishListener, AdminHandover
             "FeeRouter CH mismatch"
         );
         require(config.feeBps <= MAX_FEE_BPS, "Fee too high");
+        require(clearingHouse != address(0), "CH not set");
+        address vault = IClearingHouseVault(clearingHouse).vault();
+        require(ICollateralVault(vault).getConfig(config.quoteToken).baseUnit != 0, "Quote not collateral");
     }
 
     /// @dev Checks that the market's fund can actually be used by the pair being set, then moves the
