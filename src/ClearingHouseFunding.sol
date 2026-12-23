@@ -14,6 +14,8 @@ import {ClearingHouseLogicBase} from "./ClearingHouseLogicBase.sol";
 interface IClearingHouseSelfCalls {
     function endPenaltyEpisode(address account, bytes32 marketId, uint256 kind) external;
     function owner() external view returns (address);
+    function pendingOwner() external view returns (address);
+    function handoverCooldownUntil() external view returns (uint256);
 }
 
 /// @notice Funding settlement of ClearingHouse (per market and per account), the holding fee rate
@@ -651,9 +653,15 @@ contract ClearingHouseFunding is ClearingHouseLogicBase {
     ///      the owner. Under a flat fee per transfer, sweeping whenever a booked amount reaches a few
     ///      units would burn most of it (a fee of `s` on a sweep of `s + 1` delivers one unit), so
     ///      amounts under such a token move only when the owner sweeps them.
+    /// @dev The owner must be the active one: while an ownership handover is pending or in its
+    ///      cancel cooldown the owner levers are frozen, and so are lossy sweeps (the amount stays
+    ///      booked and backed in the vault until the handover settles).
     function _requireLosslessOrOwner(uint256 received, uint256 debited, address caller) internal view {
-        if (received != debited && caller != IClearingHouseSelfCalls(address(this)).owner()) {
-            revert LossySweepNotOwner();
-        }
+        if (received == debited) return;
+        IClearingHouseSelfCalls ch = IClearingHouseSelfCalls(address(this));
+        if (
+            caller != ch.owner() || ch.pendingOwner() != address(0)
+                || block.timestamp < ch.handoverCooldownUntil()
+        ) revert LossySweepNotOwner();
     }
 }
