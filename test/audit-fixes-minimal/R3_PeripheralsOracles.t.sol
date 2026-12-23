@@ -1748,4 +1748,19 @@ contract R3_CutoverScriptsTest is CutoverFixture {
         assertEq(retiredFund.pendingOwner(), mainMs, "retired extra fund handed over with 0 grantees");
         assertEq(retiredRouter.pendingOwner(), mainMs, "retired extra router handed over with 0/0 splits");
     }
+
+    function test_Stage4R3_BracketJsonPathParsesHyphenatedSepoliaKeys() public view {
+        string memory sample =
+            '{"H100-non-HyperScalers-PERP-V2_adapter":"0x0000000000000000000000000000000000001234","H100-non-HyperScalers-PERP-V2_vamm":"0x0000000000000000000000000000000000005678"}';
+        assertEq(
+            vm.parseJsonAddress(sample, "$['H100-non-HyperScalers-PERP-V2_adapter']"),
+            address(0x1234),
+            "bracket jsonpath parses hyphenated adapter key"
+        );
+        assertEq(
+            vm.parseJsonAddress(sample, "$['H100-non-HyperScalers-PERP-V2_vamm']"),
+            address(0x5678),
+            "bracket jsonpath parses hyphenated vamm key"
+        );
+    }
 }

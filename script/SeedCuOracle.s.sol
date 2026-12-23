@@ -31,7 +31,8 @@ contract SeedCuOracle is Script {
             require(overrideAddr.code.length != 0, "CU_ORACLE has no code");
             return CuOracle(overrideAddr);
         }
-        string memory depFile = vm.envOr("DEPLOYMENT_FILE", string(""));
+        string memory depFile =
+            vm.envOr("DEPLOYMENT_FILE", string("./deployments/battlechain-testnet-deployment.json"));
         if (bytes(depFile).length != 0) {
             address fromFile = vm.parseJsonAddress(vm.readFile(depFile), ".cuOracle");
             require(fromFile.code.length != 0, "deployment .cuOracle has no code");
