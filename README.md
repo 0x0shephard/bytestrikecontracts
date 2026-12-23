@@ -1147,6 +1147,12 @@ non-privileged seed wallets (`SEED_LONG_PK`, `SEED_SHORT_PK`) from the environme
   `settleDebtFromPosition`, `recoupLiquidationDebt`, `setBackstopAccount`, `syncFundingAdvance`,
   `sweepRecoveredAdvances`, `rerouteRecoveredAdvances`. Indexers read `ShortfallCovered` and
   `FundingPotMoved` instead of `BadDebtRecorded`, `LiquidationDebtRecorded` and the advance events.
+- **Insurance fund and fee router upgrade (issues 92, 96, 99, 108).** InsuranceFund and FeeRouter are
+  not upgradeable, and the ClearingHouse draws insurance through `InsuranceFund.trackedBalance`,
+  which a fund built from earlier code does not have. Before a ClearingHouse built from this code is
+  live on a stack, deploy a new InsuranceFund and FeeRouter for every market and rotate them in
+  with `MarketRegistry.setMarketParams` (by the default admin); otherwise a liquidation that reaches
+  the insurance draw reverts on the old fund.
 - **Holding fee upgrade (issue 26).** The holding fee index changed units: it was rate times live
   seconds (a fraction of notional, the price applied at settlement) and is now rate times the
   index integrated over live seconds (quote value per unit of base, `vAMM.liveIndexSeconds`), with
