@@ -143,6 +143,8 @@ contract DeployH100Market is Script {
             0   // minPositionSize: none
         );
         console.log("Risk params: IMR=10% MMR=5% penalty=2%");
+        // The CuOracle's largest honest index step must not exceed the penalty (README, risk parameters)
+        CU_ORACLE.updateMaxPriceMoveBps(LIQ_PENALTY_BPS);
 
         // Liquidation price band (pre-trade mark vs index); must satisfy band + penalty <= MMR.
         CH.setLiquidationPriceBand(H100_PERP, LIQ_PRICE_BAND_BPS);

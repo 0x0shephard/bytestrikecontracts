@@ -94,7 +94,11 @@ contract CuOracle is HandoverOwnable {
     /// @notice Largest maxCommitAge the owner can set. A commit's expiry is commitTime + maxCommitAge,
     ///         so the age must stay far below what would overflow that sum.
     uint256 public constant MAX_COMMIT_AGE = 30 days;
-    uint256 public constant DEFAULT_MAX_PRICE_MOVE_BPS = 300; // 3%, well inside the IMR - MMR gap
+    /// @notice maxPriceMoveBps a CuOracle starts with: 1%. Keep it at or below the smallest
+    ///         liquidationPenaltyBps among the markets reading the oracle (deployment scripts set it
+    ///         explicitly): a liquidation one step after a position was just above maintenance margin
+    ///         then still leaves no shortfall.
+    uint256 public constant DEFAULT_MAX_PRICE_MOVE_BPS = 100;
 
     // --- State Variables ---
     uint256 public maxPriceMoveBps; // Largest move a publisher can make from the last and the owner's price

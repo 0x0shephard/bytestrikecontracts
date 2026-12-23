@@ -19,6 +19,8 @@ contract AuditFixesPart2Review18Test is Test {
         cu = new CuOracle(owner, 1);
         vm.startPrank(owner);
         cu.registerAsset(ASSET);
+        // The cases here count steps of a 3% band (the default is 1%); the band size is not what they check
+        cu.updateMaxPriceMoveBps(300);
         cu.grantRole(publisher);
         cu.grantRole(publisher2);
         vm.stopPrank();

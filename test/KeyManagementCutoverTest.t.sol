@@ -28,6 +28,8 @@ contract KeyManagementCutoverTest is Test {
 
         vm.startPrank(owner);
         cuOracle.registerAsset(assetId);
+        // The cases here count steps of a 3% band (the default is 1%); the band size is not what they check
+        cuOracle.updateMaxPriceMoveBps(300);
         cuOracle.grantRole(publisher);
         // a CuOracle hands over only with an accepted anchor publisher other than its owner
         cuOracle.setAnchorPublisher(multisig);

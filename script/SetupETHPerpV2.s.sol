@@ -18,6 +18,10 @@ import {IndexWiring} from "./IndexWiring.sol";
  * 3. Mint USDC to trader
  * 4. Approve and deposit USDC to CollateralVault
  */
+interface ICuOracleStep {
+    function updateMaxPriceMoveBps(uint256 newMaxPriceMoveBps) external;
+}
+
 contract SetupETHPerpV2 is Script {
     // Contract addresses
     address constant CLEARING_HOUSE = 0x0BE85ed0948779a01efFB6b017ae87A4E9EB7FD6;
@@ -92,6 +96,8 @@ contract SetupETHPerpV2 is Script {
         uint256 minPositionSize = 0; // no minimum
 
         ch.setRiskParams(marketId, imrBps, mmrBps, liqPenaltyBps, penaltyCap, maxPositionSize, minPositionSize);
+        // The index oracle's largest honest step must not exceed the penalty (README, risk parameters)
+        ICuOracleStep(ORACLE).updateMaxPriceMoveBps(liqPenaltyBps);
         console.log("  Risk parameters set:");
         console.log("    IMR: 10% (1000 bps)");
         console.log("    MMR: 5% (500 bps)");

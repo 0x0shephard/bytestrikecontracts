@@ -80,6 +80,8 @@ abstract contract CutoverFixture is BaseTest {
 
         vm.startPrank(admin);
         cuOracle = new CuOracle(admin, 1);
+        // The cases here count steps of a 3% band (the default is 1%); the band size is not what they check
+        cuOracle.updateMaxPriceMoveBps(300);
         collateralOracle = new Oracle();
         // The vault prices collateral through the Oracle the cutover hands over
         vault.setOracle(address(collateralOracle));
@@ -104,6 +106,7 @@ abstract contract CutoverFixture is BaseTest {
 
         // Market 4: CuOracleAdapter over a second CuOracle
         cuOracle2 = new CuOracle(admin, 1);
+        cuOracle2.updateMaxPriceMoveBps(300);
         cuOracle2.registerAsset(A100_ASSET);
         cuOracle2.setMarketRegistry(address(marketRegistry));
         vamm4 = _addMarket(A100_PERP, address(new CuOracleAdapter(address(cuOracle2), A100_ASSET, 0)), 3e18, address(feeRouter), address(insuranceFund));

@@ -33,6 +33,8 @@ contract AuditFixesPart2Round33_30eTest is BaseTest {
         second = makeAddr("retiringKeysSecondKey");
         vm.startPrank(admin);
         cu = new CuOracle(admin, 1);
+        // The cases here count steps of a 3% band (the default is 1%); the band size is not what they check
+        cu.updateMaxPriceMoveBps(300);
         cu.registerAsset(ASSET);
         cu.setMarketRegistry(address(marketRegistry));
         cu.grantRole(pub);

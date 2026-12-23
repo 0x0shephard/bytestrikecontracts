@@ -92,6 +92,9 @@ contract DeployBytestrike_BattleChain is BCScript {
     uint256 constant MMR_BPS = 350;
     /// Liquidation penalty: 2%
     uint256 constant LIQ_PENALTY_BPS = 200;
+    /// Largest honest CuOracle index step: 1%, at or below the liquidation penalty (README, risk
+    /// parameters), so a prompt liquidation after one step leaves no shortfall
+    uint256 constant MAX_INDEX_STEP_BPS = 100;
     /// Liquidation penalty cap: $10,000
     // aderyn-ignore-next-line(large-numeric-literal)
     uint256 constant LIQ_PENALTY_CAP = 10_000e18;
@@ -129,6 +132,7 @@ contract DeployBytestrike_BattleChain is BCScript {
         // ===== 3. CuOracle (commit/reveal, GPU compute unit index price) =====
         // minTimeInterval = 1 second for testnet flexibility.
         CuOracle cuOracle = new CuOracle(deployer, 1);
+        cuOracle.updateMaxPriceMoveBps(MAX_INDEX_STEP_BPS);
         cuOracle.registerAsset(CU_ASSET_ID);
         console.log("CuOracle deployed at:", address(cuOracle));
 

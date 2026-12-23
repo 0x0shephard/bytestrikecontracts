@@ -20,6 +20,8 @@ contract AuditFixesPart2CuOracleTest is Test {
         vm.startPrank(owner);
         cu.registerAsset(ASSET);
         cu.grantRole(publisher);
+        // The cases here count steps of a 3% band (the default is 1%); the band size is not what they check
+        cu.updateMaxPriceMoveBps(300);
         vm.stopPrank();
         _reveal(owner, 100e18);
     }
@@ -40,8 +42,8 @@ contract AuditFixesPart2CuOracleTest is Test {
         cu.updatePrices(ASSET, price, nonce);
     }
 
-    function test_Finding18_defaultMoveBoundIsTight() public view {
-        assertEq(cu.maxPriceMoveBps(), 300, "default publisher bound is 3%");
+    function test_Finding18_defaultMoveBoundIsTight() public {
+        assertEq(new CuOracle(owner, 1).maxPriceMoveBps(), 100, "default publisher bound is 1%");
         assertEq(cu.ownerAnchorPrices(ASSET), 100e18, "owner reveal sets the anchor");
     }
 

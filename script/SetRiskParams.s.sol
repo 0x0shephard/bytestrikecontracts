@@ -19,12 +19,14 @@ contract SetRiskParams is Script {
     bytes32 constant ETH_PERP_V2_MARKET_ID = 0x385badc5603eb47056a6bdcd6ac81a50df49d7a4e8a7451405e580bd12087a28;
     bytes32 constant ETH_PERP_MARKET_ID = 0x352291f10e3a0d4a9f7beb3b623eac0b06f735c95170f956bc68b2f8b504a35d;
 
-    // Risk Parameters - TESTNET ONLY: Minimal values to bypass margin checks
-    // WARNING: DO NOT USE ON MAINNET - Allows about 99x leverage
-    uint256 constant IMR_BPS = 101;               // 1.01% initial margin requirement (must be >= MMR)
-    uint256 constant MMR_BPS = 101;               // 1.01%: lowest MMR allowed with a 1 bps penalty
+    // Risk Parameters - TESTNET ONLY: low values for high leverage
+    // WARNING: DO NOT USE ON MAINNET - Allows about 50x leverage
+    uint256 constant IMR_BPS = 200;               // 2% initial margin requirement (must be >= MMR)
+    uint256 constant MMR_BPS = 200;               // 2%: lowest MMR allowed with a 1% penalty
                                                   // (MMR - penalty >= MIN_LIQUIDATION_BAND_BPS = 1%)
-    uint256 constant LIQUIDATION_PENALTY_BPS = 1; // 0.01% liquidation penalty
+    // 1% liquidation penalty: no lower than the index oracle's largest honest step (CuOracle
+    // maxPriceMoveBps, 1% by default), or a prompt liquidation can still leave a shortfall
+    uint256 constant LIQUIDATION_PENALTY_BPS = 100;
     uint256 constant PENALTY_CAP = 10_000 * 1e18; // 10,000 USDC max penalty
     uint256 constant MAX_POSITION_SIZE = 0;       // 0 = unlimited
     uint256 constant MIN_POSITION_SIZE = 0;       // 0 = no minimum
@@ -103,11 +105,11 @@ contract SetRiskParams is Script {
         console.log("=== Risk Parameters Set Successfully! ===");
         console.log("TESTNET ONLY - Minimal margin requirements enabled");
         console.log("Frontend will now display:");
-        console.log("  IMR: 1.01% (about 99x leverage)");
-        console.log("  MMR: 1.01% (lowest allowed with the 0.01% penalty)");
-        console.log("  Liquidation Penalty: 0.01%");
+        console.log("  IMR: 2% (about 50x leverage)");
+        console.log("  MMR: 2% (lowest allowed with the 1% penalty)");
+        console.log("  Liquidation Penalty: 1%");
         console.log("");
-        console.log("WARNING: These settings allow about 99x leverage!");
+        console.log("WARNING: These settings allow about 50x leverage!");
         console.log("Remember to restore proper values before mainnet deployment.");
     }
 }

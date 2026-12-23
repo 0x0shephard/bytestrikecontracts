@@ -63,6 +63,8 @@ contract DeploySepoliaH100 is Script {
     uint256 constant IMR_BPS              = 1_000;                          // 10% (user spec)
     uint256 constant MMR_BPS              = 500;                            // 5% (user spec)
     uint256 constant LIQ_PENALTY_BPS      = 200;                            // 2%
+    /// @dev Largest honest CuOracle index step: at or below LIQ_PENALTY_BPS (README, risk parameters)
+    uint256 constant MAX_INDEX_STEP_BPS   = 100;                            // 1%
     uint256 constant LIQ_PRICE_BAND_BPS   = 300;                            // 3% = MMR - penalty (max allowed)
     uint256 constant LIQ_PENALTY_CAP      = 10_000e18;                      // $10k
 
@@ -175,6 +177,7 @@ contract DeploySepoliaH100 is Script {
 
         // Commit-reveal oracle for the H100 index price.
         d.cuOracle = new CuOracle(d.deployer, CU_ORACLE_MIN_INTERVAL);
+        d.cuOracle.updateMaxPriceMoveBps(MAX_INDEX_STEP_BPS);
         d.cuOracle.registerAsset(H100_ASSET_ID);
 
         // Adapter implements IOracle for vAMM consumption. L-01 fix: maxAge is

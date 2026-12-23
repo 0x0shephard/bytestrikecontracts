@@ -792,7 +792,7 @@ if (canLiquidate) {
 |-----------|-------------|---------------|--------------|
 | `imrBps` | Initial Margin Requirement | 1000 (10%) | 10x |
 | `mmrBps` | Maintenance Margin Requirement | 500 (5%) | Liquidation at 5% |
-| `liquidationPenaltyBps` | Penalty on liquidation | 250 (2.5%) | - |
+| `liquidationPenaltyBps` | Penalty on liquidation | 200 (2%) | - |
 | `penaltyCap` | Maximum penalty in USD for all liquidations of a position between two trades of its owner while the cap is unchanged (shared pro rata by size filled; each call uses the cap in force when it runs, see liquidation step 4) | 1000e18 ($1000) | - |
 | `maxPositionSize` | Maximum position per user | 0 (unlimited) | - |
 | `minPositionSize` | Minimum position size | 1e18 (1 unit) | Prevents dust |
@@ -871,7 +871,7 @@ Liquidation Penalty
    commitment is older than the asset's current price (`StaleReveal`) is refused, so the price's
    commit time never moves backwards and an adapter never reads a fresh reveal as stale.
 
-**Publisher bounds**: a publisher reveal (by anyone other than an anchor setter) must be within `maxPriceMoveBps` (default 300 = 3%)
+**Publisher bounds**: a publisher reveal (by anyone other than an anchor setter) must be within `maxPriceMoveBps` (default 100 = 1%, `DEFAULT_MAX_PRICE_MOVE_BPS`)
 of both the asset's last price and the anchor (`ownerAnchorPrices`), so chained publisher reveals
 cannot compound. Only an anchor setter can set the first price or move beyond the band, and its reveal
 re-centres the anchor: the owner while its levers are live, and the `anchorPublisher`. The anchor
@@ -1119,7 +1119,9 @@ non-privileged seed wallets (`SEED_LONG_PK`, `SEED_SHORT_PK`) from the environme
   deposit to trade it back before the rest can be liquidated (new money then shares the book's
   later losses, and a later shortfall that empties the ledger again pauses deposits again). Keep each
   index step (`maxPriceMoveBps`) at or below the market's `liquidationPenaltyBps`, or a prompt
-  liquidation can still leave a shortfall. Keep the funds funded: once a fund is empty, depositors
+  liquidation can still leave a shortfall: a CuOracle starts at 1%, below every penalty the scripts
+  configure (2% to 2.5%, 1% in `SetRiskParams`), and the scripts that deploy or configure a
+  CuOracle-backed market set `maxPriceMoveBps` explicitly at or below the penalty. Keep the funds funded: once a fund is empty, depositors
   bear the shortfall pro rata (and a cut can make positions close to maintenance liquidatable), and a depositor that withdraws before a
   loss is recognized keeps full value (first mover). Run liquidation keepers and the mark-restoring
   arbitrage promptly; the per-token withdrawal pause (`CollateralVault.setPause`) is the emergency
