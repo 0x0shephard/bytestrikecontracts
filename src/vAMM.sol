@@ -242,8 +242,10 @@ contract vAMM is Initializable, UUPSUpgradeable, HandoverOwnableUpgradeable, IVA
 	///      mmrBps - liquidationPenaltyBps of the index. A position reduction (closePosition, or the
 	///      closing swap of a flip) only uses it when a fill that leaves the mark inside the market's
 	///      price band around the index (never wider than that) would cross a floor, capped to that
-	///      size (ClearingHouseViews._maxBandMarkBase), which bounds how far the reserves can move. The
-	///      floors still clamp every trade that adds exposure.
+	///      size (ClearingHouseViews._maxBandMarkBase), which bounds how far the reserves can move. A
+	///      trade that adds exposure uses it in the same way with a band of 0: only for the size that
+	///      moves the mark toward the index and not past it, so an open that restores a mark left out
+	///      of the band below a floor is not refused; the floors clamp every other such trade.
 	/// @param amountLimit maxQuoteIn when buying, minQuoteOut when selling; 0 = no limit.
 	function liquidationSwap(
 		bool buy,
@@ -1049,7 +1051,8 @@ contract vAMM is Initializable, UUPSUpgradeable, HandoverOwnableUpgradeable, IVA
 	/// @dev Each floor may be at most MAX_FLOOR_BPS (half) of the live reserve when it is set. Later trades
 	///      and index moves can still bring a reserve down to its floor, so closes and liquidations do not
 	///      rely on that room: both can trade through the floors within an index band (liquidationSwap).
-	///      The floors always clamp trades that add exposure. A reduction still takes the floored swap,
+	///      Trades that add exposure cross a floor only toward the index, never past it (band 0); the
+	///      floors clamp every other one. A reduction still takes the floored swap,
 	///      which a floor can clamp or refuse, when its band-sized fill would not cross a floor, when the
 	///      index cannot be read, or when the mark is already past the band against the position
 	///      (ClearingHouseViews._reduceSwap). A rescue sets the floors after resetReserves, not before.
