@@ -69,7 +69,7 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
                         && IClearingHouse(address(this)).getMarginRatio(account, markets[i])
                             >= marketRiskParams[markets[i]].mmrBps * 1e14
                 ) {
-                    result |= 6;
+                    result |= _vaultBalance(account, quoteToken) == 0 ? 4 : 6;
                     continue;
                 }
                 return 1;
@@ -456,9 +456,6 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
                     if (r.owed == 0 || net >= resBefore) {
                         capX18 = _capX18(q[i].margin, net, resBefore);
                         if (capX18 > grossCapX18) capX18 = grossCapX18;
-                        for (uint256 k = 0; k < q.length; k++) {
-                            if (sameQuote[k]) q[k].mSpent = 0;
-                        }
                     } else {
                         selfU = _subFloor(q[i].margin, q[i].mSpent);
                         for (uint256 k = 0; k < q.length; k++) {
@@ -472,6 +469,11 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
                     }
                     uint256 keepUnowed = _unitsWorth(r.quote, _subFloor(net, capX18));
                     cap = _subFloor(unowed, keepUnowed);
+                }
+            }
+            if (r.owed == 0 || net >= resBefore) {
+                for (uint256 k = 0; k < q.length; k++) {
+                    if (sameQuote[k]) q[k].mSpent = 0;
                 }
             }
             uint256 units = Calculations.mulDivRoundingUp(unpaidX18, r.baseUnit, 1e18);
@@ -690,7 +692,9 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
             }
         }
 
-        position.margin -= amount;
+        uint256 oldM = position.margin;
+        position.margin = oldM - amount;
+        if (oldM != 0) _scaleSpent(msg.sender, marketId, oldM, oldM - amount);
         _totalReservedMargin[msg.sender] -= amount;
         emit IClearingHouse.MarginRemoved(msg.sender, marketId, amount);
     }
@@ -804,8 +808,8 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
         } else {
             st.uncovered += uncovered;
             if (uncovered > 0) {
-                uint256 nextHole = uint256(_wipeoutState[m.quoteToken].hole) + uncovered;
-                _wipeoutState[m.quoteToken].hole = nextHole > type(uint128).max ? type(uint128).max : uint128(nextHole);
+                require(uncovered <= uint128(type(int128).max), "Wipeout hole overflow");
+                _wipeoutState[m.quoteToken].hole += int128(uint128(uncovered));
             }
         }
         totalBadDebt += socialized + uncovered;

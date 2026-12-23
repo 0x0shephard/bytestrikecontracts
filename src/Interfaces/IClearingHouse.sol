@@ -113,7 +113,7 @@ interface IClearingHouse {
     /// @notice Wipe-out epoch and unfunded wipe-out hole (token units) per quote token.
     struct WipeoutState {
         uint128 epoch;
-        uint128 hole;
+        int128 hole;
     }
 
     /// @notice Cumulative un-owed margin weight consumed (`marginSpent`) while a position coexists

@@ -231,6 +231,9 @@ abstract contract ClearingHouseLogicBase {
         ep.stale = true;
         ep.roundCredit = 0;
         if (pos.size == 0) {
+            uint256 due = _subFloor(ep.debt, ep.claim);
+            if (ep.debtSurplus > due) ep.debtSurplus = due;
+            ep.debt = ep.debtSurplus;
             ep.claim = 0;
             return ep;
         }
@@ -254,9 +257,10 @@ abstract contract ClearingHouseLogicBase {
                 ep.debt = 0;
                 ep.debtSurplus = 0;
             } else {
-                ep.debt = uint256(-preNet);
+                uint256 due = uint256(-preNet);
                 uint256 totSurp = ep.debtSurplus + newSurp;
-                ep.debtSurplus = totSurp < ep.debt ? totSurp : ep.debt;
+                ep.debtSurplus = totSurp < due ? totSurp : due;
+                ep.debt = ep.debtSurplus;
             }
             if (sPay > ep.payIdx) ep.payIdx = sPay;
             if (sRecv > ep.recvIdx) ep.recvIdx = sRecv;
@@ -885,10 +889,22 @@ abstract contract ClearingHouseLogicBase {
             if (units == 0) continue;
             takenX18 += x;
             uint256 take = Calculations.mulDivRoundingUp(x, reserved, backedX18);
-            p.margin -= take;
-            _totalReservedMargin[account] = _totalReservedMargin[account] >= take ? _totalReservedMargin[account] - take : 0;
-            _spendMarginLock(account, markets[i], take);
+            uint256 oldM = p.margin;
+            uint256 newM = _subFloor(oldM, take);
+            if (oldM != 0) _scaleSpent(account, markets[i], oldM, newM);
+            _reduceMargin(account, markets[i], p, take);
             drawn += units;
+        }
+    }
+
+    /// @dev Proportionally scales consumed un-owed margin weight (`marginSpent`) when a position's
+    ///      nominal margin falls from `oldM` to `newM` without a funding/loss debit. Compiled only
+    ///      into Liquidation and Views (never Funding).
+    function _scaleSpent(address account, bytes32 id, uint256 oldM, uint256 newM) internal {
+        IClearingHouse.UnowedSpend storage us = _unowedSpend[account][id];
+        uint256 x = us.marginSpent;
+        if (x != 0) {
+            us.marginSpent = Calculations.mulDiv(x > oldM ? oldM : x, newM, oldM);
         }
     }
 

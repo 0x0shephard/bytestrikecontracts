@@ -1261,7 +1261,7 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
             claims += fundingPot[id] + fundingSurplus[id];
             if (totalLongOI[id] == 0 && totalShortOI[id] == 0) continue;
             anyOI = true;
-            if (_wipeoutState[quoteToken].hole != 0) revert WipeoutHoleUnfunded();
+            if (_wipeoutState[quoteToken].hole > 0) revert WipeoutHoleUnfunded();
             address vamm = IMarketRegistry(marketRegistry).getMarket(id).vamm;
             if (vamm == address(0)) continue;
             uint256 g = gasleft();
@@ -1284,6 +1284,7 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
     function reclaimVaultExcess(address quoteToken) external onlyAdmin nonReentrant returns (uint256 excess) {
         ICollateralVault cv = ICollateralVault(vault);
         if (cv.wipedOut(quoteToken) || hasOpenInterest(quoteToken)) revert WipeoutHoleUnfunded();
+        if (_wipeoutState[quoteToken].hole != 0) _wipeoutState[quoteToken].hole = 0;
         bytes32[] memory ids = IMarketRegistry(marketRegistry).marketIdsForQuote(quoteToken);
         if (ids.length == 0) return 0;
         uint256 claims = cv.totalBalances(quoteToken);
@@ -1298,7 +1299,8 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
 
     /// @notice Unfunded wipe-out hole remaining for `quoteToken`, in token units.
     function wipeoutHole(address quoteToken) external view returns (uint256) {
-        return _wipeoutState[quoteToken].hole;
+        int256 h = _wipeoutState[quoteToken].hole;
+        return h > 0 ? uint256(h) : 0;
     }
 
     /// @notice Transfers up to `amount` of `quoteToken` from the caller into the vault to cover the

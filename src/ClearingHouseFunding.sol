@@ -662,14 +662,15 @@ contract ClearingHouseFunding is ClearingHouseLogicBase {
         return _sendFee(feeRouter, token, amount, isLiquidationPenalty);
     }
 
-    /// @notice Eager fee push during trade/liquidation: reverts SweepBurnsRevenue if transit burn
-    ///         exceeds 10% of `amount`, keeping the fee booked for explicit sweepFees.
+    /// @notice Eager fee push during trade/liquidation: reverts SweepBurnsRevenue if single-hop
+    ///         transit burn exceeds 5% of `amount` (capping symmetric two-hop burn at 10%), keeping
+    ///         the fee booked for explicit sweepFees.
     function pushFeeEager(address feeRouter, address token, uint256 amount, bool isLiquidationPenalty)
         external
         returns (uint256 burned)
     {
         burned = _sendFee(feeRouter, token, amount, isLiquidationPenalty);
-        if (burned > amount / 10) revert SweepBurnsRevenue();
+        if (burned > amount / 20) revert SweepBurnsRevenue();
     }
 
     /// @dev Withdraws `amount` booked on the router's vault balance within that amount, measuring actual

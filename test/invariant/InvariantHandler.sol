@@ -183,6 +183,7 @@ contract InvariantHandler is Test {
         uint256[2] fRecv;
         uint256 badDebt;
         uint256[3] index;
+        int128[2] rawHole;
         uint256[12][2] bal;
         uint256[12][2] sh;
         uint256[9][3] claim;
@@ -306,7 +307,7 @@ contract InvariantHandler is Test {
             _fail(string.concat("REOPEN-1: custody deficit exceeds dust tol on reopen, gap ", vm.toString(deficit)));
             return;
         }
-        uint256 needed = anyOI ? (hole > deficit ? hole : deficit) : deficit;
+        uint256 needed = anyOI ? deficit + hole : deficit;
         if (needed != 0) {
             tok[t].mint(admin, needed);
             vm.prank(admin);
@@ -1291,6 +1292,7 @@ contract InvariantHandler is Test {
             s0.E[t] = E36(t);
             s0.stat[t] = _statSum(t);
             s0.hole[t] = ch.wipeoutHole(tk);
+            s0.rawHole[t] = _rawHole(tk);
             s0.fPaid[t] = funds[t].totalPaid();
             s0.fRecv[t] = funds[t].totalReceived();
             for (uint256 h = 0; h < holders.length; h++) {
@@ -1588,8 +1590,14 @@ contract InvariantHandler is Test {
                 }
             }
             // SOLV-1 / SOLV-2: the ledger never goes negative and no call lowers it beyond fill rounding
+            // (or pre-waterfall negative wipe-out hole credit consumed on a trade-loss liquidation)
             int256 e = E36(t);
-            int256 tolCall = strictLedger ? int256(0) : int256(c.fills) * FILL_TOL36 + 1e18;
+            int128 curRawHole = _rawHole(tk);
+            uint256 negCreditUsed = (s0.rawHole[t] < 0 && curRawHole > s0.rawHole[t])
+                ? uint256(int256(curRawHole < 0 ? curRawHole : int128(0)) - int256(s0.rawHole[t]))
+                : 0;
+            int256 tolCall = (strictLedger ? int256(0) : int256(c.fills) * FILL_TOL36 + 1e18)
+                + int256(negCreditUsed * (1e36 / unit[t]));
             if (e < s0.E[t] - tolCall) {
                 _fail(
                     string.concat(
@@ -1918,5 +1926,10 @@ contract InvariantHandler is Test {
             return vm.toString(head);
         }
         return vm.toString(b);
+    }
+
+    function _rawHole(address tk) internal view returns (int128) {
+        bytes32 slot = keccak256(abi.encode(tk, uint256(32)));
+        return int128(uint128(uint256(vm.load(address(ch), slot)) >> 128));
     }
 }

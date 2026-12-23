@@ -430,27 +430,32 @@ contract R2_WipeoutFundingTest is BaseTest {
         vault.socializeLoss(address(usdc), liab);
         _drainVaultCustody(address(usdc), 0);
 
-        // With OI > 0: hole = 500 USDC, fundingPot deficit = 700 USDC -> needed = max(500, 700) = 700 USDC
+        // L-31: With OI > 0, hole (500) and deficit (700) are disjoint -> needed = 500 + 700 = 1,200 USDC.
         _setWipeoutHole(address(usdc), 1, uint128(500 * USDC_UNIT));
         stdstore.target(address(clearingHouse)).sig("fundingPot(bytes32)").with_key(ETH_PERP)
             .checked_write(700 * USDC_UNIT);
 
         address rescuer = makeAddr("rescuer");
-        usdc.mint(rescuer, 1_000 * USDC_UNIT);
+        usdc.mint(rescuer, 1_500 * USDC_UNIT);
         vm.startPrank(rescuer);
-        usdc.approve(address(clearingHouse), 1_000 * USDC_UNIT);
-        uint256 applied = clearingHouse.coverWipeoutHole(address(usdc), 1_000 * USDC_UNIT);
+        usdc.approve(address(clearingHouse), 1_500 * USDC_UNIT);
+        // Partial payment of 1,000 covers the 700 deficit first and 300 of the 500 hole, leaving 200.
+        uint256 applied1 = clearingHouse.coverWipeoutHole(address(usdc), 1_000 * USDC_UNIT);
+        assertEq(applied1, 1_000 * USDC_UNIT, "pulled partial cover");
+        assertEq(clearingHouse.wipeoutHole(address(usdc)), 200 * USDC_UNIT, "remaining hole = 200");
+        // Second call pulls only the remaining 200 USDC (excess approval untouched).
+        uint256 applied2 = clearingHouse.coverWipeoutHole(address(usdc), 500 * USDC_UNIT);
         vm.stopPrank();
 
-        assertEq(applied, 700 * USDC_UNIT, "pulled exact max(hole, deficit)");
+        assertEq(applied2, 200 * USDC_UNIT, "pulled remaining hole");
         assertEq(usdc.balanceOf(rescuer), 300 * USDC_UNIT, "excess approval not pulled");
         assertEq(clearingHouse.wipeoutHole(address(usdc)), 0, "hole cleared");
-        assertEq(vault.totalOf(address(usdc)), 700 * USDC_UNIT);
-        assertEq(vault.accounted(address(usdc)), 700 * USDC_UNIT);
+        assertEq(vault.totalOf(address(usdc)), 1_200 * USDC_UNIT);
+        assertEq(vault.accounted(address(usdc)), 1_200 * USDC_UNIT);
 
         vm.prank(admin);
         vault.setPause(address(usdc), false, false);
-        assertFalse(vault.wipedOut(address(usdc)), "reopened after covering max(hole, deficit)");
+        assertFalse(vault.wipedOut(address(usdc)), "reopened after covering hole + deficit");
     }
 
     // =========================================================================
@@ -680,12 +685,15 @@ contract R2_WipeoutFundingTest is BaseTest {
         vm.startPrank(alice);
         usdc.approve(address(clearingHouse), walletFund);
 
-        // Partial close still reverts (wallet-funded settlement is full-close only)
+        // L-6: Healthy pure reduction succeeds via wallet-funded settlement (0 shares minted), while flip still reverts
         vm.expectRevert(ClearingHouse.InsufficientQuoteCollateral.selector);
-        clearingHouse.closePosition(ETH_PERP, 1e18, 0, block.timestamp);
+        clearingHouse.openPosition(ETH_PERP, false, 3e18, 0, block.timestamp);
 
-        // Full close succeeds via wallet-funded settlement (0 vault shares minted, accounted custody grows)
-        clearingHouse.closePosition(ETH_PERP, 2e18, 0, block.timestamp);
+        clearingHouse.closePosition(ETH_PERP, 1e18, 0, block.timestamp);
+        assertEq(clearingHouse.getPosition(alice, ETH_PERP).size, 1e18, "partial pure reduction succeeded");
+
+        // Closing the remaining 1 ETH also succeeds via wallet-funded settlement
+        clearingHouse.closePosition(ETH_PERP, 1e18, 0, block.timestamp);
         vm.stopPrank();
 
         uint256 walletPaid = walletFund - usdc.balanceOf(alice);
