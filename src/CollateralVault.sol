@@ -14,6 +14,7 @@ import {IERC20Metadata} from "@openzeppelin/contracts/token/ERC20/extensions/IER
 import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
 import {Calculations} from "./Libraries/Calculations.sol";
 import {BudgetedTransfer, IBudgetedSender} from "./Libraries/BudgetedTransfer.sol";
+import {VaultTransfers} from "./Libraries/VaultTransfers.sol";
 
 
 /// @title CollateralVault
@@ -175,18 +176,21 @@ contract CollateralVault is ICollateralVault, IBudgetedSender, AdminHandoverRule
 
     /// @notice Set the global Oracle contract used for valuation.
     /// @dev The oracle cannot be zero, and it must return a non-zero price now for the symbol of every
-    ///      registered token the vault owes to a holder (a positive liability, totalBalances): valuing
-    ///      a credited balance through an oracle that cannot price it reverts top-ups, closes,
-    ///      liquidations and withdrawals for its holders. Which tokens need a price is read from the
-    ///      vault's own ledger, never from its raw token balance: tokens sent to the vault outside
-    ///      deposit belong to no holder and are never valued, so a plain transfer cannot make a
-    ///      migration revert.
+    ///      registered token the vault owes to a holder (a positive liability, totalBalances) or that
+    ///      quotes a market with open interest (ClearingHouse.hasOpenInterest): valuing a credited
+    ///      balance, or a position quoted in the token, through an oracle that cannot price it
+    ///      reverts top-ups, closes, liquidations and withdrawals. Which tokens need a price is read
+    ///      from the vault's own ledger and the clearing house, never from the vault's raw token
+    ///      balance: tokens sent to the vault outside deposit belong to no holder and are never
+    ///      valued, so a plain transfer cannot make a migration revert. Shares worth less than one
+    ///      unit on holders whose balance is 0 (left by a socialized loss) keep a liability of
+    ///      their own; clearDust removes them, so a retired token needs no price.
     /// @param _oracle Oracle address implementing getPrice(symbol) returning 1e18 price.
     function setOracle(address _oracle) external onlyAllowed override {
         require(_oracle != address(0), "CV: oracle=0");
         address[] memory tokens = registeredTokens;
         for (uint256 i = 0; i < tokens.length; i++) {
-            if (_liability(tokens[i]) == 0) continue;
+            if (_liability(tokens[i]) == 0 && !_openInterest(tokens[i])) continue;
             try Oracle(_oracle).getPrice(collateralConfigs[tokens[i]].oracleSymbol) returns (uint256 pxX18) {
                 require(pxX18 > 0, "CV: oracle price 0");
             } catch {
@@ -301,7 +305,7 @@ contract CollateralVault is ICollateralVault, IBudgetedSender, AdminHandoverRule
         if (cfg.accountCap != 0) {
             require(_balanceOf(onBehalfOf, token) + received <= cfg.accountCap, "CV: account cap");
         }
-        _credit(onBehalfOf, token, received);
+        _creditDeposit(onBehalfOf, token, received);
         // The token cap bounds the deposits the vault has credited (its liability, totalBalances),
         // not its raw token balance: tokens sent to the vault outside deposit belong to no holder and
         // must not use up deposit capacity.
@@ -330,7 +334,7 @@ contract CollateralVault is ICollateralVault, IBudgetedSender, AdminHandoverRule
         uint256 beforeBal = IERC20(token).balanceOf(address(this));
         IERC20(token).safeTransferFrom(onBehalfOf, address(this), amount);
         received = IERC20(token).balanceOf(address(this)) - beforeBal;
-        _credit(onBehalfOf, token, received);
+        _creditDeposit(onBehalfOf, token, received);
         emit Deposit(msg.sender, token, amount, onBehalfOf, received);
     }
 
@@ -395,7 +399,7 @@ contract CollateralVault is ICollateralVault, IBudgetedSender, AdminHandoverRule
         // A token without a surcharge goes out whole in one transfer; with one, less is sent so the
         // vault's loss fits `budget`, possibly nothing.
         uint256 sent;
-        (sent, debited) = BudgetedTransfer.sendWithin(IERC20(token), to, budget, budget);
+        (sent, debited) = VaultTransfers.sendWithin(IERC20(token), to, budget, budget);
         received = IERC20(token).balanceOf(to) - balanceBefore;
         // The ledger never keeps more than the vault kept.
         if (debited < sent) debited = sent;
@@ -599,6 +603,33 @@ contract CollateralVault is ICollateralVault, IBudgetedSender, AdminHandoverRule
         uint256 minted = idx == RAY ? amount : Calculations.mulDiv(amount, RAY, idx);
         _shares[user][token] += minted;
         totalShares[token] += minted;
+    }
+
+    /// @dev Credits a deposit. A deposit that would leave its holder with shares but a balance of 0
+    ///      (one unit at an index below RAY mints a share worth less than a unit) is refused: the
+    ///      depositor would lose it, and the share would keep a liability no withdrawal can clear.
+    function _creditDeposit(address user, address token, uint256 amount) internal {
+        _credit(user, token, amount);
+        require(_balanceOf(user, token) != 0, "CV: deposit rounds to 0");
+    }
+
+    /// @notice Removes the shares of holders whose balance of `token` is 0.
+    /// @dev A socialized loss can leave a holder with shares worth less than one unit (balanceOf 0);
+    ///      a holder can clear them only through a debit, which needs a balance. They still count in
+    ///      the token's liability (totalBalances), so they would hold cap headroom and keep setOracle
+    ///      requiring a price for a token whose every balance is 0. Anyone may remove them: they are
+    ///      worth nothing now and an index never rises, so they can never be worth anything without a
+    ///      new credit. Holders with a positive balance or no shares are skipped.
+    function clearDust(address token, address[] calldata holders) external {
+        for (uint256 i = 0; i < holders.length; i++) {
+            address user = holders[i];
+            if (_shares[user][token] == 0 || _balanceOf(user, token) != 0) continue;
+            _syncShares(user, token);
+            uint256 sh = _shares[user][token];
+            _shares[user][token] = 0;
+            totalShares[token] -= sh;
+            emit DustCleared(user, token, sh);
+        }
     }
 
     /// @dev Debits `amount` from the holder: shares burned rounded up, and every share when the

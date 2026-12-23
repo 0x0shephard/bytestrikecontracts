@@ -81,6 +81,8 @@ interface ICollateralVault {
     event PnLSettled(address indexed user, address indexed token, int256 amount);
     /// @notice A liquidation shortfall was socialized over the token's balances.
     event LossSocialized(address indexed token, uint256 amount, uint256 newLossIndex, uint256 totalBalances);
+    /// @notice Shares worth less than one unit were removed from a holder whose balance was 0.
+    event DustCleared(address indexed user, address indexed token, uint256 shares);
 
     // ===== Admin wiring =====
     /// @notice Set the global Oracle used for valuation helpers.

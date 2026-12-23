@@ -109,6 +109,9 @@ contract SettledMarginParityFuzzTest is BaseTest {
         vm.prank(address(clearingHouse));
         vault.socializeLoss(address(usdc), bound(lossSalt, 1, 999e18));
         dep = bound(dep, 1, 1_000e18);
+        // A deposit whose credit would leave a balance of 0 is refused (CV: deposit rounds to 0)
+        uint256 idx0 = vault.lossIndex(address(usdc));
+        vm.assume(Calculations.mulDiv(Calculations.mulDiv(dep, 1e27, idx0), idx0, 1e27) > 0);
         fundAndDeposit(alice, dep);
         uint256 bal = getCollateralBalance(alice);
         vm.assume(bal > 0);
