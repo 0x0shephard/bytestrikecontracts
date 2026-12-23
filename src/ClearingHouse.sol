@@ -294,6 +294,10 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
     ///        initcode limit of one deployment.
     constructor(address logic, address funding) {
         if (logic.code.length == 0 || funding.code.length == 0) revert InvalidLogic();
+        (bool okL, bytes memory retL) = logic.staticcall(abi.encodeWithSignature("viewsModule()"));
+        if (!okL || retL.length != 32 || abi.decode(retL, (address)).code.length == 0) revert InvalidLogic();
+        (bool okF,) = funding.staticcall(abi.encodeWithSignature("viewsModule()"));
+        if (okF) revert InvalidLogic();
         _logic = logic;
         _funding = funding;
         _liquidation = address(new ClearingHouseLiquidation(logic, funding));
@@ -313,6 +317,8 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
     function initialize(address _vault, address _marketRegistry, address admin) external initializer {
         if (_vault == address(0) || _vault.code.length == 0) revert InvalidVault();
         if (_marketRegistry == address(0) || _marketRegistry.code.length == 0) revert InvalidRegistry();
+        (bool okR, bytes memory retR) = _marketRegistry.staticcall(abi.encodeWithSignature("clearingHouse()"));
+        if (!okR || retR.length != 32) revert InvalidRegistry();
         if (!(admin != address(0))) revert InvalidAdmin();
 
         __Ownable_init(admin);
@@ -1213,6 +1219,14 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
         if (manager == owner()) revert InvalidAdmin();
         allowlistManager = manager;
         emit AllowlistManagerUpdated(manager);
+    }
+
+    function transferOwnership(address newOwner) public override {
+        _checkOwner();
+        if (newOwner != address(0) && newOwner != owner()) {
+            if (whitelistedLiquidators[newOwner] || newOwner == allowlistManager) revert InvalidAdmin();
+        }
+        super.transferOwnership(newOwner);
     }
 
     function _requireHandoverReady() internal view override {

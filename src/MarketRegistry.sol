@@ -183,6 +183,10 @@ contract MarketRegistry is IMarketRegistry, IIndexPublishListener, AdminHandover
             || hasRole(PAUSE_GUARDIAN_ROLE, account);
     }
 
+    function _hasEmergencyRoleHolder() internal view override returns (bool) {
+        return getRoleMemberCount(PAUSE_GUARDIAN_ROLE) != 0;
+    }
+
     function _setRoleAdmin(bytes32 role, bytes32 adminRole) internal override(AccessControl, AccessControlDefaultAdminRules) {
         super._setRoleAdmin(role, adminRole);
     }
@@ -195,6 +199,8 @@ contract MarketRegistry is IMarketRegistry, IIndexPublishListener, AdminHandover
         require(clearingHouse == address(0), "CH already set");
         require(clearingHouse_ != address(0), "CH addr(0)");
         require(IClearingHouse(clearingHouse_).marketRegistry() == address(this), "CH registry mismatch");
+        address v = IRegistryVaultHolder(clearingHouse_).vault();
+        require(v != address(0) && IClearinghouseBound(v).clearinghouse() == clearingHouse_, "Vault CH mismatch");
         clearingHouse = clearingHouse_;
         emit ClearingHouseSet(clearingHouse_);
     }

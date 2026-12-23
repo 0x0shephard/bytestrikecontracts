@@ -28,10 +28,22 @@ interface IFeeRouter {
     /// @notice Emitted when a liquidation penalty is split and routed.
     event LiquidationPenaltyRouted(uint256 totalAmount, uint256 toInsuranceFund, uint256 toTreasury);
 
+    /// @notice Emitted when a fund share is deferred due to budget exhaustion on a surcharge token.
+    event FundShareDeferred(bool indexed isLiquidationPenalty, uint256 fundShare, uint256 totalOwed);
+
+    /// @notice Emitted when part of a fund share cannot be backed after a partial send or undeliverable transfer.
+    event FundShareWrittenOff(bool indexed isLiquidationPenalty, uint256 amount);
+
+    /// @notice Emitted when deferred fund debt is explicitly settled by the owner via `settleOwed`.
+    event FundOwedSettled(uint256 toInsuranceFund, uint256 routerLoss);
+
     // ========= Views =========
 
     /// @notice The ERC20 this router splits and withdraws; it cannot route any other token.
     function quoteToken() external view returns (address);
+
+    /// @notice Total deferred insurance-fund share currently owed across trade and liquidation ledgers.
+    function totalOwed() external view returns (uint256);
 
     // ========= Fee Routing =========
 
@@ -65,4 +77,7 @@ interface IFeeRouter {
     /// @param tradeToFundBps Portion of trade fees routed to the insurance fund (out of 10 000).
     /// @param liqToFundBps Portion of liquidation penalties routed to the insurance fund (out of 10 000).
     function setSplits(uint16 tradeToFundBps, uint16 liqToFundBps) external;
+
+    /// @notice Settles all deferred insurance-fund debt atomically using the router's token balance.
+    function settleOwed() external;
 }

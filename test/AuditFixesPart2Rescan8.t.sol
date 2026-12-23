@@ -3,6 +3,7 @@ pragma solidity 0.8.28;
 
 import {BaseTest} from "test/BaseTest.sol";
 import {FeeRouter} from "src/FeeRouter.sol";
+import {InsuranceFund} from "src/InsuranceFund.sol";
 import {ClearingHouse} from "src/ClearingHouse.sol";
 import {IMarketRegistry} from "src/Interfaces/IMarketRegistry.sol";
 import {vAMM} from "src/vAMM.sol";
@@ -12,9 +13,12 @@ import {ERC1967Proxy} from "@openzeppelin/contracts/proxy/ERC1967/ERC1967Proxy.s
 ///         pending on a route that cannot be pushed can be moved to a valid one.
 contract AuditFixesPart2Rescan8Test is BaseTest {
     function _router(address ch) internal returns (FeeRouter) {
-        return new FeeRouter(
+        vm.mockCall(address(insuranceFund), abi.encodeCall(InsuranceFund.clearinghouse, ()), abi.encode(ch));
+        FeeRouter r = new FeeRouter(
             address(usdc), address(insuranceFund), treasury, ch, FEE_TO_INSURANCE_BPS, FEE_TO_INSURANCE_BPS
         );
+        vm.clearMockedCalls();
+        return r;
     }
 
     function test_SetMarketParams_RejectsRouterOfAnotherClearingHouse() public {

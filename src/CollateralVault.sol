@@ -192,6 +192,10 @@ contract CollateralVault is ICollateralVault, IBudgetedSender, AdminHandoverRule
         return hasRole(VAULT_ADMIN_ROLE, account);
     }
 
+    function _hasEmergencyRoleHolder() internal view override returns (bool) {
+        return getRoleMemberCount(VAULT_ADMIN_ROLE) != 0;
+    }
+
     function _setRoleAdmin(bytes32 role, bytes32 adminRole) internal override(AccessControl, AccessControlDefaultAdminRules) {
         super._setRoleAdmin(role, adminRole);
     }
@@ -214,13 +218,7 @@ contract CollateralVault is ICollateralVault, IBudgetedSender, AdminHandoverRule
             address t = registeredTokens[i];
             string memory sym = collateralConfigs[t].oracleSymbol;
             if (_liability(t) != 0) _requirePrice(_oracle, sym);
-            if (oldOracle != address(0)) {
-                (bool oldOk, uint256 oldPx) = _tryPrice(oldOracle, sym);
-                if (!oldOk || oldPx == 0) {
-                    (bool newOk, uint256 newPx) = _tryPrice(_oracle, sym);
-                    if (newOk && newPx > 0) quoteOracleRestoredAt[t] = block.timestamp;
-                }
-            }
+            if (oldOracle != address(0)) _preserveRecovery(t, oldOracle, sym, _oracle, sym);
         }
         oracle = _oracle;
         emit OracleSet(_oracle);
@@ -299,11 +297,7 @@ contract CollateralVault is ICollateralVault, IBudgetedSender, AdminHandoverRule
                 oracle != address(0)
                     && keccak256(bytes(slot.oracleSymbol)) != keccak256(bytes(cfg.oracleSymbol))
             ) {
-                (bool oldOk, uint256 oldPx) = _tryPrice(oracle, slot.oracleSymbol);
-                if (!oldOk || oldPx == 0) {
-                    (bool newOk, uint256 newPx) = _tryPrice(oracle, cfg.oracleSymbol);
-                    if (newOk && newPx > 0) quoteOracleRestoredAt[cfg.token] = block.timestamp;
-                }
+                _preserveRecovery(cfg.token, oracle, slot.oracleSymbol, oracle, cfg.oracleSymbol);
             }
         }
         slot.token = cfg.token;
@@ -697,20 +691,61 @@ contract CollateralVault is ICollateralVault, IBudgetedSender, AdminHandoverRule
         require(cfg.token != address(0), "CV: not registered");
     }
 
-    function _tryPrice(address _oracle, string memory symbol) internal view returns (bool ok, uint256 pxX18) {
-        if (_oracle.code.length == 0) return (false, 0);
-        bytes memory data = abi.encodeWithSignature("getPrice(string)", symbol);
+    function _staticUint(address target, bytes memory data, bool checkGas)
+        internal
+        view
+        returns (bool ok, uint256 val)
+    {
+        if (target.code.length == 0) return (false, 0);
+        uint256 g = gasleft();
         assembly ("memory-safe") {
-            let success := staticcall(gas(), _oracle, add(data, 32), mload(data), 0x00, 0x20)
+            let success := staticcall(gas(), target, add(data, 32), mload(data), 0x00, 0x20)
+            if and(checkGas, iszero(success)) {
+                if lt(gas(), div(g, 2)) { revert(0, 0) }
+            }
             if and(success, iszero(lt(returndatasize(), 0x20))) {
                 ok := 1
-                pxX18 := mload(0x00)
+                val := mload(0x00)
             }
         }
     }
 
+    function _tryPrice(address _oracle, string memory symbol, bool checkGas)
+        internal
+        view
+        returns (bool ok, uint256 pxX18)
+    {
+        return _staticUint(_oracle, abi.encodeWithSignature("getPrice(string)", symbol), checkGas);
+    }
+
+    function _preserveRecovery(
+        address token,
+        address oldOracle,
+        string memory oldSym,
+        address newOracle,
+        string memory newSym
+    ) internal {
+        uint256 prev = quoteOracleRestoredAt[token];
+        uint256 best = prev;
+        (bool oldOk, uint256 oldPx) = _tryPrice(oldOracle, oldSym, false);
+        if (!oldOk || oldPx == 0) {
+            (bool newOk, uint256 newPx) = _tryPrice(newOracle, newSym, false);
+            if (newOk && newPx > 0 && block.timestamp > best) best = block.timestamp;
+        } else {
+            (, uint256 r) = _staticUint(
+                oldOracle, abi.encodeWithSignature("priceResumedAt(string,uint256)", oldSym, uint256(30 minutes)), false
+            );
+            if (r > block.timestamp) r = block.timestamp;
+            if (r > best) best = r;
+            (, uint256 s) = _staticUint(oldOracle, abi.encodeWithSignature("sequencerGraceEndsAt()"), false);
+            if (s > block.timestamp) s = block.timestamp;
+            if (s > best) best = s;
+        }
+        if (best > prev && block.timestamp < best + 30 minutes) quoteOracleRestoredAt[token] = best;
+    }
+
     function _requirePrice(address _oracle, string memory symbol) internal view {
-        (bool ok, uint256 pxX18) = _tryPrice(_oracle, symbol);
+        (bool ok, uint256 pxX18) = _tryPrice(_oracle, symbol, false);
         require(ok, "CV: oracle cannot price");
         require(pxX18 > 0, "CV: oracle price 0");
     }
@@ -800,7 +835,7 @@ contract CollateralVault is ICollateralVault, IBudgetedSender, AdminHandoverRule
             uint256 bal = _balanceOf(user, t);
             if (bal == 0) continue;
 
-            (bool ok, uint256 pxX18) = _tryPrice(_oracle, cfg.oracleSymbol);
+            (bool ok, uint256 pxX18) = _tryPrice(_oracle, cfg.oracleSymbol, true);
             if (!ok || pxX18 == 0) continue;
 
             usdX18 += _value(cfg, pxX18, bal);

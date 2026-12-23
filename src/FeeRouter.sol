@@ -45,6 +45,8 @@ contract FeeRouter is IFeeRouter, IBudgetedSender, HandoverOwnable {
 	uint16 private _liqFundRemainder;       // sub-unit numerator carry (< BPS_DENOMINATOR), packed
 	uint256 public tradeFundOwed;           // deferred fund share from budget-exhausted routes
 	uint256 public liqFundOwed;             // deferred fund share from budget-exhausted routes
+	uint256 public tradePool;               // gross deferred trade-fee balance (owed + deferred treasury)
+	uint256 public liqPool;                 // gross deferred liq-penalty balance (owed + deferred treasury)
 
 	modifier onlyCH() {
 		require(msg.sender == clearinghouse, "FR: not CH");
@@ -71,6 +73,7 @@ contract FeeRouter is IFeeRouter, IBudgetedSender, HandoverOwnable {
 		require(_clearinghouse != address(0), "FR: CH=0");
 		require(_tradeToFundBps <= BPS_DENOMINATOR && _liqToFundBps <= BPS_DENOMINATOR, "FR: bps>1e4");
 		require(IInsuranceFund(_insuranceFund).quoteToken() == _quoteToken, "FR: fund quote mismatch");
+		require(IInsuranceFund(_insuranceFund).clearinghouse() == _clearinghouse, "FR: fund CH mismatch");
 		quoteToken = _quoteToken;
 		insuranceFund = _insuranceFund;
 		treasuryAdmin = _treasuryAdmin;
@@ -99,14 +102,17 @@ contract FeeRouter is IFeeRouter, IBudgetedSender, HandoverOwnable {
 		_route(amount, true);
 	}
 
-	/// @dev Splits `amount` (capped at the router's balance) using per-ledger numerator carry and sends
-	///      the fund's share via BudgetedTransfer.sendWithinEx bounded by `min(actualBalance, actualAmount + owed)`,
-	///      so prior accumulated treasury reserves are never drained by sender-side surcharges.
-	///      Emits actual balance increase (`actualAmount - loss`) as `toTreasury`.
+	/// @dev Splits `amount` (capped at the router's unreserved balance) using per-ledger numerator carry
+	///      and sends the fund's share via BudgetedTransfer.sendWithinEx bounded by `min(avail, oldPool + actualAmount)`,
+	///      preserving both deferred fund shares and their paired treasury catch-up budget (`tradePool`/`liqPool`).
+	///      Emits newly released treasury funds as `toTreasury` and tracks deferrals/write-offs explicitly.
 	function _route(uint256 amount, bool isLiq) internal {
 		IERC20 token = IERC20(quoteToken);
 		uint256 actualBalance = BudgetedTransfer.tokenBalance(quoteToken, address(this));
-		uint256 actualAmount = actualBalance < amount ? actualBalance : amount;
+		uint256 oldPool = isLiq ? liqPool : tradePool;
+		uint256 otherPool = isLiq ? tradePool : liqPool;
+		uint256 unreserved = actualBalance > oldPool + otherPool ? actualBalance - oldPool - otherPool : 0;
+		uint256 actualAmount = unreserved < amount ? unreserved : amount;
 
 		if (actualAmount == 0) {
 			if (isLiq) emit LiquidationPenaltyRouted(amount, 0, 0);
@@ -116,7 +122,7 @@ contract FeeRouter is IFeeRouter, IBudgetedSender, HandoverOwnable {
 
 		uint256 bps = isLiq ? liqToFundBps : tradeToFundBps;
 		uint256 toFund;
-		uint256 loss;
+		uint256 toTreasury = actualAmount;
 		if (bps != 0) {
 			uint256 rem = mulmod(actualAmount, bps, BPS_DENOMINATOR)
 				+ uint256(isLiq ? _liqFundRemainder : _tradeFundRemainder);
@@ -124,23 +130,43 @@ contract FeeRouter is IFeeRouter, IBudgetedSender, HandoverOwnable {
 			if (isLiq) _liqFundRemainder = uint16(rem % BPS_DENOMINATOR);
 			else _tradeFundRemainder = uint16(rem % BPS_DENOMINATOR);
 
-			uint256 owed = isLiq ? liqFundOwed : tradeFundOwed;
-			uint256 target = share + owed;
-			uint256 budget = actualBalance < actualAmount + owed ? actualBalance : actualAmount + owed;
+			uint256 oldOwed = isLiq ? liqFundOwed : tradeFundOwed;
+			uint256 target = share + oldOwed;
+			uint256 availOtherPool = actualBalance > otherPool ? actualBalance - otherPool : 0;
+			uint256 budget = oldPool + actualAmount;
+			if (budget > availOtherPool) budget = availOtherPool;
+			uint256 loss;
 			bool budgetExhausted;
 			(toFund, loss, budgetExhausted) = BudgetedTransfer.sendWithinEx(token, insuranceFund, target, budget);
-			if (toFund == 0 && budgetExhausted && share > 0) {
-				owed += share;
-			} else if (toFund != 0) {
-				uint256 extraFund = toFund > share ? toFund - share : 0;
-				uint256 extraLoss = loss > actualAmount ? loss - actualAmount : 0;
-				uint256 drop = extraFund > extraLoss ? extraFund : extraLoss;
-				owed = owed > drop ? owed - drop : 0;
+
+			if (toFund == 0 && !budgetExhausted && target > 0 && budget > 0) {
+				// NothingDelivered (recipient-side fee consumed entire pull): keep prior owed/pool intact,
+				// release current receipt to treasury, and report current share as written off.
+				if (share > 0) emit FundShareWrittenOff(isLiq, share);
+			} else {
+				uint256 remaining = budget > loss ? budget - loss : 0;
+				uint256 shortfall = target > toFund ? target - toFund : 0;
+				uint256 nextOwed = shortfall < remaining ? shortfall : remaining;
+				uint256 nextPool = nextOwed == 0 ? 0 : remaining;
+				toTreasury = remaining - nextPool;
+
+				if (nextOwed > oldOwed) {
+					emit FundShareDeferred(isLiq, nextOwed - oldOwed, nextOwed);
+				}
+				uint256 writtenOff = shortfall - nextOwed;
+				if (writtenOff > 0) {
+					emit FundShareWrittenOff(isLiq, writtenOff);
+				}
+
+				if (isLiq) {
+					liqFundOwed = nextOwed;
+					liqPool = nextPool;
+				} else {
+					tradeFundOwed = nextOwed;
+					tradePool = nextPool;
+				}
 			}
-			if (isLiq) liqFundOwed = owed;
-			else tradeFundOwed = owed;
 		}
-		uint256 toTreasury = actualAmount > loss ? actualAmount - loss : 0;
 
 		if (isLiq) emit LiquidationPenaltyRouted(actualAmount, toFund, toTreasury);
 		else emit TradeFeeRouted(actualAmount, toFund, toTreasury);
@@ -200,10 +226,32 @@ contract FeeRouter is IFeeRouter, IBudgetedSender, HandoverOwnable {
 			);
 		}
 		_requireFundAcceptsRouter(fund, tradeToFundBps, liqToFundBps);
+		require(totalOwed() == 0, "FR: owed to fund");
 		insuranceFund = fund;
+		tradePool = 0;
+		liqPool = 0;
+		emit InsuranceFundSet(fund);
+	}
+
+	/// @inheritdoc IFeeRouter
+	function totalOwed() public view override returns (uint256) {
+		return tradeFundOwed + liqFundOwed;
+	}
+
+	/// @inheritdoc IFeeRouter
+	/// @dev Atomically settles all deferred insurance-fund debt using the router's full token balance
+	///      as budget; reverts if the balance cannot deliver `totalOwed()` in full (top up router first).
+	function settleOwed() external override onlyActiveOwner {
+		uint256 owed = totalOwed();
+		if (owed == 0) return;
+		uint256 bal = BudgetedTransfer.tokenBalance(quoteToken, address(this));
+		(uint256 sent, uint256 loss,) = BudgetedTransfer.sendWithinEx(IERC20(quoteToken), insuranceFund, owed, bal);
+		require(sent == owed, "FR: settle short");
 		tradeFundOwed = 0;
 		liqFundOwed = 0;
-		emit InsuranceFundSet(fund);
+		tradePool = 0;
+		liqPool = 0;
+		emit FundOwedSettled(sent, loss);
 	}
 
 	/// @inheritdoc IFeeRouter
@@ -220,7 +268,7 @@ contract FeeRouter is IFeeRouter, IBudgetedSender, HandoverOwnable {
 		require(amount > 0, "FR: amount=0");
 		IERC20(quoteToken).safeTransfer(to, amount);
 		require(
-			BudgetedTransfer.tokenBalance(quoteToken, address(this)) >= tradeFundOwed + liqFundOwed,
+			BudgetedTransfer.tokenBalance(quoteToken, address(this)) >= tradePool + liqPool,
 			"FR: owed to fund"
 		);
 		emit TreasuryWithdrawn(to, amount);
@@ -231,10 +279,10 @@ contract FeeRouter is IFeeRouter, IBudgetedSender, HandoverOwnable {
 	function setSplits(uint16 _tradeToFundBps, uint16 _liqToFundBps) external override onlyActiveOwner {
 		require(_tradeToFundBps <= BPS_DENOMINATOR && _liqToFundBps <= BPS_DENOMINATOR, "FR: bps>1e4");
 		_requireFundAcceptsRouter(insuranceFund, _tradeToFundBps, _liqToFundBps);
+		if (_tradeToFundBps == 0) require(tradeFundOwed == 0, "FR: owed to fund");
+		if (_liqToFundBps == 0) require(liqFundOwed == 0, "FR: owed to fund");
 		tradeToFundBps = _tradeToFundBps;
 		liqToFundBps = _liqToFundBps;
-		if (_tradeToFundBps == 0) tradeFundOwed = 0;
-		if (_liqToFundBps == 0) liqFundOwed = 0;
 		emit SplitsSet(_tradeToFundBps, _liqToFundBps);
 	}
 

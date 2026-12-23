@@ -199,16 +199,18 @@ abstract contract Issue1InvariantBase is Issue1Deploy {
         }
     }
 
-    /// FEE-2 (CL-38): FeeRouter owed insurance-fund buckets are always backed by router token balance.
+    /// FEE-2 (CL-38 / L-17): FeeRouter gross pools are backed by token balance and cover owed buckets.
     function invariant_FEE2_routerOwedBacked() public view {
         for (uint256 t = 0; t < 2; t++) {
             address tk = handler.tokenAt(t);
             FeeRouter r = sys.routers[t];
             assertGe(
                 MockERC20(tk).balanceOf(address(r)),
-                r.tradeFundOwed() + r.liqFundOwed(),
-                "FEE-2: FeeRouter owed fund balance exceeds token balance"
+                r.tradePool() + r.liqPool(),
+                "FEE-2: FeeRouter gross pool exceeds token balance"
             );
+            assertGe(r.tradePool(), r.tradeFundOwed(), "FEE-2: tradePool < tradeFundOwed");
+            assertGe(r.liqPool(), r.liqFundOwed(), "FEE-2: liqPool < liqFundOwed");
         }
     }
 

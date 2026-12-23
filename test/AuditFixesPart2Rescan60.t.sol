@@ -8,6 +8,7 @@ import {ClearingHouseFunding} from "../src/ClearingHouseFunding.sol";
 import {ClearingHouseLogic} from "../src/ClearingHouseLogic.sol";
 import {MarketRegistry} from "../src/MarketRegistry.sol";
 import {FeeRouter} from "../src/FeeRouter.sol";
+import {InsuranceFund} from "../src/InsuranceFund.sol";
 import {IMarketRegistry} from "../src/Interfaces/IMarketRegistry.sol";
 import {ERC1967Proxy} from "@openzeppelin/contracts/proxy/ERC1967/ERC1967Proxy.sol";
 
@@ -53,15 +54,17 @@ contract AuditFixesPart2Rescan60Test is BaseTest {
         vAMM wrongVamm = _newVamm(address(secondCH));
         wrongVamm.setRegistry(address(marketRegistry));
 
-        // Its fee router is bound to that second ClearingHouse too and the fund accepts it, so the
-        // router and the vAMM agree with each other and every routing check passes: only the
+        // Its fee router and fund are bound to that second ClearingHouse too, so the
+        // router, fund, and vAMM agree with each other and every routing check passes: only the
         // registry's own ClearingHouse tells them apart
+        InsuranceFund secondFund = new InsuranceFund(address(usdc), address(secondCH));
         IMarketRegistry.AddMarketConfig memory wrongConfig = _config(address(wrongVamm));
+        wrongConfig.insuranceFund = address(secondFund);
         wrongConfig.feeRouter = address(new FeeRouter(
-            address(usdc), address(insuranceFund), treasury, address(secondCH),
+            address(usdc), address(secondFund), treasury, address(secondCH),
             FEE_TO_INSURANCE_BPS, FEE_TO_INSURANCE_BPS
         ));
-        insuranceFund.setFeeRouter(wrongConfig.feeRouter, true);
+        secondFund.setFeeRouter(wrongConfig.feeRouter, true);
         vm.expectRevert(bytes("vAMM CH mismatch"));
         marketRegistry.addMarket(wrongConfig);
         assertEq(marketRegistry.getMarket(NEW_MARKET).vamm, address(0), "market ID consumed");

@@ -123,6 +123,9 @@ contract AuditFixesPart2OwnershipTest is BaseTest {
         if (vault.hasRole(vault.VAULT_ADMIN_ROLE(), admin)) {
             vault.revokeRole(vault.VAULT_ADMIN_ROLE(), admin);
         }
+        // L-25: ensure an emergency role holder survives the handover freeze
+        marketRegistry.grantRole(marketRegistry.PAUSE_GUARDIAN_ROLE(), newOwner);
+        vault.grantRole(vault.VAULT_ADMIN_ROLE(), newOwner);
         marketRegistry.beginDefaultAdminTransfer(newOwner);
         vault.beginDefaultAdminTransfer(newOwner);
         vm.stopPrank();

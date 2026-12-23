@@ -820,7 +820,7 @@ contract R2_PeripheralsOraclesTest is BaseTest {
         // Push 1: actualAmount == s (10) -> budget exhausted -> deferred to tradeFundOwed
         tkn.mint(address(router), s);
         vm.expectEmit(false, false, false, true, address(router));
-        emit IFeeRouter.TradeFeeRouted(s, 0, s);
+        emit IFeeRouter.TradeFeeRouted(s, 0, 0);
         vm.prank(chAddr);
         router.onTradeFee(s);
 
@@ -1455,8 +1455,10 @@ contract R2_PeripheralsOraclesTest is BaseTest {
     function test_CL61_SameBlockCancelFreezesAdminPreventingBackdoorRoleInjection() public {
         vm.warp(1_000_000);
         address newAdmin = makeAddr("newMultisig");
+        address guardian = makeAddr("guardian");
         address backdoor = makeAddr("backdoor");
         CollateralVault cv = new CollateralVault();
+        cv.grantRole(cv.VAULT_ADMIN_ROLE(), guardian);
 
         cv.beginDefaultAdminTransfer(newAdmin);
         cv.cancelDefaultAdminTransfer();
@@ -1495,15 +1497,24 @@ contract R2_PeripheralsOraclesTest is BaseTest {
 
         uint256 snap = vm.snapshotState();
 
-        // Layer 2: if a whitelisted address later becomes owner, it cannot start handover until unwhitelisted
+        // Layer 2: L-26 blocks nominating a whitelisted liquidator as pendingOwner directly,
+        // and even if a whitelisted address is owner in legacy storage, it cannot start handover until unwhitelisted
         vm.startPrank(admin);
         clearingHouse.setWhitelistedLiquidator(incomingMultisig, true);
+        vm.expectRevert(ClearingHouse.InvalidAdmin.selector);
+        clearingHouse.transferOwnership(incomingMultisig);
+        clearingHouse.setWhitelistedLiquidator(incomingMultisig, false);
         clearingHouse.transferOwnership(incomingMultisig);
         vm.stopPrank();
 
         vm.prank(incomingMultisig);
         clearingHouse.acceptOwnership();
         assertEq(clearingHouse.owner(), incomingMultisig);
+
+        // Simulate legacy storage where owner is also whitelisted in slot 2
+        bytes32 legacyWlSlot = keccak256(abi.encode(incomingMultisig, uint256(2)));
+        vm.store(address(clearingHouse), legacyWlSlot, bytes32(uint256(1)));
+        assertTrue(clearingHouse.whitelistedLiquidators(incomingMultisig));
 
         vm.prank(incomingMultisig);
         vm.expectRevert(ClearingHouse.InvalidAdmin.selector);
@@ -1731,6 +1742,10 @@ contract R2_PeripheralsOraclesTest is BaseTest {
         vm.warp(block.timestamp + 5 days + 1);
         assertEq(mr.defaultAdminDelay(), 10 days);
         assertEq(cv.defaultAdminDelay(), 10 days);
+
+        address guardian = makeAddr("guardian");
+        mr.grantRole(mr.PAUSE_GUARDIAN_ROLE(), guardian);
+        cv.grantRole(cv.VAULT_ADMIN_ROLE(), guardian);
 
         mr.beginDefaultAdminTransfer(newAdmin);
         cv.beginDefaultAdminTransfer(newAdmin);

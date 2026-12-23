@@ -51,7 +51,7 @@ abstract contract AdminHandoverRules is AccessControlDefaultAdminRules {
         (, uint48 delaySchedule) = pendingDefaultAdminDelay();
         if (
             pending != address(0) || schedule != 0 || delaySchedule != 0 || newAdmin == address(0)
-                || newAdmin == msg.sender || _holdsOperationalRole(msg.sender)
+                || newAdmin == msg.sender || _holdsOperationalRole(msg.sender) || !_hasEmergencyRoleHolder()
         ) {
             revert HandoverNotCancellable();
         }
@@ -79,10 +79,14 @@ abstract contract AdminHandoverRules is AccessControlDefaultAdminRules {
         _cancelDefaultAdminTransfer();
     }
 
-    /// @notice Accepts the pending default admin transfer only if its schedule matches `expectedSchedule`.
+    /// @notice Accepts the pending default admin transfer only if its schedule matches `expectedSchedule`
+    ///         and no foreign-nominee cancel cooldown is still active.
     function acceptDefaultAdminTransfer(uint48 expectedSchedule) public virtual {
         (, uint48 schedule) = pendingDefaultAdmin();
         if (schedule != expectedSchedule) revert HandoverNotCancellable();
+        if (block.timestamp < adminHandoverCooldownUntil && adminHandoverCancelledTo != msg.sender) {
+            revert AdminHandoverPending();
+        }
         acceptDefaultAdminTransfer();
     }
 
@@ -114,6 +118,9 @@ abstract contract AdminHandoverRules is AccessControlDefaultAdminRules {
 
     /// @dev Whether `account` still holds any operational sub-role that would survive the handover freeze.
     function _holdsOperationalRole(address account) internal view virtual returns (bool);
+
+    /// @dev Whether at least one holder of an emergency pause/admin role exists to survive the handover freeze.
+    function _hasEmergencyRoleHolder() internal view virtual returns (bool);
 
     function _requireDefaultAdminForHandover() private view {
         if (!hasRole(DEFAULT_ADMIN_ROLE, msg.sender)) {

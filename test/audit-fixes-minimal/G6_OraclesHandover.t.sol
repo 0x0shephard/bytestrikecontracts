@@ -213,17 +213,19 @@ contract G6OraclesHandoverTest is BaseTest {
         vm.expectRevert(AdminHandoverRules.HandoverNotCancellable.selector);
         r.beginDefaultAdminTransfer(address(0));
 
-        // SW-50: holding operational role blocks starting handover
+        // SW-50: holding operational role blocks starting handover; L-25: another emergency holder must exist
         v.grantRole(v.VAULT_ADMIN_ROLE(), address(this));
         vm.expectRevert(AdminHandoverRules.HandoverNotCancellable.selector);
         v.beginDefaultAdminTransfer(alice);
         v.revokeRole(v.VAULT_ADMIN_ROLE(), address(this));
+        v.grantRole(v.VAULT_ADMIN_ROLE(), alice);
         v.beginDefaultAdminTransfer(alice);
 
         r.grantRole(r.PAUSE_GUARDIAN_ROLE(), address(this));
         vm.expectRevert(AdminHandoverRules.HandoverNotCancellable.selector);
         r.beginDefaultAdminTransfer(alice);
         r.revokeRole(r.PAUSE_GUARDIAN_ROLE(), address(this));
+        r.grantRole(r.PAUSE_GUARDIAN_ROLE(), alice);
         r.beginDefaultAdminTransfer(alice);
 
         // BCB-M28: day-7 cancel imposes cancel-anchored 7-day cooldown & no direct redirect

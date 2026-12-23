@@ -228,10 +228,12 @@ contract InsuranceFund is IInsuranceFund, IBudgetedSender, HandoverOwnable, Reen
     }
 
     /// @inheritdoc IInsuranceFund
-    function rescueToken(address token, address to, uint256 amount) external override onlyActiveOwner {
+    function rescueToken(address token, address to, uint256 amount) external override onlyActiveOwner nonReentrant {
         require(token != _quoteToken, "IF: cannot rescue quote");
         require(to != address(0), "IF: to=0");
+        uint256 quoteBefore = IERC20(_quoteToken).balanceOf(address(this));
         IERC20(token).safeTransfer(to, amount);
+        require(IERC20(_quoteToken).balanceOf(address(this)) >= quoteBefore, "IF: cannot rescue quote");
         emit TokenRescued(token, to, amount);
     }
 
@@ -242,9 +244,32 @@ contract InsuranceFund is IInsuranceFund, IBudgetedSender, HandoverOwnable, Reen
         return IFundClearingHouse(ch).marketRegistry();
     }
 
-    /// @dev Whether a market still pushes a fund share through `router_`, or fees booked for it are
-    ///      still waiting in the ClearingHouse.
+    function _staticWord(address target, bytes4 sel) internal view returns (bool ok, uint256 val) {
+        if (target.code.length == 0) return (false, 0);
+        assembly ("memory-safe") {
+            mstore(0x00, sel)
+            let success := staticcall(gas(), target, 0x00, 0x04, 0x00, 0x20)
+            if and(success, iszero(lt(returndatasize(), 0x20))) {
+                ok := 1
+                val := mload(0x00)
+            }
+        }
+    }
+
+    function _routerOwedHere(address router_) internal view returns (uint256) {
+        (bool okF, uint256 fWord) = _staticWord(router_, bytes4(keccak256("insuranceFund()")));
+        if (!okF || address(uint160(fWord)) != address(this)) return 0;
+        (bool okT, uint256 tot) = _staticWord(router_, bytes4(keccak256("totalOwed()")));
+        if (okT) return tot;
+        (bool ok1, uint256 tOwed) = _staticWord(router_, bytes4(keccak256("tradeFundOwed()")));
+        (bool ok2, uint256 lOwed) = _staticWord(router_, bytes4(keccak256("liqFundOwed()")));
+        return (ok1 ? tOwed : 0) + (ok2 ? lOwed : 0);
+    }
+
+    /// @dev Whether a market still pushes a fund share through `router_`, fees booked for it are
+    ///      still waiting in the ClearingHouse, or the router still owes deferred shares to this fund.
     function _routerInUse(address router_) internal view returns (bool) {
+        if (_routerOwedHere(router_) != 0) return true;
         address registry = _marketRegistry();
         if (registry == address(0)) return false;
         IFundClearingHouse ch = IFundClearingHouse(_clearinghouse);
