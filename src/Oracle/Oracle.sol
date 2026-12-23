@@ -87,6 +87,11 @@ contract Oracle is HandoverOwnable {
     ///         now when the feed moved to a later phase since, so an aggregator upgrade whose boundary the
     ///         round walk cannot reach still opens the liquidation reaction window.
     mapping(string => uint16) public lastSeenPhase;
+    /// @notice Per token and feedEpochs index: the id of the feed's latest round when that setting was
+    ///         replaced (0 while it is the current one, or if the feed could not be read then). The walk
+    ///         through a closed setting starts there, so rounds its feed printed afterwards never use up
+    ///         its RESUME_LOOKBACK_ROUNDS.
+    mapping(string => mapping(uint256 => uint80)) public feedEpochEndRound;
 
     // --- Events ---
     event PriceFeedSet(string indexed tokenSymbol, address indexed priceFeedAddress);
@@ -177,6 +182,18 @@ contract Oracle is HandoverOwnable {
             lastSeenPhase[_tokenSymbol] = phase;
         }
         _recordRestored(_tokenSymbol, restoredAt);
+    }
+
+    /// @dev The id of the feed's latest round (0 when it cannot be read)
+    function _latestRoundId(AggregatorV3Interface feed) internal view returns (uint80) {
+        if (address(feed) == address(0)) return 0;
+        uint256 g = gasleft();
+        try feed.latestRoundData() returns (uint80 id, int256, uint256, uint256, uint80) {
+            return id;
+        } catch {
+            _requireGas(g);
+            return 0;
+        }
     }
 
     /// @dev The aggregator phase of the feed's latest round (0 when it cannot be read)
@@ -416,6 +433,8 @@ contract Oracle is HandoverOwnable {
             epochs[n - 1].feed = feed;
             epochs[n - 1].stalePeriod = stalePeriod;
         } else {
+            // The setting being replaced ends with its feed's current round
+            if (n != 0) feedEpochEndRound[_tokenSymbol][n - 1] = _latestRoundId(epochs[n - 1].feed);
             epochs.push(FeedEpoch(feed, uint64(block.timestamp), stalePeriod));
         }
         _recordRestored(_tokenSymbol, restoredAt);
@@ -505,20 +524,28 @@ contract Oracle is HandoverOwnable {
     }
 
     /// @dev Readable seconds of (`from`, `to`] and the last readable moment in it (0 if none), going
-    ///      back through the token's settings from the latest. Stops once `cap` seconds are found.
+    ///      back through the token's settings from the latest. Stops once `cap` seconds are found, and
+    ///      at a setting whose walk ran out of RESUME_LOOKBACK_ROUNDS before reaching its start: the time
+    ///      before that counts as unreadable, and is not looked for in earlier settings. One sequencer
+    ///      uptime walk is shared by every setting and round (UptimeCursor): the intervals are visited
+    ///      newest first, so it only moves back.
     function _liveBetween(string memory _tokenSymbol, uint256 from, uint256 to, uint256 cap)
         internal
         view
         returns (uint256 live, uint256 lastLive)
     {
         FeedEpoch[] storage epochs = feedEpochs[_tokenSymbol];
+        UptimeCursor memory up;
+        up.k = uptimeEpochs.length;
         for (uint256 k = epochs.length; k > 0 && to > from && live < cap; k--) {
             FeedEpoch memory epoch = epochs[k - 1];
             if (epoch.from >= to) continue;
             uint256 lo = epoch.from > from ? epoch.from : from;
-            (uint256 found, uint256 last) = _feedLive(epoch, lo, to, cap - live);
+            (uint256 found, uint256 last, bool exhausted) =
+                _feedLive(epoch, feedEpochEndRound[_tokenSymbol][k - 1], lo, to, cap - live, up);
             live += found;
             if (lastLive == 0) lastLive = last;
+            if (exhausted) break;
             to = lo;
         }
     }
@@ -532,33 +559,63 @@ contract Oracle is HandoverOwnable {
         uint80 answeredInRound;
     }
 
+    /// @dev Where the shared walk back through the sequencer uptime feeds stands: `k` uptimeEpochs are
+    ///      not yet passed (uptimeEpochs[k - 1] is the current one), and within its feed the walk is at
+    ///      round `roundId` (status `status`, started at `since`) after `steps` rounds. `loaded` tells
+    ///      that the current feed's walk has started, `failed` that its latest round could not be read,
+    ///      `stopped` that the round before the current one cannot be had, and `noEarlier` that the walk
+    ///      stopped for that reason (rather than at the round limit).
+    struct UptimeCursor {
+        uint256 k;
+        bool loaded;
+        bool failed;
+        bool stopped;
+        bool noEarlier;
+        bool down;
+        uint80 roundId;
+        int256 status;
+        uint256 since;
+        uint256 steps;
+    }
+
     /// @dev _liveBetween for (`lo`, `hi`] inside one FeedEpoch. A round is current from its updatedAt
-    ///      until the next round's, and readable for the stale period at most.
-    function _feedLive(FeedEpoch memory epoch, uint256 lo, uint256 hi, uint256 cap)
-        internal
-        view
-        returns (uint256 live, uint256 lastLive)
-    {
+    ///      until the next round's, and readable for the stale period at most. A closed setting is
+    ///      walked from `endRound`, its feed's latest round when it was replaced, not from the feed's
+    ///      latest round now. `exhausted` tells that RESUME_LOOKBACK_ROUNDS ran out before `lo`.
+    function _feedLive(
+        FeedEpoch memory epoch,
+        uint80 endRound,
+        uint256 lo,
+        uint256 hi,
+        uint256 cap,
+        UptimeCursor memory up
+    ) internal view returns (uint256 live, uint256 lastLive, bool exhausted) {
         AggregatorV3Interface feed = epoch.feed;
-        if (epoch.stalePeriod == 0 || address(feed) == address(0)) return (0, 0);
+        if (epoch.stalePeriod == 0 || address(feed) == address(0)) return (0, 0, false);
         // getPrice also needs the feed's decimals and, when the feed names an aggregator, its bounds
         uint256 g18 = gasleft();
         try feed.decimals() returns (uint8) {} catch {
             _requireGas(g18);
-            return (0, 0);
+            return (0, 0, false);
         }
         (bool bounded, int256 minAnswer, int256 maxAnswer, bool broken) = _answerBounds(feed);
-        if (broken) return (0, 0);
+        if (broken) return (0, 0, false);
 
         Round memory round;
-        uint256 g19 = gasleft();
-        try feed.latestRoundData() returns (
-            uint80 id, int256 answer, uint256 startedAt, uint256 updatedAt, uint80 answeredInRound
-        ) {
-            round = Round(id, answer, startedAt, updatedAt, answeredInRound);
-        } catch {
-            _requireGas(g19);
-            return (0, 0);
+        if (endRound != 0) {
+            bool found;
+            (found, round) = _tryRound(feed, endRound);
+            if (!found) return (0, 0, false);
+        } else {
+            uint256 g19 = gasleft();
+            try feed.latestRoundData() returns (
+                uint80 id, int256 answer, uint256 startedAt, uint256 updatedAt, uint80 answeredInRound
+            ) {
+                round = Round(id, answer, startedAt, updatedAt, answeredInRound);
+            } catch {
+                _requireGas(g19);
+                return (0, 0, false);
+            }
         }
 
         // (cursor, hi] is classified; `readable` is the readability of the oldest round seen and
@@ -577,22 +634,14 @@ contract Oracle is HandoverOwnable {
             );
             if (round.updatedAt < cursor) {
                 if (readable) {
-                    uint256 segLo = round.updatedAt > lo ? round.updatedAt : lo;
-                    if (round.startedAt > segLo) segLo = round.startedAt;
-                    uint256 segHi = epoch.stalePeriod > type(uint256).max - round.updatedAt
-                        ? type(uint256).max
-                        : round.updatedAt + epoch.stalePeriod;
-                    if (segHi > cursor) segHi = cursor;
-                    if (segHi > segLo) {
-                        (uint256 found, uint256 last) = _uptimeLive(segLo, segHi);
-                        live += found;
-                        if (lastLive == 0) lastLive = last;
-                        if (live >= cap) return (live, lastLive);
-                    }
+                    (uint256 got, uint256 last) = _roundLive(round, lo, cursor, epoch.stalePeriod, up);
+                    live += got;
+                    if (lastLive == 0) lastLive = last;
+                    if (live >= cap) return (live, lastLive, false);
                 }
                 cursor = round.updatedAt;
             }
-            if (cursor <= lo) return (live, lastLive);
+            if (cursor <= lo) return (live, lastLive, false);
             if (round.id == 0) break;
             // The previous round, across an aggregator phase change
             (bool found,, Round memory prev) = _fetchPrevious(feed, round.id);
@@ -601,87 +650,124 @@ contract Oracle is HandoverOwnable {
         }
         // No round shows what was read in (lo, cursor]
         if (noEarlier && readable && cursor > lo) {
-            (uint256 found, uint256 last) = _uptimeLive(lo, cursor);
+            (uint256 found, uint256 last) = _uptimeLive(lo, cursor, up);
             live += found;
             if (lastLive == 0) lastLive = last;
         }
+        exhausted = !noEarlier && cursor > lo;
+    }
+
+    /// @dev Live seconds of a readable `round` that is current until `cursor`: from its updatedAt (or
+    ///      startedAt, or `lo`, whichever is latest) for the stale period at most.
+    function _roundLive(Round memory round, uint256 lo, uint256 cursor, uint256 stalePeriod, UptimeCursor memory up)
+        internal
+        view
+        returns (uint256 found, uint256 last)
+    {
+        uint256 segLo = round.updatedAt > lo ? round.updatedAt : lo;
+        if (round.startedAt > segLo) segLo = round.startedAt;
+        uint256 segHi =
+            stalePeriod > type(uint256).max - round.updatedAt ? type(uint256).max : round.updatedAt + stalePeriod;
+        if (segHi > cursor) segHi = cursor;
+        if (segHi > segLo) (found, last) = _uptimeLive(segLo, segHi, up);
     }
 
     /// @dev Seconds of (`lo`, `hi`] in which no sequencer uptime feed blocked getPrice, and the last
-    ///      such moment (0 if none), going back through the uptime feed settings from the latest.
-    function _uptimeLive(uint256 lo, uint256 hi) internal view returns (uint256 live, uint256 lastLive) {
-        for (uint256 k = uptimeEpochs.length; k > 0 && hi > lo; k--) {
-            UptimeEpoch memory epoch = uptimeEpochs[k - 1];
-            if (epoch.from >= hi) continue;
+    ///      such moment (0 if none), going back through the uptime feed settings from where `up` stands.
+    ///      Successive calls must ask for intervals that only move back in time.
+    function _uptimeLive(uint256 lo, uint256 hi, UptimeCursor memory up)
+        internal
+        view
+        returns (uint256 live, uint256 lastLive)
+    {
+        while (up.k > 0 && hi > lo) {
+            UptimeEpoch memory epoch = uptimeEpochs[up.k - 1];
+            if (epoch.from >= hi) {
+                up.k--;
+                up.loaded = false;
+                continue;
+            }
             uint256 from = epoch.from > lo ? epoch.from : lo;
             if (address(epoch.feed) == address(0)) {
                 live += hi - from;
                 if (lastLive == 0) lastLive = hi;
             } else {
-                (uint256 found, uint256 last) = _uptimeFeedLive(epoch.feed, from, hi);
+                (uint256 found, uint256 last) = _uptimeFeedLive(epoch.feed, from, hi, up);
                 live += found;
                 if (lastLive == 0) lastLive = last;
             }
             hi = from;
+            // The interval reaches back past this setting's start: the next one is older
+            if (from == epoch.from) {
+                up.k--;
+                up.loaded = false;
+            }
         }
         // Before the first setting there was no uptime feed
-        if (hi > lo) {
+        if (up.k == 0 && hi > lo) {
             live += hi - lo;
             if (lastLive == 0) lastLive = hi;
         }
     }
 
-    /// @dev _uptimeLive for (`lo`, `hi`] under one uptime feed. A status round holds from its
-    ///      startedAt until the next round's: "down" blocks getPrice throughout, "up" for the grace
-    ///      period after it started.
-    function _uptimeFeedLive(AggregatorV3Interface feed, uint256 lo, uint256 hi)
+    /// @dev _uptimeLive for (`lo`, `hi`] under one uptime feed, continuing the walk `up` holds for it. A
+    ///      status round holds from its startedAt until the next round's: "down" blocks getPrice
+    ///      throughout, "up" for the grace period after it started.
+    function _uptimeFeedLive(AggregatorV3Interface feed, uint256 lo, uint256 hi, UptimeCursor memory up)
         internal
         view
         returns (uint256 live, uint256 lastLive)
     {
-        uint80 roundId;
-        int256 status;
-        uint256 since;
-        uint256 g21 = gasleft();
-        try feed.latestRoundData() returns (uint80 id, int256 answer, uint256 startedAt, uint256, uint80) {
-            (roundId, status, since) = (id, answer, startedAt);
-        } catch {
-            _requireGas(g21);
-            return (0, 0);
+        if (!up.loaded) {
+            up.loaded = true;
+            up.failed = false;
+            up.stopped = false;
+            up.noEarlier = true;
+            up.down = false;
+            up.steps = 0;
+            uint256 g21 = gasleft();
+            try feed.latestRoundData() returns (uint80 id, int256 answer, uint256 startedAt, uint256, uint80) {
+                (up.roundId, up.status, up.since) = (id, answer, startedAt);
+            } catch {
+                _requireGas(g21);
+                up.failed = true;
+            }
         }
+        if (up.failed) return (0, 0);
 
-        // (cursor, hi] is classified; `down` is the status of the oldest round seen and `noEarlier`
-        // tells that the walk ended because the round before it cannot be had
+        // (cursor, hi] is classified; up.down is the status of the oldest round seen
         uint256 cursor = hi;
-        bool down;
-        bool noEarlier = true;
-        for (uint256 i = 0; ; i++) {
-            if (i == RESUME_LOOKBACK_ROUNDS) {
-                noEarlier = false;
+        while (true) {
+            if (up.steps == RESUME_LOOKBACK_ROUNDS) {
+                up.noEarlier = false;
                 break;
             }
-            if (since == 0 || since > block.timestamp) break;
-            down = status != 0;
-            if (since < cursor) {
-                if (!down) {
-                    uint256 upFrom = since + SEQUENCER_GRACE_PERIOD;
+            if (up.since == 0 || up.since > block.timestamp) break;
+            up.down = up.status != 0;
+            if (up.since < cursor) {
+                if (!up.down) {
+                    uint256 upFrom = up.since + SEQUENCER_GRACE_PERIOD;
                     if (upFrom < lo) upFrom = lo;
                     if (upFrom < cursor) {
                         live += cursor - upFrom;
                         if (lastLive == 0) lastLive = cursor;
                     }
                 }
-                cursor = since;
+                cursor = up.since;
             }
             if (cursor <= lo) return (live, lastLive);
-            if (roundId == 0) break;
+            if (up.roundId == 0 || up.stopped) break;
             // The previous status round, across an aggregator phase change
-            (bool found,, Round memory prev) = _fetchPrevious(feed, roundId);
-            if (!found) break;
-            (roundId, status, since) = (prev.id, prev.answer, prev.startedAt);
+            (bool found,, Round memory prev) = _fetchPrevious(feed, up.roundId);
+            if (!found) {
+                up.stopped = true;
+                break;
+            }
+            (up.roundId, up.status, up.since) = (prev.id, prev.answer, prev.startedAt);
+            up.steps++;
         }
         // No round shows the status in (lo, cursor]: the sequencer was up before it went down
-        if (noEarlier && down && cursor > lo) {
+        if (up.noEarlier && up.down && cursor > lo) {
             live += cursor - lo;
             if (lastLive == 0) lastLive = cursor;
         }

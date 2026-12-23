@@ -636,18 +636,22 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
     }
 
     function _openPosition(bytes32 marketId, bool isLong, uint128 size, uint256 amountLimit) internal {
+        IMarketRegistry.Market memory m = IMarketRegistry(marketRegistry).getMarket(marketId);
+        // Every trade needs the quote price live, a pure reduction too: funding settlement books nothing
+        // while it is down, so a reduction would erase the pending funding and holding fees on the size
+        // it removes. Checked first, before anything values the account (an unknown market fails below).
+        if (m.vamm != address(0)) _delegate(abi.encodeWithSignature("checkQuoteLive(address)", m.quoteToken));
         // Settle funding for all active markets and the target market to ensure margin values are current
         _settleAccountFunding(msg.sender, marketId, 0);
 
         // Block new positions if the user has a liquidatable position on the target market's quote
         // token (the collateral the trade draws on); other quote tokens' feeds cannot block the open.
-        if (_hasLiquidatable(msg.sender, IMarketRegistry(marketRegistry).getMarket(marketId).quoteToken, bytes32(0), 0) != 0) {
+        if (_hasLiquidatable(msg.sender, m.quoteToken, bytes32(0), 0) != 0) {
             revert HasLiquidatablePosition();
         }
 
         if (!(IMarketRegistry(marketRegistry).isActive(marketId))) revert MarketNotActive();
         if (!(marketRiskParams[marketId].mmrBps > 0)) revert RiskParamsNotSet();
-        IMarketRegistry.Market memory m = IMarketRegistry(marketRegistry).getMarket(marketId);
         if (!(m.vamm != address(0))) revert MarketNotFound();
         if (!(size > 0)) revert SizeZero();
 
@@ -756,9 +760,13 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
     }
 
     function _closePosition(bytes32 marketId, uint128 size, uint256 amountLimit) internal {
+        IMarketRegistry.Market memory m = IMarketRegistry(marketRegistry).getMarket(marketId);
+        // Funding settlement books nothing while the quote price is down, so a close then would erase
+        // the pending funding and holding fees on the size it removes: checked first (an unknown market
+        // fails below)
+        if (m.vamm != address(0)) _delegate(abi.encodeWithSignature("checkQuoteLive(address)", m.quoteToken));
         _settleAccountFunding(msg.sender, marketId, 1);
         if (_isLiquidatable(msg.sender, marketId)) revert PositionLiquidatable();
-        IMarketRegistry.Market memory m = IMarketRegistry(marketRegistry).getMarket(marketId);
         // A sibling no keeper can liquidate now (its index unreadable, or its market paused) does not
         // block the close, but the close's fill is then held inside the liquidation price band.
         uint256 siblings = _hasLiquidatable(msg.sender, m.quoteToken, marketId, 2);

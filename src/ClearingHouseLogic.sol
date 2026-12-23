@@ -43,6 +43,14 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
         _checkReactionWindow(quoteToken);
     }
 
+    /// @notice Reverts while the quote price of `quoteToken` is unreadable (QuoteOracleUnavailable).
+    ///         ClearingHouse calls it before a close or a pure reduction: funding settlement skips
+    ///         booking pending funding and holding fees while the quote price is down, so a reduction then
+    ///         would shrink the position before they were charged and erase them.
+    function checkQuoteLive(address quoteToken) external view {
+        if (!_quoteOracleLive(quoteToken)) revert QuoteOracleUnavailable();
+    }
+
     /// @dev Forwards the functions that live in ClearingHouseViews (the views, fillOpen, removeMargin,
     ///      lockMarginTopUp and the open-interest and close-fill checks). Reached only through ClearingHouse's delegatecall, so the second
     ///      delegatecall keeps ClearingHouse's storage, msg.sender and address(this).

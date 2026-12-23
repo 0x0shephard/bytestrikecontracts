@@ -699,7 +699,12 @@ contract vAMM is Initializable, UUPSUpgradeable, HandoverOwnableUpgradeable, IVA
 	///      MAX_INDEX_UPDATES_PER_ACCRUAL are read, and anything older is not charged. `liveNow` tells
 	///      whether getPrice() answers now: if it does not while the history calls the current price
 	///      readable (an oracle failing outside its history), the current price's stretch is not
-	///      charged either. Every rule here can only leave seconds out, never charge one.
+	///      charged either. Every rule here can only leave seconds out, never charge one. An accrual
+	///      books at most MAX_FUNDING_ELAPSED live seconds, keeping the newest (_fundingDeltas drops the
+	///      excess from the oldest stretches), so each quote-history read is capped at one second more
+	///      than is still needed, and the walk stops at the first stretch that goes past it: what lies
+	///      beyond would only be dropped, and the one extra second found is enough for _fundingDeltas to
+	///      see that something was dropped (it then books exactly what a full walk would).
 	function _fundingSegments(uint256 to, bool liveNow) internal view returns (IndexSegment[] memory segs) {
 		uint256 last = lastFundingTimestamp;
 		segs = new IndexSegment[](MAX_INDEX_UPDATES_PER_ACCRUAL);
@@ -708,14 +713,20 @@ contract vAMM is Initializable, UUPSUpgradeable, HandoverOwnableUpgradeable, IVA
 			uint256 count = _indexUpdateCount();
 			QuoteSource memory q = _quoteSource();
 			uint256 end = to;
+			uint256 remaining = MAX_FUNDING_ELAPSED;
 			for (uint256 k = 0; k < count && k < MAX_INDEX_UPDATES_PER_ACCRUAL; k++) {
 				(uint256 at, uint256 price, uint256 readableUntil) = _indexUpdateAt(count - 1 - k);
 				uint256 start = at > last ? at : last;
 				uint256 hi = readableUntil < end ? readableUntil : end;
 				if (k == 0 && !liveNow && readableUntil >= block.timestamp) hi = start;
 				if (price != 0 && hi > start) {
-					uint256 live = _quoteLiveSeconds(q, start, hi);
-					if (live != 0) segs[n++] = IndexSegment(live, price);
+					uint256 live = _quoteLiveSeconds(q, start, hi, remaining + 1);
+					if (live != 0) {
+						segs[n++] = IndexSegment(live, price);
+						// Past the budget: everything older would be dropped
+						if (live > remaining) break;
+						remaining -= live;
+					}
 				}
 				if (at <= last) break;
 				if (at < end) end = at;
@@ -867,12 +878,13 @@ contract vAMM is Initializable, UUPSUpgradeable, HandoverOwnableUpgradeable, IVA
 	/// @dev Seconds of (from, to] in which the vault oracle priced the quote token (all of them while
 	///      no quote token is bound yet). An oracle that keeps no history of its price's readability
 	///      (IOracleLiveTime) counts as readable throughout while it prices the token now, and
-	///      otherwise up to the moment it reports the price became unreadable (none if unknown).
-	function _quoteLiveSeconds(QuoteSource memory q, uint256 from, uint256 to) internal view returns (uint256) {
+	///      otherwise up to the moment it reports the price became unreadable (none if unknown). `cap` is
+	///      how many live seconds the caller can still use: the oracle may stop counting there.
+	function _quoteLiveSeconds(QuoteSource memory q, uint256 from, uint256 to, uint256 cap) internal view returns (uint256) {
 		if (to <= from) return 0;
 		if (!q.bound) return to - from;
 		uint256 g = gasleft();
-		try IOracleLiveTime(q.oracle).priceLiveSeconds(q.symbol, from, to, MAX_FUNDING_ELAPSED) returns (uint256 live) {
+		try IOracleLiveTime(q.oracle).priceLiveSeconds(q.symbol, from, to, cap) returns (uint256 live) {
 			return live < to - from ? live : to - from;
 		} catch {
 			_probeGas(g);
