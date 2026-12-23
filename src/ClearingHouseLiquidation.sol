@@ -17,9 +17,6 @@ import {ClearingHouseLogicBase} from "./ClearingHouseLogicBase.sol";
 ///      (script/check-storage-layout.sh). Funding settlement is delegated to ClearingHouseFunding and
 ///      the trade to ClearingHouseLogic (whose fallback reaches ClearingHouseViews).
 contract ClearingHouseLiquidation is ClearingHouseLogicBase {
-    /// @dev Mirrors ClearingHouse.LIQUIDATION_REACTION_WINDOW.
-    uint256 private constant LIQUIDATION_REACTION_WINDOW = 30 minutes;
-
     /// @dev ClearingHouseLogic (trade; its fallback reaches ClearingHouseViews).
     address private immutable _logic;
     /// @dev ClearingHouseFunding (funding settlement).
@@ -28,7 +25,6 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
     // Errors: same signatures as ClearingHouse's.
     error InvalidSize();
     error LiquidationPriceOutOfBand(uint256 markPriceX18, uint256 indexPriceX18);
-    error LiquidationReactionWindow();
     error MarketNotActive();
     error MustLiquidateMore();
     error NotLiquidatable();
@@ -58,7 +54,12 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
     ///         and checks the liquidator whitelist and the reentrancy guard.
     function liquidate(address account, bytes32 marketId, uint128 size, uint256 amountLimit) external {
         // The quote token's configuration and price, read many times below, are cached for this call.
-        _cacheQuoteParams(_quoteOfCaching(marketId));
+        address quote = _quoteOfCaching(marketId);
+        _cacheQuoteParams(quote);
+        // Closed while the quote price is unreadable, and for a reaction window after it becomes
+        // readable again (ClearingHouseLogicBase._checkReactionWindow): checked first, so nothing below
+        // values an account with a quote price that cannot be read (an unknown market fails below).
+        if (quote != address(0)) _checkReactionWindow(quote);
         // Mode 3: as closePosition's settlement (mode 1), without trying to end this position's own
         // episode, which a liquidation needs open (if it could end, the liquidation reverts anyway).
         _delegateTo(
@@ -95,8 +96,6 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
             }
         }
 
-        // Closed for a reaction window after the quote price becomes readable again.
-        _checkLiquidationWindow(m.quoteToken);
 
         // What the shortfall waterfall draws from the insurance fund in this call, for the event.
         uint256 insuranceBefore = shortfallStats[m.quoteToken].fromInsurance;
@@ -267,38 +266,6 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
             uint256 ceilPx = Calculations.mulDiv(indexPriceX18, BPS_DENOMINATOR + band, BPS_DENOMINATOR);
             if (markPriceX18 > ceilPx) revert LiquidationPriceOutOfBand(markPriceX18, indexPriceX18);
         }
-    }
-
-    /// @notice Reverts while liquidations of positions on `quoteToken` wait for traders to top up:
-    ///         until LIQUIDATION_REACTION_WINDOW after the vault oracle's post-restart sequencer grace
-    ///         period ends (sequencerGraceEndsAt), and after the round that made the token's price
-    ///         readable again after it was stale (priceResumedAt). addMargin and depositMargin cannot
-    ///         value collateral while the quote price is unreadable, so they need that time first.
-    /// @dev Step of liquidate. Each time is probed with a low-level
-    ///      staticcall: a failed call or short return data (an oracle without the function) reads as
-    ///      0, which leaves liquidation open. A call that fails for lack of gas reverts instead.
-    function _checkLiquidationWindow(address quoteToken) internal view {
-        address quoteOracle = ICollateralVault(vault).oracle();
-        uint256 opensAt = _probeTime(quoteOracle, abi.encodeWithSignature("sequencerGraceEndsAt()"));
-        uint256 resumedAt = _probeTime(
-            quoteOracle,
-            abi.encodeWithSignature(
-                "priceResumedAt(string,uint256)",
-                ICollateralVault(vault).getConfig(quoteToken).oracleSymbol,
-                LIQUIDATION_REACTION_WINDOW
-            )
-        );
-        if (resumedAt > opensAt) opensAt = resumedAt;
-        if (opensAt != 0 && block.timestamp < opensAt + LIQUIDATION_REACTION_WINDOW) {
-            revert LiquidationReactionWindow();
-        }
-    }
-
-    function _probeTime(address target, bytes memory data) internal view returns (uint256) {
-        uint256 g = gasleft();
-        (bool ok, bytes memory ret) = target.staticcall(data);
-        if (!ok) _probeGas(g);
-        return ok && ret.length >= 32 ? abi.decode(ret, (uint256)) : 0;
     }
 
     /// @notice Makes a liquidation penalty of `penalty` (1e18 quote value) collectable from the account.

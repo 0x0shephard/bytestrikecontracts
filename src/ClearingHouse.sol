@@ -393,10 +393,11 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
         // the token).
         _settleAccountFunding(msg.sender, bytes32(uint256(uint160(token))), 4);
 
-        if (
-            _reservedMarginForToken(msg.sender, token) > 0
-                && ICollateralVault(vault).balanceOf(msg.sender, token) < amount
-        ) revert InsufficientBalance();
+        if (_reservedMarginForToken(msg.sender, token) > 0) {
+            if (ICollateralVault(vault).balanceOf(msg.sender, token) < amount) revert InsufficientBalance();
+            // Collateral behind open positions stays while liquidations of them wait (reaction window)
+            _delegate(abi.encodeWithSignature("checkReactionWindow(address)", token));
+        }
 
         // withdrawFor returns actual received amount (fee-on-transfer support)
         uint256 received = ICollateralVault(vault).withdrawFor(msg.sender, token, amount, msg.sender);
@@ -677,6 +678,9 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
         // A trade that only shrinks the trader's position (no flip) is exempt from the OI caps and
         // maxPositionSize, matching closePosition. A flip is checked in full.
         bool pureReduction = _isPureReduction(sizeBefore, positions[msg.sender][marketId].size);
+        // Liquidations wait for a reaction window after the quote price recovers; nothing that adds risk
+        // may run while they cannot.
+        if (!pureReduction) _delegate(abi.encodeWithSignature("checkReactionWindow(address)", m.quoteToken));
         if (oiCapped && !pureReduction) {
             _delegate(
                 abi.encodeWithSignature(
@@ -823,10 +827,12 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
     ///      penalty is charged on the filled size. A partial liquidation must leave the remainder with
     ///      a margin ratio no worse than before, unless the fill was capped. The close trades through
     ///      the vAMM reserve floors (vAMM.liquidationSwap), so a parked reserve cannot block it.
-    ///      Closed for LIQUIDATION_REACTION_WINDOW after the quote oracle's sequencer grace period
-    ///      ends, and after a quote price round that ends a stale period lands, since addMargin and
-    ///      depositMargin cannot value collateral while the quote price is unreadable
-    ///      (ClearingHouseLiquidation._checkLiquidationWindow).
+    ///      Closed while the quote price is unreadable (QuoteOracleUnavailable), and for
+    ///      LIQUIDATION_REACTION_WINDOW after the quote oracle's sequencer grace period ends and after
+    ///      a quote price round that ends a stale period lands, since addMargin and depositMargin
+    ///      cannot value collateral while the quote price is unreadable
+    ///      (ClearingHouseLogicBase._checkReactionWindow). Opens, increases and flips, removeMargin, and
+    ///      withdrawals from an account with positions on the token are closed for the same time.
     ///      Every liquidation uses this one route; nothing depends on earlier liquidations. The
     ///      realized loss, and the funding debt the close settles, are taken from the account's whole
     ///      balance in the quote token; what that cannot pay goes through the shortfall waterfall

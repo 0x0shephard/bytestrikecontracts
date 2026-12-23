@@ -82,6 +82,7 @@ abstract contract ClearingHouseLogicBase {
     error SurplusNotBooked();
     error InvalidFeeRoute();
     error HasLiquidatablePosition();
+    error LiquidationReactionWindow();
 
     // =========================================================================
     // Shared helpers
@@ -402,6 +403,45 @@ abstract contract ClearingHouseLogicBase {
             _probeGas(g);
             return false;
         }
+    }
+
+    /// @dev Mirrors ClearingHouse.LIQUIDATION_REACTION_WINDOW.
+    uint256 internal constant LIQUIDATION_REACTION_WINDOW = 30 minutes;
+
+    /// @notice Reverts while the quote price of `quoteToken` cannot be valued (QuoteOracleUnavailable), and
+    ///         for LIQUIDATION_REACTION_WINDOW after it became readable again (LiquidationReactionWindow):
+    ///         after the vault oracle's post-restart sequencer grace period ends (sequencerGraceEndsAt),
+    ///         and after the round that made the token's price readable again after it was stale
+    ///         (priceResumedAt). addMargin and depositMargin cannot value collateral while the quote
+    ///         price is unreadable, so traders need that time to top up. Liquidations wait for it, and so
+    ///         does everything that adds risk while they wait: opening, increasing or flipping a
+    ///         position, and removing margin.
+    /// @dev Each time is probed with a low-level staticcall: a failed call or short return data (an
+    ///      oracle without the function) reads as 0 (no window). A call that fails
+    ///      for lack of gas reverts instead.
+    function _checkReactionWindow(address quoteToken) internal view {
+        if (!_quoteOracleLive(quoteToken)) revert QuoteOracleUnavailable();
+        address quoteOracle = ICollateralVault(vault).oracle();
+        uint256 opensAt = _probeTime(quoteOracle, abi.encodeWithSignature("sequencerGraceEndsAt()"));
+        uint256 resumedAt = _probeTime(
+            quoteOracle,
+            abi.encodeWithSignature(
+                "priceResumedAt(string,uint256)",
+                ICollateralVault(vault).getConfig(quoteToken).oracleSymbol,
+                LIQUIDATION_REACTION_WINDOW
+            )
+        );
+        if (resumedAt > opensAt) opensAt = resumedAt;
+        if (opensAt != 0 && block.timestamp < opensAt + LIQUIDATION_REACTION_WINDOW) {
+            revert LiquidationReactionWindow();
+        }
+    }
+
+    function _probeTime(address target, bytes memory data) internal view returns (uint256) {
+        uint256 g = gasleft();
+        (bool ok, bytes memory ret) = target.staticcall(data);
+        if (!ok) _probeGas(g);
+        return ok && ret.length >= 32 ? abi.decode(ret, (uint256)) : 0;
     }
 
     /// @dev Called first in the catch block of an oracle probe, with the gas left before the call. A

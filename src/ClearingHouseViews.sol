@@ -582,6 +582,8 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
         // second account, so it must not decide how much margin leaves. Profit never counts towards
         // the initial margin below.
         IMarketRegistry.Market memory m = IMarketRegistry(marketRegistry).getMarket(marketId);
+        // Margin stays while liquidations wait for the quote price (reaction window)
+        _checkReactionWindow(m.quoteToken);
         uint256 riskPrice = _getRiskPrice(m);
         int256 unrealizedPnL = _computeUnrealizedPnL(position, riskPrice);
         uint256 absSize = uint256(position.size > 0 ? position.size : -position.size);

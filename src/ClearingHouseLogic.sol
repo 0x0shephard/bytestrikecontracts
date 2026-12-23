@@ -35,6 +35,14 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
         return _views;
     }
 
+    /// @notice Reverts while risk on `quoteToken` may not grow: the quote price is unreadable, or the
+    ///         liquidation reaction window after it became readable again is open
+    ///         (ClearingHouseLogicBase._checkReactionWindow). ClearingHouse calls it before an open,
+    ///         increase or flip and before a withdrawal from an account with positions on the token.
+    function checkReactionWindow(address quoteToken) external view {
+        _checkReactionWindow(quoteToken);
+    }
+
     /// @dev Forwards the functions that live in ClearingHouseViews (the views, fillOpen, removeMargin,
     ///      lockMarginTopUp and the open-interest and close-fill checks). Reached only through ClearingHouse's delegatecall, so the second
     ///      delegatecall keeps ClearingHouse's storage, msg.sender and address(this).

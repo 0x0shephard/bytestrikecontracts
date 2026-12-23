@@ -5,7 +5,7 @@ pragma solidity 0.8.28;
 
 import {Ownable} from "@openzeppelin/contracts/access/Ownable2Step.sol";
 import {HandoverOwnable} from "../Libraries/HandoverOwnable.sol";
-import {AggregatorV3Interface, AggregatorInterface} from "./Interfaces/AggregatorV3Interface.sol";
+import {AggregatorV3Interface, AggregatorInterface, AggregatorPhaseInterface} from "./Interfaces/AggregatorV3Interface.sol";
 
 // --- Errors ---
 error ChainlinkOracle_NoPriceFeed();
@@ -82,6 +82,11 @@ contract Oracle is HandoverOwnable {
     /// @notice Whether the token has had both a feed and a stale period at some point. A change that
     ///         makes the price of such a token readable is a recovery (priceRestoredAt).
     mapping(string => bool) public priceConfigured;
+    /// @notice The aggregator phase (the top bits of a Chainlink proxy round id) of the token's feed when
+    ///         recordPriceResume or an owner change last looked. recordPriceResume records a recovery
+    ///         now when the feed moved to a later phase since, so an aggregator upgrade whose boundary the
+    ///         round walk cannot reach still opens the liquidation reaction window.
+    mapping(string => uint16) public lastSeenPhase;
 
     // --- Events ---
     event PriceFeedSet(string indexed tokenSymbol, address indexed priceFeedAddress);
@@ -134,12 +139,20 @@ contract Oracle is HandoverOwnable {
      *      sequencer grace period, so traders can top up positions the index moved while getPrice
      *      reverted. The later of the recovery found on the current feed (_scanResume) and
      *      priceRestoredAt, which keeps a recovery across feed and stale period changes and past the
-     *      scan's round limit.
+     *      scan's round limit. A feed on a later aggregator phase than recordPriceResume last saw
+     *      reports a recovery now until anyone calls recordPriceResume, which then records it.
      * @param _tokenSymbol The symbol of the token (e.g., "USDC").
      * @param _within How far back, in seconds, a recovery is still reported.
      * @return The time of the latest recovery within `_within`, or 0.
      */
     function priceResumedAt(string memory _tokenSymbol, uint256 _within) external view returns (uint256) {
+        // An aggregator phase change not yet recorded (recordPriceResume) may have ended an outage at a
+        // time the rounds cannot show (an aggregator confirmed with rounds it collected before): until
+        // anyone records it, it counts as a recovery now
+        uint16 seen = lastSeenPhase[_tokenSymbol];
+        if (seen != 0 && _feedPhase(priceFeeds[_tokenSymbol]) > seen && _priceReadable(_tokenSymbol)) {
+            return block.timestamp;
+        }
         uint256 resumed = _scanResume(_tokenSymbol, _within);
         uint256 recorded = priceRestoredAt[_tokenSymbol];
         if (recorded > resumed && recorded <= block.timestamp && block.timestamp - recorded < _within) {
@@ -154,7 +167,57 @@ contract Oracle is HandoverOwnable {
      * @param _tokenSymbol The symbol of the token (e.g., "USDC").
      */
     function recordPriceResume(string memory _tokenSymbol) external {
-        _recordRestored(_tokenSymbol, _scanResume(_tokenSymbol, RESUME_RETENTION));
+        uint256 restoredAt = _scanResume(_tokenSymbol, RESUME_RETENTION);
+        // A feed now on a later aggregator phase than last seen changed aggregator since: when that change
+        // ended an outage cannot be read from the rounds, so it counts as a recovery now
+        uint16 phase = _feedPhase(priceFeeds[_tokenSymbol]);
+        uint16 seen = lastSeenPhase[_tokenSymbol];
+        if (phase != seen) {
+            if (seen != 0 && phase > seen && _priceReadable(_tokenSymbol)) restoredAt = block.timestamp;
+            lastSeenPhase[_tokenSymbol] = phase;
+        }
+        _recordRestored(_tokenSymbol, restoredAt);
+    }
+
+    /// @dev The aggregator phase of the feed's latest round (0 when it cannot be read)
+    function _feedPhase(AggregatorV3Interface feed) internal view returns (uint16) {
+        if (address(feed) == address(0)) return 0;
+        uint256 g = gasleft();
+        try feed.latestRoundData() returns (uint80 id, int256, uint256, uint256, uint80) {
+            return uint16(id >> 64);
+        } catch {
+            _requireGas(g);
+            return 0;
+        }
+    }
+
+    /// @dev The id of the round before `id` on a feed. A Chainlink proxy round id is
+    ///      (phaseId << 64) | aggregatorRoundId, and the aggregator behind a new phase may start at any
+    ///      round: before the first round of a phase (aggregatorRoundId 1, or one getRoundData cannot
+    ///      return) comes the latest round of the previous phase's aggregator, looked up through
+    ///      phaseAggregators. `ok` is false when that round cannot be found; ids without a phase
+    ///      (phaseId 0) step back by one as before.
+    function _previousRoundId(AggregatorV3Interface feed, uint80 id) internal view returns (bool ok, uint80 prev) {
+        uint16 phase = uint16(id >> 64);
+        if (phase == 0 || uint64(id) > 1) {
+            if (id == 0) return (false, 0);
+            return (true, id - 1);
+        }
+        if (phase == 1) return (false, 0);
+        uint256 g = gasleft();
+        try AggregatorPhaseInterface(address(feed)).phaseAggregators(phase - 1) returns (address agg) {
+            if (agg == address(0) || agg.code.length == 0) return (false, 0);
+            uint256 g2 = gasleft();
+            try AggregatorPhaseInterface(agg).latestRound() returns (uint256 r) {
+                if (r == 0 || r > type(uint64).max) return (false, 0);
+                return (true, (uint80(phase - 1) << 64) | uint80(r));
+            } catch {
+                _requireGas(g2);
+            }
+        } catch {
+            _requireGas(g);
+        }
+        return (false, 0);
     }
 
     /**
@@ -169,9 +232,16 @@ contract Oracle is HandoverOwnable {
      *      change re-enabling the price is the recovery (priceRestoredAt), and the walk stops at a
      *      round that landed before the current feed was in force, whose recoveries were recorded when
      *      the feed changed. Only readable rounds are walked, so a round that left the price
-     *      unreadable never starts the clock. Returns 0 when no such round is found, when the latest
-     *      round is itself unreadable, when no feed or stale period is set, or when a previous round
-     *      cannot be fetched (e.g. the first round of a new aggregator phase).
+     *      unreadable never starts the clock. The walk crosses Chainlink aggregator phases
+     *      (_previousRoundId): the first round of a phase is compared with the previous phase's latest
+     *      round. Where that cannot be shown to be gap-free (the previous round cannot be fetched, or
+     *      the previous phase's aggregator printed after the round being checked, as an aggregator
+     *      that collected rounds before it was confirmed does), the phase change counts as a
+     *      recovery at the later of the two rounds, so an aggregator upgrade within the window never
+     *      ends it early. Returns 0 when no such round is found, when the latest round is itself
+     *      unreadable, when no feed or stale period is set, or when the first round the feed ever
+     *      printed is reached. An upgrade whose boundary lies beyond the walk is recorded by
+     *      recordPriceResume (lastSeenPhase).
      */
     function _scanResume(string memory _tokenSymbol, uint256 _within) internal view returns (uint256) {
         AggregatorV3Interface priceFeed = priceFeeds[_tokenSymbol];
@@ -197,31 +267,66 @@ contract Oracle is HandoverOwnable {
             if (roundId == 0 || updatedAt == 0 || updatedAt > block.timestamp || block.timestamp - updatedAt >= _within) {
                 return 0;
             }
-            uint256 g2 = gasleft();
-            try priceFeed.getRoundData(roundId - 1) returns (
-                uint80, int256 prevAnswer, uint256 prevStartedAt, uint256 prevUpdatedAt, uint80 prevAnsweredInRound
-            ) {
-                if (prevUpdatedAt == 0 || prevUpdatedAt > updatedAt) return 0;
-                // The settings the price was read with just before this round landed
-                while (k > 0 && epochs[k - 1].from >= updatedAt) k--;
-                if (k == 0 || epochs[k - 1].feed != priceFeed) return 0;
-                uint256 stalePeriod = epochs[k - 1].stalePeriod;
-                if (stalePeriod != 0) {
-                    if (
-                        !_roundReadable(
-                            roundId - 1, prevAnswer, prevStartedAt, prevAnsweredInRound, bounded, minAnswer, maxAnswer
-                        )
-                    ) return updatedAt;
-                    if (updatedAt - prevUpdatedAt > stalePeriod) return updatedAt;
+            // The previous round, across an aggregator phase change (`boundary`)
+            (bool found, bool boundary, Round memory prev) = _fetchPrevious(priceFeed, roundId);
+            // The round before a phase's first one cannot be read: the phase change is the recovery
+            if (!found) return boundary ? updatedAt : 0;
+            // The previous phase's aggregator printed after this round: when the proxy switched is not
+            // shown, so the switch counts as a recovery at the later round
+            if (prev.updatedAt > updatedAt) return boundary ? prev.updatedAt : 0;
+            // The settings the price was read with just before this round landed
+            while (k > 0 && epochs[k - 1].from >= updatedAt) k--;
+            if (k == 0 || epochs[k - 1].feed != priceFeed) return 0;
+            uint256 stalePeriod = epochs[k - 1].stalePeriod;
+            if (stalePeriod != 0) {
+                if (!_roundReadable(prev.id, prev.answer, prev.startedAt, prev.answeredInRound, bounded, minAnswer, maxAnswer)) {
+                    return updatedAt;
                 }
-                updatedAt = prevUpdatedAt;
-            } catch {
-                _requireGas(g2);
-                return 0;
+                if (updatedAt - prev.updatedAt > stalePeriod) return updatedAt;
             }
-            roundId--;
+            updatedAt = prev.updatedAt;
+            roundId = prev.id;
         }
         return 0;
+    }
+
+    /// @dev The round before `id`, read through _previousRoundId. Where a phase's own predecessor cannot be
+    ///      read (an aggregator whose first round on the proxy is not its round 1), the previous phase's
+    ///      latest round is used. `found` is false when no earlier round can be read; `boundary` tells
+    ///      that the round returned (or looked for) belongs to an earlier phase than `id`.
+    function _fetchPrevious(AggregatorV3Interface feed, uint80 id)
+        internal
+        view
+        returns (bool found, bool boundary, Round memory prev)
+    {
+        uint80 phase = id >> 64;
+        (bool ok, uint80 prevId) = _previousRoundId(feed, id);
+        if (ok) {
+            (found, prev) = _tryRound(feed, prevId);
+            boundary = phase != 0 && (prevId >> 64) != phase;
+            if (found || boundary || phase <= 1) return (found, boundary, prev);
+        } else {
+            // No earlier phase (phase 1, or no phases at all): the feed's first round
+            if (phase <= 1) return (false, false, prev);
+            if (uint64(id) <= 1) return (false, true, prev);
+        }
+        // The phase's own earlier rounds cannot be read: it starts at `id`, so the previous phase is next
+        boundary = true;
+        (ok, prevId) = _previousRoundId(feed, uint80((phase << 64) | 1));
+        if (ok) (found, prev) = _tryRound(feed, prevId);
+    }
+
+    /// @dev getRoundData(id), `found` when it returns a round with a timestamp
+    function _tryRound(AggregatorV3Interface feed, uint80 id) internal view returns (bool found, Round memory r) {
+        uint256 g = gasleft();
+        try feed.getRoundData(id) returns (
+            uint80, int256 answer, uint256 startedAt, uint256 updatedAt, uint80 answeredInRound
+        ) {
+            r = Round(id, answer, startedAt, updatedAt, answeredInRound);
+            found = updatedAt != 0;
+        } catch {
+            _requireGas(g);
+        }
     }
 
     /// @dev Whether a round passes the answer, metadata and bounds conditions of _getLatestPrice.
@@ -302,6 +407,8 @@ contract Oracle is HandoverOwnable {
         AggregatorV3Interface feed = priceFeeds[_tokenSymbol];
         uint256 stalePeriod = priceStalePeriods[_tokenSymbol];
         if (stalePeriod != 0 && address(feed) != address(0)) priceConfigured[_tokenSymbol] = true;
+        // The new feed's phase is the one recordPriceResume compares later phases with
+        lastSeenPhase[_tokenSymbol] = _feedPhase(feed);
         FeedEpoch[] storage epochs = feedEpochs[_tokenSymbol];
         uint256 n = epochs.length;
         // Several changes in one block leave one entry: only the last settings are ever read with
@@ -375,8 +482,9 @@ contract Oracle is HandoverOwnable {
      *      - the sequencer uptime feed, when one was set, reported the sequencer up for more than
      *        the grace period.
      *      Rounds are walked back from the latest one, at most RESUME_LOOKBACK_ROUNDS per setting;
-     *      time the walk does not reach within that limit counts as unreadable. Where a previous
-     *      round cannot be fetched (e.g. the first round of a new aggregator phase), the time before
+     *      time the walk does not reach within that limit counts as unreadable. The walk crosses
+     *      Chainlink aggregator phases: before a phase's first round comes the previous phase's latest
+     *      round (_fetchPrevious). Where no previous round can be fetched, the time before
      *      the oldest round seen counts as readable when that round is readable and as unreadable
      *      otherwise; for the uptime feed, the time before a "down" round whose predecessor cannot
      *      be fetched counts as up. The count stops once it reaches `_cap`, so a caller that uses at
@@ -486,15 +594,10 @@ contract Oracle is HandoverOwnable {
             }
             if (cursor <= lo) return (live, lastLive);
             if (round.id == 0) break;
-            uint256 g20 = gasleft();
-            try feed.getRoundData(round.id - 1) returns (
-                uint80, int256 answer, uint256 startedAt, uint256 updatedAt, uint80 answeredInRound
-            ) {
-                round = Round(round.id - 1, answer, startedAt, updatedAt, answeredInRound);
-            } catch {
-                _requireGas(g20);
-                break;
-            }
+            // The previous round, across an aggregator phase change
+            (bool found,, Round memory prev) = _fetchPrevious(feed, round.id);
+            if (!found) break;
+            round = prev;
         }
         // No round shows what was read in (lo, cursor]
         if (noEarlier && readable && cursor > lo) {
@@ -572,13 +675,10 @@ contract Oracle is HandoverOwnable {
             }
             if (cursor <= lo) return (live, lastLive);
             if (roundId == 0) break;
-            uint256 g22 = gasleft();
-            try feed.getRoundData(roundId - 1) returns (uint80, int256 answer, uint256 startedAt, uint256, uint80) {
-                (roundId, status, since) = (roundId - 1, answer, startedAt);
-            } catch {
-                _requireGas(g22);
-                break;
-            }
+            // The previous status round, across an aggregator phase change
+            (bool found,, Round memory prev) = _fetchPrevious(feed, roundId);
+            if (!found) break;
+            (roundId, status, since) = (prev.id, prev.answer, prev.startedAt);
         }
         // No round shows the status in (lo, cursor]: the sequencer was up before it went down
         if (noEarlier && down && cursor > lo) {

@@ -38,3 +38,10 @@ interface AggregatorInterface {
     function minAnswer() external view returns (int192);
     function maxAnswer() external view returns (int192);
 }
+
+/// @notice The phase lookups of a Chainlink EACAggregatorProxy, whose round ids are
+///         (phaseId << 64) | aggregatorRoundId, and the round counter of the aggregator behind a phase
+interface AggregatorPhaseInterface {
+    function phaseAggregators(uint16 phaseId) external view returns (address);
+    function latestRound() external view returns (uint256);
+}
