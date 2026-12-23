@@ -118,10 +118,6 @@ interface IClearingHouseAdmin is IOwnableDirect {
 /// Every market is read from MarketRegistry.marketIds, and for each market the run hands over its vAMM,
 /// its fee router and its insurance fund (to MAIN_ADMIN_MULTISIG; every router's treasuryAdmin is set to
 /// TREASURY_MULTISIG) and every owned contract that controls its index (to ORACLE_ADMIN_MULTISIG):
-///
-/// Optional retired/standby targets (recommended whenever routers or funds were rotated):
-/// - EXTRA_FEE_ROUTERS: comma-separated retired/standby FeeRouter addresses bound to CLEARING_HOUSE.
-/// - EXTRA_INSURANCE_FUNDS: comma-separated retired/standby InsuranceFund addresses bound to CLEARING_HOUSE.
 /// for the registry's oracle and the vAMM's funding oracle, every contract in the adapter chain that
 /// has an owner (a CuOracleAdapter / MultiAssetOracleAdapter is followed to the oracle it reads, past
 /// any owned wrapper), and the publisher MarketRegistry binds the market to (the index's indexSource(),
@@ -132,6 +128,10 @@ interface IClearingHouseAdmin is IOwnableDirect {
 /// owner, unless it is listed in OWNERLESS_ORACLES.
 ///
 /// Optional env:
+/// - EXTRA_FEE_ROUTERS: comma-separated retired/standby FeeRouter addresses bound to CLEARING_HOUSE
+///   (recommended whenever routers were rotated; empty list logs a warning)
+/// - EXTRA_INSURANCE_FUNDS: comma-separated retired/standby InsuranceFund addresses bound to CLEARING_HOUSE
+///   (recommended whenever insurance funds were rotated; empty list logs a warning)
 /// - MARKET_IDS: if set, must name exactly the registry's markets (a cross-check of a runbook list)
 /// - OWNERLESS_ORACLES: comma-separated index oracles that have no owner and read no other oracle
 /// - RISK_PARAM_MULTISIG defaults to MAIN_ADMIN_MULTISIG

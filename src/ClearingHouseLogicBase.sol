@@ -177,8 +177,10 @@ abstract contract ClearingHouseLogicBase {
     }
 
     /// @dev Rolls a market's funding epoch on wipeout pot drain / empty-pot reopen, snapshotting plain
-    ///      stored vAMM cumulative indices (zero oracle calls) and clearing per-epoch pot state. Skips
-    ///      duplicate epoch increments when nothing has accrued since the last snapshot.
+    ///      stored vAMM cumulative indices (zero oracle calls) and clearing per-epoch pot state. Rolling
+    ///      the epoch cancels pre-roll receiver claims and payer funding debt owed to receivers,
+    ///      preserving only the protocol's surplus share (`fundingDebtSurplus`). Skips duplicate epoch
+    ///      increments when nothing has accrued since the last snapshot.
     function _rollFundingEpoch(bytes32 id) internal {
         IClearingHouse.FundingState storage fs = _fundingState[id];
         fs.protectedPotUnits = 0;
@@ -211,7 +213,9 @@ abstract contract ClearingHouseLogicBase {
 
     /// @dev Pure storage epoch-folded position funding state (zero oracle/vAMM calls). Folds across
     ///      any missed rollover epochs: nets pre-roll receive + claim - pay - debt at each snapshot,
-    ///      voiding positive pre-roll residuals while preserving valid payer debt.
+    ///      voiding positive pre-roll residuals (receiver claims) and cancelling payer funding debt owed
+    ///      to receivers; only the protocol's surplus share (`fundingDebtSurplus`, capped at net `due`)
+    ///      is preserved across an epoch roll.
     function _effectivePosition(address account, bytes32 id, IClearingHouse.PositionView storage pos)
         internal
         view

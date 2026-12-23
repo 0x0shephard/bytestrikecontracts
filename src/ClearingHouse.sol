@@ -384,8 +384,11 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
     /// @notice Deposits quote tokens and adds them to an open position's margin in one call.
     /// @dev Stays open while ordinary vault deposit pauses, caps, or enabled flag apply, so a fully allocated
     ///      trader can still defend a position (reverts while `wipedOut[token]` is set until reopened).
-    ///      Carried funding debt is paid first from the newly deposited tokens (`payTopUpDebt`); any
-    ///      remaining growth is added to margin and bounded so equity after the top-up (margin valued at
+    ///      When the market's index oracle is readable, carried funding debt is paid first from the
+    ///      newly deposited tokens (`payTopUpDebt`); during an index outage, carried debt stays stored
+    ///      and the deposit goes straight to margin (during any quote-oracle outage, including
+    ///      combined with an index outage, reverts `QuoteOracleUnavailable`). Any remaining growth is
+    ///      added to margin and bounded so equity after the top-up (margin valued at
     ///      the backing collateral, plus min(unrealized PnL at the index, 0), minus funding debt, as
     ///      removeMargin measures it) does not exceed initial margin at the index (or 100% notional at
     ///      the vAMM's cached index during an index outage), except when the top-up solely cured
@@ -660,7 +663,8 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
 
     /// @dev Current block number, using Arbitrum's ArbSys(0x64).arbBlockNumber() L2 block number on
     ///      Arbitrum One (42161), Arbitrum Nova (42170), and Arbitrum Sepolia (421614), falling back
-    ///      to block.number elsewhere.
+    ///      to block.number elsewhere (on any other Arbitrum-based chain whose chain ID is not listed
+    ///      here, `block.number` is used and the same-block lock lasts one parent-chain block).
     function _currentBlock() internal view returns (uint256) {
         if (block.chainid == 42161 || block.chainid == 421614 || block.chainid == 42170) {
             (bool ok, bytes memory ret) = address(0x64).staticcall(abi.encodeWithSignature("arbBlockNumber()"));
@@ -682,11 +686,18 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
     ///      inside amountLimit says nothing about it: a transaction included late (sequencer downtime,
     ///      the delayed inbox) would execute against an index the trader never saw. Every open carries
     ///      a deadline (DeadlineExpired after it); there is no form without one.
+    ///      During a quote-token wipe-out (`wipedOut`), a pure reduction executed via `openPosition`
+    ///      pulls any realized loss exceeding the vault debit cap directly from the trader's wallet
+    ///      (ClearingHouseLogic._payFromWallet, requiring ERC-20 allowance to ClearingHouse); pulling
+    ///      unpaid funding debt from the wallet requires a full `closePosition` (`openPosition`
+    ///      reverts `HasLiquidatablePosition()` if any position on the quote token still carries
+    ///      unpaid funding debt).
     /// @param marketId The ID of the perpetual market.
     /// @param isLong True for a long position, false for a short position.
     /// @param size The amount of base asset to trade.
     /// @param amountLimit For longs (buying base): max quote to spend, trade fee included. For shorts
-    ///        (selling base): min quote to receive, net of the trade fee. 0 = no limit.
+    ///        (selling base): min quote to receive, net of the trade fee. During a wipe-out, also
+    ///        covers any realized `ProfitHaircut` (including on flips). 0 = no limit.
     /// @param deadline Last timestamp at which the trade may execute.
     function openPosition(bytes32 marketId, bool isLong, uint128 size, uint256 amountLimit, uint256 deadline)
         external
@@ -795,29 +806,42 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
     ///      can cure the liquidatable position with addMargin, after which closes pass again. A
     ///      position whose index cannot be read, or a liquidatable one on a paused market, does not
     ///      block the close, since no keeper can liquidate it either; while one is skipped, the
-    ///      close's average fill must stay inside the liquidation price band around the index
-    ///      (LiquidationPriceOutOfBand otherwise), so a pushed mark cannot move collateral out.
+    ///      close's average fill must not breach the adverse side of the liquidation price band
+    ///      around the index (with a 1-unit quote adjustment; favorable fills beyond the opposite
+    ///      bound are permitted, `LiquidationPriceOutOfBand` otherwise), so a pushed mark cannot move
+    ///      collateral out.
     ///      During a quote-token wipe-out (`wipedOut`), a full close can still succeed even if the
     ///      position or a same-quote sibling is liquidatable solely due to `fundingDebt` (while equity
     ///      still meets maintenance margin, subject to full-close and band rules).
     ///      Normally, a realized loss beyond the position's margin plus the account's free collateral
     ///      reverts (InsufficientQuoteCollateral): only a liquidation can realize a shortfall. During
-    ///      a wipe-out, however, if a pure-reduction close's realized loss (partial or full), or a
-    ///      full close's funding debt, exceeds the vault debit cap (the position's backed margin plus
-    ///      free collateral, at most the vault balance, even if vault balance still backs other
-    ///      positions), the remainder is pulled directly from the trader's wallet
+    ///      a wipe-out, however, if a pure reduction (via `closePosition` OR a pure reduction through
+    ///      `openPosition`, partial or full) has a realized loss—or a full `closePosition` (not
+    ///      `openPosition`) has unpaid funding debt—that exceeds the vault debit cap (the position's
+    ///      backed margin plus free collateral, at most the vault balance, even if vault balance still
+    ///      backs other positions), the remainder is pulled directly from the trader's wallet
     ///      (ClearingHouseLogic._payFromWallet, requiring ERC-20 allowance to ClearingHouse).
-    ///      A full close of a position that owes a protocol penalty share collects it in full while
-    ///      the account holds another open position on the quote token (PenaltyShareNotCovered
-    ///      otherwise, also during that position's index outage); the account's last such position
-    ///      pays what its balance holds and only the rest is forgiven. Partial reductions are never
-    ///      held back by the share. On an underbacked account the released margin backs the other
-    ///      positions first, so such a full close can revert although the balance holds the share's
-    ///      units, until the account deposits or closes the other positions.
+    ///      A full close of a position that owes a protocol penalty share collects it in full (or up
+    ///      to 1 raw unit less when `_vaultIndex < 1e27` due to share-index rounding) while the
+    ///      account holds another open position on the quote token (PenaltyShareNotCovered otherwise,
+    ///      also during that position's index outage); the account's last such position pays what its
+    ///      balance holds and only the rest is forgiven. Partial reductions do not trigger the
+    ///      closing-position penalty collection (though their preceding funding settlement may still
+    ///      collect from free collateral), and owed penalty units are reserved ahead of realized
+    ///      losses and fees: outside an active quote-token wipe-out, when `balance <= owed`, any
+    ///      reduction or close that realizes a loss — or incurs a trade fee not covered by realized
+    ///      profit — reverts `InsufficientQuoteCollateral` or `InsufficientQuoteForFee` until the
+    ///      trader deposits at least `owed - balance + loss + fee` (plus any sub-RAY share-index
+    ///      rounding slack or extra collateral needed under a shared multi-position debit cap, via
+    ///      `deposit` while deposits are open) or exits with profit exceeding `owed - balance + fee`. On an underbacked account
+    ///      the released margin backs the other positions first, so such a full close can revert
+    ///      although the balance holds the share's units, until the account deposits or closes the
+    ///      other positions.
     /// @param marketId The ID of the perpetual market.
     /// @param size The amount of base asset to trade for closing the position.
     /// @param amountLimit For closing longs (selling base): min quote to receive, net of the trade fee.
-    ///        For closing shorts (buying base): max quote to spend, trade fee included. 0 = no limit.
+    ///        For closing shorts (buying base): max quote to spend, trade fee included. During a
+    ///        wipe-out, also covers any realized `ProfitHaircut`. 0 = no limit.
     /// @param deadline Last timestamp at which the close may execute (DeadlineExpired after it), so a
     ///        close included late does not fill against a mark and index the trader never saw. Every
     ///        close carries one; there is no form without it.
@@ -849,8 +873,9 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
         PositionView storage position = positions[msg.sender][marketId];
         uint256 absSize = uint256(position.size > 0 ? position.size : -position.size);
         // A sibling no keeper can liquidate now (its index unreadable, or its market paused) does not
-        // block the close, but the close's fill is then held inside the liquidation price band. During
-        // wipe-out, full closes also admit siblings liquidatable solely due to fundingDebt (mode 4).
+        // block the close, but the close's fill is then bounded on the adverse side of the liquidation
+        // price band (with 1-unit quote adjustment; favorable fills past the opposite bound pass).
+        // During wipe-out, full closes also admit siblings liquidatable solely due to fundingDebt (mode 4).
         uint256 sibMode = wiped && absSize != 0 && uint256(size) == absSize ? 4 : 2;
         uint256 siblings = _hasLiquidatable(msg.sender, m.quoteToken, marketId, sibMode);
         if ((siblings & 1) != 0) revert HasLiquidatablePosition();
@@ -865,8 +890,9 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
         // Enforce minPositionSize on the requested remainder to prevent dust. A fill the vAMM reserve
         // floor clamps may leave less; the trader closes it in full once there is room. A position
         // that still owes a protocol penalty share may be reduced below it (to 1 base unit), keeping
-        // the share: a full close beside another open position must pay it in full and cannot while a
-        // sibling's index is down, so the remainder is never trapped at the minimum size.
+        // the share: a full close beside another open position must pay it in full (or up to 1 raw
+        // unit less when `_vaultIndex < 1e27`) and cannot while a sibling's index is down, so the
+        // remainder is never trapped at the minimum size.
         {
             uint256 remainingSize = absSize - uint256(size);
             uint256 minSize = marketRiskParams[marketId].minPositionSize;
@@ -896,8 +922,8 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
         if (amountLimit != 0 && wiped) {
             _checkDeferredSlippage(!closingLong, baseDelta, quoteDelta, effFee, amountLimit, size);
         }
-        // A close that skipped a sibling no keeper can liquidate must have filled inside the
-        // liquidation price band (ClearingHouseViews.checkCloseFill).
+        // A close that skipped a sibling no keeper can liquidate must not breach the adverse side of
+        // the liquidation price band (ClearingHouseViews.checkCloseFill).
         if ((siblings & 2) != 0) {
             _delegate(
                 abi.encodeWithSignature(
@@ -924,8 +950,9 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
     ///      a margin ratio no worse than before, unless the fill was capped. The close trades through
     ///      the vAMM reserve floors (vAMM.liquidationSwap), so a parked reserve cannot block it.
     ///      Closed for LIQUIDATION_REACTION_WINDOW after the quote oracle's sequencer grace period
-    ///      ends, and after a quote price round that ends a stale period lands, since addMargin and
-    ///      depositMargin cannot value collateral while the quote price is unreadable
+    ///      ends, after a quote price round that ends a stale period lands, and after an oracle
+    ///      recovery or symbol migration recorded in `CollateralVault.quoteOracleRestoredAt`, since
+    ///      addMargin and depositMargin cannot value collateral while the quote price is unreadable
     ///      (ClearingHouseLiquidation._checkLiquidationWindow).
     ///      Same-tx and same-block guards decouple liquidation protection from ordinary trades: a
     ///      tx-scoped EIP-1153 lock (`ClearingHouse.txLiq`) blocks opposite-side liquidations and
@@ -935,12 +962,16 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
     ///      (`1e15`) of `baseReserve`. Uncapped partial liquidations also enforce minimum size rules
     ///      (reverting `RemainingBelowMinLiquidateFull` if `< minPositionSize`, `<= 1` base unit, or
     ///      `< 0.01%` of pre-trade size, and `MustLiquidateMore` if already underwater with zero vault
-    ///      balance). The
-    ///      realized loss, and the funding debt the close settles, are taken from the account's whole
-    ///      balance in the quote token; what that cannot pay goes through the shortfall waterfall
-    ///      (ClearingHouseViews.coverShortfall: the market's insurance fund into the vault, then the
-    ///      token's unswept funding surplus, then a pro-rata cut of every vault balance in the token,
-    ///      then, only once every such balance is gone, the token's funding pots). The penalty is
+    ///      balance). The realized loss, and the funding debt the close settles, are taken from the
+    ///      account's whole balance in the quote token; on funding debt, any unpaid protocol surplus
+    ///      share (`fundingDebtSurplus`) is dropped first, and what remains unpaid goes through the
+    ///      shortfall waterfall (ClearingHouseViews.coverShortfall: (1) the market's insurance fund
+    ///      into the vault, (2) the token's unswept funding surplus across its markets, (2b) on
+    ///      `toPot` shortfalls, cancelled whole-unit `fundingSurplusCarryX18[marketId]`, (2.5) any
+    ///      prior wipe-out haircut credit when `_wipeoutState[q].hole < 0` via `HaircutCreditUsed`,
+    ///      capped by pre-draw unowned vault `_excess` on `toPot`, (3) a pro-rata cut of every vault
+    ///      balance in the token, and (4) only once every such balance is gone, the token's funding
+    ///      pots, excluding `marketId`'s own pot on `toPot`). The penalty is
     ///      collected only from what is left after that, and both its shares (the keeper's here, the
     ///      protocol's when the episode ends) only from the balance above what the account's open
     ///      positions on the token still need (ClearingHouseLiquidation._lossRoom): the insurance fund
@@ -1115,7 +1146,11 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
     ///      callers whenever transit burn occurs, i.e., `debited > received`; during an ownership handover
     ///      `activeOwner()` is zero, so nobody can sweep burning/surcharge tokens until the handover ends).
     ///      The amount can only go to the insurance fund, and only surplus payers already paid into the
-    ///      vault is booked. Reverts while withdrawals are paused. Runs in ClearingHouseFunding.
+    ///      vault is booked. When a booked surplus exists but recognized custody does not exceed total
+    ///      vault balances plus funding pots, or while the quote token is wiped out (`wipedOut`), it
+    ///      succeeds as a no-op (moves nothing, emitting `FundingSurplusSwept(..., 0)`), whether
+    ///      withdrawals are paused or not; it reverts with `"CV: withdrawals paused"` only when it
+    ///      actually attempts a vault transfer while withdrawals are paused. Runs in ClearingHouseFunding.
     function sweepFundingSurplus(bytes32 marketId) external nonReentrant {
         _delegateTo(_funding, abi.encodeWithSignature("sweepFundingSurplus(bytes32)", marketId));
     }
@@ -1428,9 +1463,8 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
         return abi.decode(_delegateTo(_funding, msg.data), (uint256));
     }
 
-    /// @notice Eager fee push during trade/liquidation execution: aborts and leaves booked if
-    ///         single-hop transit burn exceeds 5% (`amount / 20`) of the pushed amount (capping
-    ///         symmetric two-hop burn at <= 10%). Self-call only.
+    /// @notice Eager fee push during trade/liquidation execution: aborts (`SweepBurnsRevenue`) and
+    ///         leaves the fee booked on any single-hop transit burn (`burned != 0`). Self-call only.
     function pushFeeEager(address, address, uint256, bool) external returns (uint256 burned) {
         if (msg.sender != address(this)) revert NotSelf();
         return abi.decode(_delegateTo(_funding, msg.data), (uint256));

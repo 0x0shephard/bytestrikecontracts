@@ -37,9 +37,15 @@ interface ICuOracleFreshness {
  *   may overwrite its own slot). If the other slot publishes a
  *   newer commit first, a cross-slot reveal with `commitTime < prevTime` is superseded
  *   (`PriceRevealSuperseded`): it clears its commitment and advances its slot watermark without
- *   mutating the live price or calling the publish hook, while an anchor-slot superseded reveal still
- *   attempts the handover anchor step non-revertingly (`_tryHandoverAnchorStep`) so a publisher cannot
- *   suppress an eligible anchor move;
+ *   mutating the live price or calling the publish hook—except in two cases where it reverts
+ *   `CommitExpired` instead: (1) a pre-window commit superseded during the handover window
+ *   (`inWindow && commitTime < _handoverWindowStartedAt && commitTime < prevTime`), or (2) a
+ *   superseded cross-slot commit older than `handoverPriceBound()` at reveal time. On the anchor slot,
+ *   a non-reverting superseded reveal still attempts the handover anchor step non-revertingly
+ *   (`_tryHandoverAnchorStep`) so a publisher cannot suppress an eligible anchor move; note that when
+ *   this moves the anchor without moving the published index, the dual-band window (within
+ *   `maxPriceMoveBps` of both published index and anchor) can narrow for other publishers until the
+ *   anchor publisher reveals again;
  * - each of its reveals must stay within maxPriceMoveBps of the current anchor and, when the last
  *   reference price came from an active non-suspended publisher (`_boundsAnchorStep(ref.revealer)`),
  *   within maxPriceMoveBps of that price; and, while an active non-suspended publisher revealed within
@@ -288,8 +294,9 @@ contract CuOracle is HandoverOwnable {
     ///      beyond the band while the owner levers are frozen (otherwise every publisher reveal would revert
     ///      with PriceMoveTooLarge). The owner must not hold the publisher role, so it keeps no price right.
     ///      A suspended publisher (suspendPublisher) still counts: suspension does not revoke the role, a new
-    ///      window starts with no suspension, and within a window a suspended publisher may publish again as
-    ///      soon as the asset's price is older than handoverPriceBound(), so prices keep flowing either way.
+    ///      window starts with no suspension, and within a window a suspended publisher is locked out only while
+    ///      the anchor publisher has revealed in the current `handoverWindow` (`_lastAnchorRevealWindow[_assetId]`)
+    ///      and `block.timestamp - _lastAnchorCommitTime[_assetId] < handoverPriceBound()`, so prices keep flowing either way.
     ///      Twice the commit-reveal delay must be below handoverPriceBound(), so the anchor publisher's
     ///      reveals in the window have a window longer than the delay.
     function _requireHandoverReady() internal view override {
@@ -552,10 +559,11 @@ contract CuOracle is HandoverOwnable {
 
         // Only publish if this commit is at least as recent as the latest published commit; a stale
         // cross-slot reveal (commitTime < prevTime) clears its commitment slot and advances its slot
-        // watermark without mutating live price, history, or lockout. On the anchor slot, a superseded
-        // reveal still attempts the handover anchor step non-revertingly so a timely publisher commit
-        // cannot suppress an eligible anchor move; dropped publisher reveals intentionally do not update
-        // the half-band reference.
+        // watermark without mutating live price or history. On the anchor slot, a superseded reveal
+        // still attempts the handover anchor step non-revertingly and records `_lastAnchorRevealWindow`
+        // / `_lastAnchorCommitTime` (so a timely publisher commit cannot suppress an eligible anchor
+        // move or bypass the suspended-publisher lockout); dropped publisher-slot reveals do not
+        // mutate live price, history, lockout, or the half-band reference.
         bool publish = commitTime >= prevTime;
         bool anchorMoved;
         if (anchorSlot) {

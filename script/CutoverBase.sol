@@ -263,9 +263,9 @@ interface ISnapCollateralOracle {
 ///      and for each market its vAMM, its fee router, its insurance fund and the owned contracts
 ///      controlling its index (for the registry's oracle and the vAMM's funding oracle: every owned
 ///      contract in the adapter chain, and the publisher the registry binds the market to, see
-///      indexControllers). The env FEE_ROUTER,
-///      INSURANCE_FUND and CU_ORACLE are added to the same sets, so the three scripts hand over,
-///      accept and check one identical set.
+///      indexControllers). The env FEE_ROUTER, INSURANCE_FUND, CU_ORACLE, and any optional retired or
+///      standby EXTRA_FEE_ROUTERS and EXTRA_INSURANCE_FUNDS are added to the same sets, so the three
+///      scripts hand over, accept and check one identical set.
 ///      Each script reads the environment once into a Config (loadConfig) and runs from it
 ///      (execute), so tests can run the scripts' whole logic from an explicit Config.
 abstract contract CutoverBase is Script {
@@ -300,7 +300,9 @@ abstract contract CutoverBase is Script {
         address registry;
         address feeRouter;
         address insuranceFund;
+        /// @dev Optional retired/standby FeeRouter addresses bound to CLEARING_HOUSE (EXTRA_FEE_ROUTERS)
         address[] extraFeeRouters;
+        /// @dev Optional retired/standby InsuranceFund addresses bound to CLEARING_HOUSE (EXTRA_INSURANCE_FUNDS)
         address[] extraInsuranceFunds;
         address cuOracle;
         address collateralOracle;
@@ -488,7 +490,7 @@ abstract contract CutoverBase is Script {
     }
 
     /// @notice Resolves every contract the registry's markets depend on, plus the env FEE_ROUTER,
-    ///         INSURANCE_FUND and CU_ORACLE.
+    ///         INSURANCE_FUND, CU_ORACLE, and any optional EXTRA_FEE_ROUTERS / EXTRA_INSURANCE_FUNDS.
     function cutoverTargets(Config memory c) public view returns (Targets memory t) {
         t.marketIds = registryMarketIds(c.registry, c.listedMarketIds);
         uint256 n = t.marketIds.length;
@@ -708,9 +710,11 @@ abstract contract CutoverBase is Script {
     /// @dev Every address must hold code; the registry, ClearingHouse and vault must name each other;
     ///      the vault must price through COLLATERAL_ORACLE; every market's router and fund must belong
     ///      together and to this ClearingHouse, and its vAMM to this registry and ClearingHouse; every
-    ///      CuOracle or MultiAssetOracle found behind an index must name this registry; and FEE_ROUTER,
+    ///      CuOracle or MultiAssetOracle found behind an index must name this registry; FEE_ROUTER,
     ///      INSURANCE_FUND and CU_ORACLE (unless zero) must be a router, a fund and a CuOracle of those
-    ///      markets. An address set that a decoy deployed at a stale default could satisfy would have
+    ///      markets; and any EXTRA_FEE_ROUTERS / EXTRA_INSURANCE_FUNDS must hold code and name this
+    ///      ClearingHouse (empty lists log a warning so retired/standby routers or funds are not missed).
+    ///      An address set that a decoy deployed at a stale default could satisfy would have
     ///      to fake all of these links, and an address left out of the environment never gets here.
     function requireConsistent(Config memory c, Targets memory t) public view {
         _requireCode(c.clearingHouse, "CLEARING_HOUSE");

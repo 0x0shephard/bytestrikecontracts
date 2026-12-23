@@ -89,7 +89,9 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
     /// @dev For a close that skips another
     ///      position of the account that no keeper can liquidate yet: neither a mark pushed by a
     ///      second account nor the trade's own price impact may move the collateral that the
-    ///      liquidation will draw on out through the fill. The band is
+    ///      liquidation will draw on out through the fill. Also enforced during a quote-token wipe-out
+    ///      on a full close beside a debt-only liquidatable sibling whenever the account still has any
+    ///      remaining vault balance (`balance > 0`, mode 4 bit `2`). The band is
     ///      ClearingHouse.liquidationPriceBandBps; a fill better than the index is never refused.
     ///      Delegatecall target of ClearingHouse.closePosition.
     function checkCloseFill(bytes32 marketId, bool closingLong, int256 baseDelta, int256 quoteDelta) external view {
@@ -594,6 +596,11 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
         (b, q,) = isLong ? vamm.buyBase(size, limit) : vamm.sellBase(size, limit);
     }
 
+    /// @dev Returns true if reserves `(x, y)` have at least `b` base units of swap capacity above `floor`.
+    function _room(bool buy, uint256 x, uint256 y, uint256 floor, uint256 b) internal pure returns (bool) {
+        return buy ? (x >= floor && x - floor >= b) : (y > floor && Calculations.mulDiv(y, b, x + b) <= y - floor);
+    }
+
     /// @dev Unified band-bounded swap for reductions and floor-pinned mark-restoring adds (#43).
     ///      For reductions (`!adds`), trades up to `_maxBandMarkBase(..., band)` through a reserve floor
     ///      when the fill would cross it. For exposure-adding trades (`adds`), bypasses the floor only
@@ -603,10 +610,6 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
     ///      so for small/zero `minPositionSize` up to 1 raw unit above base floor buying or ~the quote
     ///      value of 2 raw base units above quote floor selling) AND moves the mark strictly toward the
     ///      index without crossing it (`band == 0`).
-    function _room(bool buy, uint256 x, uint256 y, uint256 floor, uint256 b) internal pure returns (bool) {
-        return buy ? (x >= floor && x - floor >= b) : (y > floor && Calculations.mulDiv(y, b, x + b) <= y - floor);
-    }
-
     function _bandSwap(
         IVAMM vamm,
         address indexOracle,
@@ -734,19 +737,28 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
     /// @dev The one shortfall waterfall, reached only from a liquidation, for `units` token units a
     ///      liquidated account's whole balance could not pay (a realized trade loss, or with `toPot`
     ///      its unpaid funding owed to the market's receivers):
-    ///      1. the market's insurance fund pays into the vault, counted by the vault's balance delta
-    ///         (_drawInsurance, which reverts the liquidation if the fund's transfer fails);
-    ///      2. the quote token's unswept funding surplus is taken (protocol income is junior to users),
-    ///         and for `toPot` shortfalls any whole-unit unbooked funding surplus carry in
-    ///         `fundingSurplusCarryX18[marketId]` is cancelled before touching user balances;
-    ///      3. the rest is spread pro rata over every vault balance in the token
-    ///         (CollateralVault.socializeLoss lowers the token's share index);
-    ///      4. only once every balance is gone, the funding pots of the token's markets are taken in
-    ///         turn (they hold what payers paid and receivers have not yet settled, which, like
-    ///         unrealized profit, is not cut while any balance remains);
-    ///      5. what exceeds all of them is recorded as uncovered.
-    ///      With `toPot` the covered part (steps 1 to 4) is added to the market's pot. Nothing is
-    ///      recorded as owed by anyone. Only the token's own markets are visited
+    ///      1.  the market's insurance fund pays into the vault, counted by the vault's balance delta
+    ///          (_drawInsurance, which reverts the liquidation if the fund's transfer fails);
+    ///      2.  the quote token's unswept funding surplus (`fundingSurplus`) is taken across its
+    ///          markets (protocol income is junior to users);
+    ///      2b. for `toPot` shortfalls, any whole-unit unbooked funding surplus carry in
+    ///          `fundingSurplusCarryX18[marketId]` is cancelled (`dropCarry`) before touching haircut
+    ///          credit or user balances;
+    ///      2.5 if prior wipe-out profit haircuts left a negative hole (`_wipeoutState[q].hole < 0`),
+    ///          that haircut credit absorbs up to `min(-hole, creditCap, rest)` (with `creditCap`
+    ///          bounded by pre-draw unowned vault excess when `toPot` is true, else `type(uint256).max`),
+    ///          emitting `HaircutCreditUsed(marketId, used)` and folded into `ShortfallCovered.socialized`
+    ///          and `shortfallStats.socialized`;
+    ///      3.  the rest is spread pro rata over every vault balance in the token
+    ///          (CollateralVault.socializeLoss lowers the token's share index);
+    ///      4.  only once every balance is gone (`wipedOut`), the funding pots of the token's markets
+    ///          (excluding `marketId` when `toPot`) are taken in turn (they hold what payers paid and
+    ///          receivers have not yet settled, which, like unrealized profit, is not cut while any
+    ///          balance remains);
+    ///      5.  what exceeds all of them is recorded as `uncovered` (or `unfundedFunding` when `toPot`).
+    ///      With `toPot`, the covered part (`units - dropCarry - uncovered`) is added to the market's
+    ///      pot (and `protectedPotUnits` is incremented by `socialized`, including `creditUsed`).
+    ///      Nothing is recorded as owed by anyone. Only the token's own markets are visited
     ///      (MarketRegistry.marketIdsForQuote).
     ///      Delegatecall target of ClearingHouseLogic._coverShortfall only: ClearingHouse forwards no
     ///      call to it, so it cannot be reached from outside a liquidation.

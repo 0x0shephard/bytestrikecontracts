@@ -40,13 +40,20 @@ library IndexWiring {
     ///         `registry` to poke this vAMM on every publish of that index (indexListeners). A market
     ///         listed before index histories existed reads a getPrice-only index, and a registry from
     ///         then has no onIndexPublish; an upgraded vAMM would accrue no funding and no holding fee
-    ///         there (vAMM.IndexHistoryMissing). Such a market is first moved to a listable index
-    ///         through a current registry (MarketRegistry.setOracle), then upgraded.
+    ///         there (vAMM.IndexHistoryMissing). On an already-current registry (one with
+    ///         onIndexPublish), switch a getPrice-only market to a listable index via
+    ///         MarketRegistry.setOracle before upgrading. However, a live ClearingHouse's `vault` and
+    ///         `marketRegistry` are fixed at `initialize` and cannot be changed in place; migrating
+    ///         off a pre-onIndexPublish registry (or to a new vault) requires a full redeployment and
+    ///         cutover rather than an in-place upgrade.
     function requireWired(address vamm, address registry) internal view {
         require(IWiredVamm(vamm).registry() == registry, "IndexWiring: the vAMM must name the registry (setRegistry)");
         (address publisher, bytes32 assetId) = _requireWiredIndex(IWiredVamm(vamm).oracle(), registry);
         (bool ok, bytes memory ret) =
             registry.staticcall(abi.encodeCall(IIndexListenerRoster.indexListeners, (publisher, assetId)));
+        // Note: a live ClearingHouse's `marketRegistry` (and `vault`) are fixed at `initialize` and
+        // cannot be swapped in place. If this check reverts, migrating to a current registry requires
+        // a full redeployment and cutover rather than moving the market on the live ClearingHouse.
         require(
             ok && ret.length >= 64,
             "IndexWiring: the registry predates onIndexPublish: move the market to a current registry first"

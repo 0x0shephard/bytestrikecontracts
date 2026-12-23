@@ -2,7 +2,7 @@
 pragma solidity 0.8.28;
 
 /// @title IInsuranceFund
-/// @notice Receives protocol fee share and maintains reserves to cover bad debt and incentives.
+/// @notice Receives protocol fee share and maintains reserves to cover bad-debt shortfalls (not liquidation incentives).
 /// @dev Interface only; implementations may use AccessControl for auth (e.g., CLEARINGHOUSE_ROLE, ADMIN_ROLE).
 interface IInsuranceFund {
     // ========= Events =========
@@ -35,7 +35,7 @@ interface IInsuranceFund {
     /// @param amount Amount of quote tokens to pull (1e18 if quote has 18 decimals).
     function onFeeReceived(uint256 amount) external;
 
-    /// @notice Transfer funds out to a target, e.g., to cover bad debt or pay incentives.
+    /// @notice Transfer funds out to a target to cover bad-debt shortfalls (liquidation incentives are paid from liquidated collateral, not this fund).
     /// @dev Implementations should restrict caller to an authorized module (e.g., Clearinghouse) and ensure sufficient balance.
     /// @return paid The amount sent to `to`: `amount`, or less when the fund's balance cannot also
     ///         cover what the token takes from the sender on top of it.

@@ -23,7 +23,7 @@ interface IBudgetedSender {
 ///      are such moves that always revert and report what they cost.
 ///
 ///      Assumption: the holder's balance falls by the amount sent plus a surcharge that does not
-///      shrink as the amount grows (flat, proportional, both, rounded either way, stepped, capped).
+///      shrink as the amount grows (flat, proportional, both, rounded either way, or capped).
 ///      So the cost of a move grows strictly with the amount and is never below it.
 ///
 ///      The one rule: less than the whole is sent only on proof that the whole does not fit what the

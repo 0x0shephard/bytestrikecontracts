@@ -259,9 +259,11 @@ interface IClearingHouse {
     function addMargin(bytes32 marketId, uint256 amount) external;
 
     /// @notice Deposit quote tokens and add them to an open position's margin in one call. Ignores the
-    ///         vault's deposit pause and caps (reverts while wipedOut). Bounded by initial margin at
-    ///         the index, except during an index outage (bounded by 100% notional at cachedIndexPrice)
-    ///         or when curing carried funding debt (which pays debt first before applying the IMR cap).
+    ///         vault's deposit pause and caps (reverts while wipedOut, or QuoteOracleUnavailable during
+    ///         any quote-oracle outage). Bounded by initial margin at the index, except during an index
+    ///         outage (bounded by 100% notional at cachedIndexPrice, where carried funding debt stays
+    ///         stored) or when curing carried funding debt while the index is readable (which pays debt
+    ///         first before applying the IMR cap).
     function depositMargin(bytes32 marketId, uint256 amount) external;
 
     /// @notice Remove margin from a specific position.
@@ -273,7 +275,8 @@ interface IClearingHouse {
     /// @param isLong True for long (buy base), false for short (sell base)
     /// @param size Base units (1e18) to add in absolute value
     /// @param amountLimit For longs (buying base): max quote to spend, trade fee included. For shorts
-    ///        (selling base): min quote to receive, net of the trade fee. 0 = no limit.
+    ///        (selling base): min quote to receive, net of the trade fee. During a wipe-out, also
+    ///        covers any realized `ProfitHaircut` (including on flips). 0 = no limit.
     /// @param deadline Last timestamp at which the trade may execute.
     function openPosition(bytes32 marketId, bool isLong, uint128 size, uint256 amountLimit, uint256 deadline)
         external;
@@ -281,7 +284,8 @@ interface IClearingHouse {
     /// @notice Close or reduce a position size in base units, if executed no later than `deadline`
     ///         (DeadlineExpired after it).
     /// @param amountLimit For closing longs (selling base): min quote to receive, net of the trade fee.
-    ///        For closing shorts (buying base): max quote to spend, trade fee included. 0 = no limit.
+    ///        For closing shorts (buying base): max quote to spend, trade fee included. During a
+    ///        wipe-out, also covers any realized `ProfitHaircut`. 0 = no limit.
     /// @param deadline Last timestamp at which the close may execute.
     function closePosition(bytes32 marketId, uint128 size, uint256 amountLimit, uint256 deadline) external;
 

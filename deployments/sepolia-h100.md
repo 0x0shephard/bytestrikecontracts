@@ -89,7 +89,7 @@ Deployed: 2026-05-06 (UTC) via `script/DeploySepoliaH100.s.sol` and `script/Seed
 | **L-10** stale `isLiquidatable` view | Liquidator bot must use `eth_call` simulation: settleFunding → isLiquidatable → liquidate. Keepers should also watch for Chainlink phase upgrades and call permissionless `Oracle.recordPriceResume(symbol)` (and `Oracle.recordSequencerResume()` on L2). |
 | **L-25 / I-33 / I-34** instant risk & collateral param activation | Announce `setRiskParams` and `CollateralVault.setCollateralParams` changes ≥ 24h in advance — raising `haircutBps` also takes effect immediately with no warning window and can make accounts liquidatable in the same block (`I-33`). Re-read live on-chain `CollateralConfig` before executing queued `setCollateralParams` updates, as it overwrites all fields except `depositPaused` and `withdrawPaused` (`I-34`). Move admin behind multi-sig + timelock for mainnet. |
 | **I-12** predictable nonce | Always generate `H100_NONCE` via CSPRNG. Already enforced in deployment script via env var. Never commit `deployments/*.json` containing unrevealed commit nonces before reveal. |
-| **I-21** unbounded markets per account | Add per-account market cap before launching the 5th market. |
+| **I-21** per-account active market cap | Already enforced on-chain at `32` active markets per account (`ClearingHouseLogic.MAX_ACTIVE_MARKETS = 32`); keep listed markets per quote token within an operational budget of ~32 and benchmark cold gas before adding markets. |
 
 ## Reproducing this deployment
 

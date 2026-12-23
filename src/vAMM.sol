@@ -281,9 +281,9 @@ contract vAMM is Initializable, UUPSUpgradeable, HandoverOwnableUpgradeable, IVA
 		uint256 fee_ = feeBps;
 		uint256 requestedBase = uint256(baseAmount);
 
-		// Clamp to available capacity at the reserve boundary so that
-		// near-boundary trades are partially filled instead of reverting.
-		// This prevents front-running from blocking liquidations.
+		// Clamp voluntary swaps (`useFloor == true`) to available capacity at the reserve
+		// boundary so near-boundary trades are partially filled instead of reverting
+		// (`liquidationSwap` passes `useFloor = false` and bypasses the floor).
 		if (useFloor && minReserveBase > 0) {
 			uint256 available = X > minReserveBase ? X - minReserveBase : 0;
 			require(available > 0, "Reserve base depleted");
@@ -491,7 +491,8 @@ contract vAMM is Initializable, UUPSUpgradeable, HandoverOwnableUpgradeable, IVA
 		} else if (premiumAbs <= type(uint256).max / timeElapsed) {
 			rateAbs = _mulDivCapped(premiumAbs * timeElapsed, k, 1 days * 1e18, maxRateAbs);
 		} else {
-			// Both factors exceed 2^244: the quotient is far beyond any clamp
+			// Both `k` and `premiumAbs` exceed `2^256 / timeElapsed` (where `timeElapsed` can
+			// exceed 4,096 seconds): their product divided by `1 days * 1e18` is far beyond any clamp
 			rateAbs = maxRateAbs;
 		}
 		return longsPay ? int256(rateAbs) : -int256(rateAbs);

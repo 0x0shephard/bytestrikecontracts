@@ -34,14 +34,26 @@ interface IMarketCount {
  *     refuses any market whose vAMM still carries a nonzero `feeBps` (S-20; clear via `setParams`
  *     first) and refuses any quote token whose legacy unsigned `WipeoutState.hole` (slot 32 upper
  *     128 bits) exceeds `type(int128).max` before switching to signed `int128`.
- *  2. Refuses the upgrade unless every market reads an index the current vAMM can price: one that
- *     lists its price history, whose publisher names the registry, and a registry that pokes the
- *     market's vAMM on every publish (IndexWiring.requireWired). A market listed before index
- *     histories existed (a getPrice-only index, a registry without onIndexPublish) would accrue no
- *     funding and no holding fee after the upgrade; move it to a listable index through a current
- *     registry first. Each vAMM upgrade also calls vAMM.requireIndexHistory, so the upgrade
- *     transaction itself, including the calldata printed for a multisig, reverts on such a market.
- *  3. Upgrades every market's vAMM (MARKET_IDS, checked against MarketRegistry.marketCount) to a
+ *  2. Script preflight (`IndexWiring.requireWired`, run before broadcasting) refuses the upgrade
+ *     unless every market reads an index the current vAMM can price: one that lists its price
+ *     history (`IOracleHistory.priceUpdateCount()`), whose publisher names the registry, and a
+ *     registry supporting `onIndexPublish` that pokes the market's vAMM on every publish. A
+ *     getPrice-only index would accrue no funding and no holding fee after the upgrade; a registry
+ *     lacking `onIndexPublish` would skip per-publish pokes, leaving settlements to recover at most
+ *     `MAX_INDEX_UPDATES_PER_ACCRUAL` (8) newest listed updates per accrual (dropping older unpoked
+ *     updates). On an
+ *     already-current registry (one with onIndexPublish), switch a getPrice-only market to a
+ *     listable index via MarketRegistry.setOracle before upgrading. However, a live ClearingHouse's
+ *     `vault` and `marketRegistry` are fixed at `initialize` and cannot be changed in place: if the
+ *     bound registry predates onIndexPublish (or if `vault` must be replaced), migrating to a new
+ *     registry or vault requires a full redeployment and cutover rather than an in-place upgrade.
+ *     Separately, each vAMM's on-chain `upgradeToAndCall` invokes `vAMM.requireIndexHistory()`,
+ *     which checks only that the oracle implements `priceUpdateCount()`; thus the upgrade
+ *     transaction itself (including the calldata printed for a multisig) reverts on a getPrice-only
+ *     index, whereas `onIndexPublish` and publisher/registry wiring are enforced only by the
+ *     script's pre-broadcast `IndexWiring` preflight.
+ *  3. Upgrades every market's vAMM (read directly from MarketRegistry.marketIds; optional MARKET_IDS
+ *     only cross-checks that list against MarketRegistry.marketCount and getMarket) to a
  *     new vAMM implementation, so vAMM.liveIndexSeconds, which the ClearingHouse's holding fee reads,
  *     exists before the ClearingHouse reads it. (The ClearingHouse also tolerates a vAMM without it:
  *     it then accrues no holding fee for that market, see ClearingHouseFunding._accrueHoldingFee.)
@@ -50,16 +62,24 @@ interface IMarketCount {
  *     ClearingHouseLiquidation itself) and upgrades the proxy.
  *  5. Checkpoints every market's holding fee clock (settleFunding(marketId, address(0)), which
  *     settles no account), so the new index starts from the vAMM's clock at the upgrade.
- *  If the broadcaster does not own a proxy, nothing is upgraded past that point: the script prints
- *  the calldata for the owner multisig to execute in the same order (vAMMs, then the ClearingHouse,
- *  then the checkpoints).
+ *  If the broadcaster does not own a vAMM proxy, that vAMM is skipped and its upgrade calldata is
+ *  printed, while later vAMMs still owned by the broadcaster are still upgraded in the same loop.
+ *  The ClearingHouse proxy upgrade and holding-fee checkpoints are withheld unless every vAMM was
+ *  upgraded and the broadcaster owns the ClearingHouse; otherwise the script prints the
+ *  ClearingHouse `upgradeToAndCall` calldata for the owner multisig to execute after the remaining
+ *  vAMM upgrades, followed by a textual instruction to call `settleFunding(marketId, address(0))`
+ *  for each market's holding-fee checkpoint (it does not encode individual checkpoint calldata).
  *
  *  Sign with --account <keystore-name> --sender <address> (or --ledger).
- *  Env: CLEARING_HOUSE_PROXY (required; no default address), MARKET_IDS (comma-separated bytes32,
- *  every market listed in the registry).
+ *  Env: CLEARING_HOUSE_PROXY (required; no default address); MARKET_IDS (optional comma-separated
+ *  bytes32 cross-check — the script reads the authoritative market list from MarketRegistry, and
+ *  when MARKET_IDS is set it must match every market listed in the registry).
  */
 contract UpgradeClearingHouse is Script {
-    /// @dev ClearingHouse storage slots kept fixed by script/check-storage-layout.sh.
+    /// @dev Raw ClearingHouse storage slots read during preflight. Note: `script/check-storage-layout.sh`
+    ///      only compares `ClearingHouse` against its delegatecall modules within a single source tree
+    ///      (it has no saved baseline, so an identical shift across all modules passes). Operators must
+    ///      also diff `ClearingHouse` storage layout against the deployed baseline commit before upgrading.
     uint256 internal constant HOLDING_FEES_SLOT = 18;
     uint256 internal constant HOLDING_FEE_LIVE_SECONDS_SLOT = 19;
     uint256 internal constant HOLDING_FEE_INDEX_SECONDS_SLOT = 24;
@@ -76,6 +96,9 @@ contract UpgradeClearingHouse is Script {
             (bool okAcc, bytes memory retAcc) = vaultAddr.staticcall(abi.encodeWithSignature("accounted(address)", address(0)));
             (bool okRes, bytes memory retRes) =
                 vaultAddr.staticcall(abi.encodeWithSignature("quoteOracleRestoredAt(address)", address(0)));
+            // Note: a live ClearingHouse's `vault` and `marketRegistry` are fixed at `initialize` and
+            // cannot be replaced in place. If this check fails, migrating to an updated CollateralVault
+            // requires a full redeployment and cutover rather than an in-place upgrade.
             require(
                 okAcc && retAcc.length >= 32 && okRes && retRes.length >= 32,
                 "CollateralVault incompatible: deploy updated CollateralVault with accounted/quoteOracleRestoredAt"

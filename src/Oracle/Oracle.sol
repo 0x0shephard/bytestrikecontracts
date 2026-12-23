@@ -95,7 +95,9 @@ contract Oracle is HandoverOwnable {
     ///         makes the price of such a token readable is a recovery (priceRestoredAt).
     mapping(string => bool) public priceConfigured;
     /// @notice Last acknowledged Chainlink aggregator phase per token symbol. Any proxy phase upgrade
-    ///         holds the reaction window open until permissionless recordPriceResume(symbol) runs.
+    ///         holds the reaction window open until permissionless recordPriceResume(symbol) runs while
+    ///         the price is readable and the sequencer is up (calls while the price is unreadable or the
+    ///         sequencer is down/in grace period have no effect on `feedPhase`).
     mapping(string => uint16) public feedPhase;
     /// @notice Highest observed Chainlink aggregator phase per feed address (initialized on setPriceFeed).
     mapping(address => uint16) public feedMaxObservedPhase;
@@ -205,7 +207,8 @@ contract Oracle is HandoverOwnable {
      * @notice Records the recovery found for a token now (including acknowledging a Chainlink proxy
      *         phase upgrade, which opens one reaction window from this call), so it stays reported
      *         after RESUME_LOOKBACK_ROUNDS later rounds. Callable by anyone; keepers should call this
-     *         whenever LiquidationReactionWindow() is observed after a Chainlink phase upgrade.
+     *         whenever LiquidationReactionWindow() is observed after a Chainlink phase upgrade. Has no
+     *         effect on `feedPhase` while the price is unreadable or the sequencer is down/in grace.
      * @param _tokenSymbol The symbol of the token (e.g., "USDC").
      */
     function recordPriceResume(string memory _tokenSymbol) external {
@@ -515,13 +518,16 @@ contract Oracle is HandoverOwnable {
 
     /**
      * @notice Returns the moment from which getPrice(symbol) has been unreadable: the last moment at
-     *         which it could be read.
+     *         which it could be read (or earlier if a Chainlink phase upgrade is not yet acknowledged).
      * @dev Read from the same history as priceLiveSeconds, so it is the start of the current
      *      unreadable period only: a round that went stale, was restored by a longer stale period and
      *      went stale again is unreadable since the second time, and a price disabled by a zero stale
-     *      period is unreadable since it was disabled (or since it went stale before that). Returns 0
-     *      when the price is readable, or when no readable moment is found (never set up, or the
-     *      rounds that would show one cannot be fetched).
+     *      period is unreadable since it was disabled (or since it went stale before that). When a
+     *      Chainlink phase upgrade has not yet been acknowledged, solo seconds on the unacknowledged
+     *      phase are not credited (and skipped phases credit 0), so the returned `lastLive` timestamp
+     *      can be earlier than the last moment `getPrice` was readable. Returns 0 when the price is
+     *      readable, or when no readable moment is found (never set up, or the rounds that would show
+     *      one cannot be fetched).
      * @param _tokenSymbol The symbol of the token (e.g., "USDC").
      * @return since Timestamp from which the price has been unreadable, or 0.
      */
@@ -553,8 +559,10 @@ contract Oracle is HandoverOwnable {
      *      across `(both, solo]` and resume normal traversal at `both`. Historical phase ends are
      *      located strictly through the proxy (`getRoundData`) via bounded exponential + binary
      *      search (assuming standard Chainlink sequential round IDs `1..N` with monotonic
-     *      `updatedAt`). Uptime history stops conservatively at phased round 1 without fabricating
-     *      earlier "up" time.
+     *      `updatedAt`). Sequencer uptime history stops conservatively at round 1 of the current
+     *      uptime phase (`uint64(upId) <= 1`) without traversing earlier uptime phases or fabricating
+     *      earlier "up" time (so after an uptime feed upgrade, pre-round-1 time in that phase is
+     *      treated conservatively as unreadable).
      * @param _tokenSymbol The symbol of the token (e.g., "USDC").
      * @param _from Start of the interval (exclusive).
      * @param _to End of the interval; taken as now when later.
@@ -580,8 +588,9 @@ contract Oracle is HandoverOwnable {
      * @notice Batch variant of priceLiveSeconds across strictly descending non-overlapping intervals
      *         (`_starts[i] <= _ends[i]` and `_ends[i] <= _starts[i - 1]`) under explicit aggregate
      *         price-round and uptime-round read budgets.
-     * @dev `exhausted` is true strictly when a read budget is hit before traversal completes and
-     *      `total < _cap`.
+     * @dev `exhausted` is true strictly when `_maxPriceReads` or `_maxUptimeReads` is hit before
+     *      traversal completes and `total < _cap` (there is no separate phase-step limit; phase
+     *      transitions consume reads from `_maxPriceReads`).
      */
     function priceLiveSecondsBatch(
         string calldata _tokenSymbol,
@@ -1185,6 +1194,8 @@ contract Oracle is HandoverOwnable {
         if (uint16(s.upId >> 64) != 0) s.flags |= FLAG_UP_PHASED;
     }
 
+    /// @dev Steps the sequencer uptime cursor back by one round, stopping conservatively at round 1
+    ///      of the current phase (`uint64(upId) <= 1` when phased) without traversing earlier phases.
     function _prevUptime(Scan memory s, AggregatorV3Interface feed) internal view {
         bool phased = (s.flags & FLAG_UP_PHASED) != 0;
         if (s.upId == 0 || (phased && uint64(s.upId) <= 1)) {

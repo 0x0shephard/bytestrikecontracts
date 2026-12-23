@@ -384,8 +384,10 @@ contract ClearingHouseFunding is ClearingHouseLogicBase {
                 _subFloor(currentSurplus, position.lastFundingSurplusIndex);
             uint256 newSurplusX18 = Calculations.mulDiv(surpDelta, absSize, 1e18);
             uint256 surplusX18 = position.fundingDebtSurplus + newSurplusX18;
-            // Unified net set-off: a net receiver is never billed from margin and never holds both a
-            // claim and a funding debt simultaneously.
+            // Unified funding net set-off: funding alone never bills a net receiver from margin or
+            // leaves both a claim and a funding debt simultaneously; however, the holding fee charged
+            // below can still debit margin or create funding debt alongside an unpaid claim until the
+            // next full settlement.
             int256 net = fundingPayment + int256(claim) - int256(debt);
             position.fundingDebt = 0;
             position.fundingDebtSurplus = 0;

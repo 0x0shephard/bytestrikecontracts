@@ -273,10 +273,11 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
 
     /// @notice Reverts while liquidations (and non-pure-reduction `ClearingHouse.openPosition` /
     ///         `removeMargin`) on `quoteToken` wait for traders to top up: until LIQUIDATION_REACTION_WINDOW after the
-    ///         vault oracle's post-restart sequencer grace period ends (sequencerGraceEndsAt), and
-    ///         after the round that made the token's price readable again after it was stale
-    ///         (priceResumedAt). addMargin and depositMargin cannot value collateral while the quote
-    ///         price is unreadable, so they need that time first.
+    ///         vault oracle's post-restart sequencer grace period ends (sequencerGraceEndsAt), after
+    ///         the round that made the token's price readable again after it was stale
+    ///         (priceResumedAt), and after an oracle recovery or symbol migration recorded in
+    ///         `CollateralVault.quoteOracleRestoredAt`. addMargin and depositMargin cannot value
+    ///         collateral while the quote price is unreadable, so they need that time first.
     /// @dev Delegates to `_checkLiquidationWindow`. Each time is probed with a low-level staticcall:
     ///      a failed call or short return data (an oracle without the function) reads as 0, which
     ///      leaves liquidation open. A call that fails for lack of gas reverts instead.
@@ -326,9 +327,10 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
     ///      owed units while size stays open. Free collateral (which holds the closed slice's released
     ///      margin) pays first, except the penalty share units the account already owes, which stay
     ///      in the balance until paid. What it cannot cover is drawn from surplus
-    ///      margin on the account's other positions, and only the rest is cut from the margin of the
-    ///      liquidated position's remaining size, so a partial liquidation's remainder keeps its margin
-    ///      whenever the account holds surplus elsewhere.
+    ///      margin on the account's other positions, and the rest is cut from the margin of the
+    ///      liquidated position's remaining size only as far as the remainder keeps its
+    ///      pre-liquidation margin ratio (`_releasePartialPenaltyMargin`); any uncollectable keeper
+    ///      share is forgiven.
     function _chargeLiquidationPenalty(
         address account,
         bytes32 marketId,
@@ -572,12 +574,14 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
     // Penalty episode end and fee pushes
     // =========================================================================
 
-    /// @notice Total account equity in true USD (1e18): vault collateral net of owed penalties + open
-    ///         positions' uPnL, claims, pending funding (net of holding fee) and funding debt converted
-    ///         at the uncapped quote oracle price. Omits unrealized PnL for any open position whose
-    ///         market index oracle is currently unreadable (`_tryPrice == 0`). Reverts
-    ///         QuoteOracleUnavailable if a nonzero position delta cannot be priced in USD. Never
-    ///         subtracts reserved margin.
+    /// @notice Total account equity in USD (1e18): haircut-adjusted vault collateral (disabled tokens
+    ///         excluded by CollateralVault.getAccountCollateralValueX18, counted here only while the
+    ///         account has an open position quoted in them via `_quoteValueDelta`) net of owed
+    ///         penalties + open positions' uPnL, claims, pending funding (net of holding fee) and
+    ///         funding debt converted at the uncapped quote oracle price. Omits unrealized PnL for any
+    ///         open position whose market index oracle is currently unreadable (`_tryPrice == 0`).
+    ///         Reverts QuoteOracleUnavailable if a nonzero position delta cannot be priced in USD.
+    ///         Never subtracts reserved margin.
     function accountValue(address account) external view returns (int256 v) {
         v = SafeCast.toInt256(ICollateralVault(vault).getAccountCollateralValueX18(account));
         bytes32[] memory ids = _userActiveMarkets[account];
@@ -654,8 +658,10 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
     ///      to the market's fee router. The units collected are capped, as the keeper's share, at the balance above
     ///      what the account's open positions on the quote token would lose at their liquidation fill
     ///      bound plus their funding debt (_lossRoom), so a bankrupt sibling's losses never pay it.
-    ///      A position that stays open never has its share forgiven: what the room or the collection
-    ///      leaves stays owed on the position, out of free collateral, for its next episode end. The
+    ///      Outside a quote-token wipe-out (which advances `_wipeoutState[q].epoch` and invalidates
+    ///      prior-epoch owed shares even while open), a position that stays open never has its share
+    ///      forgiven: what the room or the collection leaves stays owed on the position, out of free
+    ///      collateral, for its next episode end. The
     ///      room counts the siblings' losses at their fill bound, which may never be realized, so
     ///      forgiving what it cannot pay at one moment would let whoever chooses that moment (the
     ///      owner's top-up, anyone's settlement) decide what the protocol receives; keeping it owed
@@ -672,13 +678,15 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
     ///      - a voluntary close of the whole position (`kind` 3, ClearingHouseLogic._applyTrade, run
     ///        after the trade has realized its PnL, released its margin and left the active markets)
     ///        while the account still holds another open position on the quote token must collect the
-    ///        share in full, or it reverts with PenaltyShareNotCovered; this holds during that
-    ///        sibling's index outage too (nothing can be collected past an unmeasurable loss, so the
+    ///        share in full (or up to 1 raw unit less after a socialized loss, when `_vaultIndex < 1e27`,
+    ///        due to share-index rounding), or it reverts with PenaltyShareNotCovered; this holds during
+    ///        that sibling's index outage too (nothing can be collected past an unmeasurable loss, so the
     ///        close reverts). The test is on the units actually collected, not on an estimate, so
-    ///        no quote price, haircut, socialization or sibling state the owner picks can make the
-    ///        close collect less. On an underbacked account the margin the close released backs the
-    ///        other positions first, so the close can revert although the balance holds the
-    ///        share's units; depositing or closing the other positions first lets it through. Reductions to any size the market allows, top-ups, deposits and
+    ///        (beyond that 1-unit sub-RAY tolerance) no quote price, haircut, socialization or sibling
+    ///        state the owner picks can make the close collect less. On an underbacked account the
+    ///        margin the close released backs the other positions first, so the close can revert
+    ///        although the balance holds the share's units; depositing or closing the other positions
+    ///        first lets it through. Reductions to any size the market allows, top-ups, deposits and
     ///        liquidations are never blocked by it; the close goes through once the balance pays
     ///        the share (or once the account's other positions on the quote token are closed);
     ///      - a voluntary close of the account's last open position on the quote token collects
@@ -689,7 +697,8 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
     ///        rest, also during a same-quote sibling's index outage (no room: nothing is paid). The
     ///        moment is chosen by a whitelisted keeper (note that a whitelisted liquidator can
     ///        self-liquidate its own position or act via a second wallet); this is the outage trade-off.
-    ///      An open position keeps its share.
+    ///      Outside a quote-token wipe-out (which invalidates prior-epoch owed shares), an open
+    ///      position keeps its share.
     ///      `extraUnits` are the units of a share the caller's liquidation has charged but not booked on
     ///      the position, because the call closed it; they join the owed units first. Without a fee
     ///      router the share is forgiven.
@@ -723,8 +732,9 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
         if (m.quoteToken == address(0)) m = _readMarket(marketId);
         uint256 units;
         // A voluntary close beside another open position on the quote token must pay the share in
-        // full (checked on what is collected, below); only the account's last such position may
-        // have what its whole balance cannot pay forgiven.
+        // full (or up to 1 raw unit less when `_vaultIndex < 1e27`, checked on what is collected,
+        // below); only the account's last such position may have what its whole balance cannot pay
+        // forgiven.
         bool mustPay = kind == 3 && m.feeRouter != address(0) && _hasOpenOnQuote(account, m.quoteToken);
         if (m.feeRouter != address(0)) {
             if (!room.known) room = _lossRoom(account, m.quoteToken);

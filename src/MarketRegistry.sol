@@ -503,6 +503,9 @@ contract MarketRegistry is IMarketRegistry, IIndexPublishListener, AdminHandover
     /// The new oracle must be one funding can price exactly, and a CuOracleAdapter with a staleness
     /// bound must leave room for the CuOracle's commit cadence (see _checkIndexOracle).
     /// Consider pausing the market before switching oracles to give users time to adjust.
+    /// Note: setOracle does not compare the new oracle's price against the current mark price or the
+    /// old index price, so an adapter for the wrong asset or decimal scale is not caught on-chain;
+    /// operators must pause the market and verify asset/scale/price parity before calling.
     /// @param marketId The ID of the market to update.
     /// @param newOracle The new oracle contract address.
     function setOracle(bytes32 marketId, address newOracle) external onlyAllowed {

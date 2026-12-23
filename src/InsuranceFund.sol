@@ -182,8 +182,10 @@ contract InsuranceFund is IInsuranceFund, IBudgetedSender, HandoverOwnable, Reen
     /// @notice Enables or disables a fee router address. Only callable by the owner.
     /// @dev A router cannot be disabled while a registered market pairs it with this fund and it
     ///      sends a share of fees here, nor while the ClearingHouse still holds fees booked for it
-    ///      (sweep them first with ClearingHouse.sweepFees): its pushes would be refused and the fees
-    ///      left pending. Move the markets to another router and fund, sweep, then disable.
+    ///      (sweep them first with ClearingHouse.sweepFees), nor while the router still owes an
+    ///      unsettled share to this fund (settle it first with FeeRouter.settleOwed): its pushes
+    ///      would be refused and the fees left pending. Move the markets to another router and fund,
+    ///      sweep, settle owed shares, then disable.
     function setFeeRouter(address router_, bool allowed) external override onlyActiveOwner {
         require(router_ != address(0), "IF: router=0");
         if (allowed) require(IFeeRouter(router_).quoteToken() == _quoteToken, "IF: router quote mismatch");

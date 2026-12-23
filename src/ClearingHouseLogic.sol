@@ -151,7 +151,9 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
         // free collateral, the same cap as a funding debit, so it never takes the collateral that
         // backs the account's other positions, and never more than the balance's units beyond the
         // protocol penalty share units still owed on the quote token (_debitCapUnits), which stay in the
-        // balance until their episode ends; a larger loss reverts. Taken before the position changes
+        // balance until their episode ends; a larger loss reverts normally, except during a quote-token
+        // wipe-out (`wipedOut`) where a pure reduction (partial or full close via `closePosition` or
+        // `openPosition`) pulls the remainder directly from the trader's wallet (`_payFromWallet`). Taken before the position changes
         // (a full close drops the market from the reserved total, which would count its margin twice). The cap bounds what the balance keeps
         // (_debitCapUnits), as in _chargeFunding. The realized loss uses the nominal margin of the value
         // the debit removed from the balance (_marginUsed), not its par amount.
@@ -458,9 +460,9 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
         // stays owed.
         // The close's own episode end (`kind` 3) runs once the trade has realized the position's PnL
         // and released its margin: while the account holds another open position on the quote token
-        // the share must be collected in full (PenaltyShareNotCovered otherwise); the account's last
-        // such position pays what its whole balance holds and only the rest is forgiven
-        // (ClearingHouseLiquidation._endPenaltyEpisode). The share never outlives the position.
+        // the share must be collected in full (or up to 1 raw unit less when `_vaultIndex < 1e27`,
+        // PenaltyShareNotCovered otherwise); the account's last such position pays what its whole
+        // balance holds and only the rest is forgiven (ClearingHouseLiquidation._endPenaltyEpisode). The share never outlives the position.
         if (s1 == 0 && !isLiquidation && _owedOf(account, marketId, m.quoteToken) != 0) {
             (bool ok, bytes memory ret) = address(this).call(
                 abi.encodeWithSignature("endPenaltyEpisode(address,bytes32,uint256)", account, marketId, uint256(3))
@@ -529,10 +531,12 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
     /// @dev Settles funding debt carried by a position that a trade reduces. A partial reduction
     /// pays what the balance allows (_chargeToPot) and keeps the rest as debt. A close or flip
     /// settles all of it: a voluntary trade pays it from the position's margin plus the free
-    /// collateral net of the owed penalty shares, and reverts beyond that; a liquidation pays it
-    /// from the account's whole balance in the quote token, and the part the balance cannot pay,
-    /// less the surplus share (dropped), goes through the shortfall waterfall into the market's
-    /// pot (_coverShortfall with toPot). What is paid goes into the pot, the surplus share last.
+    /// collateral net of the owed penalty shares, and reverts beyond that (except a full close during
+    /// a quote-token wipe-out, which pulls any remainder from the trader's wallet via
+    /// _payFromWallet); a liquidation pays it from the account's whole balance in the quote token,
+    /// and the part the balance cannot pay, less the surplus share (dropped), goes through the
+    /// shortfall waterfall into the market's pot (_coverShortfall with toPot). What is paid goes into
+    /// the pot, the surplus share last.
     /// The voluntary cap bounds what the balance keeps (_debitCapUnits), as in _chargeFunding, and never
     /// lets the owed penalty share units leave; only a liquidation's settlement may spend them.
     /// As in _chargeToPot, the position's funding rounding credit is taken off the debt first (the

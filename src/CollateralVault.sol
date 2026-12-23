@@ -106,7 +106,9 @@ contract CollateralVault is ICollateralVault, IBudgetedSender, AdminHandoverRule
     /// @notice Accounted custody per token (tracks deposits, CH-recorded inflows, and withdrawals; excludes raw transfers).
     mapping(address token => uint256 amount) public accounted;
     /// @notice Latest timestamp at which a token's quote price transitioned from unreadable to readable
-    ///         via setOracle or registerCollateral/setCollateralParams (probed by ClearingHouse liquidation window).
+    ///         via setOracle or registerCollateral/setCollateralParams, or an earlier active recovery
+    ///         timestamp (`priceResumedAt` / `sequencerGraceEndsAt`) carried over from the previous
+    ///         oracle source (probed by ClearingHouse liquidation window).
     mapping(address token => uint256 restoredAt) public quoteOracleRestoredAt;
 
     /// @dev Allow DEFAULT_ADMIN_ROLE or VAULT_ADMIN_ROLE.
@@ -514,7 +516,8 @@ contract CollateralVault is ICollateralVault, IBudgetedSender, AdminHandoverRule
 
     /// @notice Settle realized PnL by adjusting a user's internal balance.
     /// @dev Positive amount credits (profit), negative debits (loss). No token transfer occurs.
-    /// Credits are backed by debits from other traders' losses, maintaining vault solvency.
+    /// The vault does not check that credits match other traders' debits; solvency is enforced by
+    /// ClearingHouse, and credits can also come from funding settlements and fees.
     /// @param user Account whose balance is adjusted.
     /// @param token Collateral token for the settlement.
     /// @param amount Signed PnL in token's native decimals. Positive = profit, negative = loss.
@@ -827,8 +830,10 @@ contract CollateralVault is ICollateralVault, IBudgetedSender, AdminHandoverRule
 
     /// @notice Sum haircut-adjusted USD value across all enabled collaterals for a user.
     /// @dev Skips a token whose oracle price cannot be read (the call reverts or returns 0), so one
-    ///      failed feed does not make the whole view revert. The sum is then a lower bound: it leaves
-    ///      out the balance held in that token. Use getTokenValueX18 for a per-token value that
+    ///      failed feed normally does not make the whole view revert — except if the failed feed
+    ///      consumes more than half of the remaining gas (anti-gas-griefing check in `_staticUint`),
+    ///      in which case the view reverts. When a token is skipped, the sum is a lower bound: it leaves
+    ///      out the balance held in that token. Use getTokenValueX18 for a per-token value that always
     ///      reverts on a failed feed.
     function getAccountCollateralValueX18(address user) external view override returns (uint256 usdX18) {
         address _oracle = oracle;

@@ -13,8 +13,9 @@ interface ICollateralVault {
         uint16 liqIncentiveBps;   // stored and range-checked only; no liquidation path reads it
         uint256 cap;              // total token cap across all users, on the credited liability (totalBalances), not the raw token balance (0 = unlimited)
         uint256 accountCap;       // per-account cap for this token (0 = unlimited)
-        bool enabled;             // if false, deposits blocked and token excluded from account value
-                                  // (getTokenValueX18 still values existing balances)
+        bool enabled;             // if false, deposits blocked and token excluded from getAccountCollateralValueX18
+                                  // (getTokenValueX18 and margin checks still count it; ClearingHouse.accountValue
+                                  // counts it while the account has an open position quoted in it)
         bool depositPaused;       // per-token deposit pause
         bool withdrawPaused;      // per-token withdraw pause
         string oracleSymbol;      // symbol used to query the price from the Oracle (e.g., "USDC")
@@ -158,7 +159,8 @@ interface ICollateralVault {
     ///         of balanceOf over every holder, above it by less than one unit per holder (only after
     ///         a socialized loss), and 0 when no holder has a share.
     function totalBalances(address token) external view returns (uint256);
-    /// @notice The token's share index (1e27 = no loss socialized since the last wipe-out).
+    /// @notice The token's share index (1e27 = no loss socialized since the last wipe-out or deep-cut
+    ///         epoch rollover when `newIndex < MIN_INDEX`).
     function lossIndex(address token) external view returns (uint256);
     /// @notice A holder's shares in `token`; balanceOf is shares * lossIndex / 1e27, rounded down.
     function sharesOf(address user, address token) external view returns (uint256);
