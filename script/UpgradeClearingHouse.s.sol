@@ -13,6 +13,7 @@ import {IndexWiring} from "./IndexWiring.sol";
 
 interface IMarketCount {
     function marketCount() external view returns (uint256);
+    function marketIds(uint256 index) external view returns (bytes32);
 }
 
 /**
@@ -52,14 +53,16 @@ interface IMarketCount {
  *  every market listed in the registry).
  */
 contract UpgradeClearingHouse is Script {
-    /// @dev ClearingHouse storage slot of `holdingFees` (script/check-storage-layout.sh keeps it fixed).
+    /// @dev ClearingHouse storage slots kept fixed by script/check-storage-layout.sh.
     uint256 internal constant HOLDING_FEES_SLOT = 18;
+    uint256 internal constant HOLDING_FEE_LIVE_SECONDS_SLOT = 19;
+    uint256 internal constant HOLDING_FEE_INDEX_SECONDS_SLOT = 24;
+    uint256 internal constant WIPEOUT_STATE_SLOT = 32;
 
     function run() external virtual {
         address broadcaster = msg.sender;
         address proxyAddr = vm.envAddress("CLEARING_HOUSE_PROXY");
         require(proxyAddr.code.length != 0, "CLEARING_HOUSE_PROXY has no code");
-        bytes32[] memory marketIds = vm.envBytes32("MARKET_IDS", ",");
         ClearingHouse proxy = ClearingHouse(proxyAddr);
         address registry = proxy.marketRegistry();
         address vaultAddr = proxy.vault();
@@ -72,21 +75,68 @@ contract UpgradeClearingHouse is Script {
                 "CollateralVault incompatible: deploy updated CollateralVault with accounted/quoteOracleRestoredAt"
             );
         }
-        require(IMarketCount(registry).marketCount() == marketIds.length, "MARKET_IDS must list every market");
+        uint256 count = IMarketCount(registry).marketCount();
+        bytes32[] memory marketIds = new bytes32[](count);
+        for (uint256 i = 0; i < count; i++) {
+            marketIds[i] = IMarketCount(registry).marketIds(i);
+        }
+        bytes32[] memory envMarketIds = vm.envOr("MARKET_IDS", ",", new bytes32[](0));
+        if (envMarketIds.length != 0) {
+            require(envMarketIds.length == count, "MARKET_IDS must list every market");
+            for (uint256 i = 0; i < envMarketIds.length; i++) {
+                require(
+                    IMarketRegistry(registry).getMarket(envMarketIds[i]).vamm != address(0),
+                    "MARKET_IDS lists an unknown market"
+                );
+                for (uint256 j = 0; j < i; j++) {
+                    require(envMarketIds[j] != envMarketIds[i], "MARKET_IDS contains duplicate market");
+                }
+            }
+        }
 
         console.log("Proxy:", proxyAddr);
         console.log("Broadcaster:", broadcaster);
 
-        // 1. No market may carry holding fee state in the old units.
+        // 1. Preflight every listed market and distinct quote token:
+        //    (a) S-2: refuse legacy v1 holding-fee state (slot 24 == 0 with cumulativeX18 != 0 or
+        //        rateBpsPerYear != 0 && slot 19 != 0). Note: a v2 market whose index-seconds checkpoint
+        //        is still 0 because no live seconds ever accrued has the same zero slot 24, so settle
+        //        once before upgrading if a rate is active.
+        //    (b) HIGH-3: verify unsigned wipeout hole <= type(int128).max before signed int128 upgrade.
+        //    (c) S-20: verify vAMM feeBps == 0.
         address[] memory vamms = new address[](marketIds.length);
+        address[] memory quoteTokens = new address[](marketIds.length);
+        uint256 quoteCount;
         for (uint256 i = 0; i < marketIds.length; i++) {
             bytes32 base = keccak256(abi.encode(marketIds[i], HOLDING_FEES_SLOT));
+            uint256 rateBpsPerYear = uint256(vm.load(proxyAddr, base));
+            uint256 cumulativeX18 = uint256(vm.load(proxyAddr, bytes32(uint256(base) + 1)));
+            uint256 slot19 = uint256(vm.load(proxyAddr, keccak256(abi.encode(marketIds[i], HOLDING_FEE_LIVE_SECONDS_SLOT))));
+            uint256 slot24 = uint256(vm.load(proxyAddr, keccak256(abi.encode(marketIds[i], HOLDING_FEE_INDEX_SECONDS_SLOT))));
             require(
-                uint256(vm.load(proxyAddr, base)) == 0 && uint256(vm.load(proxyAddr, bytes32(uint256(base) + 1))) == 0,
+                slot24 != 0 || (cumulativeX18 == 0 && (rateBpsPerYear == 0 || slot19 == 0)),
                 "holding fee accrued in the old units: migrate it before upgrading"
             );
-            vamms[i] = IMarketRegistry(registry).getMarket(marketIds[i]).vamm;
+            IMarketRegistry.Market memory m = IMarketRegistry(registry).getMarket(marketIds[i]);
+            vamms[i] = m.vamm;
             require(vamms[i] != address(0), "MARKET_IDS lists an unknown market");
+            require(vAMM(vamms[i]).feeBps() == 0, "vAMM feeBps must be 0 before upgrade");
+            // Track distinct quote tokens for signed int128 wipeout hole preflight
+            bool seen;
+            for (uint256 q = 0; q < quoteCount; q++) {
+                if (quoteTokens[q] == m.quoteToken) {
+                    seen = true;
+                    break;
+                }
+            }
+            if (!seen) {
+                quoteTokens[quoteCount++] = m.quoteToken;
+                uint256 wipeWord = uint256(vm.load(proxyAddr, keccak256(abi.encode(m.quoteToken, WIPEOUT_STATE_SLOT))));
+                require(
+                    uint128(wipeWord >> 128) <= uint128(type(int128).max),
+                    "wipeout hole exceeds int128.max: cannot reinterpret as signed int128"
+                );
+            }
             // 2. Every market reads an index the new vAMM can price, through a registry that pokes it.
             IndexWiring.requireWired(vamms[i], registry);
         }

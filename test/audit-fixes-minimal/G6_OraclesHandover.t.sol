@@ -323,7 +323,7 @@ contract G6OraclesHandoverTest is BaseTest {
         vm.warp(block.timestamp + 2);
         bytes32 pubNonce = bytes32(uint256(5));
         vm.prank(pubNew);
-        cu.commitPrice(ASSET, keccak256(abi.encodePacked(uint256(119e18), pubNonce)));
+        cu.commitPrice(ASSET, keccak256(abi.encodePacked(uint256(119e18), pubNonce)), block.timestamp);
 
         vm.warp(block.timestamp + 100);
         _cuReveal(cu, anchor, 120e18, 6);
@@ -340,7 +340,7 @@ contract G6OraclesHandoverTest is BaseTest {
         vm.warp(block.timestamp + 2);
         bytes32 contNonce = bytes32(uint256(55));
         vm.prank(pubNew);
-        cu.commitPrice(ASSET, keccak256(abi.encodePacked(uint256(120e18), contNonce)));
+        cu.commitPrice(ASSET, keccak256(abi.encodePacked(uint256(120e18), contNonce)), block.timestamp);
         vm.warp(block.timestamp + 2);
         vm.startPrank(admin);
         cu.transferOwnership(address(0));
@@ -355,7 +355,7 @@ contract G6OraclesHandoverTest is BaseTest {
         vm.warp(block.timestamp + 2);
         bytes32 agedNonce = bytes32(uint256(57));
         vm.prank(pubNew);
-        cu.commitPrice(ASSET, keccak256(abi.encodePacked(uint256(120e18), agedNonce)));
+        cu.commitPrice(ASSET, keccak256(abi.encodePacked(uint256(120e18), agedNonce)), block.timestamp);
         vm.warp(block.timestamp + cu.handoverPriceBound() + 1);
         _cuReveal(cu, anchor, 120e18, 58);
         vm.prank(pubNew);
@@ -366,7 +366,7 @@ contract G6OraclesHandoverTest is BaseTest {
         vm.warp(block.timestamp + 2);
         bytes32 staleNonce = bytes32(uint256(7));
         vm.prank(pubNew);
-        cu.commitPrice(ASSET, keccak256(abi.encodePacked(uint256(120e18), staleNonce)));
+        cu.commitPrice(ASSET, keccak256(abi.encodePacked(uint256(120e18), staleNonce)), block.timestamp);
         vm.warp(block.timestamp + 10);
         // Anchor advances lastUpdatedAt via its separate slot, then handover completes (!inWindow)
         _cuReveal(cu, anchor, 120e18, 8);
@@ -381,7 +381,7 @@ contract G6OraclesHandoverTest is BaseTest {
         bytes32 nonce = bytes32(n);
         vm.warp(block.timestamp + 2);
         vm.prank(who);
-        cu.commitPrice(ASSET, keccak256(abi.encodePacked(px, nonce)));
+        cu.commitPrice(ASSET, keccak256(abi.encodePacked(px, nonce)), block.timestamp);
         vm.warp(block.timestamp + 2);
         vm.prank(who);
         cu.updatePrices(ASSET, px, nonce);

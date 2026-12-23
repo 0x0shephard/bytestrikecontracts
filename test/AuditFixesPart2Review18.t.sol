@@ -31,7 +31,7 @@ contract AuditFixesPart2Review18Test is Test {
         nonce = bytes32(++nonceSeq);
         vm.warp(vm.getBlockTimestamp() + 2);
         vm.prank(who);
-        cu.commitPrice(ASSET, keccak256(abi.encodePacked(price, nonce)));
+        cu.commitPrice(ASSET, keccak256(abi.encodePacked(price, nonce)), block.timestamp);
         vm.warp(vm.getBlockTimestamp() + 1);
     }
 

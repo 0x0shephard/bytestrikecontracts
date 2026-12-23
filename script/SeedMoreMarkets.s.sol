@@ -8,6 +8,8 @@ import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {CuOracle} from "../src/Oracle/CuOracle.sol";
 import {ClearingHouse} from "../src/ClearingHouse.sol";
 import {MarketRegistry} from "../src/MarketRegistry.sol";
+import {IMarketRegistry} from "../src/Interfaces/IMarketRegistry.sol";
+import {IndexWiring} from "./IndexWiring.sol";
 import {SeedLimits} from "./SeedLimits.sol";
 import {ChainGuard} from "./ChainGuard.sol";
 
@@ -26,11 +28,15 @@ import {ChainGuard} from "./ChainGuard.sol";
 /// @dev Sign as the deployer via `--account <keystore-name>`. Required env: SEED_LONG_PK, SEED_SHORT_PK, NONCE_BASE
 contract SeedMoreMarkets is Script {
 
-    address constant CU_ORACLE = 0x97f557594bA32e51c0eA215B1886111F24E957af;
-    address constant REGISTRY  = 0x236b75D39203506ee3180Ef2E1c7460a188C43c6;
-    address constant CH        = 0xDf4DDD4019097B335dD507f916984A1A53E40a0d;
-    address constant USDC      = 0x947Cc17D8CbC0Fc1E64de138eE4947d3AF9C26EE;
-    address constant VAULT     = 0x44345dFCD97973329A88aaE8c1432ea90525Ed13;
+    address constant CU_ORACLE       = 0x97f557594bA32e51c0eA215B1886111F24E957af;
+    address constant REGISTRY        = 0x236b75D39203506ee3180Ef2E1c7460a188C43c6;
+    address constant CH              = 0xDf4DDD4019097B335dD507f916984A1A53E40a0d;
+    address constant USDC            = 0x947Cc17D8CbC0Fc1E64de138eE4947d3AF9C26EE;
+    address constant VAULT           = 0x44345dFCD97973329A88aaE8c1432ea90525Ed13;
+    address constant FEE_ROUTER      = 0xBCEA366b30eb1dcAC6968AECcc215E8797553a5e;
+    address constant INSURANCE_FUND  = 0x132Ba3d3073FDa7440fb0594210C47eC19087eaD;
+    address constant H100_DUMMY_BASE = 0x0000000000000000000000000000000000000001;
+    uint16  constant FEE_BPS         = 20;
 
     uint128 constant SEED_SIZE       = 100e18;          // 100 base units per side per market
     uint256 constant SEED_MARGIN_X18 = 300e18;          // $300 margin per market per side
@@ -57,16 +63,45 @@ contract SeedMoreMarkets is Script {
         console.log(" Batch seed: ", s.length, "markets");
         console.log("============================================");
 
-        // ── Phase A: deployer reveals every oracle price ──────────────────────
+        // ── Phase A: deployer reveals every oracle price, then lists & pauses each market (L-14) ──
+        string memory batchJson = vm.readFile("./deployments/sepolia-batch.json");
         ChainGuard.requireChain(ChainGuard.SEPOLIA);
         vm.startBroadcast();
         for (uint256 i = 0; i < s.length; i++) {
             bytes32 assetId = keccak256(bytes(s[i].assetSymbol));
             bytes32 nonce   = keccak256(abi.encode(nonceBase, assetId));
             CuOracle(CU_ORACLE).updatePrices(assetId, s[i].priceX18, nonce);
+
+            bytes32 marketId = keccak256(bytes(s[i].name));
+            if (MarketRegistry(REGISTRY).getMarket(marketId).vamm == address(0)) {
+                string memory p = string.concat(".\"", vm.toString(i), "\"");
+                address adapter = vm.parseJsonAddress(batchJson, string.concat(p, ".adapter"));
+                address vammProxy = vm.parseJsonAddress(batchJson, string.concat(p, ".vamm"));
+                uint256 imrBps = vm.parseJsonUint(batchJson, string.concat(p, ".imrBps"));
+                uint256 mmrBps = vm.parseJsonUint(batchJson, string.concat(p, ".mmrBps"));
+                uint256 liqPenaltyBps = vm.parseJsonUint(batchJson, string.concat(p, ".liqPenaltyBps"));
+                uint256 penaltyCap = vm.parseJsonUint(batchJson, string.concat(p, ".penaltyCap"));
+
+                IndexWiring.requireListable(adapter, REGISTRY);
+                MarketRegistry(REGISTRY).addMarket(IMarketRegistry.AddMarketConfig({
+                    marketId:      marketId,
+                    vamm:          vammProxy,
+                    oracle:        adapter,
+                    baseAsset:     H100_DUMMY_BASE,
+                    quoteToken:    USDC,
+                    baseUnit:      1e18,
+                    feeBps:        FEE_BPS,
+                    feeRouter:     FEE_ROUTER,
+                    insuranceFund: INSURANCE_FUND
+                }));
+                MarketRegistry(REGISTRY).pauseMarket(marketId, true);
+                ClearingHouse(payable(CH)).setRiskParams(
+                    marketId, imrBps, mmrBps, liqPenaltyBps, penaltyCap, 0, 1e18
+                );
+            }
         }
         vm.stopBroadcast();
-        console.log("Phase A complete: all oracle prices revealed");
+        console.log("Phase A complete: all oracle prices revealed and markets listed (paused)");
 
         // ── Phase B: seed_long deposits USDC ──────────────────────────────────
         ChainGuard.requireChain(ChainGuard.SEPOLIA);

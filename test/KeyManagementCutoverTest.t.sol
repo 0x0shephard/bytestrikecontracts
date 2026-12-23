@@ -44,7 +44,7 @@ contract KeyManagementCutoverTest is Test {
     function _commit(address caller, uint256 newPrice) internal {
         _advanceTime();
         vm.prank(caller);
-        cuOracle.commitPrice(assetId, keccak256(abi.encodePacked(newPrice, nonce)));
+        cuOracle.commitPrice(assetId, keccak256(abi.encodePacked(newPrice, nonce)), block.timestamp);
         _advanceTime();
     }
 
@@ -173,7 +173,7 @@ contract KeyManagementCutoverTest is Test {
     function _bareCommit(address caller, uint256 newPrice, bytes32 salt) internal {
         _advanceTime();
         vm.prank(caller);
-        cuOracle.commitPrice(assetId, keccak256(abi.encodePacked(newPrice, salt)));
+        cuOracle.commitPrice(assetId, keccak256(abi.encodePacked(newPrice, salt)), block.timestamp);
     }
 
     function testPublisherCannotOverwriteOwnersPendingCommit() external {
@@ -185,7 +185,7 @@ contract KeyManagementCutoverTest is Test {
         _advanceTime();
         vm.prank(publisher);
         vm.expectRevert(CuOracle.CommitPendingFromAnotherPublisher.selector);
-        cuOracle.commitPrice(assetId, keccak256(abi.encodePacked(price, keccak256("other"))));
+        cuOracle.commitPrice(assetId, keccak256(abi.encodePacked(price, keccak256("other"))), block.timestamp);
 
         vm.prank(owner);
         cuOracle.updatePrices(assetId, bigMove, nonce);
@@ -203,7 +203,7 @@ contract KeyManagementCutoverTest is Test {
         _advanceTime();
         vm.prank(publisher2);
         vm.expectRevert(CuOracle.CommitPendingFromAnotherPublisher.selector);
-        cuOracle.commitPrice(assetId, keccak256(abi.encodePacked(price, keccak256("other"))));
+        cuOracle.commitPrice(assetId, keccak256(abi.encodePacked(price, keccak256("other"))), block.timestamp);
     }
 
     function testCommitterCanReplaceOwnCommit() external {
@@ -236,7 +236,7 @@ contract KeyManagementCutoverTest is Test {
         currentTime += 1 hours + 1;
         vm.warp(currentTime);
         vm.prank(publisher);
-        cuOracle.commitPrice(assetId, keccak256(abi.encodePacked(price, nonce)));
+        cuOracle.commitPrice(assetId, keccak256(abi.encodePacked(price, nonce)), block.timestamp);
         assertEq(cuOracle.commitOwners(assetId), publisher);
     }
 

@@ -120,6 +120,10 @@ contract DeployB200ProviderMarkets is B200ProviderBase {
 
         IMarketRegistry.Market memory existing = MarketRegistry(REGISTRY).getMarket(marketId);
         if (existing.vamm == address(0)) {
+            require(
+                CuOracle(CU_ORACLE).maxPriceMoveBps() <= spec.liqPenaltyBps,
+                "CuOracle maxPriceMoveBps exceeds liqPenaltyBps"
+            );
             if (!CuOracle(CU_ORACLE).supportedAssets(assetId)) {
                 CuOracle(CU_ORACLE).registerAsset(assetId);
             }
@@ -127,30 +131,7 @@ contract DeployB200ProviderMarkets is B200ProviderBase {
             adapter = address(new CuOracleAdapter(CU_ORACLE, assetId, CU_ORACLE_MAX_AGE));
             vammProxy = _deployVamm(adapter, spec.priceX18);
             vAMM(vammProxy).setRegistry(REGISTRY);
-
-            IndexWiring.requireListable(adapter, REGISTRY);
-            MarketRegistry(REGISTRY).addMarket(IMarketRegistry.AddMarketConfig({
-                marketId: marketId,
-                vamm: vammProxy,
-                oracle: adapter,
-                baseAsset: DUMMY_BASE,
-                quoteToken: USDC,
-                baseUnit: 1e18,
-                feeBps: FEE_BPS,
-                feeRouter: FEE_ROUTER,
-                insuranceFund: INSURANCE_FUND
-            }));
-            MarketRegistry(REGISTRY).pauseMarket(marketId, true);
-            ClearingHouse(payable(CH)).setRiskParams(
-                marketId,
-                spec.imrBps,
-                spec.mmrBps,
-                spec.liqPenaltyBps,
-                spec.penaltyCap,
-                0,
-                0
-            );
-            console.log("Registered:", spec.name);
+            console.log("Deployed (pending listing after reveal):", spec.name);
         } else {
             require(_hasCode(existing.vamm), "existing vAMM has no code");
             adapter = existing.oracle;
@@ -161,7 +142,7 @@ contract DeployB200ProviderMarkets is B200ProviderBase {
             console.log("Exists:", spec.name);
         }
 
-        CuOracle(CU_ORACLE).commitPrice(assetId, keccak256(abi.encodePacked(spec.priceX18, nonce)));
+        CuOracle(CU_ORACLE).commitPrice(assetId, keccak256(abi.encodePacked(spec.priceX18, nonce)), block.timestamp + 15 minutes);
         console.log("Committed:", spec.name);
         console.log("  marketId:", vm.toString(marketId));
         console.log("  assetId:", vm.toString(assetId));
@@ -223,6 +204,7 @@ contract SeedB200ProviderMarkets is B200ProviderBase {
         address seedLong = vm.addr(seedLongPk);
         address seedShort = vm.addr(seedShortPk);
 
+        string memory b200Json = vm.readFile("./deployments/sepolia-b200-providers.json");
         ChainGuard.requireChain(ChainGuard.SEPOLIA);
         vm.startBroadcast();
         _fundSeedWallet(seedLong);
@@ -232,6 +214,28 @@ contract SeedB200ProviderMarkets is B200ProviderBase {
             bytes32 assetId = keccak256(bytes(specs[i].assetSymbol));
             CuOracle(CU_ORACLE).updatePrices(assetId, specs[i].priceX18, _nonce(nonceBase, marketId, assetId));
             console.log("Revealed:", specs[i].name);
+            if (MarketRegistry(REGISTRY).getMarket(marketId).vamm == address(0)) {
+                string memory p = string.concat(".\"", vm.toString(i), "\"");
+                address adapter = vm.parseJsonAddress(b200Json, string.concat(p, ".adapter"));
+                address vammProxy = vm.parseJsonAddress(b200Json, string.concat(p, ".vamm"));
+                IndexWiring.requireListable(adapter, REGISTRY);
+                MarketRegistry(REGISTRY).addMarket(IMarketRegistry.AddMarketConfig({
+                    marketId: marketId,
+                    vamm: vammProxy,
+                    oracle: adapter,
+                    baseAsset: DUMMY_BASE,
+                    quoteToken: USDC,
+                    baseUnit: 1e18,
+                    feeBps: FEE_BPS,
+                    feeRouter: FEE_ROUTER,
+                    insuranceFund: INSURANCE_FUND
+                }));
+                MarketRegistry(REGISTRY).pauseMarket(marketId, true);
+                ClearingHouse(payable(CH)).setRiskParams(
+                    marketId, specs[i].imrBps, specs[i].mmrBps, specs[i].liqPenaltyBps, specs[i].penaltyCap, 0, 1e18
+                );
+                console.log("Listed after reveal:", specs[i].name);
+            }
         }
         vm.stopBroadcast();
 

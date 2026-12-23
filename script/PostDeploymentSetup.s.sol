@@ -5,6 +5,7 @@ import "forge-std/Script.sol";
 import {DeployConfig} from "./DeployConfig.sol";
 import {CollateralVault} from "../src/CollateralVault.sol";
 import {MarketRegistry} from "../src/MarketRegistry.sol";
+import {vAMM} from "../src/vAMM.sol";
 import {ICollateralVault} from "../src/Interfaces/ICollateralVault.sol";
 import {IMarketRegistry} from "../src/Interfaces/IMarketRegistry.sol";
 import {IndexWiring} from "./IndexWiring.sol";
@@ -97,13 +98,31 @@ contract PostDeploymentSetup is Script, DeployConfig {
         }));
         console.log("WBTC collateral registered");
 
-        // ===== 2. Add Market (if ClearingHouse is deployed) =====
+        // ===== 2. Wire ClearingHouse and vAMM BEFORE addMarket (S-6) =====
+        if (CLEARING_HOUSE != address(0)) {
+            console.log("\n=== Setting ClearingHouse ===");
+            if (vault.clearinghouse() == address(0)) {
+                vault.setClearinghouse(CLEARING_HOUSE);
+                console.log("ClearingHouse set in CollateralVault");
+            }
+            if (registry.clearingHouse() == address(0)) {
+                registry.setClearingHouse(CLEARING_HOUSE);
+                console.log("ClearingHouse set in MarketRegistry");
+            }
+        } else {
+            console.log("\n  Skipping ClearingHouse setup - not deployed yet");
+        }
+
+        // ===== 3. Add Market (if ClearingHouse and vAMM are deployed) =====
         if (CLEARING_HOUSE != address(0) && VAMM_PROXY != address(0)) {
             console.log("\n=== Adding ETH-PERP Market ===");
 
+            if (vAMM(VAMM_PROXY).registry() == address(0)) {
+                vAMM(VAMM_PROXY).setRegistry(address(registry));
+            }
             TradingParams memory tradingParams = getDefaultTradingParams();
 
-            // Create ETH perpetual market
+            // Create ETH perpetual market (oracle must report a live price within 5% of initial mark)
             bytes32 marketId = keccak256("ETH-PERP");
             IndexWiring.requireListable(ORACLE, address(registry));
             registry.addMarket(IMarketRegistry.AddMarketConfig({
@@ -120,15 +139,6 @@ contract PostDeploymentSetup is Script, DeployConfig {
             console.log("ETH-PERP market added");
         } else {
             console.log("\n  Skipping market creation - ClearingHouse or vAMM not set");
-        }
-
-        // ===== 3. Set ClearingHouse (if deployed) =====
-        if (CLEARING_HOUSE != address(0)) {
-            console.log("\n=== Setting ClearingHouse ===");
-            vault.setClearinghouse(CLEARING_HOUSE);
-            console.log("ClearingHouse set in CollateralVault");
-        } else {
-            console.log("\n  Skipping ClearingHouse setup - not deployed yet");
         }
 
         vm.stopBroadcast();

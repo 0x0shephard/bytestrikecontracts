@@ -50,6 +50,7 @@ interface ICutoverLiquidators {
     function whitelistedLiquidatorAt(uint256 index) external view returns (address);
     function setWhitelistedLiquidator(address liquidator, bool allowed) external;
     function allowlistManager() external view returns (address);
+    function allowlistEnforced() external view returns (bool);
     function setAllowlistManager(address manager) external;
 }
 
@@ -102,6 +103,8 @@ interface ICutoverHandover {
 /// @dev AdminHandoverRules (MarketRegistry, CollateralVault)
 interface ICutoverAdminHandover {
     function pendingDefaultAdmin() external view returns (address newAdmin, uint48 schedule);
+    function defaultAdminDelay() external view returns (uint48);
+    function pendingDefaultAdminDelay() external view returns (uint48 newDelay, uint48 schedule);
     function adminHandoverCooldownUntil() external view returns (uint256);
 }
 
@@ -296,6 +299,8 @@ abstract contract CutoverBase is Script {
         address registry;
         address feeRouter;
         address insuranceFund;
+        address[] extraFeeRouters;
+        address[] extraInsuranceFunds;
         address cuOracle;
         address collateralOracle;
         // Options
@@ -419,6 +424,8 @@ abstract contract CutoverBase is Script {
         c.registry = vm.envAddress("MARKET_REGISTRY");
         c.feeRouter = vm.envAddress("FEE_ROUTER");
         c.insuranceFund = vm.envAddress("INSURANCE_FUND");
+        c.extraFeeRouters = vm.envOr("EXTRA_FEE_ROUTERS", ",", new address[](0));
+        c.extraInsuranceFunds = vm.envOr("EXTRA_INSURANCE_FUNDS", ",", new address[](0));
         c.cuOracle = vm.envAddress("CU_ORACLE");
         c.collateralOracle = vm.envAddress("COLLATERAL_ORACLE");
 
@@ -486,13 +493,21 @@ abstract contract CutoverBase is Script {
         uint256 n = t.marketIds.length;
 
         t.vamms = new address[](n);
-        t.routers = new address[](n + 1);
-        t.funds = new address[](n + 1);
+        t.routers = new address[](n + 1 + c.extraFeeRouters.length);
+        t.funds = new address[](n + 1 + c.extraInsuranceFunds.length);
         // Two indexes per market (registry and vAMM), each with at most 2 * MAX_ORACLE_DEPTH owned contracts
         t.oracles = new address[](4 * MAX_ORACLE_DEPTH * n);
         t.cuOracles = new address[](4 * MAX_ORACLE_DEPTH * n + 1);
         uint256 routers = _addUnique(t.routers, 0, c.feeRouter);
         uint256 funds = _addUnique(t.funds, 0, c.insuranceFund);
+        for (uint256 i = 0; i < c.extraFeeRouters.length; i++) {
+            require(c.extraFeeRouters[i] != address(0), "EXTRA_FEE_ROUTERS: zero address");
+            routers = _addUnique(t.routers, routers, c.extraFeeRouters[i]);
+        }
+        for (uint256 i = 0; i < c.extraInsuranceFunds.length; i++) {
+            require(c.extraInsuranceFunds[i] != address(0), "EXTRA_INSURANCE_FUNDS: zero address");
+            funds = _addUnique(t.funds, funds, c.extraInsuranceFunds[i]);
+        }
         uint256 oracles;
         uint256 cuOracles = _addUnique(t.cuOracles, 0, c.cuOracle);
 
@@ -666,6 +681,16 @@ abstract contract CutoverBase is Script {
             c.allowlistManager == address(0) || c.allowlistManager != c.mainAdmin,
             "ALLOWLIST_MANAGER is MAIN_ADMIN_MULTISIG"
         );
+        // S-15: ClearingHouse rejects nominating a whitelisted liquidator as owner, and FeeRouter
+        // refuses handover while treasuryAdmin == owner()
+        require(
+            c.newLiquidator == address(0) || c.newLiquidator != c.mainAdmin,
+            "NEW_LIQUIDATOR is MAIN_ADMIN_MULTISIG"
+        );
+        require(
+            c.treasury == address(0) || c.treasury != c.mainAdmin,
+            "TREASURY_MULTISIG is MAIN_ADMIN_MULTISIG"
+        );
     }
 
     function _requireNotRetired(address key, address[] memory retired, string memory name) private pure {
@@ -716,6 +741,21 @@ abstract contract CutoverBase is Script {
         }
         require(routerFound, "FEE_ROUTER is not a market router");
         require(fundFound, "INSURANCE_FUND is not a market fund");
+        // S-1: validate optional retired/standby routers and insurance funds belong to this ClearingHouse
+        for (uint256 i = 0; i < c.extraFeeRouters.length; i++) {
+            _requireCode(c.extraFeeRouters[i], "EXTRA_FEE_ROUTERS");
+            require(
+                ICutoverRouterBindings(c.extraFeeRouters[i]).clearinghouse() == c.clearingHouse,
+                "extra feeRouter clearinghouse mismatch"
+            );
+        }
+        for (uint256 i = 0; i < c.extraInsuranceFunds.length; i++) {
+            _requireCode(c.extraInsuranceFunds[i], "EXTRA_INSURANCE_FUNDS");
+            require(
+                ICutoverFundBindings(c.extraInsuranceFunds[i]).clearinghouse() == c.clearingHouse,
+                "extra insuranceFund clearinghouse mismatch"
+            );
+        }
 
         bool cuFound = c.cuOracle == address(0);
         for (uint256 i = 0; i < t.cuOracles.length; i++) {
@@ -796,6 +836,9 @@ abstract contract CutoverBase is Script {
             "ClearingHouse: unexpected whitelisted liquidator"
         );
         require(ch.allowlistManager() == allowlistManager, "ClearingHouse: unexpected allowlist manager");
+        if (ch.allowlistEnforced()) {
+            require(allowlistManager != address(0), "ALLOWLIST_MANAGER required while allowlistEnforced");
+        }
     }
 
     /// @dev Revokes every holder of `role` other than `keepA` and `keepB`
@@ -1007,11 +1050,19 @@ abstract contract CutoverBase is Script {
     function _requireAdminLive(address target, string memory label) internal view {
         (address pending, uint48 schedule) = ICutoverAdminHandover(target).pendingDefaultAdmin();
         require(pending == address(0) && schedule == 0, string.concat(label, ": a default admin transfer is still pending"));
+        (, uint48 delaySchedule) = ICutoverAdminHandover(target).pendingDefaultAdminDelay();
+        require(delaySchedule == 0, string.concat(label, ": a default admin delay change is still pending"));
         uint256 until = ICutoverAdminHandover(target).adminHandoverCooldownUntil();
         require(
             until <= block.timestamp,
             string.concat(label, ": default admin frozen by a cancelled transfer until ", vm.toString(until))
         );
+    }
+
+    /// @dev S-17: require no pending default-admin delay change before handover/acceptance broadcast.
+    function _requireNoPendingAdminDelay(address target, string memory label) internal view {
+        (, uint48 delaySchedule) = ICutoverAdminHandover(target).pendingDefaultAdminDelay();
+        require(delaySchedule == 0, string.concat(label, ": pending default admin delay change"));
     }
 
     /// @dev Every Ownable contract handed to `mainAdmin` (ClearingHouse, vAMMs, routers, funds) and the
@@ -1114,7 +1165,7 @@ abstract contract CutoverBase is Script {
     ///      accepts, assets no market reads, and every value ordinary activity moves.
     function stateSnapshot(Config memory c, Targets memory t) public view returns (Snapshot memory s) {
         address[] memory tokens = _vaultTokens(c.vault);
-        uint256 cap = 16 + 8 * t.marketIds.length + t.routers.length + t.funds.length + t.cuOracles.length
+        uint256 cap = 20 + 8 * t.marketIds.length + t.routers.length + t.funds.length + t.cuOracles.length
             + t.oracles.length + 2 * tokens.length;
         s.labels = new string[](cap);
         s.values = new bytes32[](cap);
@@ -1123,6 +1174,23 @@ abstract contract CutoverBase is Script {
             n = _putMarket(s, n, ISnapClearingHouse(c.clearingHouse), c.registry, t.marketIds[i], t.vamms[i]);
         }
         n = _put(s, n, "MarketRegistry clearingHouse", bytes32(uint256(uint160(IMarketRegistry(c.registry).clearingHouse()))));
+        n = _put(
+            s,
+            n,
+            "MarketRegistry admin delay & param admin",
+            keccak256(
+                abi.encode(
+                    ICutoverAdminHandover(c.registry).defaultAdminDelay(),
+                    _roleHoldersHash(c.registry, keccak256("PARAM_ADMIN_ROLE"))
+                )
+            )
+        );
+        n = _put(
+            s,
+            n,
+            "CollateralVault admin delay",
+            bytes32(uint256(ICutoverAdminHandover(c.vault).defaultAdminDelay()))
+        );
         address[] memory accounts = knownAccounts(c);
         n = _putRoutersAndFunds(s, n, t, accounts);
         n = _putOracles(s, n, t, c.oraclePublisher, marketAssets(c.registry, t));
@@ -1527,6 +1595,14 @@ abstract contract CutoverBase is Script {
         uint256 count = ch.whitelistedLiquidatorCount();
         address[] memory list = new address[](count);
         for (uint256 i = 0; i < count; i++) list[i] = ch.whitelistedLiquidatorAt(i);
+        return keccak256(abi.encode(list));
+    }
+
+    function _roleHoldersHash(address target, bytes32 role) private view returns (bytes32) {
+        ICutoverRoles ac = ICutoverRoles(target);
+        uint256 count = _roleMemberCount(ac, role);
+        address[] memory list = new address[](count);
+        for (uint256 i = 0; i < count; i++) list[i] = ac.getRoleMember(role, i);
         return keccak256(abi.encode(list));
     }
 

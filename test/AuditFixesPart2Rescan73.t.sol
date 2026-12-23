@@ -73,7 +73,7 @@ contract AuditFixesPart2Rescan73Test is Test {
         vm.warp(block.timestamp + 10);
         vm.prank(oldPublisherB);
         vm.expectRevert(CuOracle.OnlyAllowedRole.selector);
-        cuOracle.commitPrice(ASSET, keccak256(abi.encodePacked(uint256(1e18), bytes32(uint256(1)))));
+        cuOracle.commitPrice(ASSET, keccak256(abi.encodePacked(uint256(1e18), bytes32(uint256(1)))), block.timestamp);
     }
 
     function test_EndStateCheckFailsWhileAnOldPublisherRemains() public {

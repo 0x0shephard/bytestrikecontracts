@@ -73,7 +73,7 @@ contract AuditFixesPart2Round34_30Test is BaseTest {
         cu.setAnchorPublisher(anchorPub);
         cu.updateMaxCommitAge(4 hours);
         bytes32 seedNonce = keccak256("seed");
-        cu.commitPrice(ASSET, keccak256(abi.encodePacked(uint256(100e18), seedNonce)));
+        cu.commitPrice(ASSET, keccak256(abi.encodePacked(uint256(100e18), seedNonce)), block.timestamp);
         vm.warp(vm.getBlockTimestamp() + 1);
         cu.updatePrices(ASSET, 100e18, seedNonce);
         vm.stopPrank();
@@ -143,7 +143,7 @@ contract AuditFixesPart2Round34_30Test is BaseTest {
         uint256 t = vm.getBlockTimestamp();
         bytes32 nonce = keccak256("step1");
         vm.prank(anchorPub);
-        cu.commitPrice(ASSET, keccak256(abi.encodePacked(uint256(98e18), nonce)));
+        cu.commitPrice(ASSET, keccak256(abi.encodePacked(uint256(98e18), nonce)), block.timestamp);
         vm.warp(t + 20 minutes - 1);
         vm.prank(anchorPub);
         vm.expectRevert(CuOracle.CommitRevealDelayNotMet.selector);
@@ -157,7 +157,7 @@ contract AuditFixesPart2Round34_30Test is BaseTest {
         t = vm.getBlockTimestamp();
         nonce = keccak256("step2");
         vm.prank(anchorPub);
-        cu.commitPrice(ASSET, keccak256(abi.encodePacked(uint256(96.04e18), nonce)));
+        cu.commitPrice(ASSET, keccak256(abi.encodePacked(uint256(96.04e18), nonce)), block.timestamp);
         vm.warp(t + 1 hours + 1);
         vm.prank(anchorPub);
         vm.expectRevert(CuOracle.CommitExpired.selector);
@@ -251,7 +251,7 @@ contract AuditFixesPart2Round34_30Test is BaseTest {
         uint256 t = vm.getBlockTimestamp();
         bytes32 nonce = keccak256("step");
         vm.prank(anchorPub);
-        cu.commitPrice(ASSET, keccak256(abi.encodePacked(uint256(98e18), nonce)));
+        cu.commitPrice(ASSET, keccak256(abi.encodePacked(uint256(98e18), nonce)), block.timestamp);
         vm.warp(t + 20 minutes);
         vm.prank(anchorPub);
         cu.updatePrices(ASSET, 98e18, nonce);

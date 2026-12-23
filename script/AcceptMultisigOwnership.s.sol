@@ -161,6 +161,17 @@ contract AcceptMultisigOwnership is CutoverBase {
         // Nothing an owner or admin can set (implementations, modules, feeds, market, vault, router and
         // fund configs) may differ from what the cutover recorded
         requireSnapshotUnchanged(c, t);
+        if (c.acceptMain) {
+            // S-17: verify no pending default admin delay change before broadcasting acceptance
+            _requireNoPendingAdminDelay(c.registry, "MarketRegistry");
+            _requireNoPendingAdminDelay(c.vault, "CollateralVault");
+            // S-5: verify PARAM_ADMIN_ROLE holder before broadcasting acceptance / revoking extras
+            IAcceptRegistryRoles regPre = IAcceptRegistryRoles(c.registry);
+            require(
+                regPre.hasRole(regPre.PARAM_ADMIN_ROLE(), c.riskParamAdmin),
+                "MarketRegistry: RISK_PARAM_MULTISIG missing PARAM_ADMIN_ROLE"
+            );
+        }
 
         vm.startBroadcast();
 
@@ -235,6 +246,7 @@ contract AcceptMultisigOwnership is CutoverBase {
 
         IAcceptRegistryRoles r = IAcceptRegistryRoles(c.registry);
         IAcceptVaultRoles v = IAcceptVaultRoles(c.vault);
+        require(r.hasRole(r.PARAM_ADMIN_ROLE(), c.riskParamAdmin), "MarketRegistry: RISK_PARAM_MULTISIG missing PARAM_ADMIN_ROLE");
         _revokeRoleExtras(c.registry, r.MARKET_ADMIN_ROLE(), c.mainAdmin, c.mainAdmin);
         _revokeRoleExtras(c.registry, r.PARAM_ADMIN_ROLE(), c.riskParamAdmin, c.riskParamAdmin);
         _revokeRoleExtras(c.registry, r.PAUSE_GUARDIAN_ROLE(), c.pauseGuardian, c.pauseGuardian);

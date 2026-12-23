@@ -93,7 +93,7 @@ abstract contract Issue1PlannedBase is Test {
         cuA = new CuOracle(admin, 1);
         cuA.registerAsset(ETH_PERP);
         bytes32 initialNonce = bytes32(uint256(1));
-        cuA.commitPrice(ETH_PERP, keccak256(abi.encodePacked(INITIAL_ETH_PRICE, initialNonce)));
+        cuA.commitPrice(ETH_PERP, keccak256(abi.encodePacked(INITIAL_ETH_PRICE, initialNonce)), block.timestamp);
         vm.warp(block.timestamp + 1);
         cuA.updatePrices(ETH_PERP, INITIAL_ETH_PRICE, initialNonce);
         oracle = new CuOracleAdapter(address(cuA), ETH_PERP, 0);
@@ -355,7 +355,7 @@ abstract contract Issue1PlannedBase is Test {
     function setOraclePrice(uint256 newPrice) public {
         bytes32 nonce = bytes32(uint256(newPrice));
         vm.prank(admin);
-        cuA.commitPrice(ETH_PERP, keccak256(abi.encodePacked(newPrice, nonce)));
+        cuA.commitPrice(ETH_PERP, keccak256(abi.encodePacked(newPrice, nonce)), block.timestamp);
         vm.warp(block.timestamp + 1);
         vm.prank(admin);
         cuA.updatePrices(ETH_PERP, newPrice, nonce);
@@ -534,7 +534,7 @@ contract Issue1PlannedCrossMarginTest is Issue1PlannedBase {
         cuB.setMarketRegistry(address(marketRegistry));
         cuB.grantRole(publisher);
         bytes32 initialNonce = bytes32(uint256(1));
-        cuB.commitPrice(ASSET_B, keccak256(abi.encodePacked(INITIAL_B_PRICE, initialNonce)));
+        cuB.commitPrice(ASSET_B, keccak256(abi.encodePacked(INITIAL_B_PRICE, initialNonce)), block.timestamp);
         vm.warp(block.timestamp + 1);
         cuB.updatePrices(ASSET_B, INITIAL_B_PRICE, initialNonce);
         oracleB = new CuOracleAdapter(address(cuB), ASSET_B, 12 hours);
@@ -572,7 +572,7 @@ contract Issue1PlannedCrossMarginTest is Issue1PlannedBase {
 
         bytes32 publisherNonce = bytes32(uint256(2));
         vm.prank(publisher);
-        cuB.commitPrice(ASSET_B, keccak256(abi.encodePacked(HIGH_B, publisherNonce)));
+        cuB.commitPrice(ASSET_B, keccak256(abi.encodePacked(HIGH_B, publisherNonce)), block.timestamp);
         vm.warp(block.timestamp + 1);
         vm.prank(publisher);
         cuB.updatePrices(ASSET_B, HIGH_B, publisherNonce);

@@ -1327,14 +1327,14 @@ contract R2_PeripheralsOraclesTest is BaseTest {
         uint256 tCommit = vm.getBlockTimestamp();
         bytes32 anchorNonce = bytes32(uint256(2));
         vm.prank(anchor);
-        cu.commitPrice(CL55_ASSET, keccak256(abi.encodePacked(uint256(100e18), anchorNonce)));
+        cu.commitPrice(CL55_ASSET, keccak256(abi.encodePacked(uint256(100e18), anchorNonce)), block.timestamp);
 
         // 2. Publisher commits & reveals fresh price $101 at pubCommitTs = tCommit + 1798
         uint256 pubCommitTs = tCommit + 1798;
         vm.warp(pubCommitTs);
         bytes32 pubNonce = bytes32(uint256(3));
         vm.prank(pub);
-        cu.commitPrice(CL55_ASSET, keccak256(abi.encodePacked(uint256(101e18), pubNonce)));
+        cu.commitPrice(CL55_ASSET, keccak256(abi.encodePacked(uint256(101e18), pubNonce)), block.timestamp);
         vm.warp(pubCommitTs + 1);
         vm.prank(pub);
         cu.updatePrices(CL55_ASSET, 101e18, pubNonce);
@@ -1364,11 +1364,11 @@ contract R2_PeripheralsOraclesTest is BaseTest {
         bytes32 stalePubNonce = bytes32(uint256(4));
         // Publisher2 commits $100.50 before anchor commits & reveals $102.00 (within 2% full band)
         vm.prank(pub2);
-        cu.commitPrice(CL55_ASSET, keccak256(abi.encodePacked(uint256(100.5e18), stalePubNonce)));
+        cu.commitPrice(CL55_ASSET, keccak256(abi.encodePacked(uint256(100.5e18), stalePubNonce)), block.timestamp);
         vm.warp(tCommit + 1812);
         bytes32 anchorMoveNonce = bytes32(uint256(5));
         vm.prank(anchor);
-        cu.commitPrice(CL55_ASSET, keccak256(abi.encodePacked(uint256(102e18), anchorMoveNonce)));
+        cu.commitPrice(CL55_ASSET, keccak256(abi.encodePacked(uint256(102e18), anchorMoveNonce)), block.timestamp);
         vm.warp(tCommit + 1814);
         vm.prank(anchor);
         cu.updatePrices(CL55_ASSET, 102e18, anchorMoveNonce);
@@ -1385,7 +1385,7 @@ contract R2_PeripheralsOraclesTest is BaseTest {
         vm.warp(tCommit + 1816);
         bytes32 anchorRefreshNonce = bytes32(uint256(6));
         vm.prank(anchor);
-        cu.commitPrice(CL55_ASSET, keccak256(abi.encodePacked(uint256(102e18), anchorRefreshNonce)));
+        cu.commitPrice(CL55_ASSET, keccak256(abi.encodePacked(uint256(102e18), anchorRefreshNonce)), block.timestamp);
         vm.warp(tCommit + 1818);
         vm.prank(anchor);
         cu.updatePrices(CL55_ASSET, 102e18, anchorRefreshNonce);
@@ -1395,7 +1395,7 @@ contract R2_PeripheralsOraclesTest is BaseTest {
     function _cuReveal(CuOracle cu, address who, bytes32 assetId, uint256 px, bytes32 nonce) internal {
         vm.warp(vm.getBlockTimestamp() + 2);
         vm.prank(who);
-        cu.commitPrice(assetId, keccak256(abi.encodePacked(px, nonce)));
+        cu.commitPrice(assetId, keccak256(abi.encodePacked(px, nonce)), block.timestamp);
         vm.warp(vm.getBlockTimestamp() + 2);
         vm.prank(who);
         cu.updatePrices(assetId, px, nonce);

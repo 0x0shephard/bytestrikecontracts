@@ -29,7 +29,7 @@ contract AuditFixesPart2Rescan72Test is BaseTest {
         cu = new CuOracle(admin, 1);
         cu.registerAsset(ASSET);
         bytes32 nonce = bytes32(uint256(1));
-        cu.commitPrice(ASSET, keccak256(abi.encodePacked(PRICE, nonce)));
+        cu.commitPrice(ASSET, keccak256(abi.encodePacked(PRICE, nonce)), block.timestamp);
         vm.warp(block.timestamp + 1);
         cu.updatePrices(ASSET, PRICE, nonce);
         if (interval != 1) cu.updateMinTimeInterval(interval);

@@ -105,8 +105,8 @@ abstract contract CutoverFixture is BaseTest {
         cuOracle.registerAsset(B200_ASSET);
         cuOracle.setMarketRegistry(address(marketRegistry));
 
-        cuOracle2.commitPrice(A100_ASSET, keccak256(abi.encodePacked(uint256(3e18), bytes32(uint256(1)))));
-        cuOracle.commitPrice(B200_ASSET, keccak256(abi.encodePacked(uint256(5e18), bytes32(uint256(1)))));
+        cuOracle2.commitPrice(A100_ASSET, keccak256(abi.encodePacked(uint256(3e18), bytes32(uint256(1)))), block.timestamp);
+        cuOracle.commitPrice(B200_ASSET, keccak256(abi.encodePacked(uint256(5e18), bytes32(uint256(1)))), block.timestamp);
         vm.warp(block.timestamp + 10);
         cuOracle2.updatePrices(A100_ASSET, 3e18, bytes32(uint256(1)));
         cuOracle.updatePrices(B200_ASSET, 5e18, bytes32(uint256(1)));

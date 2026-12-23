@@ -107,7 +107,8 @@ contract DeployMoreMarkets is Script {
         assetId  = keccak256(bytes(s.assetSymbol));
         nonce    = keccak256(abi.encode(nonceBase, assetId));
 
-        // 1. CuOracle: register the asset.
+        // 1. CuOracle: enforce S-8 price-move <= liquidation penalty, then register asset.
+        require(CuOracle(CU_ORACLE).maxPriceMoveBps() <= s.liqPenaltyBps, "CuOracle maxPriceMoveBps exceeds liqPenaltyBps");
         CuOracle(CU_ORACLE).registerAsset(assetId);
 
         // 2. Per-market CuOracleAdapter.
@@ -129,40 +130,13 @@ contract DeployMoreMarkets is Script {
         );
         vammProxy = address(new ERC1967Proxy(VAMM_IMPL, init));
 
-        // 4. Wire vAMM to registry so pauseMarket can flip vAMM.swapsPaused.
+        // 4. Wire vAMM to registry so SeedMoreMarkets can list + pause after reveal (L-14).
         vAMM(vammProxy).setRegistry(REGISTRY);
 
-        // 5. Register market — addMarket leaves the market UNPAUSED.
-        IndexWiring.requireListable(adapter, REGISTRY);
-        MarketRegistry(REGISTRY).addMarket(IMarketRegistry.AddMarketConfig({
-            marketId:      marketId,
-            vamm:          vammProxy,
-            oracle:        adapter,
-            baseAsset:     H100_DUMMY_BASE,
-            quoteToken:    USDC,
-            baseUnit:      1e18,
-            feeBps:        FEE_BPS,
-            feeRouter:     FEE_ROUTER,
-            insuranceFund: INSURANCE_FUND
-        }));
-
-        // 6. Pause until seed trades land (race-window protection — audit M-12).
-        MarketRegistry(REGISTRY).pauseMarket(marketId, true);
-
-        // 7. Risk params (audit L-05 — openPosition requires mmrBps > 0).
-        ClearingHouse(payable(CH)).setRiskParams(
-            marketId,
-            s.imrBps,
-            s.mmrBps,
-            s.liqPenaltyBps,
-            s.penaltyCap,
-            0,
-            0
-        );
-
-        // 8. Commit oracle price with derived per-market nonce.
+        // 5. Commit oracle price with derived per-market nonce; listing & risk params run in
+        //    SeedMoreMarkets right after updatePrices reveal so addMarket sees a live index price.
         bytes32 commitment = keccak256(abi.encodePacked(s.priceX18, nonce));
-        CuOracle(CU_ORACLE).commitPrice(assetId, commitment);
+        CuOracle(CU_ORACLE).commitPrice(assetId, commitment, block.timestamp + 15 minutes);
 
         console.log(s.name);
         console.log("  vAMM:    ", vammProxy);

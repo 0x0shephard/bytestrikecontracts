@@ -8,6 +8,8 @@ import {CuOracle} from "../src/Oracle/CuOracle.sol";
 import {ClearingHouse} from "../src/ClearingHouse.sol";
 import {MarketRegistry} from "../src/MarketRegistry.sol";
 import {IClearingHouse} from "../src/Interfaces/IClearingHouse.sol";
+import {IMarketRegistry} from "../src/Interfaces/IMarketRegistry.sol";
+import {IndexWiring} from "./IndexWiring.sol";
 import {SeedLimits} from "./SeedLimits.sol";
 import {ChainGuard} from "./ChainGuard.sol";
 
@@ -34,8 +36,15 @@ contract SeedAndUnpauseH100 is Script {
 
     bytes32 constant H100_PERP     = keccak256("H100-PERP");
     bytes32 constant H100_ASSET_ID = keccak256("H100");
+    address constant H100_DUMMY_BASE = 0x0000000000000000000000000000000000000001;
 
-    uint256 constant INITIAL_PRICE_X18 = 4_220_000_000_000_000_000; // $4.22 — must match Phase 4
+    uint256 constant INITIAL_PRICE_X18  = 4_220_000_000_000_000_000; // $4.22 — must match Phase 4
+    uint16  constant FEE_BPS            = 20;
+    uint256 constant IMR_BPS            = 1_000;
+    uint256 constant MMR_BPS            = 500;
+    uint256 constant LIQ_PENALTY_BPS    = 200;
+    uint256 constant LIQ_PRICE_BAND_BPS = 300;
+    uint256 constant LIQ_PENALTY_CAP    = 10_000e18;
 
     // Seed sizing: 100 H100-hr per side at $4.22 ≈ $422 notional, 0.6% slippage on 10k base reserve.
     uint128 constant SEED_SIZE         = 100e18;
@@ -58,10 +67,15 @@ contract SeedAndUnpauseH100 is Script {
         // Read deployment artifacts written by DeploySepoliaH100.
         string memory j = vm.readFile("./deployments/sepolia.json");
         address cuOracle      = vm.parseJsonAddress(j, ".cuOracle");
+        address h100Adapter   = vm.parseJsonAddress(j, ".h100Adapter");
         address registryAddr  = vm.parseJsonAddress(j, ".registry");
         address chAddr        = vm.parseJsonAddress(j, ".clearingHouse");
         address vault         = vm.parseJsonAddress(j, ".vault");
         address usdc          = vm.parseJsonAddress(j, ".usdc");
+        address feeRouter     = vm.parseJsonAddress(j, ".feeRouter");
+        address insuranceFund = vm.parseJsonAddress(j, ".insuranceFund");
+        address vammAddr      = vm.parseJsonAddress(j, ".vamm");
+        uint256 minPosSize    = vm.envOr("MIN_POSITION_SIZE", uint256(1e18)); // I-10: nonzero default below SEED_SIZE
 
         address deployer  = msg.sender;
         address seedLong  = vm.addr(seedLongPk);
@@ -70,14 +84,13 @@ contract SeedAndUnpauseH100 is Script {
         require(seedLong != seedShort, "seed wallets must differ");
 
         console.log("============================================");
-        console.log(" Phase 5: reveal + seed + unpause");
+        console.log(" Phase 5: reveal + list + seed + unpause");
         console.log("============================================");
         console.log("Deployer:   ", deployer);
         console.log("Seed long:  ", seedLong);
         console.log("Seed short: ", seedShort);
         console.log("");
 
-        address vamm = SeedLimits.vammOf(registryAddr, H100_PERP);
         ClearingHouse ch = ClearingHouse(payable(chAddr));
         bool allowlistWasEnforced = ch.allowlistEnforced();
 
@@ -92,12 +105,37 @@ contract SeedAndUnpauseH100 is Script {
         vm.stopBroadcast();
         console.log("Step 0: trader allowlist enforced with the seed wallets listed");
 
-        // ── Step 1: deployer reveals oracle price ─────────────────────────────
+        // ── Step 1: deployer reveals oracle price, then lists market & sets risk params (L-14) ──
         ChainGuard.requireChain(ChainGuard.SEPOLIA);
         vm.startBroadcast();
         CuOracle(cuOracle).updatePrices(H100_ASSET_ID, INITIAL_PRICE_X18, nonce);
+        if (MarketRegistry(registryAddr).getMarket(H100_PERP).vamm == address(0)) {
+            IndexWiring.requireListable(h100Adapter, registryAddr);
+            MarketRegistry(registryAddr).addMarket(IMarketRegistry.AddMarketConfig({
+                marketId:      H100_PERP,
+                vamm:          vammAddr,
+                oracle:        h100Adapter,
+                baseAsset:     H100_DUMMY_BASE,
+                quoteToken:    usdc,
+                baseUnit:      1e18,
+                feeBps:        FEE_BPS,
+                feeRouter:     feeRouter,
+                insuranceFund: insuranceFund
+            }));
+            ch.setRiskParams(
+                H100_PERP,
+                IMR_BPS,
+                MMR_BPS,
+                LIQ_PENALTY_BPS,
+                LIQ_PENALTY_CAP,
+                0,
+                minPosSize
+            );
+            ch.setLiquidationPriceBand(H100_PERP, LIQ_PRICE_BAND_BPS);
+        }
         vm.stopBroadcast();
-        console.log("Step 1: oracle price revealed at $4.22");
+        address vamm = SeedLimits.vammOf(registryAddr, H100_PERP);
+        console.log("Step 1: oracle price revealed at $4.22 and H100-PERP listed with risk params");
 
         // ── Step 2: seed long opens long ──────────────────────────────────────
         ChainGuard.requireChain(ChainGuard.SEPOLIA);

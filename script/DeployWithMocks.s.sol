@@ -67,7 +67,7 @@ contract DeployWithMocks is Script {
         // 3.5%: MMR - penalty must be at least ClearingHouse.MIN_LIQUIDATION_BAND_BPS (1%)
         mmrBps = vm.envOr("MMR_BPS", uint256(350));
         liquidationPenaltyBps = uint16(vm.envOr("LIQUIDATION_PENALTY_BPS", uint256(200))); // 2%
-        penaltyCap = vm.envOr("PENALTY_CAP", uint256(10000 * 1e6)); // 10k USDC
+        penaltyCap = vm.envOr("PENALTY_CAP", uint256(500e18)); // $500 in 18-decimal quote value
 
         require(admin != address(0), "ADMIN=0");
         require(treasury != address(0), "TREASURY=0");

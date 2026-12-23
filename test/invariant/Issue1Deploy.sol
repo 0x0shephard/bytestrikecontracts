@@ -63,7 +63,7 @@ abstract contract Issue1Deploy is Test {
         sys.assets = [keccak256("ETH"), keccak256("BTC"), keccak256("SOL")];
         for (uint256 m = 0; m < 3; m++) {
             sys.cu.registerAsset(sys.assets[m]);
-            sys.cu.commitPrice(sys.assets[m], keccak256(abi.encodePacked(px[m], bytes32(uint256(m + 1)))));
+            sys.cu.commitPrice(sys.assets[m], keccak256(abi.encodePacked(px[m], bytes32(uint256(m + 1)))), block.timestamp);
         }
         vm.warp(block.timestamp + 1);
         for (uint256 m = 0; m < 3; m++) {

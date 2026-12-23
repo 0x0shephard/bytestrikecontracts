@@ -34,7 +34,7 @@ contract AuditFixesPart2KeyCutoverTest is BaseTest {
         bytes32 asset = keccak256("ETH");
         cuOracle.registerAsset(asset);
         cuOracle.setMarketRegistry(address(marketRegistry));
-        cuOracle.commitPrice(asset, keccak256(abi.encodePacked(INITIAL_ETH_PRICE, bytes32(uint256(1)))));
+        cuOracle.commitPrice(asset, keccak256(abi.encodePacked(INITIAL_ETH_PRICE, bytes32(uint256(1)))), block.timestamp);
         vm.warp(block.timestamp + 10);
         cuOracle.updatePrices(asset, INITIAL_ETH_PRICE, bytes32(uint256(1)));
         marketRegistry.setOracle(ETH_PERP, address(new CuOracleAdapter(address(cuOracle), asset, 0)));
@@ -226,6 +226,7 @@ contract AuditFixesPart2KeyCutoverTest is BaseTest {
         feeRouter.transferOwnership(deployer);
         insuranceFund.transferOwnership(deployer);
         marketRegistry.grantRole(marketRegistry.MARKET_ADMIN_ROLE(), deployer);
+        marketRegistry.grantRole(marketRegistry.PARAM_ADMIN_ROLE(), deployer);
         marketRegistry.revokeRole(marketRegistry.MARKET_ADMIN_ROLE(), mainMs);
         marketRegistry.revokeRole(marketRegistry.PARAM_ADMIN_ROLE(), mainMs);
         vault.grantRole(vault.VAULT_ADMIN_ROLE(), deployer);

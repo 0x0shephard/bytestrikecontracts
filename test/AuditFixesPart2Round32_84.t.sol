@@ -79,7 +79,7 @@ contract AuditFixesPart2Round32_84Test is BaseTest {
         vm.startPrank(admin);
         CuOracle cu = new CuOracle(admin, 1);
         cu.registerAsset(ASSET_ID);
-        cu.commitPrice(ASSET_ID, keccak256(abi.encodePacked(INDEX_PRICE, bytes32(uint256(1)))));
+        cu.commitPrice(ASSET_ID, keccak256(abi.encodePacked(INDEX_PRICE, bytes32(uint256(1)))), block.timestamp);
         vm.warp(vm.getBlockTimestamp() + 1);
         cu.updatePrices(ASSET_ID, INDEX_PRICE, bytes32(uint256(1)));
         CuOracleAdapter unbounded = new CuOracleAdapter(address(cu), ASSET_ID, 0);

@@ -80,9 +80,9 @@ contract DeploySepoliaH100 is Script {
     // ========= Oracle parameters =========
     uint256 constant CU_ORACLE_MIN_INTERVAL = 1;        // 1s testnet — production should raise
     uint256 constant CU_ORACLE_MAX_AGE      = 12 hours;
-    // USDC/USD stale period: 24h on Sepolia, whose USDC/USD feed has a 24h heartbeat. There is no
+    // USDC/USD stale period: 25h (90_000s) on Sepolia (24h heartbeat + 1h margin; S-10). There is no
     // default; on Arbitrum One use 600 (the feed's heartbeat is 255s).
-    uint256 constant USDC_STALE_PERIOD      = 86_400;
+    uint256 constant USDC_STALE_PERIOD      = 90_000;
 
     // ========= Collateral params (USDC) =========
     uint16  constant USDC_HAIRCUT_BPS       = 100;             // 1%
@@ -287,44 +287,19 @@ contract DeploySepoliaH100 is Script {
             oracleSymbol:    "USDC"
         }));
 
-        // 4.3 add H100-PERP to MarketRegistry (audit L-05: defaults to paused)
-        IndexWiring.requireListable(address(d.h100Adapter), address(d.registry));
-        d.registry.addMarket(IMarketRegistry.AddMarketConfig({
-            marketId:      H100_PERP,
-            vamm:          address(d.vamm),
-            oracle:        address(d.h100Adapter),
-            baseAsset:     H100_DUMMY_BASE,
-            quoteToken:    address(d.usdc),
-            baseUnit:      1e18,
-            feeBps:        FEE_BPS,
-            feeRouter:     address(d.feeRouter),
-            insuranceFund: address(d.insuranceFund)
-        }));
-
-        // 4.4 set risk params (audit L-05 fix: openPosition requires mmrBps > 0)
-        d.ch.setRiskParams(
-            H100_PERP,
-            IMR_BPS,         // 1000 = 10%
-            MMR_BPS,         // 500  =  5%
-            LIQ_PENALTY_BPS, // 200  =  2%
-            LIQ_PENALTY_CAP, // $10k
-            0,               // maxPositionSize: unlimited (testnet)
-            0                // minPositionSize: 0 (allow tiny test positions)
-        );
-        // liquidation price band (pre-trade mark vs index); band + penalty must not exceed MMR
-        d.ch.setLiquidationPriceBand(H100_PERP, LIQ_PRICE_BAND_BPS);
-
-        // 4.5 commit H100 index price = $4.22 with caller-supplied random nonce
+        // 4.3 commit H100 index price = $4.22 with caller-supplied random nonce.
+        // Market listing (addMarket + setRiskParams + setLiquidationPriceBand) runs in
+        // SeedAndUnpauseH100 right after reveal so MarketRegistry verifies a live index price (L-14).
         bytes32 commitment = keccak256(abi.encodePacked(INITIAL_PRICE_X18, nonce));
-        d.cuOracle.commitPrice(H100_ASSET_ID, commitment);
+        d.cuOracle.commitPrice(H100_ASSET_ID, commitment, block.timestamp + 15 minutes);
 
-        // 4.6 seed the insurance fund via donate() so _totalReceived is tracked
+        // 4.4 seed the insurance fund via donate() so _totalReceived is tracked
         d.usdc.approve(address(d.insuranceFund), INSURANCE_FUND_SEED);
         d.insuranceFund.donate(INSURANCE_FUND_SEED);
 
         console.log("Phase 4 - configuration complete");
-        console.log("  Collateral registered, market added (paused), risk params set");
-        console.log("  Oracle commit posted, insurance fund seeded with 100k USDC");
+        console.log("  Collateral registered, oracle commit posted, insurance fund seeded with 100k USDC");
+        console.log("  WARNING: No liquidator is whitelisted yet; whitelist a keeper or run MultisigKeyCutover.");
     }
 
     // ============================================================================
@@ -372,16 +347,15 @@ contract DeploySepoliaH100 is Script {
     function _logFooter(bytes32 nonce) internal view {
         console.log("");
         console.log("============================================");
-        console.log(" Phase 1-4 complete. Market is PAUSED.");
+        console.log(" Phase 1-4 complete. Commit posted; listing runs after reveal.");
         console.log("============================================");
         console.log("Next steps:");
         console.log(" 1. Wait for at least 1 block (CuOracle minCommitRevealDelay).");
         console.log(" 2. Run script/SeedAndUnpauseH100.s.sol with the SAME H100_NONCE:");
         console.log("    forge script script/SeedAndUnpauseH100.s.sol \\");
         console.log("      --rpc-url sepolia --account <keystore-name> --sender <deployer> --broadcast --legacy");
-        console.log("");
-        console.log(" Nonce in use (do NOT reuse for future commits):");
-        console.logBytes32(nonce);
+        console.log(" 3. Whitelist a liquidator keeper or run MultisigKeyCutover.");
         console.log("============================================");
+        nonce; // keep parameter used without logging pre-reveal secret
     }
 }

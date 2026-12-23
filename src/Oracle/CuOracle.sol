@@ -255,8 +255,12 @@ contract CuOracle is HandoverOwnable {
     mapping(bytes32 => uint256) private _lastAnchorCommitTime;
 
     event PublisherSuspended(address indexed publisher, uint256 indexed window);
+    event PriceRevealSuperseded(
+        bytes32 indexed assetId, address indexed revealer, uint256 price, uint256 commitTime, bool anchorMoved
+    );
     error NotAnchorPublisherInWindow();
     error PublisherIsSuspended();
+    error DeadlineExpired();
     event AnchorPublisherNominated(address indexed nominee);
     event AnchorPublisherSet(address indexed anchorPublisher);
     event MaxHandoverDriftBpsUpdated(uint256 indexed newMaxHandoverDriftBps);
@@ -415,8 +419,10 @@ contract CuOracle is HandoverOwnable {
      * @dev Commits a hash for a future price update. This is the first step of the commit-reveal scheme.
      * @param _assetId The identifier of the asset for which the price is being committed.
      * @param _commit The keccak256 hash of the price and a secret nonce.
+     * @param _deadline Latest block.timestamp at which the commitment may be mined.
      */
-    function commitPrice(bytes32 _assetId, bytes32 _commit) external onlyAllowedRole {
+    function commitPrice(bytes32 _assetId, bytes32 _commit, uint256 _deadline) external onlyAllowedRole {
+        if (block.timestamp > _deadline) revert DeadlineExpired();
         if (_commit == 0) revert InvalidCommit();
         if (!supportedAssets[_assetId]) revert AssetNotSupported();
 
@@ -529,12 +535,16 @@ contract CuOracle is HandoverOwnable {
         }
 
         // Only publish if this commit is at least as recent as the latest published commit; a stale
-        // cross-slot reveal (commitTime < prevTime) only clears its commitment slot and advances its
-        // slot commit-time watermark without mutating live price, history, anchor state, or half-band
-        // publisher reference.
+        // cross-slot reveal (commitTime < prevTime) clears its commitment slot and advances its slot
+        // watermark without mutating live price, history, or lockout. On the anchor slot, a superseded
+        // reveal still attempts the handover anchor step non-revertingly so a timely publisher commit
+        // cannot suppress an eligible anchor move; dropped publisher reveals intentionally do not update
+        // the half-band reference.
         bool publish = commitTime >= prevTime;
+        bool anchorMoved;
         if (anchorSlot) {
             if (publish) _checkHandoverAnchorStep(_assetId, _price);
+            else anchorMoved = _tryHandoverAnchorStep(_assetId, _price);
             delete _anchorCommits[_assetId].commit;
             delete _anchorCommits[_assetId].committedAt;
             if (commitTime > _lastAnchorCommitTime[_assetId]) _lastAnchorCommitTime[_assetId] = commitTime;
@@ -560,7 +570,10 @@ contract CuOracle is HandoverOwnable {
             if (commitTime > _lastPublisherCommitTime[_assetId]) _lastPublisherCommitTime[_assetId] = commitTime;
         }
 
-        if (!publish) return;
+        if (!publish) {
+            emit PriceRevealSuperseded(_assetId, msg.sender, _price, commitTime, anchorMoved);
+            return;
+        }
 
         // The markets reading the asset accrue funding up to now at the price being replaced, before
         // the new one becomes visible.
@@ -939,6 +952,47 @@ contract CuOracle is HandoverOwnable {
     }
 
     /**
+     * @dev Non-reverting handover anchor step for superseded cross-slot anchor reveals: applies the
+     *      same bounds as _checkHandoverAnchorStep, committing writes only after every check passes.
+     */
+    function _tryHandoverAnchorStep(bytes32 _assetId, uint256 _price) internal returns (bool) {
+        uint256 band = maxPriceMoveBps;
+        uint256 anchor = ownerAnchorPrices[_assetId];
+        ReferencePrice storage ref = _referencePrices[_assetId];
+        if (_boundsAnchorStep(ref.revealer) && !_withinPriceMove(ref.price, _price, band)) return false;
+        if (!_withinPriceMove(anchor, _price, band)) return false;
+        PublisherPrice storage pp = _lastPublisherPrices[_assetId];
+        if (
+            pp.price != 0 && block.timestamp <= pp.revealedAt + HANDOVER_PUBLISHER_PRICE_TTL
+                && _boundsAnchorStep(pp.publisher) && !_withinPriceMove(pp.price, _price, band / 2)
+        ) {
+            return false;
+        }
+        if (_price == anchor) return false;
+        if (block.timestamp < anchorMovedAt[_assetId] + HANDOVER_ANCHOR_STEP_INTERVAL) return false;
+
+        WindowAnchor storage w = _windowAnchors[_assetId];
+        uint256 window = handoverWindow;
+        uint256 start = w.window == window ? w.price : anchor;
+        uint256 drift = _price > start ? _price - start : start - _price;
+        if (drift > Calculations.mulDiv(start, maxHandoverDriftBps, BPS_DENOMINATOR)) return false;
+
+        if (w.window != window) {
+            w.window = window;
+            w.price = anchor;
+        }
+        ownerAnchorPrices[_assetId] = _price;
+        anchorMovedAt[_assetId] = block.timestamp;
+        return true;
+    }
+
+    function _withinPriceMove(uint256 _previousPrice, uint256 _newPrice, uint256 _bps) internal pure returns (bool) {
+        if (_previousPrice == 0) return false;
+        uint256 move = _newPrice > _previousPrice ? _newPrice - _previousPrice : _previousPrice - _newPrice;
+        return move <= Calculations.mulDiv(_previousPrice, _bps, BPS_DENOMINATOR);
+    }
+
+    /**
      * @dev Rejects a price when there is no reference price and any move above `_bps` of it.
      * Applied against the asset's last price and against the owner's anchor, however old that is.
      * @param _previousPrice The reference price (last price or owner anchor), or zero if there is none.
@@ -946,10 +1000,7 @@ contract CuOracle is HandoverOwnable {
      * @param _bps The largest move, in bps of the reference price.
      */
     function _checkPriceMove(uint256 _previousPrice, uint256 _newPrice, uint256 _bps) internal pure {
-        if (_previousPrice == 0) revert PriceMoveTooLarge(_previousPrice, _newPrice);
-
-        uint256 move = _newPrice > _previousPrice ? _newPrice - _previousPrice : _previousPrice - _newPrice;
-        if (move > Calculations.mulDiv(_previousPrice, _bps, BPS_DENOMINATOR)) {
+        if (!_withinPriceMove(_previousPrice, _newPrice, _bps)) {
             revert PriceMoveTooLarge(_previousPrice, _newPrice);
         }
     }

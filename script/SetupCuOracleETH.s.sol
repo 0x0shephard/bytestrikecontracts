@@ -7,8 +7,8 @@ import {ChainGuard} from "./ChainGuard.sol";
 
 interface ICuOracle {
     function registerAsset(bytes32 assetId) external;
-    function commitPrice(bytes32 assetId, bytes32 commit) external;
-    function updatePrices(bytes32 assetId, uint256 price, uint256 nonce) external;
+    function commitPrice(bytes32 assetId, bytes32 commit, uint256 deadline) external;
+    function updatePrices(bytes32 assetId, uint256 price, bytes32 nonce) external;
     function getPrice(string memory symbol) external view returns (uint256);
     function supportedAssets(bytes32 assetId) external view returns (bool);
     function grantRole(address role) external;
@@ -26,11 +26,12 @@ contract SetupCuOracleETH is Script {
 
     // Price: $3.79
     uint256 constant ETH_PRICE = 3_790_000_000_000_000_000; // 3.79e18
-    uint256 constant NONCE = 12345;
 
     function run() external {
         ChainGuard.requireChain(ChainGuard.SEPOLIA);
         address deployer = msg.sender;
+        bytes32 nonce = vm.envBytes32("ETH_PRICE_NONCE");
+        require(nonce != bytes32(0), "ETH_PRICE_NONCE=0");
 
         console.log("=========================================");
         console.log("  SETUP ETH IN CUORACLE");
@@ -67,9 +68,9 @@ contract SetupCuOracleETH is Script {
         // Step 3: Commit price
         console.log("");
         console.log("Step 3: Committing price...");
-        bytes32 commitHash = keccak256(abi.encodePacked(ETH_PRICE, NONCE));
+        bytes32 commitHash = keccak256(abi.encodePacked(ETH_PRICE, nonce));
         console.log("  Commit hash:", vm.toString(commitHash));
-        ICuOracle(CU_ORACLE).commitPrice(ETH_ASSET_ID, commitHash);
+        ICuOracle(CU_ORACLE).commitPrice(ETH_ASSET_ID, commitHash, block.timestamp + 15 minutes);
         console.log("  Price committed!");
 
         vm.stopBroadcast();

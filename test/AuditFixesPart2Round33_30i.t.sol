@@ -47,7 +47,7 @@ contract AuditFixesPart2Round33_30iTest is BaseTest {
     function _commit(address who, uint256 price) internal returns (bytes32 nonce) {
         nonce = keccak256(abi.encode("nonce", ++nonceSeq));
         vm.prank(who);
-        cu.commitPrice(ASSET, keccak256(abi.encodePacked(price, nonce)));
+        cu.commitPrice(ASSET, keccak256(abi.encodePacked(price, nonce)), block.timestamp);
     }
 
     function _commitReveal(address who, uint256 price) internal {

@@ -63,16 +63,15 @@ contract DeployH100Market is Script {
     // aderyn-ignore-next-line(large-numeric-literal)
     uint256 constant LIQ_PENALTY_CAP      = 10_000e18;  // $10,000 cap
 
-    // ── Oracle seeding nonce ─────────────────────────────────────────────────
-    bytes32 constant SEED_NONCE = keccak256("h100-seed-v1");
-
     function run() external {
         ChainGuard.requireChain(ChainGuard.BATTLECHAIN_TESTNET);
         address deployer = msg.sender;
+        bytes32 seedNonce = vm.envBytes32("H100_NONCE");
+        require(seedNonce != bytes32(0), "H100_NONCE=0");
 
-        bytes32 commitment = keccak256(abi.encodePacked(INITIAL_PRICE, SEED_NONCE));
+        bytes32 commitment = keccak256(abi.encodePacked(INITIAL_PRICE, seedNonce));
 
-        console.log("Deploying H100-PERP market");
+        console.log("Deploying H100-PERP market (Phase A: deploy + commit)");
         console.log("Deployer:      ", deployer);
         console.log("H100-PERP ID:  ", vm.toString(H100_PERP));
         console.log("H100_ASSET_ID: ", vm.toString(H100_ASSET_ID));
@@ -83,17 +82,17 @@ contract DeployH100Market is Script {
         vm.startBroadcast();
 
         // 1. Register H100 in existing CuOracle (onlyOwner)
-        CU_ORACLE.registerAsset(H100_ASSET_ID);
-        console.log("H100 asset registered in CuOracle");
+        if (!CU_ORACLE.supportedAssets(H100_ASSET_ID)) {
+            CU_ORACLE.registerAsset(H100_ASSET_ID);
+            console.log("H100 asset registered in CuOracle");
+        }
 
         // 2. Commit index price ($3.00) — reveal must happen after minCommitRevealDelay (1s)
-        CU_ORACLE.commitPrice(H100_ASSET_ID, commitment);
-        console.log("H100 price committed (reveal separately after 1s)");
+        CU_ORACLE.commitPrice(H100_ASSET_ID, commitment, block.timestamp + 15 minutes);
+        console.log("H100 price committed (run listAfterReveal after 1s)");
 
         // 3. CuOracleAdapter for H100 (maxAge=0 disables staleness check on testnet)
         CuOracleAdapter h100Adapter = new CuOracleAdapter(address(CU_ORACLE), H100_ASSET_ID, 0);
-        // MarketRegistry only lists an adapter whose CuOracle names it (CuOracle.setMarketRegistry, oracle
-        // owner), so the oracle can refuse to remove an asset a listed market reads
         require(CU_ORACLE.marketRegistry() == address(REGISTRY), "CuOracle must name the registry first");
         require(CU_ORACLE.maxPriceMoveBps() <= LIQ_PENALTY_BPS, "CuOracle maxPriceMoveBps exceeds LIQ_PENALTY_BPS");
         console.log("H100 CuOracleAdapter: ", address(h100Adapter));
@@ -118,12 +117,30 @@ contract DeployH100Market is Script {
         h100Vamm.setRegistry(address(REGISTRY));
         console.log("vAMM registry wired");
 
-        // Register H100-PERP in MarketRegistry
-        IndexWiring.requireListable(address(h100Adapter), address(REGISTRY));
+        vm.stopBroadcast();
+
+        console.log("\n========================================");
+        console.log("H100-PERP Phase A complete. Wait >= 1 block, then run:");
+        console.log("  --sig \"listAfterReveal(address,address)\" <vamm> <adapter> with same H100_NONCE");
+        console.log("========================================\n");
+    }
+
+    /// @notice Phase B (L-14): reveal oracle price, list H100-PERP, and set risk parameters.
+    function listAfterReveal(address h100Vamm, address h100Adapter) external {
+        ChainGuard.requireChain(ChainGuard.BATTLECHAIN_TESTNET);
+        bytes32 seedNonce = vm.envBytes32("H100_NONCE");
+        require(seedNonce != bytes32(0), "H100_NONCE=0");
+        uint256 minPosSize = vm.envOr("MIN_POSITION_SIZE", uint256(1e18)); // I-10
+
+        ChainGuard.requireChain(ChainGuard.BATTLECHAIN_TESTNET);
+        vm.startBroadcast();
+        CU_ORACLE.updatePrices(H100_ASSET_ID, INITIAL_PRICE, seedNonce);
+
+        IndexWiring.requireListable(h100Adapter, address(REGISTRY));
         REGISTRY.addMarket(IMarketRegistry.AddMarketConfig({
             marketId:      H100_PERP,
-            vamm:          address(h100Vamm),
-            oracle:        address(h100Adapter),
+            vamm:          h100Vamm,
+            oracle:        h100Adapter,
             baseAsset:     H100_DUMMY_BASE,
             quoteToken:    USDC,
             baseUnit:      1e18,
@@ -131,38 +148,17 @@ contract DeployH100Market is Script {
             feeRouter:     FEE_ROUTER,
             insuranceFund: INSURANCE_FUND
         }));
-        console.log("H100-PERP market registered");
-
-        // 6. Risk parameters: IMR=10%, MMR=5%
         CH.setRiskParams(
             H100_PERP,
             IMR_BPS,
             MMR_BPS,
             LIQ_PENALTY_BPS,
             LIQ_PENALTY_CAP,
-            0,  // maxPositionSize: unlimited
-            0   // minPositionSize: none
+            0,
+            minPosSize
         );
-        console.log("Risk params: IMR=10% MMR=5% penalty=2%");
-
-        // Liquidation price band (pre-trade mark vs index); must satisfy band + penalty <= MMR.
         CH.setLiquidationPriceBand(H100_PERP, LIQ_PRICE_BAND_BPS);
-        console.log("Liquidation price band: 3%");
-
         vm.stopBroadcast();
-
-        console.log("\n========================================");
-        console.log("H100-PERP deployment complete");
-        console.log("========================================");
-        console.log("H100 baseAsset:  ", H100_DUMMY_BASE);
-        console.log("H100 adapter:    ", address(h100Adapter));
-        console.log("H100-PERP vAMM:  ", address(h100Vamm));
-        console.log("========================================");
-        console.log("NEXT: reveal oracle price with cast send:");
-        console.log("  updatePrices(bytes32,uint256,bytes32)");
-        console.log("  assetId:", vm.toString(H100_ASSET_ID));
-        console.log("  price:  3000000000000000000");
-        console.log("  nonce: ", vm.toString(SEED_NONCE));
-        console.log("========================================\n");
+        console.log("H100-PERP revealed, listed, and risk params set.");
     }
 }

@@ -44,7 +44,7 @@ contract AuditFixesPart2Round33_30fTest is BaseTest {
     function _commit(address who, uint256 price) internal returns (bytes32 nonce) {
         nonce = keccak256(abi.encode("nonce", ++nonceSeq));
         vm.prank(who);
-        cu.commitPrice(ASSET, keccak256(abi.encodePacked(price, nonce)));
+        cu.commitPrice(ASSET, keccak256(abi.encodePacked(price, nonce)), block.timestamp);
     }
 
     function _reveal(address who, uint256 price) internal {
@@ -139,7 +139,7 @@ contract AuditFixesPart2Round33_30fTest is BaseTest {
                 cu.updatePrices(ASSET, p0, hostileNonce);
                 vm.prank(pub);
                 vm.expectRevert(CuOracle.PublisherIsSuspended.selector);
-                cu.commitPrice(ASSET, keccak256(abi.encodePacked(p0, bytes32(uint256(7)))));
+                cu.commitPrice(ASSET, keccak256(abi.encodePacked(p0, bytes32(uint256(7)))), block.timestamp);
                 // and it cannot lift its own suspension
                 vm.prank(pub);
                 vm.expectRevert(CuOracle.NotAnchorPublisherInWindow.selector);
@@ -164,7 +164,7 @@ contract AuditFixesPart2Round33_30fTest is BaseTest {
             assertEq(adapter.getPrice(), real);
             vm.prank(pub);
             vm.expectRevert(CuOracle.PublisherIsSuspended.selector);
-            cu.commitPrice(ASSET, keccak256("x"));
+            cu.commitPrice(ASSET, keccak256("x"), block.timestamp);
         }
     }
 
@@ -199,7 +199,7 @@ contract AuditFixesPart2Round33_30fTest is BaseTest {
         _reveal(ms, INITIAL_ETH_PRICE);
         vm.prank(pub);
         vm.expectRevert(CuOracle.PublisherIsSuspended.selector);
-        cu.commitPrice(ASSET, keccak256("x"));
+        cu.commitPrice(ASSET, keccak256("x"), block.timestamp);
 
         // the window ends with the acceptance: normal role management resumes, the suspension is gone
         vm.prank(newOwner);

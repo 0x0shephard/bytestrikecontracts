@@ -2,7 +2,13 @@
 pragma solidity 0.8.28;
 
 import {console} from "forge-std/console.sol";
-import {CutoverBase, ICutoverIndexPublisher, ICutoverPendingOwner} from "./CutoverBase.sol";
+import {
+    CutoverBase,
+    ICutoverAdminHandover,
+    ICutoverIndexPublisher,
+    ICutoverLiquidators,
+    ICutoverPendingOwner
+} from "./CutoverBase.sol";
 
 interface IAccessControlled {
     function DEFAULT_ADMIN_ROLE() external view returns (bytes32);
@@ -198,7 +204,11 @@ interface IClearingHouseAdmin is IOwnableDirect {
 /// publishers and parameters, vault collateral configs, collateral feeds and stale periods) and writes
 /// it to CUTOVER_SNAPSHOT (default deployments/cutover-snapshot-<chainid>.json). AcceptMultisigOwnership
 /// and VerifyProtocolKeyState require it and fail on any difference. The snapshot only proves nothing
-/// changed after the cutover; the EXPECT_* implementation pins prove what runs is the audited build.
+/// changed after the cutover; the EXPECT_* implementation pins prove the proxy implementations
+/// (ClearingHouse, vAMMs) and ClearingHouse modules run the audited build (non-proxy contracts are
+/// verified by deployment codehash separately).
+/// S-16: Operators should independently verify the handover nonces and default-admin schedules written by
+/// recordHandoverPins() against the mined cutover transaction receipts before signing AcceptMultisigOwnership.
 ///
 /// The run ends with end-state checks and reverts unless every handed-over contract (each market's
 /// vAMM, router, fund and index oracle owner included) is owned by, or pending to, its new owner and
@@ -249,6 +259,16 @@ contract MultisigKeyCutover is CutoverBase {
         _requireNonZero(c.newLiquidator, "NEW_LIQUIDATOR");
         // No incoming key may be a retiring one
         requireFreshKeys(c);
+        if (ICutoverLiquidators(c.clearingHouse).allowlistEnforced()) {
+            require(c.allowlistManager != address(0), "ALLOWLIST_MANAGER required while allowlistEnforced");
+        }
+        if (c.oldLiquidator == address(0) && c.oldLiquidators.length == 0) {
+            console.log(
+                "WARNING: OLD_LIQUIDATOR and OLD_LIQUIDATORS are empty; pre-upgrade liquidators not in roster will not be checked."
+            );
+        }
+        _requireNoPendingAdminDelay(c.registry, "MarketRegistry");
+        _requireNoPendingAdminDelay(c.vault, "CollateralVault");
 
         console.log("Multisig key cutover");
         console.log("old admin:", c.oldAdmin);
@@ -259,6 +279,8 @@ contract MultisigKeyCutover is CutoverBase {
         console.log("oracle publisher:", c.oraclePublisher);
         console.log("oracle anchor publisher:", c.anchorPublisher);
         console.log("treasury multisig:", c.treasury);
+        console.log("MarketRegistry defaultAdminDelay:", ICutoverAdminHandover(c.registry).defaultAdminDelay());
+        console.log("CollateralVault defaultAdminDelay:", ICutoverAdminHandover(c.vault).defaultAdminDelay());
 
         Targets memory t = cutoverTargets(c);
         requireConsistent(c, t);
@@ -288,8 +310,10 @@ contract MultisigKeyCutover is CutoverBase {
             _cutoverCuOracle(t.cuOracles[i], c.oracleAdmin, c.oraclePublisher, retiring);
         }
         for (uint256 i = 0; i < t.oracles.length; i++) {
-            _handOverIndexPublisher(t.oracles[i], c.oraclePublisher);
-            _transferDirectOwner("Index oracle pending owner", t.oracles[i], c.oracleAdmin);
+            if (!_ownedOrPending(t.oracles[i], c.oracleAdmin)) {
+                _handOverIndexPublisher(t.oracles[i], c.oraclePublisher);
+                _transferDirectOwner("Index oracle pending owner", t.oracles[i], c.oracleAdmin);
+            }
         }
         if (c.transferCollateralOracle) {
             _transferDirectOwner("Collateral Oracle", c.collateralOracle, c.oracleAdmin);
@@ -401,20 +425,31 @@ contract MultisigKeyCutover is CutoverBase {
     ///      payout authorizations on every fund (the ClearingHouse keeps its own), every whitelisted
     ///      liquidator but NEW_LIQUIDATOR, an allowlist manager other than ALLOWLIST_MANAGER, and every
     ///      registry/vault role holder other than the multisigs, the old admin included.
+    ///      S-14: skips contracts already handed over to their target multisig so a partial broadcast
+    ///      can resume cleanly; end-state checks still enforce every invariant afterwards.
     function _revokeForeignGrants(Config memory c, Targets memory t) internal {
-        for (uint256 i = 0; i < t.funds.length; i++) _revokeFundGrantees(t.funds[i], c.clearingHouse);
-        _revokeLiquidators(c.clearingHouse, c.newLiquidator);
-        _revokeRetiredLiquidators(c.clearingHouse, retiredLiquidators(c));
-        if (IClearingHouseAdmin(c.clearingHouse).allowlistManager() != c.allowlistManager) {
-            IClearingHouseAdmin(c.clearingHouse).setAllowlistManager(c.allowlistManager);
+        for (uint256 i = 0; i < t.funds.length; i++) {
+            if (!_ownedOrPending(t.funds[i], c.mainAdmin)) _revokeFundGrantees(t.funds[i], c.clearingHouse);
+        }
+        if (!_ownedOrPending(c.clearingHouse, c.mainAdmin)) {
+            _revokeLiquidators(c.clearingHouse, c.newLiquidator);
+            _revokeRetiredLiquidators(c.clearingHouse, retiredLiquidators(c));
+            if (IClearingHouseAdmin(c.clearingHouse).allowlistManager() != c.allowlistManager) {
+                IClearingHouseAdmin(c.clearingHouse).setAllowlistManager(c.allowlistManager);
+            }
         }
         // The old admin's own registry/vault roles go too, in the same run that grants them to the
         // multisigs: once the default admin transfer starts nobody can revoke them until acceptance
         IMarketRegistryRoles r = IMarketRegistryRoles(c.registry);
-        _revokeRoleExtras(c.registry, r.MARKET_ADMIN_ROLE(), c.mainAdmin, c.mainAdmin);
-        _revokeRoleExtras(c.registry, r.PARAM_ADMIN_ROLE(), c.riskParamAdmin, c.riskParamAdmin);
-        _revokeRoleExtras(c.registry, r.PAUSE_GUARDIAN_ROLE(), c.pauseGuardian, c.pauseGuardian);
-        _revokeRoleExtras(c.vault, ICollateralVaultRoles(c.vault).VAULT_ADMIN_ROLE(), c.mainAdmin, c.mainAdmin);
+        if (!_holdsOrPendingDefaultAdmin(r, c.mainAdmin)) {
+            _revokeRoleExtras(c.registry, r.MARKET_ADMIN_ROLE(), c.mainAdmin, c.mainAdmin);
+            _revokeRoleExtras(c.registry, r.PARAM_ADMIN_ROLE(), c.riskParamAdmin, c.riskParamAdmin);
+            _revokeRoleExtras(c.registry, r.PAUSE_GUARDIAN_ROLE(), c.pauseGuardian, c.pauseGuardian);
+        }
+        ICollateralVaultRoles v = ICollateralVaultRoles(c.vault);
+        if (!_holdsOrPendingDefaultAdmin(v, c.mainAdmin)) {
+            _revokeRoleExtras(c.vault, v.VAULT_ADMIN_ROLE(), c.mainAdmin, c.mainAdmin);
+        }
     }
 
     function _requireNoForeignGrants(Config memory c, Targets memory t) internal view {
@@ -437,6 +472,7 @@ contract MultisigKeyCutover is CutoverBase {
         address pauseGuardian
     ) internal {
         IMarketRegistryRoles r = IMarketRegistryRoles(registry);
+        if (_holdsOrPendingDefaultAdmin(r, mainAdmin)) return;
         bytes32 marketAdmin = r.MARKET_ADMIN_ROLE();
         bytes32 paramAdmin = r.PARAM_ADMIN_ROLE();
         bytes32 pauseRole = r.PAUSE_GUARDIAN_ROLE();
@@ -451,6 +487,7 @@ contract MultisigKeyCutover is CutoverBase {
 
     function _cutoverCollateralVault(address vault, address mainAdmin) internal {
         ICollateralVaultRoles v = ICollateralVaultRoles(vault);
+        if (_holdsOrPendingDefaultAdmin(v, mainAdmin)) return;
         bytes32 vaultAdmin = v.VAULT_ADMIN_ROLE();
 
         _grantRoleIfMissing(v, vaultAdmin, mainAdmin, "CollateralVault VAULT_ADMIN_ROLE");
@@ -478,6 +515,7 @@ contract MultisigKeyCutover is CutoverBase {
         address oldLiquidator,
         address newLiquidator
     ) internal {
+        if (_ownedOrPending(clearingHouse, mainAdmin)) return;
         if (newLiquidator != address(0)) {
             IClearingHouseAdmin(clearingHouse).setWhitelistedLiquidator(newLiquidator, true);
             console.log("ClearingHouse new liquidator whitelisted:", newLiquidator);
@@ -490,6 +528,7 @@ contract MultisigKeyCutover is CutoverBase {
     }
 
     function _cutoverFeeRouter(address feeRouter, address mainAdmin, address treasury) internal {
+        if (_ownedOrPending(feeRouter, mainAdmin)) return;
         IFeeRouterAdmin router = IFeeRouterAdmin(feeRouter);
         if (router.treasuryAdmin() != treasury) {
             router.setTreasuryAdmin(treasury);
@@ -503,6 +542,7 @@ contract MultisigKeyCutover is CutoverBase {
     ///      keeps no publishing right on it once its transfer is accepted (an owner may publish only
     ///      while its levers are live, and ORACLE_PUBLISHER is never a retiring key)
     function _handOverIndexPublisher(address oracle, address oraclePublisher) internal {
+        if (_ownedOrPending(oracle, oraclePublisher)) return;
         try ICutoverIndexPublisher(oracle).publisher() returns (address current) {
             if (current != oraclePublisher) {
                 ICutoverIndexPublisher(oracle).setPublisher(oraclePublisher);
@@ -531,6 +571,7 @@ contract MultisigKeyCutover is CutoverBase {
         address oraclePublisher,
         address[] memory retiringPublishers
     ) internal {
+        if (_ownedOrPending(cuOracle, oracleAdmin)) return;
         ICuOracleAdmin oracle = ICuOracleAdmin(cuOracle);
         if (!oracle.allowedRoles(oraclePublisher)) {
             oracle.grantRole(oraclePublisher);
@@ -602,6 +643,7 @@ contract MultisigKeyCutover is CutoverBase {
     }
 
     function _transferDirectOwner(string memory label, address target, address newOwner) internal {
+        if (_ownedOrPending(target, newOwner)) return;
         IOwnableDirect ownable = IOwnableDirect(target);
         if (ownable.owner() != newOwner) {
             ownable.transferOwnership(newOwner);

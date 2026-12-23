@@ -137,7 +137,7 @@ contract AuditFixesPart2Review45bTest is BaseTest {
         CuOracle cu = new CuOracle(address(this), 1);
         cu.registerAsset(keccak256("H100"));
         uint256 updated = vm.getBlockTimestamp();
-        cu.commitPrice(keccak256("H100"), keccak256(abi.encodePacked(uint256(4e18), bytes32(uint256(1)))));
+        cu.commitPrice(keccak256("H100"), keccak256(abi.encodePacked(uint256(4e18), bytes32(uint256(1)))), block.timestamp);
         vm.warp(updated + 1);
         cu.updatePrices(keccak256("H100"), 4e18, bytes32(uint256(1)));
         CuOracleAdapter adapter = new CuOracleAdapter(address(cu), keccak256("H100"), 1 hours);

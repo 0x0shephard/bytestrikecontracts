@@ -24,6 +24,19 @@ interface IOracleLiveTime {
         returns (uint256);
 }
 
+/// @notice Optional batch extension of IOracleLiveTime evaluating multiple non-overlapping intervals
+///         under explicit price-round and uptime-round read budgets.
+interface IOracleLiveTimeBatch {
+    function priceLiveSecondsBatch(
+        string calldata symbol,
+        uint256[] calldata starts,
+        uint256[] calldata ends,
+        uint256 cap,
+        uint256 maxPriceReads,
+        uint256 maxUptimeReads
+    ) external view returns (uint256[] memory lives, bool exhausted);
+}
+
 /// @notice Index oracle extension a market's index oracle must implement (MarketRegistry refuses any
 ///         other): every price it published, oldest first. Funding prices each stretch since its last
 ///         accrual at the index that was current in it and leaves out every stretch in which the index

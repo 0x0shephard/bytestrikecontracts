@@ -221,7 +221,7 @@ contract DeployBytestrike_BattleChain is BCScript {
         }));
         console.log("CollateralVault wired and USDC registered");
 
-        // ===== 12. Register CU-PERP market =====
+        // ===== 12. Wire vAMM & MarketRegistry (list CU-PERP after revealing CuOracle price; L-14) =====
         // registry is address(0) after initialize; addMarket requires the vAMM to name the registry,
         // which also lets it call pauseSwaps and setOracle.
         vamm.setRegistry(address(marketRegistry));
@@ -229,30 +229,9 @@ contract DeployBytestrike_BattleChain is BCScript {
         marketRegistry.setClearingHouse(address(clearingHouse));
         console.log("vAMM registry set to MarketRegistry");
         IndexWiring.requireListable(address(cuAdapter), address(marketRegistry));
-        marketRegistry.addMarket(IMarketRegistry.AddMarketConfig({
-            marketId: CU_PERP,
-            vamm: address(vamm),
-            oracle: address(cuAdapter),
-            baseAsset: address(cuToken),
-            quoteToken: address(usdc),
-            baseUnit: 1e18,
-            feeBps: FEE_BPS,
-            feeRouter: address(feeRouter),
-            insuranceFund: address(insuranceFund)
-        }));
-        console.log("CU-PERP market registered");
-
-        // ===== 13. Set risk parameters =====
-        clearingHouse.setRiskParams(
-            CU_PERP,
-            IMR_BPS,
-            MMR_BPS,
-            LIQ_PENALTY_BPS,
-            LIQ_PENALTY_CAP,
-            0,  // maxPositionSize: unlimited
-            0   // minPositionSize: none
-        );
-        console.log("Risk params set");
+        // MarketRegistry.addMarket requires a live revealed index price within 5% of initial mark (L-14).
+        // Commit + reveal CU_ASSET_ID on CuOracle first, then call addMarket + setRiskParams.
+        console.log("NOTE: Reveal CU_ASSET_ID price on CuOracle, then list CU-PERP in MarketRegistry and call setRiskParams.");
 
         // ===== 14. Grant MarketRegistry sub-roles to deployer =====
         // PARAM_ADMIN_ROLE is required by setMarketParams (onlyRole — DEFAULT_ADMIN alone is not enough).
@@ -263,11 +242,13 @@ contract DeployBytestrike_BattleChain is BCScript {
         marketRegistry.grantRole(marketRegistry.MARKET_ADMIN_ROLE(), deployer);
         console.log("MarketRegistry roles granted to deployer");
 
-        // ===== 16. Whitelist liquidator (must not be ClearingHouse owner; CL-62) =====
+        // ===== 16. Whitelist liquidator (must not be ClearingHouse owner; CL-62 / S-4) =====
         address liqBot = vm.envOr("LIQUIDATOR_ADDRESS", address(0));
         if (liqBot != address(0) && liqBot != deployer) {
             clearingHouse.setWhitelistedLiquidator(liqBot, true);
             console.log("Liquidator whitelisted:", liqBot);
+        } else {
+            console.log("WARNING: LIQUIDATOR_ADDRESS unset or equals deployer; no liquidator is whitelisted!");
         }
 
         // ===== 17. Safe Harbor agreement =====

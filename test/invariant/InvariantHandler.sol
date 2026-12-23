@@ -1264,7 +1264,7 @@ contract InvariantHandler is Test {
         vm.roll(vm.getBlockNumber() + 1);
         bytes32 nonce = keccak256(abi.encode(m, next, ++nonceCtr));
         vm.prank(signer);
-        try cu.commitPrice(assets[m], keccak256(abi.encodePacked(next, nonce))) {
+        try cu.commitPrice(assets[m], keccak256(abi.encodePacked(next, nonce)), block.timestamp) {
             vm.warp(vm.getBlockTimestamp() + 1);
             vm.prank(signer);
             try cu.updatePrices(assets[m], next, nonce) {

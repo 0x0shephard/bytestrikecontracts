@@ -56,7 +56,7 @@ contract AuditFixesPart2Round33_30cTest is BaseTest {
     function _commit(address who, uint256 price) internal returns (bytes32 nonce) {
         nonce = keccak256(abi.encode("nonce", ++nonceSeq));
         vm.prank(who);
-        cu.commitPrice(ASSET, keccak256(abi.encodePacked(price, nonce)));
+        cu.commitPrice(ASSET, keccak256(abi.encodePacked(price, nonce)), block.timestamp);
     }
 
     function _reveal(address who, uint256 price) internal {
@@ -105,7 +105,7 @@ contract AuditFixesPart2Round33_30cTest is BaseTest {
         // (from its own commit slot, beside the publisher's pending commitment)...
         vm.prank(admin);
         vm.expectRevert(CuOracle.OnlyAllowedRole.selector);
-        cu.commitPrice(ASSET, keccak256("owner"));
+        cu.commitPrice(ASSET, keccak256("owner"), block.timestamp);
         nonce = _commit(ms, newPrice);
         vm.warp(vm.getBlockTimestamp() + 1);
         vm.prank(ms);
@@ -280,7 +280,7 @@ contract AuditFixesPart2Round33_30cTest is BaseTest {
         _commit(ms, 1990 * PRICE_PRECISION);
         vm.warp(vm.getBlockTimestamp() + 1);
         vm.prank(pub);
-        cu.commitPrice(ASSET, keccak256("publisher"));
+        cu.commitPrice(ASSET, keccak256("publisher"), block.timestamp);
         assertEq(cu.commitOwners(ASSET), pub);
     }
 }
@@ -305,7 +305,7 @@ contract AuditFixesPart2Round33_30cScriptsTest is CutoverFixture {
         bytes32 nonce = keccak256(abi.encode("n", ++nonceSeq));
         vm.warp(vm.getBlockTimestamp() + 2);
         vm.prank(who);
-        o.commitPrice(asset, keccak256(abi.encodePacked(price, nonce)));
+        o.commitPrice(asset, keccak256(abi.encodePacked(price, nonce)), block.timestamp);
         vm.warp(vm.getBlockTimestamp() + 1);
         vm.prank(who);
         o.updatePrices(asset, price, nonce);
@@ -336,13 +336,13 @@ contract AuditFixesPart2Round33_30cScriptsTest is CutoverFixture {
         // publisher cannot jump it but steps both oracles there and the publisher keeps publishing
         vm.warp(vm.getBlockTimestamp() + 1);
         vm.prank(publisher);
-        cuOracle.commitPrice(B200_ASSET, keccak256(abi.encodePacked(uint256(6e18), bytes32(uint256(7)))));
+        cuOracle.commitPrice(B200_ASSET, keccak256(abi.encodePacked(uint256(6e18), bytes32(uint256(7)))), block.timestamp);
         vm.warp(vm.getBlockTimestamp() + 1);
         vm.prank(publisher);
         vm.expectRevert(abi.encodeWithSelector(CuOracle.PriceMoveTooLarge.selector, 5e18, 6e18));
         cuOracle.updatePrices(B200_ASSET, 6e18, bytes32(uint256(7)));
         vm.prank(anchorMs);
-        cuOracle.commitPrice(B200_ASSET, keccak256(abi.encodePacked(uint256(6e18), bytes32(uint256(8)))));
+        cuOracle.commitPrice(B200_ASSET, keccak256(abi.encodePacked(uint256(6e18), bytes32(uint256(8)))), block.timestamp);
         vm.warp(vm.getBlockTimestamp() + 1);
         vm.prank(anchorMs);
         vm.expectRevert(abi.encodeWithSelector(CuOracle.PriceMoveTooLarge.selector, 5e18, 6e18));

@@ -49,7 +49,7 @@ contract AuditFixesPart2Round33_30dTest is BaseTest {
     function _commit(address who, uint256 price) internal returns (bytes32 nonce) {
         nonce = keccak256(abi.encode("nonce", ++nonceSeq));
         vm.prank(who);
-        cu.commitPrice(ASSET, keccak256(abi.encodePacked(price, nonce)));
+        cu.commitPrice(ASSET, keccak256(abi.encodePacked(price, nonce)), block.timestamp);
     }
 
     function _reveal(address who, uint256 price) internal {
@@ -371,7 +371,7 @@ contract AuditFixesPart2Round33_30dScriptTest is CutoverFixture {
             if (vm.getBlockTimestamp() + 1 < earliest) vm.warp(earliest - 1);
             bytes32 nonce = keccak256(abi.encode("n", ++n));
             vm.prank(anchorMs);
-            cuOracle.commitPrice(B200_ASSET, keccak256(abi.encodePacked(next, nonce)));
+            cuOracle.commitPrice(B200_ASSET, keccak256(abi.encodePacked(next, nonce)), block.timestamp);
             vm.warp(vm.getBlockTimestamp() + 1);
             vm.prank(anchorMs);
             cuOracle.updatePrices(B200_ASSET, next, nonce);

@@ -699,7 +699,7 @@ contract AuditFixesPart2Round15_45IndexTest is Round15FundingClockBase {
         bytes32 nonce = bytes32(++nonceCounter);
         vm.warp(commitAt);
         vm.prank(admin);
-        cuOracle.commitPrice(ASSET, keccak256(abi.encodePacked(INDEX, nonce)));
+        cuOracle.commitPrice(ASSET, keccak256(abi.encodePacked(INDEX, nonce)), block.timestamp);
         vm.warp(revealAt);
         vm.prank(admin);
         cuOracle.updatePrices(ASSET, INDEX, nonce);

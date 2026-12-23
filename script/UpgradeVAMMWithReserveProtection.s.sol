@@ -51,18 +51,28 @@ contract UpgradeVAMMWithReserveProtection is Script {
         proxy.upgradeToAndCall(address(newImpl), abi.encodeCall(vAMM.requireIndexHistory, ()));
         console.log("Proxy upgraded successfully!");
 
-        // Reset reserves to rescue from depleted state
-        console.log("");
-        console.log("Resetting reserves to rescue vAMM...");
-        uint256 indexPriceX18 = IOracle(proxy.oracle()).getPrice();
-        console.log("  New Price (index):", indexPriceX18);
-        console.log("  New Base Reserve:", NEW_BASE_RESERVE / 1e18, "GPU-HRS");
-        uint256 newQuoteReserve = (NEW_BASE_RESERVE * indexPriceX18) / 1e18;
-        console.log("  New Quote Reserve:", newQuoteReserve / 1e18, "USDC");
+        // S-20: enforce vAMM zero-fee invariant after upgrade
+        if (proxy.feeBps() != 0) {
+            proxy.setParams(0, proxy.frMaxBpsPerHour(), proxy.kFundingX18());
+            console.log("Cleared legacy nonzero vAMM feeBps to 0");
+        }
 
-        // resetReserves reverts while long and short open interest differ (audit finding 2).
-        proxy.resetReserves(indexPriceX18, NEW_BASE_RESERVE);
-        console.log("Reserves reset successfully!");
+        // Reset reserves to rescue from depleted state only when open interest is zero (S-19: changing
+        // depth while equal non-zero OI exists transfers PnL between counterparties).
+        console.log("");
+        if (proxy.totalLongOI() == 0 && proxy.totalShortOI() == 0) {
+            console.log("Resetting reserves to rescue vAMM...");
+            uint256 indexPriceX18 = IOracle(proxy.oracle()).getPrice();
+            console.log("  New Price (index):", indexPriceX18);
+            console.log("  New Base Reserve:", NEW_BASE_RESERVE / 1e18, "GPU-HRS");
+            uint256 newQuoteReserve = (NEW_BASE_RESERVE * indexPriceX18) / 1e18;
+            console.log("  New Quote Reserve:", newQuoteReserve / 1e18, "USDC");
+
+            proxy.resetReserves(indexPriceX18, NEW_BASE_RESERVE);
+            console.log("Reserves reset successfully!");
+        } else {
+            console.log("WARNING: Open interest is non-zero; skipping depth-changing resetReserves (close OI first).");
+        }
 
         // Set minimum reserves after the reset: a floor may take at most half of the live reserve
         // (vAMM.MAX_FLOOR_BPS, audit finding 27), which a depleted reserve would not allow.

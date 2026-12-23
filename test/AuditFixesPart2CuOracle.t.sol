@@ -29,7 +29,7 @@ contract AuditFixesPart2CuOracleTest is Test {
         ts += 2;
         vm.warp(ts);
         vm.prank(who);
-        cu.commitPrice(ASSET, keccak256(abi.encodePacked(price, nonce)));
+        cu.commitPrice(ASSET, keccak256(abi.encodePacked(price, nonce)), block.timestamp);
         ts += 1;
         vm.warp(ts);
     }
@@ -80,7 +80,7 @@ contract AuditFixesPart2CuOracleTest is Test {
 
     function _commitOnly(address who, uint256 price) internal {
         vm.prank(who);
-        cu.commitPrice(ASSET, keccak256(abi.encodePacked(price, bytes32(++nonceSeq))));
+        cu.commitPrice(ASSET, keccak256(abi.encodePacked(price, bytes32(++nonceSeq))), block.timestamp);
     }
 
     /// @notice Finding 22: a publisher renewing its own live commit cannot hold the slot past
@@ -102,7 +102,7 @@ contract AuditFixesPart2CuOracleTest is Test {
             vm.warp(ts);
             vm.prank(other);
             vm.expectRevert(CuOracle.CommitPendingFromAnotherPublisher.selector);
-            cu.commitPrice(ASSET, keccak256("x"));
+            cu.commitPrice(ASSET, keccak256("x"), block.timestamp);
             _commitOnly(publisher, 101e18);
         }
 
@@ -143,7 +143,7 @@ contract AuditFixesPart2CuOracleTest is Test {
         vm.warp(ts);
         bytes32 nonce = bytes32(++nonceSeq);
         vm.prank(publisher);
-        cu.commitPrice(ASSET, keccak256(abi.encodePacked(uint256(101e18), nonce)));
+        cu.commitPrice(ASSET, keccak256(abi.encodePacked(uint256(101e18), nonce)), block.timestamp);
         ts += 1;
         vm.warp(ts);
         vm.prank(publisher);

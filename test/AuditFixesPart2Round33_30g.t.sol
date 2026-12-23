@@ -44,7 +44,7 @@ contract AuditFixesPart2Round33_30gTest is BaseTest {
     function _commit(address who, uint256 price) internal returns (bytes32 nonce) {
         nonce = keccak256(abi.encode("nonce", ++nonceSeq));
         vm.prank(who);
-        cu.commitPrice(ASSET, keccak256(abi.encodePacked(price, nonce)));
+        cu.commitPrice(ASSET, keccak256(abi.encodePacked(price, nonce)), block.timestamp);
     }
 
     function _reveal(address who, uint256 price) internal {
@@ -72,7 +72,7 @@ contract AuditFixesPart2Round33_30gTest is BaseTest {
     function _tryCommit(address who, uint256 price) internal returns (bool ok, bytes32 nonce) {
         nonce = keccak256(abi.encode("nonce", ++nonceSeq));
         vm.prank(who);
-        try cu.commitPrice(ASSET, keccak256(abi.encodePacked(price, nonce))) {
+        try cu.commitPrice(ASSET, keccak256(abi.encodePacked(price, nonce)), block.timestamp) {
             ok = true;
         } catch {}
     }
@@ -141,7 +141,7 @@ contract AuditFixesPart2Round33_30gTest is BaseTest {
         assertTrue(cu.publisherSuspended(pub, ASSET));
         vm.prank(pub);
         vm.expectRevert(CuOracle.PublisherIsSuspended.selector);
-        cu.commitPrice(ASSET, keccak256("x"));
+        cu.commitPrice(ASSET, keccak256("x"), block.timestamp);
 
         vm.warp(c + cu.handoverPriceBound() - 1);
         assertTrue(cu.publisherSuspended(pub, ASSET));

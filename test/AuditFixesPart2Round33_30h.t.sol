@@ -52,7 +52,7 @@ contract AuditFixesPart2Round33_30hTest is BaseTest {
     function _commit(address who, uint256 price) internal returns (bytes32 nonce) {
         nonce = keccak256(abi.encode("nonce", ++nonceSeq));
         vm.prank(who);
-        cu.commitPrice(ASSET, keccak256(abi.encodePacked(price, nonce)));
+        cu.commitPrice(ASSET, keccak256(abi.encodePacked(price, nonce)), block.timestamp);
     }
 
     function _commitReveal(address who, uint256 price) internal {
@@ -198,7 +198,7 @@ contract AuditFixesPart2Round33_30hTest is BaseTest {
         _commit(admin, INITIAL_ETH_PRICE);
         vm.prank(admin);
         vm.expectRevert(CuOracle.MinTimeIntervalNotMet.selector);
-        cu.commitPrice(ASSET, keccak256("again"));
+        cu.commitPrice(ASSET, keccak256("again"), block.timestamp);
 
         vm.warp(vm.getBlockTimestamp() + 2 hours);
         _openWindow();

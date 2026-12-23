@@ -6,7 +6,7 @@ import {console} from "forge-std/console.sol";
 import {ChainGuard} from "./ChainGuard.sol";
 
 interface ICuOracle {
-    function updatePrices(bytes32 assetId, uint256 price, uint256 nonce) external;
+    function updatePrices(bytes32 assetId, uint256 price, bytes32 nonce) external;
     function getPrice(string memory symbol) external view returns (uint256);
 }
 
@@ -22,11 +22,12 @@ contract RevealCuOracleETH is Script {
 
     // Must match commit values
     uint256 constant ETH_PRICE = 3_790_000_000_000_000_000; // 3.79e18
-    uint256 constant NONCE = 12345;
 
     function run() external {
         ChainGuard.requireChain(ChainGuard.SEPOLIA);
         address deployer = msg.sender;
+        bytes32 nonce = vm.envBytes32("ETH_PRICE_NONCE");
+        require(nonce != bytes32(0), "ETH_PRICE_NONCE=0");
 
         console.log("=========================================");
         console.log("  REVEAL ETH PRICE IN CUORACLE");
@@ -36,14 +37,13 @@ contract RevealCuOracleETH is Script {
         console.log("CuOracle:", CU_ORACLE);
         console.log("ETH Asset ID:", vm.toString(ETH_ASSET_ID));
         console.log("ETH Price: $3.79");
-        console.log("Nonce:", NONCE);
         console.log("");
 
         ChainGuard.requireChain(ChainGuard.SEPOLIA);
         vm.startBroadcast();
 
         console.log("Revealing price...");
-        ICuOracle(CU_ORACLE).updatePrices(ETH_ASSET_ID, ETH_PRICE, NONCE);
+        ICuOracle(CU_ORACLE).updatePrices(ETH_ASSET_ID, ETH_PRICE, nonce);
         console.log("Price revealed!");
 
         vm.stopBroadcast();

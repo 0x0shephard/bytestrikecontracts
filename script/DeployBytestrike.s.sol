@@ -184,7 +184,7 @@ contract DeployBytestrike is Script, DeployConfig {
         console.log("\n IMPORTANT POST-DEPLOYMENT STEPS:");
         console.log("1. Register collateral tokens in CollateralVault");
         console.log("2. Set risk params on the ClearingHouse and add markets to MarketRegistry");
-        console.log("3. Whitelist liquidation keepers on the ClearingHouse");
+        console.log("3. WARNING: No liquidator is whitelisted yet; call setWhitelistedLiquidator or run MultisigKeyCutover");
         console.log("4. Hand admin authority to the multisigs (MultisigKeyCutover)");
         console.log("========================================\n");
 

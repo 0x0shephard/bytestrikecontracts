@@ -49,7 +49,7 @@ contract AuditFixesPart2Round33_30eTest is BaseTest {
     function _commit(address who, uint256 price) internal returns (bytes32 nonce) {
         nonce = keccak256(abi.encode("nonce", ++nonceSeq));
         vm.prank(who);
-        cu.commitPrice(ASSET, keccak256(abi.encodePacked(price, nonce)));
+        cu.commitPrice(ASSET, keccak256(abi.encodePacked(price, nonce)), block.timestamp);
     }
 
     function _revealCommitted(address who, uint256 price, bytes32 nonce) internal {
@@ -134,7 +134,7 @@ contract AuditFixesPart2Round33_30eTest is BaseTest {
                 if (i == 0) {
                     uint256 deeper = lowest - 1;
                     vm.prank(second);
-                    cu.commitPrice(ASSET, keccak256(abi.encodePacked(deeper, bytes32(uint256(7)))));
+                    cu.commitPrice(ASSET, keccak256(abi.encodePacked(deeper, bytes32(uint256(7)))), block.timestamp);
                     vm.warp(vm.getBlockTimestamp() + 1);
                     vm.prank(second);
                     vm.expectRevert(abi.encodeWithSelector(CuOracle.PriceMoveTooLarge.selector, real, deeper));
@@ -261,7 +261,7 @@ contract AuditFixesPart2Round33_30eTest is BaseTest {
         vm.warp(vm.getBlockTimestamp() + cu.HANDOVER_ANCHOR_STEP_INTERVAL());
         vm.prank(admin);
         vm.expectRevert(CuOracle.OnlyAllowedRole.selector);
-        cu.commitPrice(ASSET, keccak256("owner"));
+        cu.commitPrice(ASSET, keccak256("owner"), block.timestamp);
 
         // the anchor publisher, though also a publisher, only uses its own slot in the window: it
         // cannot reveal or replace the publisher's commitment, and its commitment does not block it

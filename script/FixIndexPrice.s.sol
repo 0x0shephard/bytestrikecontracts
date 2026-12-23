@@ -8,8 +8,8 @@ import {ChainGuard} from "./ChainGuard.sol";
 import {IndexWiring} from "./IndexWiring.sol";
 
 interface ICuOracle {
-    function updatePrices(bytes32 assetId, uint256 price, uint256 nonce) external;
-    function commitPrice(bytes32 assetId, bytes32 commitHash) external;
+    function updatePrices(bytes32 assetId, uint256 price, bytes32 nonce) external;
+    function commitPrice(bytes32 assetId, bytes32 commitHash, uint256 deadline) external;
     function latestPrices(bytes32 assetId) external view returns (uint256 price, uint256 lastUpdatedAt);
     function registerAsset(bytes32 assetId) external;
     function supportedAssets(bytes32 assetId) external view returns (bool);
@@ -31,11 +31,12 @@ contract FixIndexPrice is Script {
 
     bytes32 constant ETH_ASSET_ID = keccak256("ETH");
     uint256 constant ETH_PRICE = 3_790_000_000_000_000_000; // $3.79
-    uint256 constant NONCE = 99999;
 
     function run() external {
         ChainGuard.requireChain(ChainGuard.SEPOLIA);
         address deployer = msg.sender;
+        bytes32 nonce = vm.envBytes32("ETH_PRICE_NONCE");
+        require(nonce != bytes32(0), "ETH_PRICE_NONCE=0");
 
         console.log("=========================================");
         console.log("  FIX INDEX PRICE");
@@ -59,8 +60,8 @@ contract FixIndexPrice is Script {
         // Step 2: Commit price to CuOracle
         console.log("");
         console.log("Step 2: Committing ETH price to CuOracle...");
-        bytes32 commitHash = keccak256(abi.encodePacked(ETH_PRICE, NONCE));
-        try ICuOracle(CU_ORACLE).commitPrice(ETH_ASSET_ID, commitHash) {
+        bytes32 commitHash = keccak256(abi.encodePacked(ETH_PRICE, nonce));
+        try ICuOracle(CU_ORACLE).commitPrice(ETH_ASSET_ID, commitHash, block.timestamp + 15 minutes) {
             console.log("  Committed!");
         } catch Error(string memory reason) {
             console.log("  Commit failed:", reason);
@@ -78,7 +79,7 @@ contract FixIndexPrice is Script {
         // Step 2: Reveal price
         console.log("");
         console.log("Step 2: Revealing ETH price...");
-        try ICuOracle(CU_ORACLE).updatePrices(ETH_ASSET_ID, ETH_PRICE, NONCE) {
+        try ICuOracle(CU_ORACLE).updatePrices(ETH_ASSET_ID, ETH_PRICE, nonce) {
             console.log("  Price revealed!");
         } catch Error(string memory reason) {
             console.log("  Reveal failed:", reason);

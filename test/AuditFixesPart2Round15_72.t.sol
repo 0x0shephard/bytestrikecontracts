@@ -31,7 +31,7 @@ contract AuditFixesPart2Round15_72Test is BaseTest {
         cu = new CuOracle(admin, 1);
         cu.registerAsset(ASSET);
         bytes32 nonce = bytes32(uint256(1));
-        cu.commitPrice(ASSET, keccak256(abi.encodePacked(PRICE, nonce)));
+        cu.commitPrice(ASSET, keccak256(abi.encodePacked(PRICE, nonce)), block.timestamp);
         vm.warp(vm.getBlockTimestamp() + 1);
         cu.updatePrices(ASSET, PRICE, nonce);
         cu.updateMinTimeInterval(INTERVAL);
@@ -52,7 +52,7 @@ contract AuditFixesPart2Round15_72Test is BaseTest {
     function _commit(uint256 n) internal returns (bytes32 nonce) {
         nonce = bytes32(n);
         vm.prank(admin);
-        cuOracle.commitPrice(ASSET, keccak256(abi.encodePacked(PRICE, nonce)));
+        cuOracle.commitPrice(ASSET, keccak256(abi.encodePacked(PRICE, nonce)), block.timestamp);
     }
 
     /// @notice The reviewer's case: a one hour interval, an eleven hour reveal delay and a twelve hour

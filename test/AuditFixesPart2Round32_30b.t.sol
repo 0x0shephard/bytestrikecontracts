@@ -66,7 +66,7 @@ contract AuditFixesPart2Round32_30bTest is CutoverFixture {
         vm.expectRevert(PENDING);
         cuOracle2.revokeRole(publisher);
         vm.expectRevert(abi.encodeWithSignature("OnlyAllowedRole()"));
-        cuOracle.commitPrice(B200_ASSET, keccak256("x"));
+        cuOracle.commitPrice(B200_ASSET, keccak256("x"), block.timestamp);
         // the index oracles publish through ORACLE_PUBLISHER now; the old key cannot
         vm.expectRevert(abi.encodeWithSignature("NotPublisher()"));
         multiOracle.updatePrice(H100_ASSET, 5e18, block.timestamp);
@@ -89,7 +89,7 @@ contract AuditFixesPart2Round32_30bTest is CutoverFixture {
 
         // the publisher handed over keeps its rights through the window
         vm.prank(publisher);
-        cuOracle.commitPrice(B200_ASSET, keccak256("publisher"));
+        cuOracle.commitPrice(B200_ASSET, keccak256("publisher"), block.timestamp);
 
         // what the multisigs accept is what the cutover handed over, and the scripts check it
         _multisigsAcceptByHand();
@@ -101,7 +101,7 @@ contract AuditFixesPart2Round32_30bTest is CutoverFixture {
     function test_RetiringOwnerCommitLosesItsRights() public {
         bytes32 nonce = keccak256("owner");
         vm.prank(deployer);
-        cuOracle.commitPrice(B200_ASSET, keccak256(abi.encodePacked(uint256(9e18), nonce)));
+        cuOracle.commitPrice(B200_ASSET, keccak256(abi.encodePacked(uint256(9e18), nonce)), block.timestamp);
         vm.prank(deployer);
         cuOracle.grantRole(publisher);
         _keep(cutover.execute(_config()));
@@ -110,7 +110,7 @@ contract AuditFixesPart2Round32_30bTest is CutoverFixture {
         vm.expectRevert(abi.encodeWithSignature("OnlyAllowedRole()"));
         cuOracle.updatePrices(B200_ASSET, 9e18, nonce);
         vm.prank(publisher);
-        cuOracle.commitPrice(B200_ASSET, keccak256("publisher"));
+        cuOracle.commitPrice(B200_ASSET, keccak256("publisher"), block.timestamp);
     }
 
     /// @notice Cancelling at day 7 still imposes a full cancel-anchored 7-day cooldown before levers reopen,

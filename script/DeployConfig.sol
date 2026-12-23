@@ -91,9 +91,10 @@ contract DeployConfig is Script {
                 usdcUsd: 0xA2F78ab2355fe2f984D808B5CeE7FD0A93D5270E, // USDC/USD
                 btcUsd: 0x1b44F3514812d835EB1BDB0acB33d3fA3351Ee43,  // BTC/USD
                 sequencerUptimeFeed: address(0), // No sequencer on Sepolia (L1)
-                ethStalePeriod: 3600,
-                usdcStalePeriod: 3600,
-                btcStalePeriod: 3600
+                // Sepolia Chainlink feeds use 24h heartbeats; 25h (90_000s) avoids false staleness
+                ethStalePeriod: 90_000,
+                usdcStalePeriod: 90_000,
+                btcStalePeriod: 90_000
             }),
             deployer: address(0), // Set by msg.sender in deployment
             treasuryAdmin: address(0), // Set by msg.sender initially

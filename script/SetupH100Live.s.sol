@@ -5,6 +5,7 @@ import {Script} from "forge-std/Script.sol";
 import {console} from "forge-std/console.sol";
 import {MockERC20} from "./MockERC20.sol";
 import {MockOracle} from "../test/mocks/MockOracle.sol";
+import {CuOracle} from "../src/Oracle/CuOracle.sol";
 import {CuOracleAdapter} from "../src/Oracle/CuOracleAdapter.sol";
 import {MarketRegistry} from "../src/MarketRegistry.sol";
 import {CollateralVault} from "../src/CollateralVault.sol";
@@ -144,6 +145,10 @@ contract SetupH100Live is Script {
         console.log("H100-PERP-LIVE vAMM deployed:", address(h100Vamm));
 
         // ── 8. Wire vAMM to registry (addMarket requires it) and register H100-PERP-LIVE ──
+        require(
+            CuOracle(address(CuOracleAdapter(H100_ADAPTER).cuOracle())).maxPriceMoveBps() <= LIQ_PENALTY_BPS,
+            "CuOracle maxPriceMoveBps exceeds LIQ_PENALTY_BPS"
+        );
         h100Vamm.setRegistry(REGISTRY);
         console.log("vAMM registry wired");
         IndexWiring.requireListable(H100_ADAPTER, REGISTRY);

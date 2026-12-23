@@ -104,6 +104,7 @@ contract AuditFixesPart2Round33_30Test is CutoverFixture {
         vm.startPrank(mainMs);
         for (uint256 i = 0; i < main.length; i++) IOwnable2StepT(main[i]).transferOwnership(deployer);
         marketRegistry.grantRole(marketRegistry.MARKET_ADMIN_ROLE(), deployer);
+        marketRegistry.grantRole(marketRegistry.PARAM_ADMIN_ROLE(), deployer);
         marketRegistry.revokeRole(marketRegistry.MARKET_ADMIN_ROLE(), mainMs);
         marketRegistry.revokeRole(marketRegistry.PARAM_ADMIN_ROLE(), mainMs);
         vault.grantRole(vault.VAULT_ADMIN_ROLE(), deployer);
@@ -112,7 +113,7 @@ contract AuditFixesPart2Round33_30Test is CutoverFixture {
         vault.beginDefaultAdminTransfer(deployer);
         vm.stopPrank();
         _oracleMsHandsOraclesTo(deployer);
-        c.snapshot = _config().snapshot;
+        c.snapshot = cutover.stateSnapshot(c, cutover.cutoverTargets(c));
 
         _ordinaryActivity();
         assertEq(vamm2.quoteToken(), address(usdc), "bound in the window");
@@ -277,7 +278,7 @@ contract AuditFixesPart2Round33_30Test is CutoverFixture {
         }
         uint256 delay = ICuOraclePublish(o).minCommitRevealDelay();
         vm.prank(pub);
-        ICuOraclePublish(o).commitPrice(asset, keccak256(abi.encodePacked(price, NONCE)));
+        ICuOraclePublish(o).commitPrice(asset, keccak256(abi.encodePacked(price, NONCE)), block.timestamp);
         vm.warp(block.timestamp + delay);
         vm.prank(pub);
         ICuOraclePublish(o).updatePrices(asset, price, NONCE);
@@ -299,6 +300,6 @@ interface ICuOraclePublish {
     function lastCommitTimestamp(bytes32 assetId) external view returns (uint256);
     function minTimeInterval() external view returns (uint256);
     function minCommitRevealDelay() external view returns (uint256);
-    function commitPrice(bytes32 assetId, bytes32 commit) external;
+    function commitPrice(bytes32 assetId, bytes32 commit, uint256 deadline) external;
     function updatePrices(bytes32 assetId, uint256 price, bytes32 nonce) external;
 }

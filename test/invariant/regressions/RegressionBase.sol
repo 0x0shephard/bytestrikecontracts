@@ -27,7 +27,7 @@ abstract contract RegressionBase is Issue1Deploy {
         vm.roll(vm.getBlockNumber() + 1);
         bytes32 nonce = keccak256(abi.encode(m, next, ++nonceCtr));
         vm.prank(sys.admin);
-        sys.cu.commitPrice(sys.assets[m], keccak256(abi.encodePacked(next, nonce)));
+        sys.cu.commitPrice(sys.assets[m], keccak256(abi.encodePacked(next, nonce)), block.timestamp);
         vm.warp(vm.getBlockTimestamp() + 1);
         vm.prank(sys.admin);
         sys.cu.updatePrices(sys.assets[m], next, nonce);

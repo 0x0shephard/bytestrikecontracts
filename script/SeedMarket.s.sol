@@ -80,26 +80,23 @@ contract SeedMarket is Script {
         console.log("Collateral: ", SEED_COLLATERAL, "per side (50 USDC)");
         console.log("");
 
-        // ── Step 1: Admin deposits collateral on behalf of both seed wallets ──────────
-        console.log("Step 1: Admin funds seed wallets via vault...");
+        // ── Step 1: Admin transfers USDC to both seed wallets (S-6: deposits route through ClearingHouse.deposit) ──
+        console.log("Step 1: Admin transfers USDC to seed wallets...");
         vm.startBroadcast();
-
-        uint256 totalNeeded = SEED_COLLATERAL * 2;
-        IERC20(USDC).approve(COLLATERAL_VAULT, totalNeeded);
-
-        ICollateralVault(COLLATERAL_VAULT).deposit(USDC, SEED_COLLATERAL, seedLong);
-        ICollateralVault(COLLATERAL_VAULT).deposit(USDC, SEED_COLLATERAL, seedShort);
-
+        IERC20(USDC).transfer(seedLong, SEED_COLLATERAL);
+        IERC20(USDC).transfer(seedShort, SEED_COLLATERAL);
         vm.stopBroadcast();
 
-        console.log("  Deposited", SEED_COLLATERAL, "USDC for seed long wallet");
-        console.log("  Deposited", SEED_COLLATERAL, "USDC for seed short wallet");
+        console.log("  Transferred", SEED_COLLATERAL, "USDC to seed long wallet");
+        console.log("  Transferred", SEED_COLLATERAL, "USDC to seed short wallet");
         console.log("");
 
-        // ── Step 2: Seed long wallet opens long ──────────────────────────────────────
-        console.log("Step 2: Seed long wallet opens long position...");
+        // ── Step 2: Seed long wallet deposits via ClearingHouse and opens long ────────
+        console.log("Step 2: Seed long wallet deposits via ClearingHouse and opens long position...");
         vm.startBroadcast(seedLongPk);
 
+        IERC20(USDC).approve(COLLATERAL_VAULT, SEED_COLLATERAL);
+        ClearingHouse(payable(CLEARING_HOUSE)).deposit(USDC, SEED_COLLATERAL);
         // Limit a few bps from the expected fill, so a trade sequenced ahead of the seed reverts it
         address vamm = SeedLimits.vammOf(ClearingHouse(payable(CLEARING_HOUSE)).marketRegistry(), MARKET_ID);
         IClearingHouse(CLEARING_HOUSE).openPosition(MARKET_ID, true, SEED_SIZE, SeedLimits.longMaxQuoteIn(vamm, SEED_SIZE, SeedLimits.feeBpsOf(ClearingHouse(payable(CLEARING_HOUSE)).marketRegistry(), MARKET_ID)), SeedLimits.deadline());
@@ -113,10 +110,12 @@ contract SeedMarket is Script {
         console.log("  Long margin:         ", longPos.margin);
         console.log("");
 
-        // ── Step 3: Seed short wallet opens short ────────────────────────────────────
-        console.log("Step 3: Seed short wallet opens short position...");
+        // ── Step 3: Seed short wallet deposits via ClearingHouse and opens short ──────
+        console.log("Step 3: Seed short wallet deposits via ClearingHouse and opens short position...");
         vm.startBroadcast(seedShortPk);
 
+        IERC20(USDC).approve(COLLATERAL_VAULT, SEED_COLLATERAL);
+        ClearingHouse(payable(CLEARING_HOUSE)).deposit(USDC, SEED_COLLATERAL);
         IClearingHouse(CLEARING_HOUSE).openPosition(MARKET_ID, false, SEED_SIZE, SeedLimits.shortMinQuoteOut(vamm, SEED_SIZE, SeedLimits.feeBpsOf(ClearingHouse(payable(CLEARING_HOUSE)).marketRegistry(), MARKET_ID)), SeedLimits.deadline());
 
         vm.stopBroadcast();

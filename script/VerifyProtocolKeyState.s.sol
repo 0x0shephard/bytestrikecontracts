@@ -2,7 +2,7 @@
 pragma solidity 0.8.28;
 
 import {console} from "forge-std/console.sol";
-import {CutoverBase} from "./CutoverBase.sol";
+import {CutoverBase, ICutoverAdminHandover} from "./CutoverBase.sol";
 
 interface IVerifyAccessControl {
     function DEFAULT_ADMIN_ROLE() external view returns (bytes32);
@@ -248,6 +248,7 @@ contract VerifyProtocolKeyState is CutoverBase {
     ) internal view {
         IVerifyMarketRegistry r = IVerifyMarketRegistry(registry);
         console.log("MarketRegistry roles");
+        console.log("defaultAdminDelay:", ICutoverAdminHandover(registry).defaultAdminDelay());
         _printRole("old DEFAULT_ADMIN", r.hasRole(r.DEFAULT_ADMIN_ROLE(), oldAdmin));
         _printRole("main DEFAULT_ADMIN", r.hasRole(r.DEFAULT_ADMIN_ROLE(), mainAdmin));
         _printRole("main MARKET_ADMIN", r.hasRole(r.MARKET_ADMIN_ROLE(), mainAdmin));
@@ -259,6 +260,7 @@ contract VerifyProtocolKeyState is CutoverBase {
     function _printVault(address vault, address oldAdmin, address mainAdmin) internal view {
         IVerifyCollateralVault v = IVerifyCollateralVault(vault);
         console.log("CollateralVault roles");
+        console.log("defaultAdminDelay:", ICutoverAdminHandover(vault).defaultAdminDelay());
         _printRole("old DEFAULT_ADMIN", v.hasRole(v.DEFAULT_ADMIN_ROLE(), oldAdmin));
         _printRole("main DEFAULT_ADMIN", v.hasRole(v.DEFAULT_ADMIN_ROLE(), mainAdmin));
         _printRole("main VAULT_ADMIN", v.hasRole(v.VAULT_ADMIN_ROLE(), mainAdmin));

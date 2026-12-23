@@ -107,12 +107,19 @@ contract CompleteSepoliaMarkets is Script {
                 MarketRegistry(REGISTRY).pauseMarket(marketId, true);
             }
         } else {
+            require(
+                CuOracle(CU_ORACLE).maxPriceMoveBps() <= spec.liqPenaltyBps,
+                "CuOracle maxPriceMoveBps exceeds liqPenaltyBps"
+            );
             _registerAssetIfNeeded(assetId);
             address adapter = address(new CuOracleAdapter(CU_ORACLE, assetId, CU_ORACLE_MAX_AGE));
             address vammProxy = _deployVamm(adapter, spec.priceX18);
             vAMM(vammProxy).setRegistry(REGISTRY);
 
             IndexWiring.requireListable(adapter, REGISTRY);
+            // L-14: addMarket requires a live revealed index price within 5% of initial mark.
+            // If CuOracle does not yet have a live price for this asset, commit below first, wait >= 1 block,
+            // reveal in CompleteSepoliaMarketsSeed, and then list the market.
             MarketRegistry(REGISTRY).addMarket(IMarketRegistry.AddMarketConfig({
                 marketId: marketId,
                 vamm: vammProxy,
@@ -132,13 +139,13 @@ contract CompleteSepoliaMarkets is Script {
                 spec.liqPenaltyBps,
                 spec.penaltyCap,
                 0,
-                0
+                1e18
             );
             console.log("Registered market:", spec.name);
         }
 
         bytes32 nonce = _nonce(nonceBase, marketId, assetId);
-        CuOracle(CU_ORACLE).commitPrice(assetId, keccak256(abi.encodePacked(spec.priceX18, nonce)));
+        CuOracle(CU_ORACLE).commitPrice(assetId, keccak256(abi.encodePacked(spec.priceX18, nonce)), block.timestamp + 15 minutes);
         console.log("Committed price:", spec.name);
     }
 
@@ -325,7 +332,7 @@ contract CommitH100NonHyperScalersV2 is Script {
 
         ChainGuard.requireChain(ChainGuard.SEPOLIA);
         vm.startBroadcast();
-        CuOracle(CU_ORACLE).commitPrice(ASSET_ID, commitment);
+        CuOracle(CU_ORACLE).commitPrice(ASSET_ID, commitment, block.timestamp + 15 minutes);
         vm.stopBroadcast();
     }
 }
@@ -345,7 +352,7 @@ contract CommitH100Refresh is Script {
 
         ChainGuard.requireChain(ChainGuard.SEPOLIA);
         vm.startBroadcast();
-        CuOracle(CU_ORACLE).commitPrice(H100_ASSET_ID, commitment);
+        CuOracle(CU_ORACLE).commitPrice(H100_ASSET_ID, commitment, block.timestamp + 15 minutes);
         vm.stopBroadcast();
     }
 }
@@ -379,7 +386,7 @@ contract CommitAllSepoliaPrices is Script {
     }
 
     function _commit(bytes32 assetId, uint256 priceX18, bytes32 nonce) internal {
-        CuOracle(CU_ORACLE).commitPrice(assetId, keccak256(abi.encodePacked(priceX18, nonce)));
+        CuOracle(CU_ORACLE).commitPrice(assetId, keccak256(abi.encodePacked(priceX18, nonce)), block.timestamp + 15 minutes);
     }
 
     function _nonce(bytes32 nonceBase, bytes32 marketId, bytes32 assetId) internal pure returns (bytes32) {
@@ -663,7 +670,7 @@ contract CommitRemainingSepoliaPrices is Script {
             bytes32 marketId = keccak256(bytes(specs[i].name));
             bytes32 assetId = keccak256(bytes(specs[i].assetSymbol));
             bytes32 nonce = _nonce(nonceBase, marketId, assetId);
-            CuOracle(CU_ORACLE).commitPrice(assetId, keccak256(abi.encodePacked(specs[i].priceX18, nonce)));
+            CuOracle(CU_ORACLE).commitPrice(assetId, keccak256(abi.encodePacked(specs[i].priceX18, nonce)), block.timestamp + 15 minutes);
         }
         vm.stopBroadcast();
     }

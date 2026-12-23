@@ -698,7 +698,7 @@ contract AuditFixesPart2Round32_45CuPushTest is Round15FundingClockBase {
     function _commit(uint256 at) internal {
         vm.warp(at);
         vm.prank(admin);
-        cuOracle.commitPrice(ASSET, keccak256(abi.encodePacked(INDEX, bytes32(nonceCounter + 1))));
+        cuOracle.commitPrice(ASSET, keccak256(abi.encodePacked(INDEX, bytes32(nonceCounter + 1))), block.timestamp);
     }
 
     function _reveal(uint256 at) internal {
