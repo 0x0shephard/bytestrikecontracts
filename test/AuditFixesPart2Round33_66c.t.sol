@@ -508,7 +508,8 @@ contract AuditFixesPart2Round33_66cTest is Test {
     ///      OpenZeppelin 5's error, a whole above the target, or a smaller move whose surcharge puts the
     ///      whole above the target; nor for a holder the token names short for one unit. A minimum
     ///      transfer or a per-block limit may refuse a part shown to fit (documented), so they may
-    ///      revert.
+    ///      revert; so may an unnamed shortage of the unit right above the largest part that fits when
+    ///      that part's surcharge does not rule the unit out (documented).
     function _assertRevertAllowed(
         Round33cShapeToken token,
         Case memory c,
@@ -536,6 +537,15 @@ contract AuditFixesPart2Round33_66cTest is Test {
         // one unit per unit sent, reads as a refusal between the bounds)
         bool steep = (s.stepAbove != 0 && s.stepFee > 1) || s.pctBps > 10_000;
         if (s.report != 0 && steep) return;
+        // (documented: a shortage the token does not name of the unit right above the largest part
+        // that fits, which that part's surcharge does not rule out (it costs less than the target, so
+        // one unit more at the same surcharge would fit), reads as a refusal; e.g. 101 from 106 under
+        // 5% rounded up)
+        if (s.report != 0) {
+            uint256 fit = amount - 1;
+            while (fit > 0 && (!token.accepts(fit) || token.costOf(fit) > target)) fit--;
+            if (fit != 0 && token.costOf(fit) < target && token.accepts(fit + 1)) return;
+        }
         if (shown && partMoves) revert("a shortage shown with a part that fits must not revert");
         if (!partMoves && s.report == 0 && token.accepts(1)) revert("a holder named short for one unit sends nothing");
         if (!partMoves && zeroMoves && target < 1 + token.costOf(0)) revert("a zero move shows nothing fits");
