@@ -146,10 +146,16 @@ contract FeeRouter is IFeeRouter, IBudgetedSender, HandoverOwnable {
 	}
 
 	/// @inheritdoc IBudgetedSender
-	/// @dev Self-call of _payFund (BudgetedTransfer.sendWithin): approves the fund for `amount`, lets it
-	///      pull (InsuranceFund.onFeeReceived) and settles the router's loss, reverting (undoing the
+	/// @dev Self-call of _payFund (BudgetedTransfer.sendWithin): approves the fund without limit, lets it
+	///      pull `amount` (InsuranceFund.onFeeReceived) and settles the router's loss, reverting (undoing the
 	///      pull) over `maxLoss` or for a probe. The fund's refusal of a pull that delivered nothing is
 	///      reported as BudgetedTransfer.NothingDelivered; any other failure is bubbled.
+	///      The approval is unlimited because a token may also spend its sender surcharge out of the
+	///      allowance: an approval of exactly `amount` would then fail every pull with
+	///      ERC20InsufficientAllowance, which is no shortage, so the transfer would revert instead of
+	///      being sized. What the router may lose is bounded by `maxLoss` (settle), not by the
+	///      allowance. The allowance is set back to zero right after the pull; a pull that fails
+	///      reverts this call, which undoes the approval with it, so no allowance outlives the call.
 	function budgetedSend(address token, address to, uint256 amount, uint256 maxLoss)
 		external
 		override
@@ -157,7 +163,7 @@ contract FeeRouter is IFeeRouter, IBudgetedSender, HandoverOwnable {
 	{
 		if (msg.sender != address(this)) revert BudgetedTransfer.NotSelf();
 		uint256 balanceBefore = IERC20(token).balanceOf(address(this));
-		IERC20(token).forceApprove(to, amount);
+		IERC20(token).forceApprove(to, type(uint256).max);
 		try IInsuranceFund(to).onFeeReceived(amount) {}
 		catch (bytes memory err) {
 			if (_nothingReceived(err)) revert BudgetedTransfer.NothingDelivered();
