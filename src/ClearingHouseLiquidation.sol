@@ -465,6 +465,7 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
     {
         IClearingHouse.PositionView storage position = positions[account][marketId];
         IMarketRegistry.Market memory m = _readMarket(marketId);
+        if (!_quoteOracleLive(m.quoteToken)) revert QuoteOracleUnavailable();
         uint256 riskPrice = _tryPrice(m.oracle);
         uint256 debtPaid = riskPrice == 0
             ? 0

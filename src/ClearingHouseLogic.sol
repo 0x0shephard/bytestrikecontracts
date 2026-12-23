@@ -468,7 +468,7 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
             if (!ok) assembly ("memory-safe") { revert(add(ret, 32), mload(ret)) }
         }
 
-        if (s1 == 0 && _wipeoutState[m.quoteToken].hole < 0 && !_hasOpenInterest(m.quoteToken)) {
+        if (s1 == 0 && _wipeoutState[m.quoteToken].hole > 0 && !_hasOpenInterest(m.quoteToken)) {
             _wipeoutState[m.quoteToken].hole = 0;
         }
 
@@ -604,9 +604,22 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
         uint256 dropped = surplusX18 < unpaidX18 ? surplusX18 : unpaidX18;
         _bookPot(account, marketId, quoteToken, surplusX18 - dropped, totalPaid);
         if (unpaidX18 > dropped) {
-            _coverShortfall(marketId, account, _pnlToQuoteUnits(unpaidX18 - dropped, quoteToken, true), true);
+            uint256 creditCap = _wipeoutState[quoteToken].hole < 0 ? _excess(quoteToken) : 0;
+            _coverShortfall(
+                marketId, account, _pnlToQuoteUnits(unpaidX18 - dropped, quoteToken, true), true, creditCap
+            );
         }
         if (isLiquidation) return debt;
+    }
+
+    function _excess(address quoteToken) internal view returns (uint256) {
+        uint256 held = _recognizedCustody(quoteToken);
+        uint256 claims = ICollateralVault(vault).totalBalances(quoteToken);
+        bytes32[] memory ids = _marketIds(quoteToken);
+        for (uint256 i = 0; i < ids.length; i++) {
+            claims += fundingPot[ids[i]] + fundingSurplus[ids[i]];
+        }
+        return _subFloor(held, claims);
     }
 
     function _settleTradePnL(
@@ -620,13 +633,7 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
         if (realized > 0) {
             uint256 want = _pnlToQuoteUnits(uint256(realized), quoteToken, false);
             if (want != 0 && _wipedOut(quoteToken)) {
-                uint256 held = _recognizedCustody(quoteToken);
-                uint256 claims = ICollateralVault(vault).totalBalances(quoteToken);
-                bytes32[] memory ids = _marketIds(quoteToken);
-                for (uint256 i = 0; i < ids.length; i++) {
-                    claims += fundingPot[ids[i]] + fundingSurplus[ids[i]];
-                }
-                uint256 avail = _subFloor(held, claims);
+                uint256 avail = _excess(quoteToken);
                 if (want > avail) {
                     haircut = want - avail;
                     want = avail;
@@ -699,14 +706,7 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
         }
         if (owed != 0) ICollateralVault(vault).settlePnL(account, quoteToken, -int256(owed));
         if (shortUnits != 0) {
-            int256 h = _wipeoutState[quoteToken].hole;
-            if (h < 0) {
-                uint256 credit = uint256(-h);
-                uint256 used = shortUnits < credit ? shortUnits : credit;
-                _wipeoutState[quoteToken].hole = int128(h + int256(used));
-                shortUnits -= used;
-            }
-            if (shortUnits != 0) _coverShortfall(marketId, account, shortUnits, false);
+            _coverShortfall(marketId, account, shortUnits, false, type(uint256).max);
         }
     }
 
@@ -725,10 +725,13 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
         bytes32 marketId,
         address account,
         uint256 units,
-        bool toPot
+        bool toPot,
+        uint256 creditCap
     ) internal {
         (bool ok, bytes memory ret) = _views.delegatecall(
-            abi.encodeWithSignature("coverShortfall(bytes32,address,uint256,bool)", marketId, account, units, toPot)
+            abi.encodeWithSignature(
+                "coverShortfall(bytes32,address,uint256,bool,uint256)", marketId, account, units, toPot, creditCap
+            )
         );
         if (!ok) assembly ("memory-safe") { revert(add(ret, 32), mload(ret)) }
     }

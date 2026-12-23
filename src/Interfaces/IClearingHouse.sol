@@ -151,6 +151,10 @@ interface IClearingHouse {
     // ===== Events =====
     event WipeoutHoleCovered(address indexed quoteToken, address indexed payer, uint256 applied, uint256 remainingHole);
     event ProfitHaircut(address indexed account, bytes32 indexed marketId, address indexed quoteToken, uint256 haircut);
+    /// @notice Prior wipe-out profit-haircut credit (`hole < 0`) consumed in Step 2.5 of the shortfall
+    ///         waterfall (after InsuranceFund and FundingSurplus, before depositor socialization), in
+    ///         quote-token units. Folded into `ShortfallCovered.socialized` and `shortfallStats.socialized`.
+    event HaircutCreditUsed(bytes32 indexed marketId, uint256 units);
     /// @notice One liquidation shortfall and how the waterfall covered it, in quote-token units:
     ///         shortfall == fromInsurance + fromSurplus + socialized + uncovered (after cancelling any
     ///         whole-unit unbooked funding surplus carry on toPot shortfalls). `toPot` marks a

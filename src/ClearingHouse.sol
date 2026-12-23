@@ -305,8 +305,8 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
         if (logic.code.length == 0 || funding.code.length == 0) revert InvalidLogic();
         (bool okL, bytes memory retL) = logic.staticcall(abi.encodeWithSignature("viewsModule()"));
         if (!okL || retL.length != 32 || abi.decode(retL, (address)).code.length == 0) revert InvalidLogic();
-        (bool okF,) = funding.staticcall(abi.encodeWithSignature("viewsModule()"));
-        if (okF) revert InvalidLogic();
+        (bool okF, bytes memory retF) = funding.staticcall(abi.encodeWithSignature("fundingModuleV4()"));
+        if (!okF || retF.length != 32 || abi.decode(retF, (uint256)) != 1) revert InvalidLogic();
         _logic = logic;
         _funding = funding;
         _liquidation = address(new ClearingHouseLiquidation(logic, funding));
@@ -328,6 +328,8 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
         if (_marketRegistry == address(0) || _marketRegistry.code.length == 0) revert InvalidRegistry();
         (bool okR, bytes memory retR) = _marketRegistry.staticcall(abi.encodeWithSignature("clearingHouse()"));
         if (!okR || retR.length != 32) revert InvalidRegistry();
+        address regCH = abi.decode(retR, (address));
+        if (regCH != address(0) && regCH != address(this)) revert InvalidRegistry();
         if (!(admin != address(0))) revert InvalidAdmin();
 
         __Ownable_init(admin);
@@ -703,13 +705,13 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
 
         // Block new positions if the user has a liquidatable position on the target market's quote
         // token (the collateral the trade draws on); other quote tokens' feeds cannot block the open.
-        if (_hasLiquidatable(msg.sender, IMarketRegistry(marketRegistry).getMarket(marketId).quoteToken, bytes32(0), 0) != 0) {
+        IMarketRegistry.Market memory m = IMarketRegistry(marketRegistry).getMarket(marketId);
+        if (_hasLiquidatable(msg.sender, m.quoteToken, bytes32(0), 0) != 0) {
             revert HasLiquidatablePosition();
         }
 
         if (!(IMarketRegistry(marketRegistry).isActive(marketId))) revert MarketNotActive();
         if (!(marketRiskParams[marketId].mmrBps > 0)) revert RiskParamsNotSet();
-        IMarketRegistry.Market memory m = IMarketRegistry(marketRegistry).getMarket(marketId);
         if (!(m.vamm != address(0))) revert MarketNotFound();
         if (!(size > 0)) revert SizeZero();
 
@@ -742,7 +744,8 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
         bool pureReduction = _isPureReduction(sizeBefore, positions[msg.sender][marketId].size);
         if (!pureReduction) {
             _delegateTo(_liquidation, abi.encodeWithSignature("checkLiquidationWindow(address)", m.quoteToken));
-        } else if (amountLimit != 0 && ICollateralVault(vault).wipedOut(m.quoteToken)) {
+        }
+        if (amountLimit != 0 && ICollateralVault(vault).wipedOut(m.quoteToken)) {
             _checkDeferredSlippage(isLong, baseDelta, quoteDelta, effFee, amountLimit, size);
         }
         if (oiCapped && !pureReduction) {
@@ -761,7 +764,7 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
         PositionView storage position = positions[msg.sender][marketId];
         uint256 absSize = uint256(position.size > 0 ? position.size : -position.size);
 
-        MarketRiskParams memory rp = marketRiskParams[marketId];
+        MarketRiskParams storage rp = marketRiskParams[marketId];
 
         // Check max position size (0 = unlimited)
         uint256 maxSize = rp.maxPositionSize;
