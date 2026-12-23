@@ -1128,16 +1128,14 @@ contract vAMM is Initializable, UUPSUpgradeable, HandoverOwnableUpgradeable, IVA
 			uint256 hi = newPriceX18 > currentPrice ? newPriceX18 : currentPrice;
 			uint256 newMark = Calculations.mulDiv(newQuoteReserve, 1e18, newBaseReserve);
 			if (newMark < lo) newMark = Calculations.mulDiv(++newQuoteReserve, 1e18, newBaseReserve);
-			require(newMark >= lo && newMark <= hi && newMark > 0, "depth cannot hold the price");
+			require(
+				newMark >= lo && newMark <= hi && newMark > 0
+					&& (newPriceX18 == currentPrice || newMark != currentPrice),
+				"depth cannot hold the price"
+			);
 		}
 		// Deep enough for every open short to buy back (OI is balanced here, so for every long too)
 		require(newBaseReserve > totalShortOI, "depth below OI");
-		// And not shallower than MIN_RESET_DEPTH_OVER_OI times open interest, unless the reset keeps the
-		// current depth or more (a rescue of a book already below that is not blocked)
-		require(
-			newBaseReserve >= reserveBase || newBaseReserve >= totalShortOI * MIN_RESET_DEPTH_OVER_OI,
-			"depth too shallow"
-		);
 		_checkReserveBounds(newBaseReserve, newQuoteReserve);
 
 		// Ensure new reserves meet minimum requirements

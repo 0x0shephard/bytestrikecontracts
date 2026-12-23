@@ -1197,23 +1197,23 @@ abstract contract ClearingHouseLogicBase {
     function _maxBandFillBase(IVAMM vamm, uint256 d, bool closingLong, uint256 indexPriceX18)
         internal
         view
-        returns (uint256)
+        returns (uint256 maxBase, uint256 preX)
     {
-        (uint256 x, uint256 y) = vamm.getReserves();
+        uint256 y;
+        (preX, y) = vamm.getReserves();
         // `edge` is the base reserve at which the unrounded average fill meets the bound price.
         uint256 boundPx;
         uint256 edge;
-        uint256 maxBase;
         if (closingLong) {
             boundPx = Calculations.mulDivRoundingUp(indexPriceX18, BPS_DENOMINATOR - d, BPS_DENOMINATOR);
             edge = Calculations.mulDiv(y, 1e18, boundPx);
-            maxBase = _subFloor(edge, x);
+            maxBase = _subFloor(edge, preX);
         } else {
             boundPx = Calculations.mulDiv(indexPriceX18, BPS_DENOMINATOR + d, BPS_DENOMINATOR);
             edge = Calculations.mulDivRoundingUp(y, 1e18, boundPx);
-            maxBase = _subFloor(x, edge);
+            maxBase = _subFloor(preX, edge);
         }
-        if (maxBase == 0) return 0;
+        if (maxBase == 0) return (0, preX);
         // The vAMM rounds the quote against the trader (a sale's output down, a purchase's input up),
         // and the bound in quote is rounded the other way, so the size is cut by enough base to gain
         // two quote wei on the bound: stepping the reserve k wei back from the edge gains
@@ -1221,8 +1221,8 @@ abstract contract ClearingHouseLogicBase {
         // + 1 gains 2 * (edge + k) / (maxBase - k) while k <= maxBase / 2 and k <= edge. A size too
         // small to give that up is dust and is not filled.
         uint256 k = Calculations.mulDivRoundingUp(Calculations.mulDivRoundingUp(8e18, edge, boundPx), 1, maxBase) + 1;
-        if (k > maxBase / 2 || k > edge) return 0;
-        return maxBase - k;
+        if (k > maxBase / 2 || k > edge) return (0, preX);
+        return (maxBase - k, preX);
     }
 
 

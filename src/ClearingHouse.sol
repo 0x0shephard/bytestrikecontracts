@@ -672,7 +672,7 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
         nonReentrant
     {
         if (block.timestamp > deadline) revert DeadlineExpired();
-        if ((_lastLiquidationBlock[marketId] >> 1) == _currentBlock() + 1) revert SameBlockPostLiquidationTrade();
+        if (_tradeLocked(marketId)) revert SameBlockPostLiquidationTrade();
         _openPosition(marketId, isLong, size, amountLimit);
     }
 
@@ -795,7 +795,7 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
         nonReentrant
     {
         if (block.timestamp > deadline) revert DeadlineExpired();
-        if ((_lastLiquidationBlock[marketId] >> 1) == _currentBlock() + 1) revert SameBlockPostLiquidationTrade();
+        if (_tradeLocked(marketId)) revert SameBlockPostLiquidationTrade();
         _closePosition(marketId, size, amountLimit);
     }
 
@@ -915,13 +915,44 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
     /// @param account The address of the user whose position is being liquidated.
     /// @param marketId The ID of the market.
     /// @param size The amount of the position to liquidate.
-    function liquidate(address account, bytes32 marketId, uint128 size, uint256 amountLimit) external override nonReentrant onlyWhitelistedLiquidator {
+    function liquidate(address account, bytes32 marketId, uint128 size, uint256 amountLimit)
+        external
+        override
+        nonReentrant
+        onlyWhitelistedLiquidator
+    {
         (size, amountLimit);
         int256 szBefore = positions[account][marketId].size;
-        uint256 tag = ((_currentBlock() + 1) << 1) | (szBefore > 0 ? 1 : 0);
-        if (szBefore != 0 && _lastLiquidationBlock[marketId] == (tag ^ 1)) revert SameBlockPostLiquidationTrade();
-        _delegateTo(_liquidation, msg.data);
-        _lastLiquidationBlock[marketId] = tag;
+        uint256 blockTag = _currentBlock() + 1;
+        uint256 tag = (blockTag << 1) | (szBefore > 0 ? 1 : 0);
+        bytes32 txKey = bytes32(uint256(keccak256("ClearingHouse.txLiq")) ^ uint256(marketId));
+        uint256 prior;
+        assembly ("memory-safe") {
+            prior := tload(txKey)
+        }
+        if (szBefore != 0 && prior == (tag ^ 1)) revert SameBlockPostLiquidationTrade();
+        uint256 normX18 = abi.decode(_delegateTo(_liquidation, msg.data), (uint256));
+        assembly ("memory-safe") {
+            tstore(txKey, tag)
+        }
+        uint256 w = _lastLiquidationBlock[marketId];
+        uint256 prevSum = (w >> 192) == blockTag ? uint192(w) : 0;
+        if (prevSum < 1e15) {
+            uint256 nextSum = prevSum + normX18;
+            if (nextSum > 1e18) nextSum = 1e18;
+            _lastLiquidationBlock[marketId] = (blockTag << 192) | nextSum;
+        }
+    }
+
+    function _tradeLocked(bytes32 marketId) internal view returns (bool) {
+        bytes32 txKey = bytes32(uint256(keccak256("ClearingHouse.txLiq")) ^ uint256(marketId));
+        uint256 prior;
+        assembly ("memory-safe") {
+            prior := tload(txKey)
+        }
+        uint256 blockTag = _currentBlock() + 1;
+        uint256 w = _lastLiquidationBlock[marketId];
+        return (prior >> 1) == blockTag || ((w >> 192) == blockTag && uint192(w) >= 1e15);
     }
 
     /// @notice Effective liquidation price band for a market, in bps.

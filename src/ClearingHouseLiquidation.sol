@@ -58,7 +58,10 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
     /// @notice Liquidates a position below its maintenance requirement (or carrying funding debt the
     ///         balance cannot pay). Delegatecall target of ClearingHouse.liquidate, which documents it
     ///         and checks the liquidator whitelist and the reentrancy guard.
-    function liquidate(address account, bytes32 marketId, uint128 size, uint256 amountLimit) external {
+    function liquidate(address account, bytes32 marketId, uint128 size, uint256 amountLimit)
+        external
+        returns (uint256 normX18)
+    {
         // The quote token's configuration and price, read many times below, are cached for this call.
         _cacheQuoteParams(_quoteOfCaching(marketId));
         // Mode 3: as closePosition's settlement (mode 1), without trying to end this position's own
@@ -107,11 +110,12 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
         // average price stays within the fill bound; the rest of `size` is then left for later calls
         // and the remainder check below does not apply.
         uint256 filled;
+        uint256 preX;
         bool capped;
         {
             bool closingLong = position.size > 0;
             uint128 tradeSize;
-            (tradeSize, amountLimit, capped) =
+            (tradeSize, amountLimit, capped, preX) =
                 _liquidationFill(marketId, m.vamm, closingLong, size, amountLimit, riskPrice);
             if (!capped && uint256(tradeSize) < absSizeBefore) {
                 if (effectiveMarginBefore <= 0 && _vaultBalance(account, m.quoteToken) == 0) revert MustLiquidateMore();
@@ -136,6 +140,7 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
                 )
             );
             filled = uint256(baseDelta >= 0 ? baseDelta : -baseDelta);
+            normX18 = preX == 0 ? 1e18 : Calculations.mulDiv(filled, 1e18, preX);
         }
 
         // Hoist _lossRoom above _chargeLiquidationPenalty so penalty margin releases are room-bounded.
@@ -150,8 +155,7 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
             riskPrice,
             absSizeBefore,
             room.need,
-            effectiveMarginBefore,
-            capped
+            effectiveMarginBefore
         );
         uint256 bu = _baseUnitOf(m.quoteToken);
         uint256 routeAmount = Calculations.mulDiv(routeUnits, 1e18, bu);
@@ -218,12 +222,13 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
     )
         internal
         view
-        returns (uint128 tradeSize, uint256 limit, bool capped)
+        returns (uint128 tradeSize, uint256 limit, bool capped, uint256 preX)
     {
         IVAMM vamm = IVAMM(vammAddr);
         _checkLiquidationMark(marketId, closingLong, _markPrice(vamm), riskPrice);
         IClearingHouse.MarketRiskParams storage rp = marketRiskParams[marketId];
-        uint256 maxBase = _maxBandFillBase(
+        uint256 maxBase;
+        (maxBase, preX) = _maxBandFillBase(
             vamm, _subFloor(rp.mmrBps, rp.liquidationPenaltyBps), closingLong, riskPrice
         );
         if (maxBase == 0) revert LiquidationPriceOutOfBand(_markPrice(vamm), riskPrice);
@@ -330,8 +335,7 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
         uint256 riskPrice,
         uint256 absSizeBefore,
         uint256 need,
-        int256 effectiveMarginBefore,
-        bool capped
+        int256 effectiveMarginBefore
     ) internal returns (uint256 notional, uint256 penalty, uint256 keeperUnits, uint256 routeUnits) {
         notional = Calculations.mulDivRoundingUp(filled, riskPrice, 1e18);
         IClearingHouse.MarketRiskParams storage rp = marketRiskParams[marketId];
@@ -361,7 +365,7 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
         // never cut own margin below the nominal margin needed to preserve pre-liquidation ratio.
         if (position.size != 0 && units != 0) {
             _releasePartialPenaltyMargin(
-                account, marketId, quoteToken, position, keeperUnits, routeUnits, need, riskPrice, absSizeBefore, effectiveMarginBefore, capped
+                account, marketId, quoteToken, position, keeperUnits, routeUnits, need, riskPrice, absSizeBefore, effectiveMarginBefore
             );
         }
         if (position.size != 0 && routeUnits != 0) {
@@ -382,8 +386,7 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
         uint256 need,
         uint256 riskPrice,
         uint256 absSizeBefore,
-        int256 effectiveMarginBefore,
-        bool capped
+        int256 effectiveMarginBefore
     ) internal {
         uint256 balance = _vaultBalance(account, quoteToken);
         uint256 owed = _owedUnits(account, quoteToken, marketId);
@@ -395,7 +398,7 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
         _releaseReserved(account, quoteToken, balance, owed + pay, marketId);
         if (_unowedFreeUnits(account, quoteToken, owed) >= pay) return;
         uint256 minKeep;
-        if (!capped) {
+        {
             uint256 absSizeAfter = uint256(position.size > 0 ? position.size : -position.size);
             int256 reqEff = effectiveMarginBefore > 0
                 ? int256(Calculations.mulDivRoundingUp(uint256(effectiveMarginBefore), absSizeAfter, absSizeBefore))
@@ -405,11 +408,18 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
             if (minKeepBacked != 0) {
                 uint256 R = _reservedMarginForToken(account, quoteToken);
                 uint256 kEst = keeperUnits < pay ? keeperUnits : pay;
-                uint256 balPost = _subFloor(balance, kEst);
+                uint256 balPost = kEst == 0 ? balance : (balance > kEst ? balance - kEst - 1 : 0);
                 uint256 vPost = balPost == 0 ? 0 : _quoteValueX18(quoteToken, balPost);
-                if (vPost <= minKeepBacked) minKeep = position.margin;
-                else if (vPost < R) minKeep = Calculations.mulDivRoundingUp(minKeepBacked, R, vPost) + 1;
-                else minKeep = minKeepBacked;
+                if (vPost >= R) {
+                    minKeep = minKeepBacked;
+                } else if (Calculations.mulDiv(position.margin, vPost, R) <= minKeepBacked) {
+                    minKeep = position.margin;
+                } else {
+                    uint256 q = Calculations.mulDivRoundingUp(
+                        minKeepBacked, R - position.margin, vPost - minKeepBacked
+                    );
+                    minKeep = (q > minKeepBacked ? q : minKeepBacked) + 1;
+                }
             }
         }
         uint256 ownBudget = _subFloor(position.margin, minKeep);

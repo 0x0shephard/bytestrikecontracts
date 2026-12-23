@@ -539,20 +539,28 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
         uint256 absS0 = uint256(s0 >= 0 ? s0 : -s0);
         bool adds = s0 == 0 || (s0 > 0) == isLong;
         uint128 first = adds || uint256(size) <= absS0 ? size : uint128(absS0);
-        bool crossed;
-        (baseDelta, quoteDelta, crossed) =
-            _bandSwap(vamm, m.oracle, adds ? 0 : _bandBps(marketId), isLong, first, adds);
+        uint256 floor = _vammUint(address(vamm), isLong ? IVAMM.minReserveBase.selector : IVAMM.minReserveQuote.selector);
+        uint256 minSz = marketRiskParams[marketId].minPositionSize;
+        uint256 roomMin = minSz > 2 ? (minSz > type(uint128).max ? type(uint128).max : minSz) : 2;
+        uint256 needRoom = uint256(first) < roomMin ? uint256(first) : roomMin;
+        (baseDelta, quoteDelta) =
+            _bandSwap(vamm, m.oracle, adds ? 0 : _bandBps(marketId), floor, needRoom, isLong, first, adds);
         int256 opened = quoteDelta;
         if (!adds && uint256(size) > absS0) {
             closeQuote = uint256(quoteDelta >= 0 ? quoteDelta : -quoteDelta);
-            // A closing swap that crossed a floor left the reserve below it, where the opening swap
-            // (new exposure) cannot fill: the flip ends at the close, as a clamped one does.
-            if (!crossed && uint256(baseDelta >= 0 ? baseDelta : -baseDelta) == absS0) {
-                (int256 b2, int256 q2) = _swap(vamm, isLong, size - uint128(absS0), 0);
-                baseDelta += b2;
-                quoteDelta += q2;
-                opened = q2;
-                adds = true;
+            if (uint256(baseDelta >= 0 ? baseDelta : -baseDelta) == absS0) {
+                bool canOpen = floor == 0;
+                if (!canOpen) {
+                    (uint256 x, uint256 y) = vamm.getReserves();
+                    canOpen = isLong ? x > floor : (y > floor && y / (x + 1) <= y - floor);
+                }
+                if (canOpen) {
+                    (int256 b2, int256 q2) = _swap(vamm, isLong, size - uint128(absS0), 0);
+                    baseDelta += b2;
+                    quoteDelta += q2;
+                    opened = q2;
+                    adds = true;
+                }
             }
         }
         require(!adds || opened != 0, "no out");
@@ -581,23 +589,31 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
     ///      when the fill would cross it. For exposure-adding trades (`adds`), only bypasses the floor
     ///      when the target reserve is already strictly below its floor (`x < floor` buying / `y < floor`
     ///      selling) AND moves the mark strictly toward the index without crossing it (`band == 0`).
-    function _bandSwap(IVAMM vamm, address indexOracle, uint256 band, bool isLong, uint128 size, bool adds)
-        internal
-        returns (int256 baseDelta, int256 quoteDelta, bool crossed)
-    {
-        uint256 floor = _vammUint(address(vamm), isLong ? IVAMM.minReserveBase.selector : IVAMM.minReserveQuote.selector);
+    function _bandSwap(
+        IVAMM vamm,
+        address indexOracle,
+        uint256 band,
+        uint256 floor,
+        uint256 needRoom,
+        bool isLong,
+        uint128 size,
+        bool adds
+    ) internal returns (int256 baseDelta, int256 quoteDelta) {
         if (floor != 0) {
             uint256 indexX18 = _tryPrice(indexOracle);
             if (indexX18 != 0) {
                 (uint256 x, uint256 y) = vamm.getReserves();
-                if (!adds || (isLong ? x <= floor + 1 : (y <= floor + 1 || (2 * y) / (x + 2) > y - floor))) {
+                bool low = isLong
+                    ? (x <= floor || x - floor < needRoom)
+                    : (y <= floor || (needRoom * y) / (x + needRoom) > y - floor);
+                if (!adds || low) {
                     uint256 b = _maxBandMarkBase(x, y, band, isLong, indexX18);
                     if (b > size) b = size;
                     if (b != 0 && (adds || (isLong ? x < floor + b : y - (y * b) / (x + b) < floor))) {
                         uint256 markBefore = adds ? Calculations.mulDiv(y, 1e18, x) : 0;
                         (baseDelta, quoteDelta,) = vamm.liquidationSwap(isLong, uint128(b), 0);
                         if (adds) require(_towardIndex(markBefore, _markPrice(vamm), indexX18), "no restore");
-                        return (baseDelta, quoteDelta, true);
+                        return (baseDelta, quoteDelta);
                     }
                 }
             }
@@ -769,7 +785,8 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
                         // credited straight back.
                         if (toPot && ids[i] == marketId) continue;
                         uint256 p = fundingPot[ids[i]];
-                        uint256 c = rest > socialized ? (rest - socialized < p ? rest - socialized : p) : 0;
+                        uint256 rem = rest - socialized;
+                        uint256 c = rem < p ? rem : p;
                         if (c != 0) {
                             fundingPot[ids[i]] = p - c;
                             socialized += c;
@@ -797,8 +814,7 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
             if (potCredit != 0) {
                 fundingPot[marketId] += potCredit;
                 if (socialized != 0) {
-                    uint256 addProt = socialized < potCredit ? socialized : potCredit;
-                    _fundingState[marketId].protectedPotUnits += addProt;
+                    _fundingState[marketId].protectedPotUnits += socialized;
                 }
                 emit IClearingHouse.FundingPotMoved(marketId, account, int256(potCredit), 0);
             }

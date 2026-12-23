@@ -98,23 +98,21 @@ abstract contract CutoverFixture is BaseTest {
         updatableOracle.setMarketRegistry(address(marketRegistry));
         vamm3 = _addMarket(UETH_PERP, address(updatableOracle), 2000e18, address(feeRouter), address(insuranceFund));
 
-        // Market 4: CuOracleAdapter over a second CuOracle
+        // Market 4 & 5: CuOracleAdapters — reveal initial prices before addMarket (L-14 / I-15)
         cuOracle2 = new CuOracle(admin, 1);
         cuOracle2.registerAsset(A100_ASSET);
         cuOracle2.setMarketRegistry(address(marketRegistry));
-        vamm4 = _addMarket(A100_PERP, address(new CuOracleAdapter(address(cuOracle2), A100_ASSET, 0)), 3e18, address(feeRouter), address(insuranceFund));
-
-        // Market 5: CuOracleAdapter over CU_ORACLE
         cuOracle.registerAsset(B200_ASSET);
         cuOracle.setMarketRegistry(address(marketRegistry));
-        vamm5 = _addMarket(B200_PERP, address(new CuOracleAdapter(address(cuOracle), B200_ASSET, 0)), 5e18, address(feeRouter), address(insuranceFund));
 
-        // Every market's index has a price: the cutover refuses to start a handover on a stale index
         cuOracle2.commitPrice(A100_ASSET, keccak256(abi.encodePacked(uint256(3e18), bytes32(uint256(1)))));
         cuOracle.commitPrice(B200_ASSET, keccak256(abi.encodePacked(uint256(5e18), bytes32(uint256(1)))));
         vm.warp(block.timestamp + 10);
         cuOracle2.updatePrices(A100_ASSET, 3e18, bytes32(uint256(1)));
         cuOracle.updatePrices(B200_ASSET, 5e18, bytes32(uint256(1)));
+
+        vamm4 = _addMarket(A100_PERP, address(new CuOracleAdapter(address(cuOracle2), A100_ASSET, 0)), 3e18, address(feeRouter), address(insuranceFund));
+        vamm5 = _addMarket(B200_PERP, address(new CuOracleAdapter(address(cuOracle), B200_ASSET, 0)), 5e18, address(feeRouter), address(insuranceFund));
         vm.stopPrank();
         _pinCurrentBuild();
     }

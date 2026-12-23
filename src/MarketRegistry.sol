@@ -7,7 +7,8 @@ import {IInsuranceFund} from "./Interfaces/IInsuranceFund.sol";
 import {IFeeRouter} from "./Interfaces/IFeeRouter.sol";
 import {IClearingHouse} from "./Interfaces/IClearingHouse.sol";
 import {ICollateralVault} from "./Interfaces/ICollateralVault.sol";
-import {IOracleHistory, IIndexSource, IIndexPublishListener, IIndexPublisher} from "./Interfaces/IOracle.sol";
+import {IOracle, IOracleHistory, IIndexSource, IIndexPublishListener, IIndexPublisher} from "./Interfaces/IOracle.sol";
+import {Calculations} from "./Libraries/Calculations.sol";
 import {AccessControlDefaultAdminRules} from "@openzeppelin/contracts/access/extensions/AccessControlDefaultAdminRules.sol";
 import {AdminHandoverRules} from "./Libraries/AdminHandoverRules.sol";
 import {AccessControlEnumerable} from "@openzeppelin/contracts/access/extensions/AccessControlEnumerable.sol";
@@ -45,6 +46,8 @@ interface ICuOracleCadence {
 ///      powers at all (AdminHandoverRules); the market, parameter and pause guardian roles keep
 ///      working, so markets can still be paused in an emergency. Events are inherited from the interface.
 contract MarketRegistry is IMarketRegistry, IIndexPublishListener, AdminHandoverRules, AccessControlEnumerable {
+    /// @notice Maximum allowed deviation between a vAMM's initial mark price and its live index at listing (5%).
+    uint256 public constant MAX_INITIAL_MARK_DEVIATION_BPS = 500;
     // marketId => Market data
     mapping(bytes32 MarketId => Market) public markets;
     /// @notice Whether a vAMM already backs a registered market (a vAMM serves exactly one market).
@@ -218,6 +221,16 @@ contract MarketRegistry is IMarketRegistry, IIndexPublishListener, AdminHandover
             ICollateralVault(IRegistryVaultHolder(clearingHouse).vault()).getConfig(config.quoteToken).baseUnit > 0,
             "Quote not registered"
         );
+        {
+            uint256 indexPrice = IOracle(config.oracle).getPrice();
+            require(indexPrice > 0, "Oracle price 0");
+            uint256 markPrice = vamm.getMarkPrice();
+            uint256 diff = markPrice > indexPrice ? markPrice - indexPrice : indexPrice - markPrice;
+            require(
+                diff <= Calculations.mulDiv(indexPrice, MAX_INITIAL_MARK_DEVIATION_BPS, 10_000),
+                "Mark off index"
+            );
+        }
         _storeMarket(config, market);
         marketIds.push(config.marketId);
         _quoteMarketIds[config.quoteToken].push(config.marketId);

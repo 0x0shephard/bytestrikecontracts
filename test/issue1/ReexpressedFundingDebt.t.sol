@@ -149,6 +149,8 @@ contract ReexpressedFundingDebtTest is BaseTest {
         );
         vammB = vAMM(address(new ERC1967Proxy(address(impl), initData)));
         vammB.setRegistry(address(marketRegistry));
+        // Align index with initial mark for listing (L-14), then restore INDEX_PRICE at the same timestamp
+        oracle.setPrice(1_900e18);
         marketRegistry.addMarket(
             IMarketRegistry.AddMarketConfig({
                 marketId: MARKET_B,
@@ -162,6 +164,7 @@ contract ReexpressedFundingDebtTest is BaseTest {
                 insuranceFund: address(insuranceFund)
             })
         );
+        oracle.setPrice(INDEX_PRICE);
         clearingHouse.setRiskParams(
             MARKET_B, IMR_BPS, MMR_BPS, LIQUIDATION_PENALTY_BPS, PENALTY_CAP, MAX_POSITION_SIZE, MIN_POSITION_SIZE
         );
