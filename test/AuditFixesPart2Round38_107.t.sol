@@ -67,6 +67,10 @@ contract Round38Finding107Test is BaseTest {
         InsuranceFund fund2 = new InsuranceFund(address(usdc), address(clearingHouse));
         FeeRouter router2 = new FeeRouter(address(usdc), address(fund2), treasury, address(clearingHouse), 0, 0);
 
+        // a transfer starts only once the admin holds no other registry role (issue 30)
+        marketRegistry.revokeRole(marketRegistry.MARKET_ADMIN_ROLE(), admin);
+        marketRegistry.revokeRole(marketRegistry.PARAM_ADMIN_ROLE(), admin);
+        marketRegistry.revokeRole(marketRegistry.PAUSE_GUARDIAN_ROLE(), admin);
         marketRegistry.beginDefaultAdminTransfer(makeAddr("newAdmin"));
         vm.expectRevert(AdminHandoverRules.AdminHandoverPending.selector);
         marketRegistry.setMarketParams(ETH_PERP, TRADE_FEE_BPS, address(router2), address(fund2));
