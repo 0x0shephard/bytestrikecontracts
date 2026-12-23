@@ -24,9 +24,12 @@ contract AuditFixesPart2Review44Test is BaseTest {
         vm.expectRevert(bytes("Registry mismatch"));
         vamm.setRegistry(admin);
 
-        // The second registry cannot list the market, since the vAMM still names the ClearingHouse's registry
+        // The second registry cannot list the market: it cannot name the ClearingHouse (which reads
+        // the first registry), so listing stops at "CH not set" before the vAMM registry check
         MockOracle otherOracle = new MockOracle(2_100 * 1e18, 18);
-        vm.expectRevert(bytes("vAMM registry mismatch"));
+        vm.expectRevert(bytes("CH registry mismatch"));
+        secondRegistry.setClearingHouse(address(clearingHouse));
+        vm.expectRevert(bytes("CH not set"));
         secondRegistry.addMarket(
             IMarketRegistry.AddMarketConfig({
                 marketId: ETH_PERP,
