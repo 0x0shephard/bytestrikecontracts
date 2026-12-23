@@ -20,22 +20,35 @@ interface IMarketRegistryIndexUse {
  *      publisher other than the owner is named (PublisherIsOwner), and the publisher cannot be changed
  *      while it is pending or cooling down, so in that window the outgoing owner can neither publish nor
  *      change anything (HandoverOwnable), and the publisher keeps publishing.
+ *      Every price stays readable for maxAge after it is published (fixed when it is published, so a
+ *      later setMaxAge never reclassifies the past): getPrice reverts (PriceStale) once the latest price
+ *      is older, and the history (priceUpdateAt) reports the same bound, so funding settlement never
+ *      charges the time after a price went stale and liquidations never run on a frozen index.
  */
 contract UpdatableETHOracle is IOracle, IOracleHistory, IIndexSource, HandoverOwnable {
     error InvalidPrice();
     error InvalidAddress();
     error MarketRegistryInUse();
+    error InvalidMaxAge();
+    error PriceStale();
+
+    /// @notice maxAge an oracle starts with
+    uint256 public constant DEFAULT_MAX_AGE = 1 hours;
 
     uint256 public ethPrice; // Price in 1e18 format
+    /// @notice How long a price stays readable after it is published. Applies to prices published after
+    ///         it is set; each listed price keeps the bound it was published with.
+    uint256 public maxAge;
 
     /// @notice The MarketRegistry whose markets read this oracle. MarketRegistry only lists it when this
     ///         names that registry, and updatePrice calls the registry's publish hook first.
     address public marketRegistry;
 
-    /// @dev One price the oracle was set to, and when.
+    /// @dev One price the oracle was set to, when, and until when it stays readable.
     struct PriceUpdate {
         uint256 price;
         uint64 at;
+        uint256 readableUntil;
     }
     /// @dev Every price the oracle was set to, oldest first, so funding settlement can price each
     ///      stretch since its last accrual at the price that was current in it.
@@ -43,11 +56,14 @@ contract UpdatableETHOracle is IOracle, IOracleHistory, IIndexSource, HandoverOw
 
     event PriceUpdated(uint256 indexed newPrice, uint256 timestamp);
     event MarketRegistrySet(address indexed marketRegistry);
+    event MaxAgeSet(uint256 maxAge);
 
     constructor(uint256 _initialPrice) Ownable(msg.sender) {
         if (_initialPrice == 0) revert InvalidPrice();
         publisher = msg.sender;
         emit PublisherSet(msg.sender);
+        maxAge = DEFAULT_MAX_AGE;
+        emit MaxAgeSet(DEFAULT_MAX_AGE);
         ethPrice = _initialPrice;
         _recordPriceUpdate(_initialPrice);
         emit PriceUpdated(_initialPrice, block.timestamp);
@@ -89,14 +105,24 @@ contract UpdatableETHOracle is IOracle, IOracleHistory, IIndexSource, HandoverOw
         emit PublisherSet(_publisher);
     }
 
+    /// @notice Sets how long prices published from now on stay readable. Prices already listed keep their
+    ///         bound; publish a fresh price to apply the new one.
+    function setMaxAge(uint256 _maxAge) external onlyActiveOwner {
+        if (_maxAge == 0) revert InvalidMaxAge();
+        maxAge = _maxAge;
+        emit MaxAgeSet(_maxAge);
+    }
+
     /// @inheritdoc IOracle
-    function getPrice() external view override returns (uint256) {
+    /// @dev Reverts with PriceStale once the latest price is past its readableUntil
+    function getPrice() public view override returns (uint256) {
+        if (block.timestamp > _priceUpdates[_priceUpdates.length - 1].readableUntil) revert PriceStale();
         return ethPrice;
     }
 
     /// @inheritdoc IOracle
     function getPrice(string memory) external view override returns (uint256) {
-        return ethPrice;
+        return getPrice();
     }
 
     /// @notice Names the MarketRegistry whose markets read this oracle. It cannot be replaced while one
@@ -135,20 +161,24 @@ contract UpdatableETHOracle is IOracle, IOracleHistory, IIndexSource, HandoverOw
     }
 
     /// @inheritdoc IOracleHistory
-    /// @dev The price has no staleness bound, so it stays readable until the next update.
+    /// @dev Each price stays readable until maxAge after it was published (as maxAge stood then)
     function priceUpdateAt(uint256 i) external view override returns (uint256 at, uint256 price, uint256 readableUntil) {
         PriceUpdate storage u = _priceUpdates[i];
-        return (u.at, u.price, type(uint256).max);
+        return (u.at, u.price, u.readableUntil);
     }
 
-    /// @dev Lists a price. A second one in the same second replaces the first, which no reader could
-    ///      see, so each listed price was current from its own second on.
+    /// @dev Lists a price with the bound it stays readable until (now + maxAge). A second one in the same
+    ///      second replaces the first, which no reader could see, so each listed price was current from
+    ///      its own second on.
     function _recordPriceUpdate(uint256 price) internal {
+        uint256 bound = maxAge;
+        uint256 readableUntil = bound > type(uint256).max - block.timestamp ? type(uint256).max : block.timestamp + bound;
         uint256 n = _priceUpdates.length;
         if (n > 0 && _priceUpdates[n - 1].at == block.timestamp) {
             _priceUpdates[n - 1].price = price;
+            _priceUpdates[n - 1].readableUntil = readableUntil;
         } else {
-            _priceUpdates.push(PriceUpdate(price, uint64(block.timestamp)));
+            _priceUpdates.push(PriceUpdate(price, uint64(block.timestamp), readableUntil));
         }
     }
 

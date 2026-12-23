@@ -96,6 +96,10 @@ abstract contract CutoverFixture is BaseTest {
         // Market 3: UpdatableETHOracle index, shared router and fund
         updatableOracle = new UpdatableETHOracle(2000e18);
         updatableOracle.setMarketRegistry(address(marketRegistry));
+        // The flows below warp days ahead without publishing: give this index a long freshness bound
+        // (applied by the fresh publish below) so the handover runs on a readable index
+        updatableOracle.setMaxAge(30 days);
+        updatableOracle.updatePrice(2000e18);
         vamm3 = _addMarket(UETH_PERP, address(updatableOracle), 2000e18, address(feeRouter), address(insuranceFund));
 
         // Market 4: CuOracleAdapter over a second CuOracle
