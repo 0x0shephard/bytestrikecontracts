@@ -55,11 +55,15 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
     function liquidate(address account, bytes32 marketId, uint128 size, uint256 amountLimit) external {
         // The quote token's configuration and price, read many times below, are cached for this call.
         address quote = _quoteOfCaching(marketId);
-        _cacheQuoteParams(quote);
+        (address quoteOracle, string memory symbol, uint256 quotePx) = _cacheQuoteParams(quote);
         // Closed while the quote price is unreadable, and for a reaction window after it becomes
-        // readable again (ClearingHouseLogicBase._checkReactionWindow): checked first, so nothing below
-        // values an account with a quote price that cannot be read (an unknown market fails below).
-        if (quote != address(0)) _checkReactionWindow(quote);
+        // readable again (ClearingHouseLogicBase._checkReactionWindow, from the oracle, symbol and
+        // price just cached): checked first, so nothing below values an account with a quote price
+        // that cannot be read (an unknown market fails below).
+        if (quote != address(0)) {
+            if (quotePx == 0) revert QuoteOracleUnavailable();
+            _checkReactionWindowAt(quoteOracle, symbol);
+        }
         // Mode 3: as closePosition's settlement (mode 1), without trying to end this position's own
         // episode, which a liquidation needs open (if it could end, the liquidation reverts anyway).
         _delegateTo(
@@ -176,7 +180,8 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
                 liqIncentiveInQuote,
                 _owedUnits(account, m.quoteToken, marketId) - (position.size != 0 ? routeUnits : 0),
                 room.need,
-                position.size != 0 ? marketId : bytes32(0)
+                position.size != 0 ? marketId : bytes32(0),
+                type(uint256).max
             );
         }
 
@@ -664,6 +669,8 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
     ///      than `skipMarket` (a liquidated position that stays open, whose remainder the partial
     ///      liquidation check protects), within the same cap. A draw that would free no unit of
     ///      `amount` is not made, so no margin is cut for nothing.
+    ///      `knownIdx` is the vault's loss index of `quoteToken` when the caller has just read it
+    ///      (nothing in between can move it), or type(uint256).max to have it read here.
     function _collectQuote(
         address account,
         address recipient,
@@ -671,7 +678,8 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
         uint256 amount,
         uint256 keepUnits,
         uint256 need,
-        bytes32 skipMarket
+        bytes32 skipMarket,
+        uint256 knownIdx
     ) internal returns (uint256 actualReceived, uint256 shortfall) {
         uint256 balance = ICollateralVault(vault).balanceOf(account, quoteToken);
         // Capped above both the open losses (`need`) and the owed units (`keepUnits`), so neither the
@@ -724,7 +732,7 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
         // from the account is not owed again.
         uint256 drop = seized;
         if (seized > 0) {
-            uint256 idx = ICollateralVault(vault).lossIndex(quoteToken);
+            uint256 idx = knownIdx != type(uint256).max ? knownIdx : ICollateralVault(vault).lossIndex(quoteToken);
             if (idx < 1e27) {
                 uint256 room =
                     _seizable(balance, quoteToken, _reservedMarginForToken(account, quoteToken), keepUnits, cap);
@@ -812,16 +820,19 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
             penaltyInQuoteDecimals,
             _owedUnits(account, m.quoteToken, marketId),
             need,
-            bytes32(0)
+            bytes32(0),
+            idx
         );
         // The share is paid by what the account's balance gave (the seize's drop).
         paid = penaltyInQuoteDecimals - shortfall;
 
-        // Booked to the router's vault balance; pushed and split in one self-call, or left booked
-        // for sweepFees if that fails, so the caller never reverts on the push.
+        // Booked to the router's vault balance; pushed and split in one delegatecall of
+        // ClearingHouseFunding.pushFee (the body of the ClearingHouse.pushFee self-call, run directly:
+        // a failed delegatecall undoes the withdrawal and the split alike), or left booked for
+        // sweepFees if that fails, so the caller never reverts on the push.
         seized = _creditedUnits(m.feeRouter, m.quoteToken, idx, sh, seized);
         if (seized > 0) {
-            (bool ok,) = address(this).call(
+            (bool ok,) = _funding.delegatecall(
                 abi.encodeWithSignature("pushFee(address,address,uint256,bool)", m.feeRouter, m.quoteToken, seized, true)
             );
             if (!ok) _bookPending(m.feeRouter, m.quoteToken, seized, true);

@@ -192,11 +192,17 @@ abstract contract ClearingHouseLogicBase {
     ///      current liquidation, which reads them many times; _clearQuoteParams ends the cache when the
     ///      liquidation returns. Neither can change within it. A price that cannot be read is not
     ///      cached (each read then goes to the oracle and fails as it would without the cache).
-    function _cacheQuoteParams(address token) internal {
+    ///      Returns the vault oracle, the token's oracle symbol and the price it read (0 when it
+    ///      could not), so the caller's reaction window check needs no second read of them.
+    function _cacheQuoteParams(address token)
+        internal
+        returns (address quoteOracle, string memory symbol, uint256 px)
+    {
         ICollateralVault.CollateralConfig memory cfg = ICollateralVault(vault).getConfig(token);
-        uint256 px;
+        quoteOracle = ICollateralVault(vault).oracle();
+        symbol = cfg.oracleSymbol;
         uint256 g = gasleft();
-        try IOracle(ICollateralVault(vault).oracle()).getPrice(cfg.oracleSymbol) returns (uint256 p) {
+        try IOracle(quoteOracle).getPrice(symbol) returns (uint256 p) {
             px = p;
         } catch {
             _probeGas(g);
@@ -432,15 +438,15 @@ abstract contract ClearingHouseLogicBase {
     ///      for lack of gas reverts instead.
     function _checkReactionWindow(address quoteToken) internal view {
         if (!_quoteOracleLive(quoteToken)) revert QuoteOracleUnavailable();
-        address quoteOracle = ICollateralVault(vault).oracle();
+        _checkReactionWindowAt(ICollateralVault(vault).oracle(), ICollateralVault(vault).getConfig(quoteToken).oracleSymbol);
+    }
+
+    /// @dev The window part of _checkReactionWindow, for a quote price already known to be readable,
+    ///      with the vault oracle `quoteOracle` and the token's oracle symbol `symbol` already read.
+    function _checkReactionWindowAt(address quoteOracle, string memory symbol) internal view {
         uint256 opensAt = _probeTime(quoteOracle, abi.encodeWithSignature("sequencerGraceEndsAt()"));
         uint256 resumedAt = _probeTime(
-            quoteOracle,
-            abi.encodeWithSignature(
-                "priceResumedAt(string,uint256)",
-                ICollateralVault(vault).getConfig(quoteToken).oracleSymbol,
-                LIQUIDATION_REACTION_WINDOW
-            )
+            quoteOracle, abi.encodeWithSignature("priceResumedAt(string,uint256)", symbol, LIQUIDATION_REACTION_WINDOW)
         );
         if (resumedAt > opensAt) opensAt = resumedAt;
         if (opensAt != 0 && block.timestamp < opensAt + LIQUIDATION_REACTION_WINDOW) {
