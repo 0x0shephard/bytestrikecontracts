@@ -4,6 +4,7 @@ pragma solidity 0.8.28;
 import "forge-std/Script.sol";
 import "../src/Oracle/MultiAssetOracle.sol";
 import {ChainGuard} from "./ChainGuard.sol";
+import {SeedLimits} from "./SeedLimits.sol";
 
 /**
  * @title UpdateH200ProviderPrices
@@ -47,19 +48,22 @@ contract UpdateH200ProviderPrices is Script {
 
         // Update Oracle H200
         console.log("Updating Oracle H200 price to:", ORACLE_H200_PRICE / 1e18, "USD/hour");
-        oracle.updatePrice(ORACLE_H200_ASSET_ID, ORACLE_H200_PRICE, block.timestamp);
+        // the deadline is fixed when the script simulates; a broadcast landing later than
+        // DEADLINE_SECONDS after that reverts instead of publishing a price read for another moment
+        uint256 deadline = SeedLimits.deadline();
+        oracle.updatePrice(ORACLE_H200_ASSET_ID, ORACLE_H200_PRICE, deadline);
 
         // Update AWS H200
         console.log("Updating AWS H200 price to:", AWS_H200_PRICE / 1e18, "USD/hour");
-        oracle.updatePrice(AWS_H200_ASSET_ID, AWS_H200_PRICE, block.timestamp);
+        oracle.updatePrice(AWS_H200_ASSET_ID, AWS_H200_PRICE, deadline);
 
         // Update CoreWeave H200
         console.log("Updating CoreWeave H200 price to:", COREWEAVE_H200_PRICE / 1e18, "USD/hour");
-        oracle.updatePrice(COREWEAVE_H200_ASSET_ID, COREWEAVE_H200_PRICE, block.timestamp);
+        oracle.updatePrice(COREWEAVE_H200_ASSET_ID, COREWEAVE_H200_PRICE, deadline);
 
         // Update GCP H200
         console.log("Updating GCP H200 price to:", GCP_H200_PRICE / 1e18, "USD/hour");
-        oracle.updatePrice(GCP_H200_ASSET_ID, GCP_H200_PRICE, block.timestamp);
+        oracle.updatePrice(GCP_H200_ASSET_ID, GCP_H200_PRICE, deadline);
 
         vm.stopBroadcast();
 

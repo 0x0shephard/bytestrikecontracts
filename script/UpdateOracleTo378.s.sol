@@ -2,12 +2,13 @@
 pragma solidity 0.8.28;
 
 import {Script} from "forge-std/Script.sol";
+import {SeedLimits} from "./SeedLimits.sol";
 import {console} from "forge-std/console.sol";
 import {ChainGuard} from "./ChainGuard.sol";
 
 
 interface IUpdatableOracle {
-    function updatePrice(uint256 newPrice) external;
+    function updatePrice(uint256 newPrice, uint256 deadline) external;
     function getPrice() external view returns (uint256);
 }
 
@@ -41,7 +42,7 @@ contract UpdateOracleTo378 is Script {
         console.log("Current Price (USD): $", currentPrice / 1e16, ".", (currentPrice % 1e16) / 1e14);
 
         // Update price
-        oracle.updatePrice(newPrice);
+        oracle.updatePrice(newPrice, SeedLimits.deadline());
         console.log("");
         console.log("Price updated successfully!");
 

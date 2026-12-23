@@ -76,13 +76,13 @@ contract DeployUpdatableETHOracle is Script {
         console.log("");
         console.log("To update price:");
         console.log("  cast send", address(oracle));
-        console.log("    'updatePrice(uint256)' <NEW_PRICE_IN_WEI>");
+        console.log("    'updatePrice(uint256,uint256)' <NEW_PRICE_IN_WEI> <DEADLINE_UNIX_SECONDS>");
         console.log("    --account <keystore-name>");
         console.log("    --rpc-url $SEPOLIA_RPC_URL");
         console.log("");
         console.log("Example (set to $4.00):");
         console.log("  cast send", address(oracle));
-        console.log("    'updatePrice(uint256)' 4000000000000000000");
+        console.log("    'updatePrice(uint256,uint256)' 4000000000000000000 $(($(date +%s) + 300))");
         console.log("    --account <keystore-name>");
         console.log("    --rpc-url $SEPOLIA_RPC_URL");
     }
