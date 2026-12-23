@@ -1231,12 +1231,11 @@ colluding publisher, whose worst case is the documented one band per interval an
 `maxHandoverDriftBps` from the window-start anchor.
 
 **How long a window lasts**: from the transfer's start until the acceptance, plus any cooldown after a
-cancel (7 days from the cancellation). An owner in a cooldown (the outgoing owner after a cancel, or an
-incoming owner that already has a confirmed, non-`anchorInherited` eligible anchor publisher — note that
-an incoming owner with `anchorInherited == true` cannot start another transfer until it confirms or
-replaces the anchor after the cooldown ends) can start and cancel another transfer,
-which extends the cooldown; the window continues with the same index, so the same drift base
-(`handoverWindowAnchor`) and the same suspensions. This is deliberate: an extension only keeps that
+cancel (7 days from the cancellation). An outgoing owner in a cooldown after a cancel can start and
+cancel another transfer, which extends the cooldown; the window continues with the same index, so the
+same drift base (`handoverWindowAnchor`) and the same suspensions (an incoming owner whose acceptance
+leaves a cooldown active cannot start another transfer until the cooldown ends and it confirms or
+replaces the anchor publisher). This is deliberate: an extension only keeps that
 owner's own levers frozen longer and never widens the anchor publisher's range (the cap still counts
 from the original window start), and refusing transfers in a cooldown would change the handover rules
 every `HandoverOwnable` contract shares for no gain. A real move beyond the cap is then followed only up
@@ -1698,11 +1697,10 @@ non-privileged seed wallets (`SEED_LONG_PK`, `SEED_SHORT_PK`) from the environme
   commit time). It then follows a real move in the same steps (a 40% fall in 27 steps, 4 h 20 min
   after the first at 1.9%). Suspension grants nothing, so a hostile anchor publisher gets no more than with a
   silent publisher (the drift cap), and the role and `publisherCount` are unchanged, so the acceptance
-  and the verifier see the publisher roster as recorded. An owner in a cooldown with an eligible,
-  confirmed (non-`anchorInherited`) anchor publisher (such as the outgoing owner after a cancel) can
-  start and cancel another transfer, which extends the window (same drift base, same suspensions; see
-  the CuOracle section; an incoming owner with `anchorInherited == true` waits for cooldown expiry and
-  confirms or replaces the anchor first). The incoming owner cannot rename the anchor publisher during a cooldown
+  and the verifier see the publisher roster as recorded. An outgoing owner in a cooldown after a cancel
+  can start and cancel another transfer, which extends the window (same drift base, same suspensions;
+  see the CuOracle section; any incoming owner whose acceptance leaves a cooldown active waits for
+  cooldown expiry and confirms or replaces the anchor first). The incoming owner cannot rename the anchor publisher during a cooldown
   (the address that accepted may be one the retiring key restarted the transfer to), and needs not:
   the anchor publisher it accepted before the cutover re-centres in steps while the transfer is
   pending and through the cooldown alike. What stays
@@ -1935,7 +1933,7 @@ non-privileged seed wallets (`SEED_LONG_PK`, `SEED_SHORT_PK`) from the environme
   per-transfer cap), `BudgetedTransfer` still executes its binary-search probes before paying in parts
   or reverting, increasing gas on that call (`I-3`). An insurance payout is one budgeted
   transfer and nothing else: a token without a surcharge, or a surcharge that fits, goes through
-  whole on the first try with no probe, and the fund's own bookkeeping of donations, fees and surplus
+  whole on the first try with no probe **when that initial whole transfer succeeds**, and the fund's own bookkeeping of donations, fees and surplus
   runs no probe at all. The transfers that bring a fee share or a funding surplus to the fund are
   budgeted transfers like any other: under a sender-surcharge token, a market's funding surplus swept
   out of the vault (`sweepFundingSurplus`, through `CollateralVault::withdrawWithin`) and a fee share
