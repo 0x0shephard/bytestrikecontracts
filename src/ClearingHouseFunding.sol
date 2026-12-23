@@ -507,7 +507,7 @@ contract ClearingHouseFunding is ClearingHouseLogicBase {
     /// @dev Lowering a cap below current OI never traps positions: closes, pure reductions and
     ///      liquidations are never capped. Above the gross cap, a trade is accepted only if it moves the
     ///      vAMM mark toward the index without crossing it (and still respects maxNetOI if it increases
-    ///      net OI; see ClearingHouseViews.checkOpenInterestCaps).
+    ///      net OI or flips the net side; see ClearingHouseViews.checkOpenInterestCaps).
     /// @param maxGrossOI Cap on long OI + short OI, in base units (1e18).
     /// @param maxNetOI Cap on |long OI - short OI|, in base units (1e18). Limits new one-sided exposure only;
     ///        closes can still leave net OI above it. Requires a non-zero maxGrossOI.
