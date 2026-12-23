@@ -125,14 +125,14 @@ contract ClearingHouseFunding is ClearingHouseLogicBase {
         uint256 netDebt = debt - used;
         uint256 units = _pnlToQuoteUnits(netDebt, q, true);
         uint256 bal = _vaultBalance(account, q);
-        uint256 room = bal > balanceBefore ? bal - balanceBefore : 0;
+        uint256 room = _subFloor(bal, balanceBefore);
         (paid,) = _fitDebit(account, q, units, room);
         if (paid == 0 && used == 0) return 0;
         if (paid != 0) ICollateralVault(vault).settlePnL(account, q, -int256(paid));
         uint256 unpaidX18;
         if (paid < units) {
             uint256 paidX18 = Calculations.mulDiv(paid, 1e18, _baseUnitOf(q));
-            unpaidX18 = netDebt > paidX18 ? netDebt - paidX18 : 0;
+            unpaidX18 = _subFloor(netDebt, paidX18);
         }
         uint256 surplusX18 = pos.fundingDebtSurplus;
         uint256 payingSurplus = surplusX18 < netDebt ? surplusX18 : netDebt;
@@ -355,9 +355,9 @@ contract ClearingHouseFunding is ClearingHouseLogicBase {
             return;
         }
 
-        uint256 payDelta = currentPay > position.lastFundingPayIndex ? currentPay - position.lastFundingPayIndex : 0;
+        uint256 payDelta = _subFloor(currentPay, position.lastFundingPayIndex);
         uint256 receiveDelta =
-            currentReceive > position.lastFundingReceiveIndex ? currentReceive - position.lastFundingReceiveIndex : 0;
+            _subFloor(currentReceive, position.lastFundingReceiveIndex);
         uint256 debt = position.fundingDebt;
         uint256 claim = _fundingClaimsRaw[account][marketId];
 
@@ -375,7 +375,7 @@ contract ClearingHouseFunding is ClearingHouseLogicBase {
             // fund through fundingSurplus): this interval's share plus the share carried with earlier
             // unpaid debt.
             uint256 surpDelta =
-                currentSurplus > position.lastFundingSurplusIndex ? currentSurplus - position.lastFundingSurplusIndex : 0;
+                _subFloor(currentSurplus, position.lastFundingSurplusIndex);
             uint256 newSurplusX18 = Calculations.mulDiv(surpDelta, absSize, 1e18);
             uint256 surplusX18 = position.fundingDebtSurplus + newSurplusX18;
             // Unified net set-off: a net receiver is never billed from margin and never holds both a
@@ -423,7 +423,7 @@ contract ClearingHouseFunding is ClearingHouseLogicBase {
         fundingPot[marketId] -= paid;
         IClearingHouse.FundingState storage fs = _fundingState[marketId];
         if (fs.protectedPotUnits != 0) {
-            fs.protectedPotUnits = fs.protectedPotUnits > paid ? fs.protectedPotUnits - paid : 0;
+            fs.protectedPotUnits = _subFloor(fs.protectedPotUnits, paid);
         }
         uint256 grown = _credit(account, quoteToken, paid);
         if (position.size != 0) {
@@ -599,8 +599,8 @@ contract ClearingHouseFunding is ClearingHouseLogicBase {
                 uint256 vBefore = cv.totalOf(token);
                 (uint256 rec, uint256 deb) = cv.withdrawWithin(feeRouter, token, 2, feeRouter);
                 uint256 vAfter = cv.totalOf(token);
-                uint256 vLoss = vBefore > vAfter ? vBefore - vAfter : 0;
-                _checkSweepLoss(vLoss > rec ? vLoss - rec : 0, 0);
+                uint256 vLoss = _subFloor(vBefore, vAfter);
+                _checkSweepLoss(_subFloor(vLoss, rec), 0);
                 if (rec == 2 && deb == 2 && _vaultBalance(feeRouter, token) == 0) {
                     IFeeRouter(feeRouter).onTradeFee(1);
                     IFeeRouter(feeRouter).onLiquidationPenalty(1);
@@ -691,8 +691,8 @@ contract ClearingHouseFunding is ClearingHouseLogicBase {
         uint256 vaultBefore = cv.totalOf(token);
         (uint256 received,) = cv.withdrawWithin(feeRouter, token, send, feeRouter);
         uint256 vaultAfter = cv.totalOf(token);
-        uint256 vaultLoss = vaultBefore > vaultAfter ? vaultBefore - vaultAfter : 0;
-        burned = vaultLoss > received ? vaultLoss - received : 0;
+        uint256 vaultLoss = _subFloor(vaultBefore, vaultAfter);
+        burned = _subFloor(vaultLoss, received);
         uint256 balDrop = live - _vaultBalance(feeRouter, token);
         if (balDrop < amount) _bookPending(feeRouter, token, amount - balDrop, isLiquidationPenalty);
         if (received == 0) return burned;

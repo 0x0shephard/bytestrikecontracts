@@ -179,7 +179,7 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
             }
         }
         uint256 x0 = _unowedSpend[account][marketId].marginSpent;
-        uint256 u0 = position.margin > x0 ? position.margin - x0 : 0;
+        uint256 u0 = _subFloor(position.margin, x0);
         bool pureReduction = (s0 > 0 && s1 >= 0 && s1 < s0) || (s0 < 0 && s1 <= 0 && s1 > s0);
         if (absS1 != 0 && !pureReduction && position.entryPriceX18 == 0) revert AmountZero();
         uint256[3] memory pre;
@@ -283,21 +283,12 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
         } else if (realized < 0) {
             // The closed slice's own margin absorbs its loss; only the excess is charged to the
             // margin of the size that stays open.
-            uint256 loss = lossMargin > sliceMargin ? lossMargin - sliceMargin : 0;
-            _spendMarginLock(account, marketId, loss);
-            if (loss >= position.margin) {
-                _totalReservedMargin[account] = _totalReservedMargin[account] > position.margin
-                    ? _totalReservedMargin[account] - position.margin
-                    : 0;
-                position.margin = 0;
-            } else {
-                position.margin -= loss;
-                _totalReservedMargin[account] -= loss;
-            }
+            uint256 loss = _subFloor(lossMargin, sliceMargin);
+            _reduceMargin(account, marketId, position, loss);
             if (!isLiquidation && absS1 != 0 && !flip && lossOwed != 0 && lossNet < lossReserved) {
                 uint256 availAfter = _vaultBalance(account, m.quoteToken);
                 uint256 netAfter = availAfter > lossOwed ? _quoteValueX18(m.quoteToken, availAfter - lossOwed) : 0;
-                uint256 d = lossNet > netAfter ? lossNet - netAfter : 0;
+                uint256 d = _subFloor(lossNet, netAfter);
                 if (d != 0 && lossNet != 0) {
                     lossW = lossNet < lossTotalU ? Calculations.mulDivRoundingUp(d, lossTotalU, lossNet) : d;
                 }
@@ -332,7 +323,7 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
                 uint256 curX = _unowedSpend[account][marketId].marginSpent;
                 if (curX != 0) {
                     liqHasU = true;
-                    liqCurU = position.margin > curX ? position.margin - curX : 0;
+                    liqCurU = _subFloor(position.margin, curX);
                 }
             }
             // After a loss, release the slice's pre-loss margin share (its loss was netted against
@@ -356,15 +347,15 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
 
             if (!isLiquidation && reducing && !flip && absS1 != 0 && (x0 != 0 || lossW != 0)) {
                 uint256 uScaled = Calculations.mulDiv(u0, absS1, absS0);
-                uint256 uLoss = u0 > lossW ? u0 - lossW : 0;
+                uint256 uLoss = _subFloor(u0, lossW);
                 uint256 uAfter = uScaled < uLoss ? uScaled : uLoss;
-                uint256 newX = position.margin > uAfter ? position.margin - uAfter : 0;
+                uint256 newX = _subFloor(position.margin, uAfter);
                 if (newX != _unowedSpend[account][marketId].marginSpent) {
                     _unowedSpend[account][marketId].marginSpent = newX;
                 }
             } else if (liqHasU) {
                 uint256 uAfter = Calculations.mulDiv(liqCurU, absS1, absS0);
-                _unowedSpend[account][marketId].marginSpent = position.margin > uAfter ? position.margin - uAfter : 0;
+                _unowedSpend[account][marketId].marginSpent = _subFloor(position.margin, uAfter);
             }
 
             // Funding debt carried on the side being reduced is paid from the balance, which now
@@ -553,7 +544,7 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
                 if (paid != 0) ICollateralVault(vault).settlePnL(account, quoteToken, -int256(paid));
                 if (paid < owed) {
                     uint256 paidX18 = Calculations.mulDiv(paid, 1e18, _baseUnitOf(quoteToken));
-                    unpaidX18 = debt > paidX18 ? debt - paidX18 : 0;
+                    unpaidX18 = _subFloor(debt, paidX18);
                 }
             } else {
                 (uint256 available, uint256 balanceValue, uint256 reserved, uint256 owedUnits) =
@@ -561,7 +552,7 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
                 (uint256 cap,,,) = _debitCapUnits(
                     account, marketId, quoteToken, position.margin, available, balanceValue, reserved, owedUnits
                 );
-                uint256 unowedAvail = available > owedUnits ? available - owedUnits : 0;
+                uint256 unowedAvail = _subFloor(available, owedUnits);
                 uint256 creditRoom = creditedUnits < unowedAvail ? creditedUnits : unowedAvail;
                 uint256 effectiveCap = cap > creditRoom ? cap : creditRoom;
                 uint256 room = available < effectiveCap ? available : effectiveCap;
@@ -605,7 +596,7 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
                 for (uint256 i = 0; i < ids.length; i++) {
                     claims += fundingPot[ids[i]] + fundingSurplus[ids[i]];
                 }
-                uint256 avail = held > claims ? held - claims : 0;
+                uint256 avail = _subFloor(held, claims);
                 if (want > avail) {
                     uint256 haircut = want - avail;
                     want = avail;
@@ -640,7 +631,7 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
         uint256 beforeBal = cv.totalOf(quoteToken);
         _safeTransferFrom(quoteToken, account, vault, units);
         uint256 afterBal = cv.totalOf(quoteToken);
-        uint256 received = afterBal > beforeBal ? afterBal - beforeBal : 0;
+        uint256 received = _subFloor(afterBal, beforeBal);
         if (received < units) revert InsufficientQuoteCollateral();
         cv.recordIn(quoteToken, received);
     }

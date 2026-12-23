@@ -224,7 +224,7 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
         _checkLiquidationMark(marketId, closingLong, _markPrice(vamm), riskPrice);
         IClearingHouse.MarketRiskParams storage rp = marketRiskParams[marketId];
         uint256 maxBase = _maxBandFillBase(
-            vamm, rp.mmrBps > rp.liquidationPenaltyBps ? rp.mmrBps - rp.liquidationPenaltyBps : 0, closingLong, riskPrice
+            vamm, _subFloor(rp.mmrBps, rp.liquidationPenaltyBps), closingLong, riskPrice
         );
         if (maxBase == 0) revert LiquidationPriceOutOfBand(_markPrice(vamm), riskPrice);
         tradeSize = size;
@@ -387,8 +387,8 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
     ) internal {
         uint256 balance = _vaultBalance(account, quoteToken);
         uint256 owed = _owedUnits(account, quoteToken, marketId);
-        uint256 roomAbove = balance > need ? balance - need : 0;
-        roomAbove = roomAbove > owed ? roomAbove - owed : 0;
+        uint256 roomAbove = _subFloor(balance, need);
+        roomAbove = _subFloor(roomAbove, owed);
         uint256 pay = keeperUnits + routeUnits;
         if (pay > roomAbove) pay = roomAbove;
         if (pay == 0) return;
@@ -405,23 +405,23 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
             if (minKeepBacked != 0) {
                 uint256 R = _reservedMarginForToken(account, quoteToken);
                 uint256 kEst = keeperUnits < pay ? keeperUnits : pay;
-                uint256 balPost = balance > kEst ? balance - kEst : 0;
+                uint256 balPost = _subFloor(balance, kEst);
                 uint256 vPost = balPost == 0 ? 0 : _quoteValueX18(quoteToken, balPost);
                 if (vPost <= minKeepBacked) minKeep = position.margin;
                 else if (vPost < R) minKeep = Calculations.mulDivRoundingUp(minKeepBacked, R, vPost) + 1;
                 else minKeep = minKeepBacked;
             }
         }
-        uint256 ownBudget = position.margin > minKeep ? position.margin - minKeep : 0;
+        uint256 ownBudget = _subFloor(position.margin, minKeep);
         if (ownBudget == 0) return;
         uint256 r = _reservedMarginForToken(account, quoteToken);
         uint256 unowedAfterPay = balance > owed + pay ? balance - owed - pay : 0;
         uint256 target = unowedAfterPay == 0 ? 0 : _quoteValueX18(quoteToken, unowedAfterPay);
-        uint256 cut = r > target ? r - target : 0;
+        uint256 cut = _subFloor(r, target);
         if (cut > ownBudget) cut = ownBudget;
         if (cut == 0) return;
-        uint256 freeAfterU = _freeUnitsAbove(balance, quoteToken, r > cut ? r - cut : 0);
-        freeAfterU = freeAfterU > owed ? freeAfterU - owed : 0;
+        uint256 freeAfterU = _freeUnitsAbove(balance, quoteToken, _subFloor(r, cut));
+        freeAfterU = _subFloor(freeAfterU, owed);
         (uint256 kFit,) = _fitDebit(account, quoteToken, keeperUnits, freeAfterU < roomAbove ? freeAfterU : roomAbove);
         if (kFit != 0) _reduceMargin(account, marketId, position, cut);
     }
@@ -456,12 +456,12 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
             (uint256)
         );
         uint256 balAfter = _vaultBalance(account, m.quoteToken);
-        uint256 grown = balAfter > balanceBefore ? balAfter - balanceBefore : 0;
+        uint256 grown = _subFloor(balAfter, balanceBefore);
         _rebaseMargins(account, m.quoteToken, balanceBefore);
         uint256 r0 = _reservedMarginForToken(account, m.quoteToken);
         uint256 v0 = balanceBefore == 0 ? 0 : _quoteValueX18(m.quoteToken, balanceBefore);
         uint256 v1 = balAfter == 0 ? 0 : _quoteValueX18(m.quoteToken, balAfter);
-        uint256 dV = v1 > v0 ? v1 - v0 : 0;
+        uint256 dV = _subFloor(v1, v0);
         if (v0 == 0 || v0 >= r0) {
             valueX18 = dV;
         } else {
@@ -472,16 +472,8 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
         position.margin += valueX18;
         _totalReservedMargin[account] += valueX18;
 
-        uint256 riskPrice;
+        uint256 riskPrice = _tryPrice(m.oracle);
         uint256 rateBps = marketRiskParams[marketId].imrBps;
-        if (m.oracle != address(0)) {
-            uint256 g = gasleft();
-            try IOracle(m.oracle).getPrice() returns (uint256 p) {
-                riskPrice = p;
-            } catch {
-                _probeGas(g);
-            }
-        }
         if (riskPrice == 0) {
             riskPrice = _vammUint(m.vamm, IVAMM.cachedIndexPrice.selector);
             if (riskPrice == 0) revert OraclePriceZero();
@@ -618,14 +610,8 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
         EffectivePos memory ep = _effectivePosition(account, id, p);
         int256 quoteDelta =
             SafeCast.toInt256(ep.claim) - SafeCast.toInt256(ep.debt) + _pendingFundingOf(account, p, id, m);
-        if (m.oracle != address(0)) {
-            uint256 g = gasleft();
-            try IOracle(m.oracle).getPrice() returns (uint256 px) {
-                if (px > 0) quoteDelta += _computeUnrealizedPnL(p, px);
-            } catch {
-                _probeGas(g);
-            }
-        }
+        uint256 px = _tryPrice(m.oracle);
+        if (px > 0) quoteDelta += _computeUnrealizedPnL(p, px);
         if (quoteDelta == 0) return 0;
         if (!_quoteOracleLive(m.quoteToken)) revert QuoteOracleUnavailable();
         (,, uint256 quotePx) = _quoteParams(m.quoteToken);
@@ -784,15 +770,7 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
             lossX18 += _effectivePosition(account, id, p).debt;
             if (p.size == 0) continue;
             IMarketRegistry.Market memory mk = _readMarket(id);
-            uint256 px;
-            if (mk.oracle != address(0)) {
-                uint256 g = gasleft();
-                try IOracle(mk.oracle).getPrice() returns (uint256 price) {
-                    px = price;
-                } catch {
-                    _probeGas(g);
-                }
-            }
+            uint256 px = _tryPrice(mk.oracle);
             if (px == 0) {
                 r.need = type(uint256).max;
                 return r;
@@ -804,7 +782,7 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
                 if (pending < 0) lossX18 += uint256(-pending);
             }
             IClearingHouse.MarketRiskParams storage rp = marketRiskParams[id];
-            uint256 d = rp.mmrBps > rp.liquidationPenaltyBps ? rp.mmrBps - rp.liquidationPenaltyBps : 0;
+            uint256 d = _subFloor(rp.mmrBps, rp.liquidationPenaltyBps);
             px = p.size > 0
                 ? Calculations.mulDiv(px, BPS_DENOMINATOR - d, BPS_DENOMINATOR)
                 : Calculations.mulDivRoundingUp(px, BPS_DENOMINATOR + d, BPS_DENOMINATOR);
@@ -836,7 +814,7 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
             uint256 backed = value < reserved ? value : reserved;
             uint256 x = Calculations.mulDivRoundingUp(needMargin, backed, reserved);
             if (x > value) x = value;
-            uint256 keepUnits = _unitsWorth(quoteToken, value > x ? value - x : 0);
+            uint256 keepUnits = _unitsWorth(quoteToken, _subFloor(value, x));
             uint256 reqUnits = balance > keepUnits ? balance - keepUnits + pass : pass;
             if (reqUnits > balance) reqUnits = balance;
             if (reqUnits == 0) reqUnits = 1;
@@ -855,12 +833,12 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
         bytes32 skipMarket
     ) internal returns (uint256 seized, uint256 drop) {
         uint256 balance = _vaultBalance(account, quoteToken);
-        uint256 cap = balance > need ? balance - need : 0;
-        cap = cap > keepUnits ? cap - keepUnits : 0;
+        uint256 cap = _subFloor(balance, need);
+        cap = _subFloor(cap, keepUnits);
         uint256 want = amount < cap ? amount : cap;
         if (want == 0) return (0, 0);
         uint256 free = _freeUnitsAbove(balance, quoteToken, _reservedMarginForToken(account, quoteToken));
-        uint256 avail = free > keepUnits ? free - keepUnits : 0;
+        uint256 avail = _subFloor(free, keepUnits);
         seized = want <= avail ? want : avail;
         uint256 room = cap;
         if (seized < want) {
@@ -870,7 +848,7 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
             } else {
                 _releaseReserved(account, quoteToken, balance, want + keepUnits, skipMarket);
                 free = _freeUnitsAbove(balance, quoteToken, _reservedMarginForToken(account, quoteToken));
-                avail = free > keepUnits ? free - keepUnits : 0;
+                avail = _subFloor(free, keepUnits);
                 seized = want <= avail ? want : avail;
                 if (avail < room) room = avail;
             }
@@ -899,18 +877,13 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
     /// @dev _freeUnits of a balance of `balance` units with `reserved` margin on it.
     function _freeUnitsAbove(uint256 balance, address quoteToken, uint256 reserved) internal view returns (uint256) {
         if (balance == 0) return 0;
-        if (reserved == 0) return balance;
-        (uint256 bu, uint256 h, uint256 px) = _quoteParams(quoteToken);
-        uint256 keep = Calculations.mulDivRoundingUp(
-            Calculations.mulDivRoundingUp(reserved, BPS_DENOMINATOR, BPS_DENOMINATOR - h), bu, px < 1e18 ? px : 1e18
-        );
-        return balance > keep ? balance - keep : 0;
+        return _subFloor(balance, _unitsWorth(quoteToken, reserved));
     }
 
     /// @dev _freeUnits less `keepUnits` (owed penalty share units), floored at zero.
     function _unowedFreeUnits(address account, address quoteToken, uint256 keepUnits) internal view returns (uint256) {
         uint256 free = _freeUnits(account, quoteToken);
-        return free > keepUnits ? free - keepUnits : 0;
+        return _subFloor(free, keepUnits);
     }
 
     /// @notice Collects up to `penaltyInQuoteDecimals` units of a liquidation penalty's protocol
@@ -963,14 +936,14 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
             if (totalLongOI[ids[i]] != 0 || totalShortOI[ids[i]] != 0) anyOI = true;
         }
         uint256 held = _recognizedCustody(quoteToken);
-        uint256 deficit = claims > held ? claims - held : 0;
+        uint256 deficit = _subFloor(claims, held);
         uint256 needed = anyOI ? (hole > deficit ? hole : deficit) : deficit;
         if (needed == 0) revert AmountZero();
         uint256 take = amount < needed ? amount : needed;
         uint256 beforeBal = cv.totalOf(quoteToken);
         _safeTransferFrom(quoteToken, msg.sender, vault, take);
         uint256 afterBal = cv.totalOf(quoteToken);
-        uint256 received = afterBal > beforeBal ? afterBal - beforeBal : 0;
+        uint256 received = _subFloor(afterBal, beforeBal);
         if (received == 0) revert AmountZero();
         cv.recordIn(quoteToken, received);
         uint256 holeDrop = received < hole ? received : hole;

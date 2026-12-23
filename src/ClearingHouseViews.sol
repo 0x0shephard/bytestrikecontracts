@@ -103,14 +103,7 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
     }
 
     function _indexReadable(address indexOracle) internal view returns (bool) {
-        if (indexOracle == address(0)) return false;
-        uint256 g = gasleft();
-        try IOracle(indexOracle).getPrice() returns (uint256 price) {
-            return price > 0;
-        } catch {
-            _probeGas(g);
-            return false;
-        }
+        return _tryPrice(indexOracle) > 0;
     }
 
     /// @notice Reverts if an openPosition trade (not a pure reduction) breaks the market's OI caps.
@@ -340,12 +333,12 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
         if (m.protPot > pot) m.protPot = pot;
         uint256 unprot = pot - m.protPot;
         uint256 rcRes = Calculations.mulDivRoundingUp(m.rcTotal, r.baseUnit, 1e18);
-        uint256 surpCap = unprot > rcRes ? unprot - rcRes : 0;
+        uint256 surpCap = _subFloor(unprot, rcRes);
         uint256 s = (surplus - carried) + m.carry;
         uint256 toSurp = Calculations.mulDiv(s, r.baseUnit, 1e18);
         if (toSurp > surpCap) toSurp = surpCap;
         uint256 bookedX18 = Calculations.mulDiv(toSurp, 1e18, r.baseUnit);
-        uint256 left = s > bookedX18 ? s - bookedX18 : 0;
+        uint256 left = _subFloor(s, bookedX18);
         if (m.protPot != 0) {
             uint256 unitX18 = Calculations.mulDiv(1, 1e18, r.baseUnit);
             if (unitX18 != 0 && left >= unitX18) left = left % unitX18;
@@ -362,7 +355,7 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
             m.claim = dueX18 - pX18;
             if (pUnits != 0) {
                 m.pot -= pUnits;
-                if (m.protPot != 0) m.protPot = m.protPot > pUnits ? m.protPot - pUnits : 0;
+                if (m.protPot != 0) m.protPot = _subFloor(m.protPot, pUnits);
                 uint256 before = r.bal;
                 _replayVaultMove(r, pUnits, true);
                 uint256 v = _creditValueX18(r.quote, r.bal - before);
@@ -383,7 +376,7 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
                 ? IVAMM.currentCumulativeLongSurplusPerUnitX18.selector
                 : IVAMM.currentCumulativeShortSurplusPerUnitX18.selector
         );
-        uint256 surpD = idx > ep.surpIdx ? idx - ep.surpIdx : 0;
+        uint256 surpD = _subFloor(idx, ep.surpIdx);
         return Calculations.mulDiv(surpD, uint256(p.size > 0 ? p.size : -p.size), 1e18);
     }
 
@@ -467,7 +460,7 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
                             if (sameQuote[k]) q[k].mSpent = 0;
                         }
                     } else {
-                        selfU = q[i].margin > q[i].mSpent ? q[i].margin - q[i].mSpent : 0;
+                        selfU = _subFloor(q[i].margin, q[i].mSpent);
                         for (uint256 k = 0; k < q.length; k++) {
                             if (sameQuote[k] && q[k].margin > q[k].mSpent) {
                                 totalU += q[k].margin - q[k].mSpent;
@@ -477,8 +470,8 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
                         if (uCap > net) uCap = net;
                         capX18 = uCap < grossCapX18 ? uCap : grossCapX18;
                     }
-                    uint256 keepUnowed = _unitsWorth(r.quote, net > capX18 ? net - capX18 : 0);
-                    cap = unowed > keepUnowed ? unowed - keepUnowed : 0;
+                    uint256 keepUnowed = _unitsWorth(r.quote, _subFloor(net, capX18));
+                    cap = _subFloor(unowed, keepUnowed);
                 }
             }
             uint256 units = Calculations.mulDivRoundingUp(unpaidX18, r.baseUnit, 1e18);
@@ -491,14 +484,14 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
             uint256 cut = (capped && r.owed == 0) ? q[i].margin : _marginUsed(balanceValue, valAfter, resBefore);
             uint256 removed = cut < q[i].margin ? cut : q[i].margin;
             q[i].margin -= removed;
-            r.reserved = resBefore > removed ? resBefore - removed : 0;
+            r.reserved = _subFloor(resBefore, removed);
             if (r.owed != 0 && net < resBefore) {
                 uint256 netAfter = r.bal > r.owed ? _quoteValueX18(r.quote, r.bal - r.owed) : 0;
-                uint256 d = net > netAfter ? net - netAfter : 0;
+                uint256 d = _subFloor(net, netAfter);
                 if (d != 0 && net != 0) {
                     uint256 w = net < totalU ? Calculations.mulDivRoundingUp(d, totalU, net) : d;
-                    uint256 uAfter = selfU > w ? selfU - w : 0;
-                    q[i].mSpent = q[i].margin > uAfter ? q[i].margin - uAfter : 0;
+                    uint256 uAfter = _subFloor(selfU, w);
+                    q[i].mSpent = _subFloor(q[i].margin, uAfter);
                 }
             }
             paid += p;
@@ -591,14 +584,8 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
         returns (int256 baseDelta, int256 quoteDelta, bool crossed)
     {
         uint256 floor = _vammUint(address(vamm), isLong ? IVAMM.minReserveBase.selector : IVAMM.minReserveQuote.selector);
-        if (floor != 0 && indexOracle != address(0)) {
-            uint256 indexX18;
-            uint256 g = gasleft();
-            try IOracle(indexOracle).getPrice() returns (uint256 p) {
-                indexX18 = p;
-            } catch {
-                _probeGas(g);
-            }
+        if (floor != 0) {
+            uint256 indexX18 = _tryPrice(indexOracle);
             if (indexX18 != 0) {
                 (uint256 x, uint256 y) = vamm.getReserves();
                 if (!adds || (isLong ? x <= floor + 1 : (y <= floor + 1 || (2 * y) / (x + 2) > y - floor))) {
@@ -634,12 +621,12 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
             // 2 * hi / x', so ceil(1e18 / hi) + 2 wei cover it at any price
             uint256 xMin = Calculations.sqrtRatio(x, y * 1e18, hi, true)
                 + Calculations.mulDivRoundingUp(1e18, 1, hi) + 2;
-            return x > xMin ? x - xMin : 0;
+            return _subFloor(x, xMin);
         }
         uint256 lo = Calculations.mulDivRoundingUp(indexX18, BPS_DENOMINATOR - band, BPS_DENOMINATOR);
         uint256 xMax = Calculations.sqrtRatio(x, y * 1e18, lo, false);
-        xMax = xMax > 2 ? xMax - 2 : 0;
-        return xMax > x ? xMax - x : 0;
+        xMax = _subFloor(xMax, 2);
+        return _subFloor(xMax, x);
     }
 
     /// @notice Removes margin from a position after ClearingHouse.removeMargin settled its funding.
@@ -748,7 +735,7 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
                 dropCarry = carryUnits < rest ? carryUnits : rest;
                 if (dropCarry != 0) {
                     uint256 dropX18 = Calculations.mulDiv(dropCarry, 1e18, _baseUnitOf(m.quoteToken));
-                    fundingSurplusCarryX18[marketId] = carry > dropX18 ? carry - dropX18 : 0;
+                    fundingSurplusCarryX18[marketId] = _subFloor(carry, dropX18);
                     rest -= dropCarry;
                 }
             }

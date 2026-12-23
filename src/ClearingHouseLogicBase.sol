@@ -121,7 +121,7 @@ abstract contract ClearingHouseLogicBase {
         uint256 before = cv.totalOf(m.quoteToken);
         fund.payout(vault, paid);
         uint256 afterBal = cv.totalOf(m.quoteToken);
-        uint256 received = afterBal > before ? afterBal - before : 0;
+        uint256 received = _subFloor(afterBal, before);
         if (received != 0) cv.recordIn(m.quoteToken, received);
         if (received < paid) paid = received;
     }
@@ -159,13 +159,29 @@ abstract contract ClearingHouseLogicBase {
         }
     }
 
+    function _subFloor(uint256 a, uint256 b) internal pure returns (uint256) {
+        unchecked {
+            return a > b ? a - b : 0;
+        }
+    }
+
+    function _tryPrice(address indexOracle) internal view returns (uint256) {
+        if (indexOracle == address(0)) return 0;
+        uint256 g = gasleft();
+        try IOracle(indexOracle).getPrice() returns (uint256 px) {
+            return px;
+        } catch {
+            _probeGas(g);
+            return 0;
+        }
+    }
+
     /// @dev Rolls a market's funding epoch on wipeout pot drain / empty-pot reopen, snapshotting plain
     ///      stored vAMM cumulative indices (zero oracle calls) and clearing per-epoch pot state. Skips
     ///      duplicate epoch increments when nothing has accrued since the last snapshot.
     function _rollFundingEpoch(bytes32 id) internal {
         IClearingHouse.FundingState storage fs = _fundingState[id];
         fs.protectedPotUnits = 0;
-        fs.potImpaired = false;
         fundingSurplusCarryX18[id] = 0;
         address vammAddr = _readMarket(id).vamm;
         uint256 lp;
@@ -225,9 +241,9 @@ abstract contract ClearingHouseLogicBase {
             uint256 sPay = isLong ? sn.longPayX18 : sn.shortPayX18;
             uint256 sRecv = isLong ? sn.longReceiveX18 : sn.shortReceiveX18;
             uint256 sSurp = isLong ? sn.longSurplusX18 : sn.shortSurplusX18;
-            uint256 payD = sPay > ep.payIdx ? sPay - ep.payIdx : 0;
-            uint256 recvD = sRecv > ep.recvIdx ? sRecv - ep.recvIdx : 0;
-            uint256 surpD = sSurp > ep.surpIdx ? sSurp - ep.surpIdx : 0;
+            uint256 payD = _subFloor(sPay, ep.payIdx);
+            uint256 recvD = _subFloor(sRecv, ep.recvIdx);
+            uint256 surpD = _subFloor(sSurp, ep.surpIdx);
             int256 fp = recvD >= payD
                 ? int256(Calculations.mulDiv(recvD - payD, absSize, 1e18))
                 : -int256(Calculations.mulDivRoundingUp(payD - recvD, absSize, 1e18));
@@ -301,10 +317,10 @@ abstract contract ClearingHouseLogicBase {
         uint256 prot = protectedUnits < pot ? protectedUnits : pot;
         uint256 unprot = pot - prot;
         uint256 unprotX18 = Calculations.mulDiv(unprot, 1e18, baseUnit);
-        uint256 unprotRemX18 = unprotX18 > rcX18 ? unprotX18 - rcX18 : 0;
+        uint256 unprotRemX18 = _subFloor(unprotX18, rcX18);
         uint256 carryBoundX18 = carryX18 < unprotRemX18 ? carryX18 : unprotRemX18;
         uint256 totalRes = Calculations.mulDivRoundingUp(carryBoundX18 + rcX18, baseUnit, 1e18);
-        return pot > totalRes ? pot - totalRes : 0;
+        return _subFloor(pot, totalRes);
     }
 
     function _payablePotUnits(bytes32 id, address quoteToken) internal view returns (uint256) {
@@ -502,7 +518,7 @@ abstract contract ClearingHouseLogicBase {
     {
         if (gross == 0) return 0;
         uint256 credit = position.holdingFeeRoundCreditX18;
-        return gross > credit ? gross - credit : 0;
+        return _subFloor(gross, credit);
     }
 
     /// @dev Holding fee a position owes up to index `feeIndex`: its absolute size times the index's
@@ -559,8 +575,8 @@ abstract contract ClearingHouseLogicBase {
                 ? IVAMM.currentCumulativeLongReceivePerUnitX18.selector
                 : IVAMM.currentCumulativeShortReceivePerUnitX18.selector
         );
-        uint256 payDelta = curPay > ep.payIdx ? curPay - ep.payIdx : 0;
-        uint256 receiveDelta = curRecv > ep.recvIdx ? curRecv - ep.recvIdx : 0;
+        uint256 payDelta = _subFloor(curPay, ep.payIdx);
+        uint256 receiveDelta = _subFloor(curRecv, ep.recvIdx);
         uint256 absSize = uint256(position.size > 0 ? position.size : -position.size);
         return receiveDelta >= payDelta
             ? int256(Calculations.mulDiv(receiveDelta - payDelta, absSize, 1e18))
@@ -721,7 +737,7 @@ abstract contract ClearingHouseLogicBase {
         returns (uint256)
     {
         uint256 owed = _owedUnits(account, quoteToken, marketId);
-        return balance > owed ? balance - owed : 0;
+        return _subFloor(balance, owed);
     }
 
     /// @dev Value of the account's quote-token balance and the margin reserved on that token.
@@ -745,7 +761,7 @@ abstract contract ClearingHouseLogicBase {
     ) internal {
         uint256 cut = amount < position.margin ? amount : position.margin;
         position.margin -= cut;
-        _totalReservedMargin[account] = _totalReservedMargin[account] > cut ? _totalReservedMargin[account] - cut : 0;
+        _totalReservedMargin[account] = _subFloor(_totalReservedMargin[account], cut);
         _spendMarginLock(account, marketId, cut);
     }
 
@@ -759,7 +775,7 @@ abstract contract ClearingHouseLogicBase {
         if (spent == 0) return;
         IClearingHouse.MarginLock storage lock = marginLocks[account][marketId];
         uint256 locked = lock.amount;
-        if (locked != 0) lock.amount = locked > spent ? locked - spent : 0;
+        if (locked != 0) lock.amount = _subFloor(locked, spent);
     }
 
     /// @dev Calculations.fitDebit on the account's shares in `token`: the largest debit of at most
@@ -861,7 +877,7 @@ abstract contract ClearingHouseLogicBase {
             if (x > xMax) x = xMax;
             uint256 units;
             if (takenX18 + x >= needX18) {
-                x = needX18 > takenX18 ? needX18 - takenX18 : 0;
+                x = _subFloor(needX18, takenX18);
                 units = need - drawn;
             } else {
                 units = balanceLeft - _unitsWorth(quoteToken, valueX18 - takenX18 - x) - drawn;
@@ -924,7 +940,7 @@ abstract contract ClearingHouseLogicBase {
             if (capX18 > grossCapX18) capX18 = grossCapX18;
         } else {
             uint256 xSelf = _unowedSpend[account][marketId].marginSpent;
-            selfU = margin > xSelf ? margin - xSelf : 0;
+            selfU = _subFloor(margin, xSelf);
             bytes32[] memory markets = _userActiveMarkets[account];
             for (uint256 i = 0; i < markets.length; i++) {
                 bytes32 id = markets[i];
@@ -943,8 +959,8 @@ abstract contract ClearingHouseLogicBase {
             if (unowedCapX18 > net) unowedCapX18 = net;
             capX18 = unowedCapX18 < grossCapX18 ? unowedCapX18 : grossCapX18;
         }
-        uint256 keepUnowed = _unitsWorth(quoteToken, net > capX18 ? net - capX18 : 0);
-        cap = unowed > keepUnowed ? unowed - keepUnowed : 0;
+        uint256 keepUnowed = _unitsWorth(quoteToken, _subFloor(net, capX18));
+        cap = _subFloor(unowed, keepUnowed);
     }
 
     function _recordUnowedSpend(
@@ -959,11 +975,11 @@ abstract contract ClearingHouseLogicBase {
     ) internal {
         uint256 availAfter = _vaultBalance(account, quoteToken);
         uint256 netAfter = availAfter > owed ? _quoteValueX18(quoteToken, availAfter - owed) : 0;
-        uint256 d = netBefore > netAfter ? netBefore - netAfter : 0;
+        uint256 d = _subFloor(netBefore, netAfter);
         if (d == 0 || netBefore == 0) return;
         uint256 w = netBefore < totalU ? Calculations.mulDivRoundingUp(d, totalU, netBefore) : d;
-        uint256 uAfter = selfU > w ? selfU - w : 0;
-        _unowedSpend[account][marketId].marginSpent = newMargin > uAfter ? newMargin - uAfter : 0;
+        uint256 uAfter = _subFloor(selfU, w);
+        _unowedSpend[account][marketId].marginSpent = _subFloor(newMargin, uAfter);
     }
 
     function _chargeToPot(
@@ -1006,13 +1022,13 @@ abstract contract ClearingHouseLogicBase {
         uint256 unprot = pot - prot;
         uint256 bu = _baseUnitOf(quoteToken);
         uint256 rcRes = Calculations.mulDivRoundingUp(fs.roundCreditTotalX18, bu, 1e18);
-        uint256 surpCap = unprot > rcRes ? unprot - rcRes : 0;
+        uint256 surpCap = _subFloor(unprot, rcRes);
         uint256 carry = fundingSurplusCarryX18[marketId];
         uint256 s = shareX18 + carry;
         uint256 units = Calculations.mulDiv(s, bu, 1e18);
         if (units > surpCap) units = surpCap;
         uint256 bookedX18 = Calculations.mulDiv(units, 1e18, bu);
-        uint256 left = s > bookedX18 ? s - bookedX18 : 0;
+        uint256 left = _subFloor(s, bookedX18);
         if (prot != 0) {
             uint256 unitX18 = Calculations.mulDiv(1, 1e18, bu);
             if (unitX18 != 0 && left >= unitX18) left = left % unitX18;
@@ -1076,7 +1092,7 @@ abstract contract ClearingHouseLogicBase {
         if (paid == 0) return 0;
         uint256 paidX18 = Calculations.mulDiv(paid, 1e18, _baseUnitOf(quoteToken));
         uint256 settledX18 = debitX18 - unpaidX18;
-        return paidX18 > settledX18 ? paidX18 - settledX18 : 0;
+        return _subFloor(paidX18, settledX18);
     }
 
     /// @dev The account's quote-token balance, its gross value, reserved margin, and (when `netOwed`)
@@ -1097,14 +1113,14 @@ abstract contract ClearingHouseLogicBase {
     ///      pending fees are never eroded, and booking any unpushed growth cleanly.
     function _pushOrBook(address router, address token, uint256 shBefore, uint256 balBefore, bool isPenalty) internal {
         uint256 balAfter = _vaultBalance(router, token);
-        uint256 grown = balAfter > balBefore ? balAfter - balBefore : 0;
+        uint256 grown = _subFloor(balAfter, balBefore);
         if (grown == 0) return;
         _syncPending(router, token, grown);
         uint256 pushAmt = grown;
         uint256 idx = _vaultIndex(token);
         if (idx < 1e27) {
             uint256 shAfter = _vaultShares(router, token);
-            uint256 minted = shAfter > shBefore ? shAfter - shBefore : 0;
+            uint256 minted = _subFloor(shAfter, shBefore);
             uint256 safePush = Calculations.mulDiv(minted, idx, 1e27);
             if (safePush < pushAmt) pushAmt = safePush;
         }
@@ -1118,7 +1134,7 @@ abstract contract ClearingHouseLogicBase {
             _bookPending(router, token, grown, isPenalty);
         } else if (grown > pushAmt) {
             uint256 balNow = _vaultBalance(router, token);
-            uint256 rem = balNow > balBefore ? balNow - balBefore : 0;
+            uint256 rem = _subFloor(balNow, balBefore);
             uint256 extra = grown - pushAmt;
             _bookPending(router, token, extra < rem ? extra : rem, isPenalty);
         }
@@ -1175,11 +1191,11 @@ abstract contract ClearingHouseLogicBase {
         if (closingLong) {
             boundPx = Calculations.mulDivRoundingUp(indexPriceX18, BPS_DENOMINATOR - d, BPS_DENOMINATOR);
             edge = Calculations.mulDiv(y, 1e18, boundPx);
-            maxBase = edge > x ? edge - x : 0;
+            maxBase = _subFloor(edge, x);
         } else {
             boundPx = Calculations.mulDiv(indexPriceX18, BPS_DENOMINATOR + d, BPS_DENOMINATOR);
             edge = Calculations.mulDivRoundingUp(y, 1e18, boundPx);
-            maxBase = x > edge ? x - edge : 0;
+            maxBase = _subFloor(x, edge);
         }
         if (maxBase == 0) return 0;
         // The vAMM rounds the quote against the trader (a sale's output down, a purchase's input up),
@@ -1199,7 +1215,7 @@ abstract contract ClearingHouseLogicBase {
         uint256 band = _liquidationPriceBandBps[marketId];
         if (band == 0) band = DEFAULT_LIQUIDATION_PRICE_BAND_BPS;
         IClearingHouse.MarketRiskParams storage rp = marketRiskParams[marketId];
-        uint256 maxBand = rp.mmrBps > rp.liquidationPenaltyBps ? rp.mmrBps - rp.liquidationPenaltyBps : 0;
+        uint256 maxBand = _subFloor(rp.mmrBps, rp.liquidationPenaltyBps);
         return band < maxBand ? band : maxBand;
     }
 
@@ -1223,7 +1239,7 @@ abstract contract ClearingHouseLogicBase {
         uint256 total = tradeFees + liqPenalties;
         if (total == 0) return (0, 0, false);
         uint256 live = _vaultBalance(feeRouter, token);
-        live = live > excluded ? live - excluded : 0;
+        live = _subFloor(live, excluded);
         if (total <= live) return (tradeFees, liqPenalties, false);
         tradeFees = Calculations.mulDiv(tradeFees, live, total);
         return (tradeFees, live - tradeFees, true);
@@ -1262,7 +1278,7 @@ abstract contract ClearingHouseLogicBase {
         if (balance <= owed) return 0;
         uint256 value = _quoteValueX18(quoteToken, balance - owed);
         uint256 reserved = _reservedMarginForToken(account, quoteToken);
-        return value > reserved ? value - reserved : 0;
+        return _subFloor(value, reserved);
     }
 
     function _readMarket(bytes32 marketId) internal view returns (IMarketRegistry.Market memory) {

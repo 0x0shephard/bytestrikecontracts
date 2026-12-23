@@ -689,13 +689,7 @@ contract CollateralVault is ICollateralVault, IBudgetedSender, AdminHandoverRule
     function _debit(address user, address token, uint256 amount) internal {
         require(_balanceOf(user, token) >= amount, "CV: insufficient balance");
         _syncShares(user, token);
-        uint256 idx = _index(token);
-        uint256 sh = _shares[user][token];
-        uint256 burn = Math.mulDiv(amount, RAY, idx, Math.Rounding.Ceil);
-        uint256 rest = burn < sh ? sh - burn : 0;
-        if (Math.mulDiv(rest, idx, RAY) == 0) rest = 0;
-        _shares[user][token] = rest;
-        totalShares[token] -= sh - rest;
+        _writeDebit(user, token, _shares[user][token], amount, _index(token));
     }
 
     function _registered(address token) internal view returns (CollateralConfig storage cfg) {

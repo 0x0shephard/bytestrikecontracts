@@ -1,18 +1,27 @@
 #!/usr/bin/env bash
 # Checks that ClearingHouse and its delegatecall modules (ClearingHouseLogic, ClearingHouseViews,
 # ClearingHouseFunding and ClearingHouseLiquidation, all built on ClearingHouseLogicBase) declare the
-# same sequential storage, slot for slot: slot, offset and type (type ids normalized, as the compiler
-# numbers struct ids per contract). Labels are printed but not compared (the base names some private
-# ClearingHouse slots differently). ERC-7201 namespaced entries (OpenZeppelin Initializable/Ownable,
-# hash-derived slots the modules never touch) are excluded.
+# same sequential storage, slot for slot: slot, offset, normalized label and type (type ids normalized,
+# as the compiler numbers struct ids per contract, and the three slot 11-12 placeholder labels in
+# ClearingHouseLogicBase mapped to their ClearingHouse names). ERC-7201 namespaced entries (OpenZeppelin
+# Initializable/Ownable, hash-derived slots the modules never touch) are excluded.
 # Exits non-zero on a mismatch.
 # Usage: script/check-storage-layout.sh   (from the repository root; needs forge and jq)
 set -euo pipefail
 
 layout() {
   forge inspect "$1" storageLayout --json \
-    | jq -r '.storage[] | select(.type | startswith("erc7201(") | not)
-        | [.slot, .offset, (.type | gsub("\\)[0-9]+_"; ")_") | gsub("[0-9]+_storage"; "_storage"))] | @tsv'
+    | jq -r '
+        def norm_label:
+          if . == "_slot11AllowlistManager" then "allowlistManager"
+          elif . == "_slot11AllowlistEnforced" then "allowlistEnforced"
+          elif . == "_slot12AllowedTraders" then "allowedTraders"
+          else . end;
+        .storage[]
+        | select(.type | startswith("erc7201(") | not)
+        | [.slot, .offset, (.label | norm_label),
+           (.type | gsub("\\)[0-9]+_"; ")_") | gsub("[0-9]+_storage"; "_storage"))]
+        | @tsv'
 }
 
 ref=$(layout src/ClearingHouse.sol:ClearingHouse)
