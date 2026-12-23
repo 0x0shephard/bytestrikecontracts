@@ -213,6 +213,7 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
     error NotAllowlistManager();
     error NotLiquidatable();
     error NotWhitelistedLiquidator();
+    error OwnerIsLiquidator();
     error OracleNotSet();
     error OraclePriceZero();
     error PositionLiquidatable();
@@ -269,10 +270,12 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
         _;
     }
 
-    /// @dev An ownership transfer cannot start while the owner is the allowlist manager: that path is not
-    ///      an owner lever, so the outgoing owner would keep editing the allowlist through it
+    /// @dev An ownership transfer cannot start while the owner is the allowlist manager or a whitelisted
+    ///      liquidator: neither path is an owner lever, so the outgoing owner would keep using it during
+    ///      the handover and, while the cooldown freezes the setters, after it retires
     function _requireHandoverReady() internal view override {
         if (allowlistManager == owner()) revert NotAllowlistManager();
+        if (whitelistedLiquidators[owner()]) revert OwnerIsLiquidator();
     }
 
     /// @notice Modifier to restrict risk-increasing trader functions (openPosition) while the allowlist is enforced.

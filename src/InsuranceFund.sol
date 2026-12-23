@@ -155,6 +155,13 @@ contract InsuranceFund is IInsuranceFund, IBudgetedSender, HandoverOwnable, Reen
         emit Donated(msg.sender, received);
     }
 
+    /// @dev An ownership transfer cannot start while the owner is an authorized caller: payout is not an
+    ///      owner lever, so the outgoing owner would keep drawing on the fund through it during the
+    ///      handover and, while the cooldown freezes setAuthorized, after it retires. Deauthorize first.
+    function _requirePublishingSurvivesHandover() internal view override {
+        require(!_authorized.contains(owner()), "IF: owner is authorized");
+    }
+
     /// @inheritdoc IInsuranceFund
     /// @dev The fund's ClearingHouse cannot lose its payout authorization while a registered market
     ///      uses this fund (MarketRegistry.fundMarketCount): the market's uncovered losses and keeper
