@@ -357,7 +357,7 @@ contract CollateralVault is ICollateralVault, IBudgetedSender, AdminHandoverRule
     /// @dev Uses balance delta to support fee-on-transfer tokens. Caps of 0 mean unlimited. Both caps
     /// are read from the ledger: accountCap against the holder's balance, cap against the token's
     /// total credited liability (totalBalances), never against the vault's raw token balance.
-    /// Reverts if token disabled or deposits paused. Caller must have approved tokens.
+    /// Reverts if token disabled or deposits paused. `onBehalfOf` must have approved the vault for `amount`.
     /// @param token ERC20 collateral token.
     /// @param amount Amount to transferFrom.
     /// @param onBehalfOf Account whose internal balance increases.

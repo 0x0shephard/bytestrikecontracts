@@ -657,8 +657,8 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
     /// @notice Sets the aggregate open-interest caps for a market. 0 disables a cap.
     /// @dev Lowering a cap below current OI never traps positions: closes, pure reductions and
     ///      liquidations are never capped. Above the gross cap, a trade is accepted only if it moves the
-    ///      vAMM mark toward the index without crossing it, so a pushed premium can always be traded
-    ///      back (see ClearingHouseViews.checkOpenInterestCaps). maxGrossOI caps long OI + short OI and
+    ///      vAMM mark toward the index without crossing it (and still respects maxNetOI if it increases
+    ///      net OI; see ClearingHouseViews.checkOpenInterestCaps). maxGrossOI caps long OI + short OI and
     ///      maxNetOI caps |long OI - short OI| (base units, 1e18; it limits new one-sided exposure only,
     ///      and requires a non-zero maxGrossOI at least as large). Runs in
     ///      ClearingHouseFunding.setOpenInterestCaps.

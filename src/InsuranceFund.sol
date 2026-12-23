@@ -98,8 +98,9 @@ contract InsuranceFund is IInsuranceFund, IBudgetedSender, HandoverOwnable, Reen
     /// @dev Books what the fund actually lost. A quote token that takes a surcharge from the sender
     ///      costs the fund more than it pays out, so the payout is sized for the payout and its
     ///      surcharge together to fit what the fund may spend, its tracked balance capped at the
-    ///      tokens it holds (BudgetedTransfer.sendWithin). A token that takes nothing beyond the
-    ///      amount pays min(amount, what the fund may spend) whole, in one transfer. Less, possibly
+    ///      tokens it holds (BudgetedTransfer.sendWithin). Reverts if amount exceeds the tracked
+    ///      balance; otherwise a token that takes nothing beyond the amount pays amount whole, in one
+    ///      transfer (or less only if live token balance is below tracked). Less, possibly
     ///      nothing, is paid only on proof that the payout and its surcharge do not fit: a move that
     ///      went through showing its surcharge, or OpenZeppelin 5's ERC20InsufficientBalance naming
     ///      the fund. Every other failure reverts the payout (and the liquidation drawing on it): a

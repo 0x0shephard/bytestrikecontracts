@@ -384,8 +384,9 @@ contract CuOracle is HandoverOwnable {
     ///         minCommitRevealDelay; and since the bound is at most half of every such maxAge, once a
     ///         price is this old a suspended publisher can commit and, minCommitRevealDelay later, reveal
     ///         before any market's index goes stale, provided the publishers' slot is free for it by then
-    ///         (at least minTimeInterval since the last commitment there, and no live commitment of
-    ///         another non-suspended publisher, which lapses after maxCommitAge); with the defaults (one
+    ///         (at least minTimeInterval since the last commitment there, and no protected commitment of
+    ///         another publisher: non-suspended commits are protected for maxCommitAge, and re-admitted
+    ///         suspended commits for _suspendedCommitHold()); with the defaults (one
     ///         publisher, second-scale minTimeInterval and minCommitRevealDelay) it is. It is read live: a
     ///         registry MARKET_ADMIN_ROLE holder pointing a market with a shorter maxAge at this oracle
     ///         shortens it mid-window, but the registry only lists that adapter when 2 *
