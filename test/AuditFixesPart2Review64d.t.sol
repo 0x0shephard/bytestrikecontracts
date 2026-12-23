@@ -113,6 +113,7 @@ contract AuditFixesPart2Review64dTest is BaseTest {
         assertTrue(clearingHouse.isLiquidatable(alice, MARKET_B), "B long not liquidatable a day later");
         vm.prank(liquidator);
         clearingHouse.liquidate(alice, MARKET_B, SIZE_B, 0);
+        vm.roll(vm.getBlockNumber() + 1);
         assertEq(clearingHouse.getPosition(alice, MARKET_B).size, 0, "B long not liquidated");
     }
 

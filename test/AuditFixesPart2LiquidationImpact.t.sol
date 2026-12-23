@@ -102,6 +102,7 @@ contract AuditFixesPart2LiquidationImpactTest is BaseTest {
             uint128 request = uint128(_absSize(longAcct));
             vm.prank(liquidator);
             clearingHouse.liquidate(longAcct, ETH_PERP, request, 0);
+            vm.roll(vm.getBlockNumber() + 1);
             (uint256 x1, uint256 y1) = getReserves();
             uint256 filled = x1 - x0;
             uint256 fill = (y0 - y1) * 1e18 / filled;
@@ -148,6 +149,7 @@ contract AuditFixesPart2LiquidationImpactTest is BaseTest {
         (uint256 x0, uint256 y0) = getReserves();
         vm.prank(liquidator);
         clearingHouse.liquidate(alice, ETH_PERP, size, 0);
+        vm.roll(vm.getBlockNumber() + 1);
         (uint256 x1, uint256 y1) = getReserves();
         uint256 filled = x0 - x1;
         assertGt(filled, 0);
@@ -173,6 +175,7 @@ contract AuditFixesPart2LiquidationImpactTest is BaseTest {
         uint256 liqBefore = getCollateralBalance(liquidator);
         vm.prank(liquidator);
         clearingHouse.liquidate(longAcct, ETH_PERP, size, 0);
+        vm.roll(vm.getBlockNumber() + 1);
         uint256 filled = size - _absSize(longAcct);
         assertGt(filled, 0);
         assertLt(filled, size);
@@ -188,6 +191,7 @@ contract AuditFixesPart2LiquidationImpactTest is BaseTest {
         assertLt(maxBase, sizeBefore);
         vm.prank(liquidator);
         clearingHouse.liquidate(longAcct, ETH_PERP, uint128(maxBase), 0);
+        vm.roll(vm.getBlockNumber() + 1);
         // The on-chain cap gives up a few wei of base to allow for the vAMM's rounding of the quote.
         assertApproxEqAbs(_absSize(longAcct), sizeBefore - maxBase, 16);
         assertGe(_absSize(longAcct), sizeBefore - maxBase);

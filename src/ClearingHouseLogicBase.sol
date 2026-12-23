@@ -10,6 +10,11 @@ import {IInsuranceFund} from "./Interfaces/IInsuranceFund.sol";
 import {Calculations} from "./Libraries/Calculations.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 
+/// @dev Arbitrum's precompile for the L2 block number.
+interface IArbSys {
+    function arbBlockNumber() external view returns (uint256);
+}
+
 /// @notice Storage layout and shared helpers of the ClearingHouse delegatecall targets
 ///         (ClearingHouseLogic, ClearingHouseViews, ClearingHouseFunding and ClearingHouseLiquidation).
 /// @dev Storage layout MUST mirror ClearingHouse exactly (slots 11-12 are placeholders); checked by
@@ -55,6 +60,7 @@ abstract contract ClearingHouseLogicBase {
     mapping(address => mapping(address => bytes32[])) private _deprecatedClosedShareMarkets; // slot 30 (never read)
     mapping(address => uint256) internal uncoveredLeft; // slot 31
     mapping(address => mapping(bytes32 => uint256)) internal liquidationPenaltyOwedEpoch; // slot 32
+    mapping(bytes32 => uint256) internal _lastLiquidationBlock; // slot 33
 
     uint256 internal constant BPS_DENOMINATOR = 10_000;
     /// @dev Mirrors ClearingHouse.DEFAULT_LIQUIDATION_PRICE_BAND_BPS and MIN_LIQUIDATION_BAND_BPS.
@@ -1070,6 +1076,14 @@ abstract contract ClearingHouseLogicBase {
             pendingTradeFees[feeRouter][token] = tradeFees;
             pendingLiqPenalties[feeRouter][token] = liqPenalties;
         }
+    }
+
+    /// @dev The chain's block number for the same-block trade guards: on Arbitrum (One and Sepolia)
+    ///      the L2 block number (ArbSys.arbBlockNumber), as block.number there is an estimate of the
+    ///      L1 block that many L2 blocks share; block.number elsewhere.
+    function _blockNumber() internal view returns (uint256) {
+        if (block.chainid == 42161 || block.chainid == 421614) return IArbSys(address(100)).arbBlockNumber();
+        return block.number;
     }
 
     /// @dev Drops the position's owed penalty share units when they were booked before a wipe-out of

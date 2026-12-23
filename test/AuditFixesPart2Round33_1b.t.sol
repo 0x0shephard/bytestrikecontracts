@@ -94,6 +94,7 @@ contract Round33Finding1bBankruptOutageTest is Round33Finding1bBase {
         uint256 router0 = _routerHeld();
         vm.prank(liquidator);
         clearingHouse.liquidate(alice, ETH_PERP, 10e18, 0);
+        vm.roll(vm.getBlockNumber() + 1);
         assertEq(_keeperBalance(), keeper0, "ref: keeper paid");
         assertEq(clearingHouse.liquidationPenaltyOwedUnits(alice, ETH_PERP), 0, "ref: share kept");
         uint256 refBal = vault.balanceOf(alice, address(usdc));
@@ -107,6 +108,7 @@ contract Round33Finding1bBankruptOutageTest is Round33Finding1bBase {
         router0 = _routerHeld();
         vm.prank(liquidator);
         clearingHouse.liquidate(alice, ETH_PERP, 10e18, 0);
+        vm.roll(vm.getBlockNumber() + 1);
         assertEq(clearingHouse.getPosition(alice, ETH_PERP).size, 0, "A not closed");
         assertGt(_insurancePaid(), 0, "A not bankrupt");
         assertEq(_insurancePaid(), refInsurance, "outage changed the shortfall");
@@ -133,6 +135,7 @@ contract Round33Finding1bBankruptOutageTest is Round33Finding1bBase {
         _staleB();
         vm.prank(liquidator);
         clearingHouse.liquidate(alice, ETH_PERP, 10e18, 0);
+        vm.roll(vm.getBlockNumber() + 1);
         assertEq(clearingHouse.liquidationPenaltyOwedUnits(alice, ETH_PERP), 0, "share kept");
 
         vm.clearMockedCalls();
@@ -361,6 +364,7 @@ contract Round33Finding1bColdGasTest is Round32Finding1ColdGasTest {
             int256 left = clearingHouse.getPosition(alice, MARKET_E).size;
             vm.prank(liquidator);
             clearingHouse.liquidate(alice, MARKET_E, uint128(uint256(left)), 0);
+            vm.roll(vm.getBlockNumber() + 1);
             if (clearingHouse.getPosition(alice, MARKET_E).size != 0) _moveMarkTo(vammE, MARKET_E, oracleE.getPrice());
         }
         vm.clearMockedCalls();
@@ -381,6 +385,7 @@ contract Round33Finding1bColdGasTest is Round32Finding1ColdGasTest {
         vm.prank(liquidator);
         uint256 g = gasleft();
         clearingHouse.liquidate(alice, ETH_PERP, 10e18, 0);
+        vm.roll(vm.getBlockNumber() + 1);
         uint256 used = g - gasleft();
         assertEq(clearingHouse.getPosition(alice, ETH_PERP).size, 0, "not liquidated");
         emit log_named_uint("cold liquidation gas, four siblings, after an outage liquidation", used);

@@ -99,6 +99,7 @@ contract AuditFixesPart2Review4eTest is BaseTest {
         // one capped liquidation call: the protocol's half stays owed
         vm.prank(liquidator);
         clearingHouse.liquidate(alice, ETH_PERP, ALICE_SIZE, 0);
+        vm.roll(vm.getBlockNumber() + 1);
         uint256 owed = clearingHouse.liquidationPenaltyOwedUnits(alice, ETH_PERP);
         assertGt(owed, 0, "nothing owed");
         assertGt(_free(), owed, "owed share not in free collateral");

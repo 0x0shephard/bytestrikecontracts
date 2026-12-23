@@ -117,6 +117,7 @@ contract ProtocolPenaltyRespectsOpenLossesTest is BaseTest {
 
         vm.prank(liquidator);
         clearingHouse.liquidate(alice, ETH_PERP, SIZE_A, 0);
+        vm.roll(vm.getBlockNumber() + 1);
         assertEq(clearingHouse.getPosition(alice, ETH_PERP).size, 0, "A not closed in one call");
         assertEq(clearingHouse.liquidationPenaltyOwedUnits(alice, ETH_PERP), 0, "owed share not cleared");
 
@@ -136,6 +137,7 @@ contract ProtocolPenaltyRespectsOpenLossesTest is BaseTest {
         liquidateFully(alice, MARKET_B, restorer);
         vm.prank(liquidator);
         clearingHouse.liquidate(alice, ETH_PERP, SIZE_A, 0);
+        vm.roll(vm.getBlockNumber() + 1);
         assertEq(clearingHouse.getPosition(alice, ETH_PERP).size, 0, "A not closed in B-first branch");
         assertEq(clearingHouse.getPosition(alice, MARKET_B).size, 0, "B not closed in B-first branch");
 
@@ -173,6 +175,7 @@ contract ProtocolPenaltyRespectsOpenLossesTest is BaseTest {
 
         vm.prank(liquidator);
         clearingHouse.liquidate(alice, ETH_PERP, SIZE_A, 0);
+        vm.roll(vm.getBlockNumber() + 1);
         assertEq(clearingHouse.getPosition(alice, ETH_PERP).size, 0, "A not closed in one call");
         assertEq(getCollateralBalance(liquidator) + usdc.balanceOf(liquidator), keeperBefore, "keeper paid");
 
@@ -189,6 +192,7 @@ contract ProtocolPenaltyRespectsOpenLossesTest is BaseTest {
         liquidateFully(alice, MARKET_B, restorer);
         vm.prank(liquidator);
         clearingHouse.liquidate(alice, ETH_PERP, SIZE_A, 0);
+        vm.roll(vm.getBlockNumber() + 1);
         (,, uint256 socializedBThenA,,) = clearingHouse.shortfallStats(address(usdc));
         uint256 carolAfterBThenA = getCollateralBalance(carol);
 
@@ -208,6 +212,7 @@ contract ProtocolPenaltyRespectsOpenLossesTest is BaseTest {
 
         vm.prank(liquidator);
         clearingHouse.liquidate(alice, ETH_PERP, SIZE_A / 4, 0);
+        vm.roll(vm.getBlockNumber() + 1);
         assertTrue(clearingHouse.isLiquidatable(alice, ETH_PERP), "A no longer liquidatable");
         assertGt(clearingHouse.liquidationPenaltyOwedUnits(alice, ETH_PERP), 0, "nothing owed");
 
@@ -249,6 +254,7 @@ contract ProtocolPenaltyRespectsOpenLossesTest is BaseTest {
         uint256 routerBefore = usdc.balanceOf(address(feeRouter));
         vm.prank(liquidator);
         clearingHouse.liquidate(alice, ETH_PERP, SIZE_A, 0);
+        vm.roll(vm.getBlockNumber() + 1);
         assertEq(clearingHouse.getPosition(alice, ETH_PERP).size, 0, "A not closed");
         assertGt(usdc.balanceOf(address(feeRouter)) - routerBefore, 50e18, "protocol penalty not collected");
     }

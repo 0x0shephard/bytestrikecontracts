@@ -116,6 +116,7 @@ contract Round35Finding4Test is BaseTest {
         _moveMarkTo(vammB, MARKET_B, pB);
         vm.prank(liquidator);
         clearingHouse.liquidate(alice, MARKET_B, sizeB / 4, 0);
+        vm.roll(vm.getBlockNumber() + 1);
         owedB = clearingHouse.liquidationPenaltyOwedUnits(alice, MARKET_B);
         assertGt(owedB, 0, "B owes no share");
 
@@ -207,6 +208,7 @@ contract Round35Finding4Test is BaseTest {
         _moveMarkTo(vamm, ETH_PERP, pA);
         vm.prank(liquidator);
         clearingHouse.liquidate(alice, ETH_PERP, 1e18, 0);
+        vm.roll(vm.getBlockNumber() + 1);
         uint256 owed1 = clearingHouse.liquidationPenaltyOwedUnits(alice, ETH_PERP);
         assertGt(owed1, 0, "no owed1 after Call 1");
 

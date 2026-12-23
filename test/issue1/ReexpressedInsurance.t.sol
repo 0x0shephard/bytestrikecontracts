@@ -102,6 +102,7 @@ contract ReexpressedInsuranceTest is BaseTest {
 
         vm.prank(liquidator);
         clearingHouse.liquidate(alice, ETH_PERP, 4e18, 0);
+        vm.roll(vm.getBlockNumber() + 1);
 
         assertGt(getCollateralBalance(alice), 0, "realized loss covered by alice's balance");
         assertEq(_trackedInsurance(), tracked, "fund paid a keeper");
@@ -180,6 +181,7 @@ contract ReexpressedInsuranceTest is BaseTest {
 
         vm.prank(liquidator);
         clearingHouse.liquidate(alice, ETH_PERP, ALICE_SIZE, 0);
+        vm.roll(vm.getBlockNumber() + 1);
         assertEq(getCollateralBalance(alice), 0, "alice's balance is used up");
 
         uint256 drawn = usdc.balanceOf(address(vault)) - vaultTokensBefore;
@@ -217,6 +219,7 @@ contract ReexpressedInsuranceTest is BaseTest {
 
         vm.prank(liquidator);
         clearingHouse.liquidate(alice, ETH_PERP, ALICE_SIZE, 0);
+        vm.roll(vm.getBlockNumber() + 1);
 
         assertEq(usdc.balanceOf(address(vault)) - vaultTokensBefore, tracked, "whole tracked balance drawn");
         assertEq(_trackedInsurance(), 0, "fund emptied");
@@ -272,6 +275,7 @@ contract ReexpressedInsuranceTest is BaseTest {
         // the carried surplus share, which is dropped.
         vm.prank(liquidator);
         clearingHouse.liquidate(alice, ETH_PERP, 10e18, 0);
+        vm.roll(vm.getBlockNumber() + 1);
         assertEq(clearingHouse.getPosition(alice, ETH_PERP).fundingDebt, 0, "debt not settled");
         assertGe(usdc.balanceOf(address(vault)) - vaultTokensBefore, debt - carried, "fund covers the debt");
         // The fund covered the shortfall and the uncollected penalty share is dropped: no bad debt.

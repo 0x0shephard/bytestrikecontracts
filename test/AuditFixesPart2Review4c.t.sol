@@ -65,6 +65,7 @@ contract AuditFixesPart2Review4cTest is BaseTest {
     function _liquidateOnce() internal {
         vm.prank(liquidator);
         clearingHouse.liquidate(alice, ETH_PERP, ALICE_SIZE, 0);
+        vm.roll(vm.getBlockNumber() + 1);
     }
 
     /// @dev Trades the mark back to the index with the market fee at 0, as an arbitrageur would.
@@ -99,6 +100,7 @@ contract AuditFixesPart2Review4cTest is BaseTest {
         int256 size = getPosition(alice).size;
         vm.prank(liquidator);
         clearingHouse.liquidate(alice, ETH_PERP, uint128(uint256(size)), 0);
+        vm.roll(vm.getBlockNumber() + 1);
         assertNotEq(getPosition(alice).size, 0, "closed");
         owed = clearingHouse.liquidationPenaltyOwedUnits(alice, ETH_PERP);
         assertGe(_free(), owed, "owed shares spent by a later penalty");

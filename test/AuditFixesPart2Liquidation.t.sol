@@ -49,6 +49,7 @@ contract AuditFixesPart2LiquidationTest is BaseTest {
         uint256 liqBefore = vault.balanceOf(liquidator, address(usdc));
         vm.prank(liquidator);
         clearingHouse.liquidate(alice, ETH_PERP, 10 ether, 0);
+        vm.roll(vm.getBlockNumber() + 1);
 
         IClearingHouse.PositionView memory pos = getPosition(alice);
         uint256 filled = 10 ether - uint256(pos.size);
@@ -117,6 +118,7 @@ contract AuditFixesPart2LiquidationTest is BaseTest {
         (uint256 x0, uint256 y0) = getReserves();
         vm.prank(liquidator);
         clearingHouse.liquidate(alice, ETH_PERP, size, 0);
+        vm.roll(vm.getBlockNumber() + 1);
         (uint256 x1, uint256 y1) = getReserves();
         assertGt(getPosition(alice).size, 0, "first call capped");
         uint256 d = MMR_BPS - LIQUIDATION_PENALTY_BPS;
@@ -140,6 +142,7 @@ contract AuditFixesPart2LiquidationTest is BaseTest {
         vm.prank(liquidator);
         vm.expectPartialRevert(ClearingHouse.LiquidationPriceOutOfBand.selector);
         clearingHouse.liquidate(alice, ETH_PERP, 0.01 ether, 0);
+        vm.roll(vm.getBlockNumber() + 1);
     }
 
     /// @dev Opens alice's 10 ETH long with extra margin, then moves index and mark to `index`.
@@ -165,6 +168,7 @@ contract AuditFixesPart2LiquidationTest is BaseTest {
 
         vm.prank(liquidator);
         clearingHouse.liquidate(alice, ETH_PERP, 5 ether, 0);
+        vm.roll(vm.getBlockNumber() + 1);
 
         (int256 effAfter, uint256 sizeAfter) = _effAndSize(alice);
         assertEq(sizeAfter, 5 ether);
@@ -177,6 +181,7 @@ contract AuditFixesPart2LiquidationTest is BaseTest {
         _bobMovesMarkTo(1_900 ether);
         vm.prank(liquidator);
         clearingHouse.liquidate(alice, ETH_PERP, 5 ether, 0);
+        vm.roll(vm.getBlockNumber() + 1);
         assertEq(getPosition(alice).size, 0);
     }
 
@@ -209,6 +214,7 @@ contract AuditFixesPart2LiquidationTest is BaseTest {
 
         vm.prank(liquidator);
         clearingHouse.liquidate(alice, ETH_PERP, slice, 0);
+        vm.roll(vm.getBlockNumber() + 1);
 
         (int256 effAfter, uint256 sizeAfter) = _effAndSize(alice);
         assertEq(sizeAfter, size - slice);
@@ -226,6 +232,7 @@ contract AuditFixesPart2LiquidationTest is BaseTest {
         vm.prank(liquidator);
         vm.expectRevert(ClearingHouse.MustLiquidateMore.selector);
         clearingHouse.liquidate(alice, ETH_PERP, 5 ether, 0);
+        vm.roll(vm.getBlockNumber() + 1);
 
         liquidateFully(alice, ETH_PERP, bob);
         assertEq(getPosition(alice).size, 0);
@@ -239,6 +246,7 @@ contract AuditFixesPart2LiquidationTest is BaseTest {
 
         vm.prank(liquidator);
         clearingHouse.liquidate(alice, ETH_PERP, 10 ether, 0);
+        vm.roll(vm.getBlockNumber() + 1);
         assertEq(getPosition(alice).size, 0);
     }
 
@@ -270,6 +278,7 @@ contract AuditFixesPart2LiquidationTest is BaseTest {
         vm.prank(liquidator);
         vm.expectPartialRevert(ClearingHouse.LiquidationPriceOutOfBand.selector);
         clearingHouse.liquidate(alice, ETH_PERP, 10 ether, 0);
+        vm.roll(vm.getBlockNumber() + 1);
     }
 
     function test_SetLiquidationPriceBandEnforcesMmrMinusPenalty() public {

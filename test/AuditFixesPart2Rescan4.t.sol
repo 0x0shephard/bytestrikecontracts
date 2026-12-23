@@ -123,6 +123,7 @@ contract AuditFixesPart2Rescan4Test is BaseTest {
         assertTrue(clearingHouse.isLiquidatable(alice, ETH_PERP));
         vm.prank(liquidator);
         clearingHouse.liquidate(alice, ETH_PERP, 50e18, 0);
+        vm.roll(vm.getBlockNumber() + 1);
         IClearingHouse.PositionView memory a = clearingHouse.getPosition(alice, ETH_PERP);
         IClearingHouse.PositionView memory b = clearingHouse.getPosition(alice, B_PERP);
         emit log_named_uint("owed", clearingHouse.liquidationPenaltyOwedUnits(alice, ETH_PERP));
@@ -300,6 +301,7 @@ contract AuditFixesPart2Rescan4CapTest is Test {
         (uint256 x0, uint256 y0) = targetVamm.getReserves();
         vm.prank(keeper);
         ch.liquidate(alice, TARGET, 400_000e18, 0);
+        vm.roll(vm.getBlockNumber() + 1);
         (uint256 x1, uint256 y1) = targetVamm.getReserves();
         uint256 dx = x1 - x0;
         uint256 quoteOut = y0 - y1;
@@ -316,6 +318,7 @@ contract AuditFixesPart2Rescan4CapTest is Test {
         (uint256 x0, uint256 y0) = targetVamm.getReserves();
         vm.prank(keeper);
         ch.liquidate(alice, TARGET, 400_000e18, 0);
+        vm.roll(vm.getBlockNumber() + 1);
         (uint256 x1, uint256 y1) = targetVamm.getReserves();
         uint256 cap = x1 - x0;
         uint256 quoteOut = y0 - y1;
@@ -328,9 +331,11 @@ contract AuditFixesPart2Rescan4CapTest is Test {
         vm.prank(keeper);
         vm.expectRevert(bytes("slippage"));
         ch.liquidate(alice, TARGET, uint128(requested), exact + 1);
+        vm.roll(vm.getBlockNumber() + 1);
 
         // A minimum whose share is at most the executed quote still passes.
         vm.prank(keeper);
         ch.liquidate(alice, TARGET, uint128(requested), exact);
+        vm.roll(vm.getBlockNumber() + 1);
     }
 }

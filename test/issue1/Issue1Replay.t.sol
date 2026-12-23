@@ -74,6 +74,7 @@ contract Issue1ReplayTest is Issue1LedgerBase {
         uint256 before = _fromInsurance();
         vm.prank(liquidator);
         clearingHouse.liquidate(alice, ETH_PERP, ALICE_SIZE, 0);
+        vm.roll(vm.getBlockNumber() + 1);
         shortfall = _fromInsurance() - before + _socialized() + _uncovered();
         vm.revertToState(snap);
     }
@@ -110,6 +111,7 @@ contract Issue1ReplayTest is Issue1LedgerBase {
 
         vm.prank(liquidator);
         clearingHouse.liquidate(alice, ETH_PERP, ALICE_SIZE, 0);
+        vm.roll(vm.getBlockNumber() + 1);
         _ledger("liquidation");
         assertEq(getPosition(alice).size, 0, "not closed in one call");
         assertEq(getCollateralBalance(alice), 0, "alice's balance not used first");
@@ -142,6 +144,7 @@ contract Issue1ReplayTest is Issue1LedgerBase {
 
         vm.prank(liquidator);
         clearingHouse.liquidate(alice, ETH_PERP, ALICE_SIZE, 0);
+        vm.roll(vm.getBlockNumber() + 1);
         _ledger("liquidation");
         uint256 idx1 = vault.lossIndex(address(usdc));
         assertLt(idx1, idx0, "index not cut");
@@ -242,6 +245,7 @@ contract Issue1ReplayTest is Issue1LedgerBase {
             uint128 req = _absSize(dave, ETH_PERP);
             vm.prank(liquidator);
             clearingHouse.liquidate(dave, ETH_PERP, req, 0);
+            vm.roll(vm.getBlockNumber() + 1);
             _ledger("liquidation call");
             (uint256 x1, uint256 yB) = getReserves();
             assertGe((yA - yB) * 1e18 / (x1 - x0), bound, "fill beyond the bound");
@@ -356,6 +360,7 @@ contract Issue1ReplayTest is Issue1LedgerBase {
         (uint256 x0,) = getReserves();
         vm.prank(liquidator);
         clearingHouse.liquidate(alice, ETH_PERP, ALICE_SIZE, 0);
+        vm.roll(vm.getBlockNumber() + 1);
         _ledger("liquidation");
         (uint256 x1,) = getReserves();
         assertEq(x1 - x0, ALICE_SIZE, "not filled on the curve");
@@ -507,6 +512,7 @@ contract Issue1ReplayTest is Issue1LedgerBase {
         _drainInsuranceTo(shortfall - 1);
         vm.prank(liquidator);
         clearingHouse.liquidate(alice, ETH_PERP, ALICE_SIZE, 0);
+        vm.roll(vm.getBlockNumber() + 1);
         _ledger("one unit short");
         assertEq(_fromInsurance(), shortfall - 1, "fund not drawn to zero");
         assertEq(_socialized(), 1, "the unit not socialized");
@@ -517,6 +523,7 @@ contract Issue1ReplayTest is Issue1LedgerBase {
         _drainInsuranceTo(0);
         vm.prank(liquidator);
         clearingHouse.liquidate(alice, ETH_PERP, ALICE_SIZE, 0);
+        vm.roll(vm.getBlockNumber() + 1);
         _ledger("empty fund");
         assertEq(_fromInsurance(), 0, "empty fund drawn");
         assertEq(_socialized(), shortfall, "shortfall not socialized");
@@ -546,6 +553,7 @@ contract Issue1ReplayTest is Issue1LedgerBase {
 
         vm.prank(liquidator);
         clearingHouse.liquidate(alice, ETH_PERP, 10e18, 0);
+        vm.roll(vm.getBlockNumber() + 1);
         _ledger("wipe-out liquidation");
         (,,,, uint256 unfunded) = clearingHouse.shortfallStats(address(usdc));
         assertGt(unfunded, 0, "rest not recorded");
@@ -596,6 +604,7 @@ contract Issue1ReplayTest is Issue1LedgerBase {
             uint128 req = _absSize(alice, ETH_PERP);
             vm.prank(liquidator);
             clearingHouse.liquidate(alice, ETH_PERP, req, 0);
+            vm.roll(vm.getBlockNumber() + 1);
             _ledger("capped call");
             if (startBal == 0) {
                 assertEq(getCollateralBalance(liquidator) + usdc.balanceOf(liquidator), keeper, "keeper paid from nothing");
@@ -632,6 +641,7 @@ contract Issue1ReplayTest is Issue1LedgerBase {
         _drainInsuranceTo(0);
         vm.prank(liquidator);
         clearingHouse.liquidate(alice, ETH_PERP, ALICE_SIZE, 0);
+        vm.roll(vm.getBlockNumber() + 1);
         _ledger("socialization");
         uint256 live = getCollateralBalance(address(feeRouter));
         assertLt(live, parked, "router balance not cut");
@@ -659,6 +669,7 @@ contract Issue1ReplayTest is Issue1LedgerBase {
 
         vm.prank(liquidator);
         clearingHouse.liquidate(alice, ETH_PERP, ALICE_SIZE, 0);
+        vm.roll(vm.getBlockNumber() + 1);
         _ledger("liquidation");
         assertEq(_socialized(), shortfall, "remaining holders do not bear the whole cut");
         assertApproxEqAbs(getCollateralBalance(bob), bob0 * vault.lossIndex(address(usdc)) / idx0, 2, "cut not pro rata");
@@ -733,6 +744,7 @@ contract Issue1ReplayTest is Issue1LedgerBase {
         uint256 L0 = vault.totalBalances(address(usdc)) - getCollateralBalance(alice);
         vm.prank(liquidator);
         clearingHouse.liquidate(alice, ETH_PERP, ALICE_SIZE, 0);
+        vm.roll(vm.getBlockNumber() + 1);
         _ledger("loser liquidation");
 
         (uint256 ins, uint256 fromSurplus, uint256 soc, uint256 unc,) = clearingHouse.shortfallStats(address(usdc));
@@ -788,6 +800,7 @@ contract Issue1ReplayTest is Issue1LedgerBase {
         _drainInsuranceTo(0);
         vm.prank(liquidator);
         clearingHouse.liquidate(alice, ETH_PERP, ALICE_SIZE, 0);
+        vm.roll(vm.getBlockNumber() + 1);
         _ledger("socialization");
         assertLt(vault.lossIndex(address(usdc)), 1e27, "fixture: index not cut");
 
@@ -823,11 +836,13 @@ contract Issue1ReplayTest is Issue1LedgerBase {
         vm.prank(liquidator);
         vm.expectRevert();
         clearingHouse.liquidate(alice, ETH_PERP, ALICE_SIZE, 0);
+        vm.roll(vm.getBlockNumber() + 1);
         vm.clearMockedCalls();
         assertEq(vault.lossIndex(address(usdc)), idx0, "balances cut");
 
         vm.prank(liquidator);
         clearingHouse.liquidate(alice, ETH_PERP, ALICE_SIZE, 0);
+        vm.roll(vm.getBlockNumber() + 1);
         _ledger("liquidation");
         assertEq(_fromInsurance(), shortfall, "fund did not pay");
         assertEq(_socialized(), 0, "socialized with a funded fund");
@@ -858,6 +873,7 @@ contract Issue1ReplayTest is Issue1LedgerBase {
             uint128 req = _absSize(alice, ETH_PERP);
             vm.prank(liquidator);
             clearingHouse.liquidate(alice, ETH_PERP, req, 0);
+            vm.roll(vm.getBlockNumber() + 1);
             _ledger("capped call");
             if (_absSize(alice, ETH_PERP) != 0) _moveMark(ETH_PERP, oracle.getPrice(), restorer);
         }
@@ -976,6 +992,7 @@ contract Issue1ReplayTest is Issue1LedgerBase {
         uint128 full = _absSize(alice, ETH_PERP);
         vm.prank(liquidator);
         clearingHouse.liquidate(alice, ETH_PERP, full, 0);
+        vm.roll(vm.getBlockNumber() + 1);
         _ledger("capped call");
         assertGt(_absSize(alice, ETH_PERP), 0, "fixture: not capped");
         assertGt(getCollateralBalance(liquidator) + usdc.balanceOf(liquidator), keeper0, "keeper unpaid on a solvent account");

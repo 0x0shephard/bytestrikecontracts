@@ -201,6 +201,7 @@ contract Round38Finding4Test is Test {
         oracleB.setPrice(85e18);
         vm.prank(keeper);
         ch.liquidate(alice, MARKET_B, 50e18, 0);
+        vm.roll(vm.getBlockNumber() + 1);
         uint256 owedB = ch.liquidationPenaltyOwedUnits(alice, MARKET_B);
         assertGt(owedB, 0, "Market B must owe protocol penalty units");
 
@@ -210,6 +211,7 @@ contract Round38Finding4Test is Test {
         oracleA.setPrice(92e18);
         vm.prank(keeper);
         ch.liquidate(alice, MARKET_A, 8e18, 0);
+        vm.roll(vm.getBlockNumber() + 1);
         uint256 owedA = ch.liquidationPenaltyOwedUnits(alice, MARKET_A);
         assertGt(owedA, 0, "Market A must owe protocol penalty units");
 
@@ -515,6 +517,7 @@ contract Round38Finding4bTest is Test {
         oracleB.setPrice(99e18);
         vm.prank(keeper);
         ch.liquidate(alice, MARKET_B, 1800e18, 0);
+        vm.roll(vm.getBlockNumber() + 1);
 
         uint256 owedB = ch.liquidationPenaltyOwedUnits(alice, MARKET_B);
         assertGt(owedB, 7_000e6, "Market B must owe large protocol penalty units");
@@ -525,6 +528,7 @@ contract Round38Finding4bTest is Test {
         oracleC.setPrice(58e18);
         vm.prank(keeper);
         ch.liquidate(alice, MARKET_C, 100e18, 0);
+        vm.roll(vm.getBlockNumber() + 1);
         assertEq(ch.getPosition(alice, MARKET_C).size, 0, "Market C closed");
 
         // Quote token dips to $0.30 -> account is deeply underbacked (value < reserved) even after Market A profit
@@ -577,6 +581,7 @@ contract Round38Finding4bTest is Test {
         uint256 marginBBefore = ch.getPosition(alice, MARKET_B).margin;
         vm.prank(keeper);
         ch.liquidate(alice, MARKET_A, 50e18, 0);
+        vm.roll(vm.getBlockNumber() + 1);
         assertEq(ch.getPosition(alice, MARKET_A).size, 50e18, "half of A liquidated");
         assertEq(ch.getPosition(alice, MARKET_A).fundingDebt, 0, "A's funding debt settled");
         assertGt(ch.getPosition(alice, MARKET_A).margin, 10e18, "A's remainder not stripped to its penalty floor");

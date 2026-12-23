@@ -40,6 +40,7 @@ abstract contract Round33Finding1eBase is Round33Finding1bBase {
         _moveMarkTo(vamm, ETH_PERP, p - 6e18);
         vm.prank(liquidator);
         clearingHouse.liquidate(alice, ETH_PERP, 4e18, 0);
+        vm.roll(vm.getBlockNumber() + 1);
         owedUnits = clearingHouse.liquidationPenaltyOwedUnits(alice, ETH_PERP);
         assertGt(owedUnits, 0, "no owed share");
     }
@@ -242,6 +243,7 @@ contract Round33Finding1eCloseTest is Round33Finding1eBase {
         assertTrue(clearingHouse.isLiquidatable(alice, ETH_PERP), "A healthy");
         vm.prank(liquidator);
         clearingHouse.liquidate(alice, ETH_PERP, 1, 0);
+        vm.roll(vm.getBlockNumber() + 1);
         assertEq(clearingHouse.getPosition(alice, ETH_PERP).size, 0, "A open");
         assertEq(clearingHouse.liquidationPenaltyOwedUnits(alice, ETH_PERP), 0, "share kept");
     }
@@ -260,6 +262,7 @@ contract Round33Finding1eOutageTest is Round33Finding1eBase {
         _staleB();
         vm.prank(liquidator);
         clearingHouse.liquidate(alice, ETH_PERP, 5e18, 0);
+        vm.roll(vm.getBlockNumber() + 1);
         owed = clearingHouse.liquidationPenaltyOwedUnits(alice, ETH_PERP);
         assertGt(owed, 0, "no owed share");
         fundAndDeposit(alice, 5_000e18);

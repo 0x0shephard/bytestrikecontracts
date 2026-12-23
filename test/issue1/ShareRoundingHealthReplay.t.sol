@@ -170,6 +170,7 @@ contract ShareRoundingHealthReplayTest is BaseTest {
 
             vm.prank(liquidator);
             try clearingHouse.liquidate(victim, MARKET_6, 10e18, 0) {
+                vm.roll(vm.getBlockNumber() + 1);
                 assertTrue(viewLiq, "position the view reads healthy was liquidated");
                 liquidatable++;
             } catch {

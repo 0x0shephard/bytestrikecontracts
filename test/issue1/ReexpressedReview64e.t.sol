@@ -132,6 +132,7 @@ contract ReexpressedReview64eTest is BaseTest {
         assertTrue(clearingHouse.isLiquidatable(alice, MARKET_B), "B long not liquidatable");
         vm.prank(liquidator);
         clearingHouse.liquidate(alice, MARKET_B, SIZE_B / 2, 0);
+        vm.roll(vm.getBlockNumber() + 1);
         uint256 owed = clearingHouse.liquidationPenaltyOwedUnits(alice, MARKET_B);
         assertGt(owed, 0, "nothing owed");
         assertGt(clearingHouse.getPosition(alice, MARKET_B).size, 0, "B closed");
@@ -164,6 +165,7 @@ contract ReexpressedReview64eTest is BaseTest {
         fundAndDeposit(alice, 1e18);
         vm.prank(liquidator);
         clearingHouse.liquidate(alice, MARKET_C, SIZE_C, 0);
+        vm.roll(vm.getBlockNumber() + 1);
         int256 realized = clearingHouse.getPosition(alice, MARKET_C).realizedPnL;
         vm.revertToState(snap);
         assertLt(realized, 0, "C liquidation realized no loss");
@@ -173,6 +175,7 @@ contract ReexpressedReview64eTest is BaseTest {
         assertTrue(clearingHouse.isLiquidatable(alice, MARKET_C), "C long not liquidatable");
         vm.prank(liquidator);
         clearingHouse.liquidate(alice, MARKET_C, SIZE_C, 0);
+        vm.roll(vm.getBlockNumber() + 1);
         assertEq(clearingHouse.getPosition(alice, MARKET_C).size, 0, "C long not liquidated");
         assertEq(clearingHouse.getPosition(alice, MARKET_B).margin, marginB, "B margin drawn");
         assertEq(getCollateralBalance(alice), 1, "liquidation did not leave one unit");

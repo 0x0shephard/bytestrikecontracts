@@ -110,6 +110,9 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
             uint128 tradeSize;
             (tradeSize, amountLimit, capped) =
                 _liquidationFill(marketId, m.vamm, closingLong, size, amountLimit, riskPrice);
+            // No open or close on the market goes through in this block (ClearingHouse.openPosition,
+            // closePosition): no zero-fee round trip can sandwich this fill.
+            _lastLiquidationBlock[marketId] = _blockNumber();
             (int256 baseDelta, int256 quoteDelta, ) =
                 IVAMM(m.vamm).liquidationSwap(!closingLong, tradeSize, amountLimit);
             _delegateTo(

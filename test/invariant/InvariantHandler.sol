@@ -1065,6 +1065,8 @@ contract InvariantHandler is Test {
         vm.prank(keeper);
         try ch.liquidate(a, ids[m], uint128(size), 0) {
             ok = true;
+            // No open or close on the market in a block with a liquidation on it.
+            vm.roll(vm.getBlockNumber() + 1);
         } catch (bytes memory err) {
             if (!inTerminal) _rev(9, err);
             if (viewLiq && active && bytes4(err) == ClearingHouse.NotLiquidatable.selector) {

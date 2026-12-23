@@ -71,6 +71,7 @@ contract Round33Finding4Test is BaseTest {
         _moveMarkTo(vamm, ETH_PERP, p);
         vm.prank(liquidator);
         clearingHouse.liquidate(alice, ETH_PERP, 5e18, 0);
+        vm.roll(vm.getBlockNumber() + 1);
         assertTrue(clearingHouse.getPosition(alice, ETH_PERP).size != 0, "position closed");
         assertTrue(clearingHouse.isLiquidatable(alice, ETH_PERP), "position cured by the liquidation");
         owed = clearingHouse.liquidationPenaltyOwedUnits(alice, ETH_PERP);
@@ -129,6 +130,7 @@ contract Round33Finding4Test is BaseTest {
         vm.prank(liquidator);
         vm.expectRevert();
         clearingHouse.liquidate(alice, ETH_PERP, 1e18, 0);
+        vm.roll(vm.getBlockNumber() + 1);
     }
 
     /// @dev Funding debits leave exactly the owed units' live worth in the balance too: a debit the

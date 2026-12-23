@@ -52,6 +52,7 @@ contract LiquidationProtectionTest is BaseTest {
         vm.prank(liquidator);
         vm.expectPartialRevert(ClearingHouse.LiquidationPriceOutOfBand.selector);
         clearingHouse.liquidate(alice, ETH_PERP, VICTIM_SIZE, 0);
+        vm.roll(vm.getBlockNumber() + 1);
 
         // The attacker is left holding a manipulated position and unwinds at a loss.
         vm.prank(bob);
@@ -62,6 +63,7 @@ contract LiquidationProtectionTest is BaseTest {
         // With the mark restored, the honest liquidation goes through.
         vm.prank(liquidator);
         clearingHouse.liquidate(alice, ETH_PERP, VICTIM_SIZE, 0);
+        vm.roll(vm.getBlockNumber() + 1);
         assertEq(getPosition(alice).size, 0);
     }
 
@@ -75,6 +77,7 @@ contract LiquidationProtectionTest is BaseTest {
         vm.prank(liquidator);
         vm.expectPartialRevert(ClearingHouse.LiquidationPriceOutOfBand.selector);
         clearingHouse.liquidate(alice, ETH_PERP, VICTIM_SIZE, 0);
+        vm.roll(vm.getBlockNumber() + 1);
     }
 
     /// @dev A fill better than the index (mark lagging a falling index) is never blocked.
@@ -85,6 +88,7 @@ contract LiquidationProtectionTest is BaseTest {
 
         vm.prank(liquidator);
         clearingHouse.liquidate(alice, ETH_PERP, VICTIM_SIZE, 0);
+        vm.roll(vm.getBlockNumber() + 1);
         assertEq(getPosition(alice).size, 0);
     }
 
@@ -99,6 +103,7 @@ contract LiquidationProtectionTest is BaseTest {
         _setBand(10_000 - LIQUIDATION_PENALTY_BPS);
         vm.prank(liquidator);
         clearingHouse.liquidate(alice, ETH_PERP, VICTIM_SIZE, 0);
+        vm.roll(vm.getBlockNumber() + 1);
         assertEq(getPosition(alice).size, 0);
     }
 
@@ -112,6 +117,7 @@ contract LiquidationProtectionTest is BaseTest {
         vm.prank(liquidator);
         vm.expectPartialRevert(ClearingHouse.LiquidationPriceOutOfBand.selector);
         clearingHouse.liquidate(alice, ETH_PERP, VICTIM_SIZE, 0);
+        vm.roll(vm.getBlockNumber() + 1);
     }
 
     // --- Band configuration ---

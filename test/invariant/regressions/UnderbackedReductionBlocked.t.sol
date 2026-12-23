@@ -82,6 +82,7 @@ contract UnderbackedReductionBlockedTest is RegressionBase {
                 for (; part != 0; part /= 2) {
                     vm.prank(sys.keeper);
                     try sys.ch.liquidate(sys.traders[i], sys.ids[1], uint128(part), 0) {
+                        vm.roll(vm.getBlockNumber() + 1);
                         break;
                     } catch {}
                 }

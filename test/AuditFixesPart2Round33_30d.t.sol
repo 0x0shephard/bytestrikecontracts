@@ -232,6 +232,7 @@ contract AuditFixesPart2Round33_30dTest is BaseTest {
         int256 sizeBefore = clearingHouse.getPosition(alice, ETH_PERP).size;
         vm.prank(liquidator);
         clearingHouse.liquidate(alice, ETH_PERP, ethQty(2), 0);
+        vm.roll(vm.getBlockNumber() + 1);
         assertLt(clearingHouse.getPosition(alice, ETH_PERP).size, sizeBefore, "liquidated");
 
         // and back up 40% (timed from the first step)

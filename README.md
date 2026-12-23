@@ -482,6 +482,13 @@ Flow:
    restored, and that delay can add bad debt. Operators should run a mark-restoring arbitrage
    bot next to the liquidation keepers, with collateral to trade the mark back after each
    capped call.
+   No trade can sandwich a liquidation on the zero-fee vAMM: once a market has had a liquidation
+   in a block, `openPosition` and `closePosition` on it revert (`SameBlockPostLiquidationTrade`)
+   until the next block (addMargin, withdrawals and other markets are not affected). The block is the
+   L2 block on Arbitrum (`ArbSys.arbBlockNumber`) and `block.number` elsewhere. Several
+   liquidations still run in one block, but the mark-restoring trade after a capped call waits for
+   the next block, so a large position is liquidated at most about one capped slice per block;
+   the arbitrage bot must trade in the block after each capped call.
 4. Calculate liquidation penalty:
    penalty = min(notional * liquidationPenaltyBps / 10000, penaltyCap * filled / sizeRef)
    where sizeRef (PositionView.liquidationSizeRef) is the absolute size the position had at its

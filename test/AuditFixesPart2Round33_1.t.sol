@@ -144,6 +144,7 @@ contract Round33Finding1Base is BaseTest {
         _staleB();
         vm.prank(liquidator);
         clearingHouse.liquidate(alice, ETH_PERP, 5e18, 0);
+        vm.roll(vm.getBlockNumber() + 1);
         owed = clearingHouse.liquidationPenaltyOwedUnits(alice, ETH_PERP);
         assertGt(owed, 0, "no owed share");
         fundAndDeposit(alice, 5_000e18);
@@ -192,6 +193,7 @@ contract Round33Finding1ExpiryTest is Round33Finding1Base {
         uint256 keeperBefore = _keeperBalance();
         vm.prank(liquidator);
         clearingHouse.liquidate(alice, ETH_PERP, 10e18, 0);
+        vm.roll(vm.getBlockNumber() + 1);
         assertEq(clearingHouse.getPosition(alice, ETH_PERP).size, 0, "A not closed");
         assertEq(_keeperBalance(), keeperBefore, "keeper paid during the outage");
         assertEq(clearingHouse.liquidationPenaltyOwedUnits(alice, ETH_PERP), 0, "protocol share kept");

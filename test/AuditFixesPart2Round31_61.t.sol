@@ -124,7 +124,9 @@ contract Round31Mode0EpisodeFixpointTest is BaseTest {
 
         vm.startPrank(liquidator);
         clearingHouse.liquidate(victim, ETH_PERP, 10e18, 0);
+        vm.roll(vm.getBlockNumber() + 1);
         clearingHouse.liquidate(victim, MARKET_B, 10e18, 0);
+        vm.roll(vm.getBlockNumber() + 1);
         vm.stopPrank();
 
         owedA = clearingHouse.liquidationPenaltyOwedUnits(victim, ETH_PERP);
@@ -287,6 +289,7 @@ contract Round31EpisodeEndSkipsQuoteOutageTest is BaseTest {
         _moveMarkTo(1_000e18);
         vm.prank(liquidator);
         clearingHouse.liquidate(alice, ETH_PERP, 20e18, 0);
+        vm.roll(vm.getBlockNumber() + 1);
         assertEq(getCollateralBalance(alice), 0, "USDC balance not emptied");
         assertGt(getPosition(alice).size, 0, "position fully closed");
         assertGt(clearingHouse.liquidationPenaltyOwedUnits(alice, ETH_PERP), 0, "no deferred penalty owed");
@@ -446,6 +449,7 @@ contract Round31SubRayCreditKeepsSiblingBackedTest is BaseTest {
         clearingHouse.openPosition(MARKET_A, false, 150e18, 0, block.timestamp);
         vm.prank(liquidator);
         clearingHouse.liquidate(bankrupt, MARKET_A, 15e18, 0);
+        vm.roll(vm.getBlockNumber() + 1);
         idx = vault.lossIndex(address(usdc6));
         assertLt(idx, RAY, "lossIndex not below RAY after socialization");
     }
@@ -536,6 +540,7 @@ contract Round31SubRayCreditKeepsSiblingBackedTest is BaseTest {
         vm.prank(liquidator);
         vm.expectRevert(ClearingHouse.NotLiquidatable.selector);
         clearingHouse.liquidate(victim, MARKET_B, 1e18, 0);
+        vm.roll(vm.getBlockNumber() + 1);
     }
 
     function test_SubRayDepositMarginKeepsSiblingBacked() public {
@@ -580,6 +585,7 @@ contract Round31SubRayCreditKeepsSiblingBackedTest is BaseTest {
         vm.prank(liquidator);
         vm.expectRevert(ClearingHouse.NotLiquidatable.selector);
         clearingHouse.liquidate(victim, MARKET_B, 1e18, 0);
+        vm.roll(vm.getBlockNumber() + 1);
     }
 }
 
@@ -705,6 +711,7 @@ contract Round31UnderbackedSurplusDrawKeepsDonorHealthyTest is BaseTest {
 
         vm.prank(liquidator);
         clearingHouse.liquidate(victim, ETH_PERP, 1e18, 0);
+        vm.roll(vm.getBlockNumber() + 1);
         assertEq(clearingHouse.getPosition(victim, ETH_PERP).size, 0, "ETH_PERP not closed");
 
         assertFalse(clearingHouse.isLiquidatable(victim, MARKET_B), "healthy donor B pushed into liquidation");
@@ -712,5 +719,6 @@ contract Round31UnderbackedSurplusDrawKeepsDonorHealthyTest is BaseTest {
         vm.prank(liquidator);
         vm.expectRevert(ClearingHouse.NotLiquidatable.selector);
         clearingHouse.liquidate(victim, MARKET_B, 1e18, 0);
+        vm.roll(vm.getBlockNumber() + 1);
     }
 }

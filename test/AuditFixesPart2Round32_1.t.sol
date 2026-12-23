@@ -134,6 +134,7 @@ contract Round32Finding1SiblingOutageTest is Round32Finding1Base {
         vm.mockCallRevert(address(oracleB), abi.encodeWithSignature("getPrice()"), abi.encodeWithSelector(PRICE_STALE));
         vm.prank(liquidator);
         clearingHouse.liquidate(alice, ETH_PERP, 10e18, 0);
+        vm.roll(vm.getBlockNumber() + 1);
         assertEq(clearingHouse.getPosition(alice, ETH_PERP).size, 0, "A not closed");
 
         // B's loss cannot be measured, so neither share is paid out of the balance it may need
@@ -146,6 +147,7 @@ contract Round32Finding1SiblingOutageTest is Round32Finding1Base {
         uint256 keeperBefore = vault.balanceOf(liquidator, address(usdc));
         vm.prank(liquidator);
         clearingHouse.liquidate(alice, ETH_PERP, 10e18, 0);
+        vm.roll(vm.getBlockNumber() + 1);
         assertGt(vault.balanceOf(liquidator, address(usdc)), keeperBefore, "keeper unpaid");
     }
 
@@ -156,6 +158,7 @@ contract Round32Finding1SiblingOutageTest is Round32Finding1Base {
         vm.mockCallRevert(address(oracleB), abi.encodeWithSignature("getPrice()"), abi.encodeWithSelector(PRICE_STALE));
         vm.prank(liquidator);
         clearingHouse.liquidate(alice, ETH_PERP, 5e18, 0);
+        vm.roll(vm.getBlockNumber() + 1);
         uint256 owed = clearingHouse.liquidationPenaltyOwedUnits(alice, ETH_PERP);
         assertGt(owed, 0, "no owed share");
         assertTrue(clearingHouse.isLiquidatable(alice, ETH_PERP), "A cured by the liquidation");
@@ -186,6 +189,7 @@ contract Round32Finding1SiblingOutageTest is Round32Finding1Base {
         _staleB();
         vm.prank(liquidator);
         clearingHouse.liquidate(alice, ETH_PERP, 5e18, 0);
+        vm.roll(vm.getBlockNumber() + 1);
         owed = clearingHouse.liquidationPenaltyOwedUnits(alice, ETH_PERP);
         assertGt(owed, 0, "no owed share");
         fundAndDeposit(alice, 5_000e18);
@@ -310,6 +314,7 @@ contract Round32Finding1CappedSplitTest is Round32Finding1Base {
         uint256 keeper0 = vault.balanceOf(liquidator, address(usdc));
         vm.prank(liquidator);
         clearingHouse.liquidate(alice, ETH_PERP, SIZE, 0);
+        vm.roll(vm.getBlockNumber() + 1);
         uint256 keeperPaid = vault.balanceOf(liquidator, address(usdc)) - keeper0;
         assertGt(clearingHouse.getPosition(alice, ETH_PERP).size, 0, "fill not capped");
         // the balance left covers the remainder's loss at the fill bound
@@ -321,6 +326,7 @@ contract Round32Finding1CappedSplitTest is Round32Finding1Base {
         uint128 rest = uint128(uint256(clearingHouse.getPosition(alice, ETH_PERP).size));
         vm.prank(liquidator);
         clearingHouse.liquidate(alice, ETH_PERP, rest, 0);
+        vm.roll(vm.getBlockNumber() + 1);
         assertEq(clearingHouse.getPosition(alice, ETH_PERP).size, 0, "remainder not closed");
         assertEq(_shortfallTotal(), shortfallBefore, "waterfall paid part of the keeper's share");
     }
@@ -345,6 +351,7 @@ contract Round32Finding1FeeSweepTest is BaseTest {
         setOraclePrice(1_900e18);
         vm.prank(liquidator);
         clearingHouse.liquidate(alice, ETH_PERP, 10e18, 0);
+        vm.roll(vm.getBlockNumber() + 1);
         _pauseWithdrawals(false);
     }
 
@@ -473,6 +480,7 @@ contract Round32Finding1SiblingGasTest is Round32Finding1Base {
             uint256 snap = vm.snapshotState();
             vm.prank(liquidator);
             try clearingHouse.liquidate(alice, marketId, 3e18, 0) {
+                vm.roll(vm.getBlockNumber() + 1);
                 if (
                     clearingHouse.isLiquidatable(alice, marketId)
                         && clearingHouse.liquidationPenaltyOwedUnits(alice, marketId) != 0
@@ -507,6 +515,7 @@ contract Round32Finding1SiblingGasTest is Round32Finding1Base {
         vm.prank(liquidator);
         uint256 g = gasleft();
         clearingHouse.liquidate(alice, ETH_PERP, rest, 0);
+        vm.roll(vm.getBlockNumber() + 1);
         gasUsed = g - gasleft();
         assertEq(clearingHouse.getPosition(alice, ETH_PERP).size, 0, "A not closed");
     }
@@ -542,6 +551,7 @@ contract Round32Finding1SweepOrderingTest is BaseTest {
         setOraclePrice(1_900e18);
         vm.prank(liquidator);
         clearingHouse.liquidate(alice, ETH_PERP, 10e18, 0);
+        vm.roll(vm.getBlockNumber() + 1);
         uint256 p = clearingHouse.pendingLiqPenalties(address(feeRouter), address(usdc));
         uint256 t0 = clearingHouse.pendingTradeFees(address(feeRouter), address(usdc));
         assertGt(p, 0, "no parked penalty");
@@ -719,6 +729,7 @@ contract Round32Finding1ColdGasTest is Round32Finding1Base {
         vm.prank(liquidator);
         uint256 g = gasleft();
         clearingHouse.liquidate(alice, ETH_PERP, 10e18, 0);
+        vm.roll(vm.getBlockNumber() + 1);
         used = g - gasleft();
         assertEq(clearingHouse.getPosition(alice, ETH_PERP).size, 0, "not liquidated");
     }

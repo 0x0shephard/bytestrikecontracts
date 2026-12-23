@@ -15,6 +15,7 @@ import {EnumerableSet} from "@openzeppelin/contracts/utils/structs/EnumerableSet
 import {IInsuranceFund} from "./Interfaces/IInsuranceFund.sol";
 import {IFeeRouter} from "./Interfaces/IFeeRouter.sol";
 import {ClearingHouseLiquidation} from "./ClearingHouseLiquidation.sol";
+import {IArbSys} from "./ClearingHouseLogicBase.sol";
 
 /// @notice The central contract for managing user positions, margin, and trade settlement for perpetual vAMM markets.
 /// @dev It interacts with various components like the CollateralVault, MarketRegistry, and vAMMs.
@@ -151,6 +152,9 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
     /// @dev CollateralVault.lossEpoch of the quote token when the position's owed penalty share units
     ///      were booked: a wipe-out since voids them (liquidationPenaltyOwedUnits).
     mapping(address account => mapping(bytes32 marketId => uint256 epoch)) internal liquidationPenaltyOwedEpoch; // slot 32
+    /// @dev Block (_blockNumber) of the market's most recent liquidation: no position may be opened
+    ///      or closed on the market in that block (SameBlockPostLiquidationTrade).
+    mapping(bytes32 marketId => uint256 blockNumber) internal _lastLiquidationBlock; // slot 33
 
     /// @notice Band used when a market has none set: 5%.
     uint256 public constant DEFAULT_LIQUIDATION_PRICE_BAND_BPS = 500;
@@ -231,6 +235,7 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
     error RemainingBelowMinCloseFull();
     error RemainingBelowMinLiquidateFull();
     error RiskParamsNotSet();
+    error SameBlockPostLiquidationTrade();
     error NotInsolventDust();
     error BookInsolvent();
     error SizeZero();
@@ -515,6 +520,13 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
     ///      that cannot pay is always one keeper call from having its debt paid or recognized by the
     ///      shortfall waterfall. Both read the account's funding settlement as
     ///      ClearingHouseViews.settledMargin replays it.
+    /// @dev The block number the same-block trade guards compare (ClearingHouseLogicBase._blockNumber):
+    ///      the L2 block number on Arbitrum, block.number elsewhere.
+    function _blockNumber() internal view returns (uint256) {
+        if (block.chainid == 42161 || block.chainid == 421614) return IArbSys(address(100)).arbBlockNumber();
+        return block.number;
+    }
+
     function _isLiquidatable(address account, bytes32 marketId) internal view returns (bool) {
         (bool underMargin, bool inDebt) = _liquidatableBy(account, marketId);
         return underMargin || inDebt;
@@ -651,6 +663,11 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
         nonReentrant
     {
         if (block.timestamp > deadline) revert DeadlineExpired();
+        // The vAMM has no swap fee, so a trade around a liquidation in the same block (an open that
+        // pushes the mark toward the fill bound, then an open or close that unwinds it) would take
+        // the liquidated account's value at no risk. After a liquidation no order goes through
+        // openPosition or closePosition on the market until the next block.
+        if (_lastLiquidationBlock[marketId] == _blockNumber()) revert SameBlockPostLiquidationTrade();
         _openPosition(marketId, isLong, size, amountLimit);
     }
 
@@ -775,6 +792,8 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
         nonReentrant
     {
         if (block.timestamp > deadline) revert DeadlineExpired();
+        // No close on the market in a block with a liquidation on it (see openPosition).
+        if (_lastLiquidationBlock[marketId] == _blockNumber()) revert SameBlockPostLiquidationTrade();
         _closePosition(marketId, size, amountLimit);
     }
 

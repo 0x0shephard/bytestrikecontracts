@@ -30,6 +30,7 @@ contract AuditFixesPart2Round32_4Test is BaseTest {
         vm.recordLogs();
         vm.prank(liquidator);
         clearingHouse.liquidate(account, ETH_PERP, size, 0);
+        vm.roll(vm.getBlockNumber() + 1);
         Vm.Log[] memory logs = vm.getRecordedLogs();
         for (uint256 i = 0; i < logs.length; i++) {
             if (logs[i].emitter != address(clearingHouse) || logs[i].topics.length == 0) continue;

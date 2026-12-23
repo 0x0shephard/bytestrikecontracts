@@ -62,6 +62,7 @@ contract EmptyLedgerReopenAfterCappedFillTest is BaseTest {
         setOraclePrice(2_180e18);
         vm.prank(liquidator);
         clearingHouse.liquidate(alice, ETH_PERP, 60e18, 0);
+        vm.roll(vm.getBlockNumber() + 1);
         rem = getPosition(alice).size;
         assertGt(rem, 0, "not capped");
         assertFalse(vault.wipedOut(address(usdc)), "wiped out without a shortfall");
@@ -71,6 +72,7 @@ contract EmptyLedgerReopenAfterCappedFillTest is BaseTest {
         vm.prank(liquidator);
         vm.expectRevert();
         clearingHouse.liquidate(alice, ETH_PERP, uint128(uint256(rem)), 0);
+        vm.roll(vm.getBlockNumber() + 1);
     }
 
     function _liquidateRemainder() internal {
@@ -78,6 +80,7 @@ contract EmptyLedgerReopenAfterCappedFillTest is BaseTest {
             int256 s = getPosition(alice).size;
             vm.prank(liquidator);
             clearingHouse.liquidate(alice, ETH_PERP, uint128(uint256(s)), 0);
+            vm.roll(vm.getBlockNumber() + 1);
         }
         assertEq(getPosition(alice).size, 0, "remainder not liquidated");
     }

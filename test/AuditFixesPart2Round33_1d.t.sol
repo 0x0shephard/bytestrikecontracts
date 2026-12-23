@@ -51,6 +51,7 @@ abstract contract Round33Finding1dBase is Round33Finding1bBase {
         _moveMarkTo(vamm, ETH_PERP, p - 6e18);
         vm.prank(liquidator);
         clearingHouse.liquidate(alice, ETH_PERP, 4e18, 0);
+        vm.roll(vm.getBlockNumber() + 1);
         owedUnits = clearingHouse.liquidationPenaltyOwedUnits(alice, ETH_PERP);
         assertGt(owedUnits, 0, "no owed share");
         assertTrue(clearingHouse.isLiquidatable(alice, ETH_PERP), "A cured by the partial liquidation");

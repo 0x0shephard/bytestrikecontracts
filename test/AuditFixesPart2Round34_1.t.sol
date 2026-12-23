@@ -126,9 +126,11 @@ contract Round34Finding1SurplusDrawTest is Round34Finding1Base {
         _moveMarkTo(vammB, MARKET_B, pB);
         vm.prank(liquidator);
         clearingHouse.liquidate(alice, MARKET_B, 10e18, 0);
+        vm.roll(vm.getBlockNumber() + 1);
         _moveMarkTo(vammB, MARKET_B, pB);
         vm.prank(liquidator);
         clearingHouse.liquidate(alice, MARKET_B, 6e18, 0);
+        vm.roll(vm.getBlockNumber() + 1);
         owedB = clearingHouse.liquidationPenaltyOwedUnits(alice, MARKET_B);
         assertGt(owedB, 0, "B owes no share");
         oracleB.setPrice(3_000e18);
@@ -154,6 +156,7 @@ contract Round34Finding1SurplusDrawTest is Round34Finding1Base {
                 uint256 kBefore = vault.balanceOf(liquidator, address(usdc));
                 vm.prank(liquidator);
                 clearingHouse.liquidate(alice, ETH_PERP, SIZE_A, 0);
+                vm.roll(vm.getBlockNumber() + 1);
                 uint256 bal = vault.balanceOf(alice, address(usdc));
                 uint256 keeperGot = vault.balanceOf(liquidator, address(usdc)) - kBefore;
                 uint256 heldA = _heldA();
@@ -179,6 +182,7 @@ contract Round34Finding1SurplusDrawTest is Round34Finding1Base {
         _moveMarkTo(vamm, ETH_PERP, cappedPrice);
         vm.prank(liquidator);
         clearingHouse.liquidate(alice, ETH_PERP, SIZE_A, 0);
+        vm.roll(vm.getBlockNumber() + 1);
         assertGe(vault.balanceOf(alice, address(usdc)), owedB, "balance below owedB");
 
         uint256 bBefore = _heldB();
@@ -202,6 +206,7 @@ contract Round34Finding1SurplusDrawTest is Round34Finding1Base {
         _moveMarkTo(vamm, ETH_PERP, pA);
         vm.prank(liquidator);
         clearingHouse.liquidate(alice, ETH_PERP, 1e18, 0);
+        vm.roll(vm.getBlockNumber() + 1);
         uint256 owedA = clearingHouse.liquidationPenaltyOwedUnits(alice, ETH_PERP);
         assertGt(owedA, 0, "A owes no share");
         assertGt(clearingHouse.getPosition(alice, ETH_PERP).size, 0, "A closed");
@@ -291,6 +296,7 @@ contract Round34Finding1MinSizeTest is Round34Finding1Base {
         _moveMarkTo(vamm, ETH_PERP, p);
         vm.prank(liquidator);
         clearingHouse.liquidate(alice, ETH_PERP, 1e18, 0);
+        vm.roll(vm.getBlockNumber() + 1);
         assertEq(clearingHouse.getPosition(alice, ETH_PERP).size, int256(uint256(MIN_SIZE)), "remaining != min");
         owed = clearingHouse.liquidationPenaltyOwedUnits(alice, ETH_PERP);
         assertGt(owed, 0, "no owed share");

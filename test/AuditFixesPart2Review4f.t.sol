@@ -114,6 +114,7 @@ contract AuditFixesPart2Review4fTest is BaseTest {
         // one capped liquidation call: the protocol's half stays owed and the long stays liquidatable
         vm.prank(liquidator);
         clearingHouse.liquidate(alice, ETH_PERP, ALICE_SIZE, 0);
+        vm.roll(vm.getBlockNumber() + 1);
         uint256 firstCharged = getPosition(alice).liquidationPenaltyCharged;
         uint256 owed = clearingHouse.liquidationPenaltyOwedUnits(alice, ETH_PERP);
         assertGt(firstCharged, 0, "nothing charged");
@@ -164,6 +165,7 @@ contract AuditFixesPart2Review4fTest is BaseTest {
         vm.recordLogs();
         vm.prank(liquidator);
         clearingHouse.liquidate(alice, ETH_PERP, uint128(uint256(p.size)), 0);
+        vm.roll(vm.getBlockNumber() + 1);
         (uint256 secondPenalty,) = _liquidationTotals(vm.getRecordedLogs());
         assertLe(secondPenalty, CAP - firstCharged, "second call beyond the episode's cap");
         assertLe(firstCharged + secondPenalty, CAP, "total beyond penaltyCap");

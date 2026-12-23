@@ -37,6 +37,7 @@ contract Round33Finding1fBase is Round33Finding1Base {
         _moveMarkTo(vamm, ETH_PERP, p);
         vm.prank(liquidator);
         clearingHouse.liquidate(alice, ETH_PERP, 4e18, 0);
+        vm.roll(vm.getBlockNumber() + 1);
         owed = clearingHouse.liquidationPenaltyOwedUnits(alice, ETH_PERP);
         assertGt(owed, 0, "no owed share");
         setOraclePrice(INITIAL_ETH_PRICE);

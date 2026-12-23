@@ -113,6 +113,7 @@ contract Round34Finding4Test is BaseTest {
         _moveMarkTo(vamm, ETH_PERP, p);
         vm.prank(liquidator);
         clearingHouse.liquidate(alice, ETH_PERP, SIZE_A, 0);
+        vm.roll(vm.getBlockNumber() + 1);
         uint256 rem = uint256(clearingHouse.getPosition(alice, ETH_PERP).size);
         uint256 owed1 = clearingHouse.liquidationPenaltyOwedUnits(alice, ETH_PERP);
         assertGt(rem, 0, "A closed in Call 1");
@@ -126,6 +127,7 @@ contract Round34Finding4Test is BaseTest {
             vm.recordLogs();
             vm.prank(liquidator);
             clearingHouse.liquidate(alice, ETH_PERP, uint128(rem), 0);
+            vm.roll(vm.getBlockNumber() + 1);
             uint256 toRouter = _penaltyRouted();
             uint256 toKeeper = vault.balanceOf(liquidator, address(usdc)) - kBefore;
             if (clearingHouse.getPosition(alice, ETH_PERP).size == 0) {
@@ -192,9 +194,11 @@ contract Round34Finding4DeficitDrawTest is Round34Finding1Base {
         _moveMarkTo(vammB, MARKET_B, pB);
         vm.prank(liquidator);
         clearingHouse.liquidate(alice, MARKET_B, 10e18, 0);
+        vm.roll(vm.getBlockNumber() + 1);
         _moveMarkTo(vammB, MARKET_B, pB);
         vm.prank(liquidator);
         clearingHouse.liquidate(alice, MARKET_B, 6e18, 0);
+        vm.roll(vm.getBlockNumber() + 1);
         owedB = clearingHouse.liquidationPenaltyOwedUnits(alice, MARKET_B);
         assertGt(owedB, 0, "B owes no share");
         oracleB.setPrice(3_000e18);
@@ -211,6 +215,7 @@ contract Round34Finding4DeficitDrawTest is Round34Finding1Base {
                 uint256 kBefore = vault.balanceOf(liquidator, address(usdc));
                 vm.prank(liquidator);
                 clearingHouse.liquidate(alice, ETH_PERP, SIZE_A, 0);
+                vm.roll(vm.getBlockNumber() + 1);
                 if (vault.balanceOf(liquidator, address(usdc)) > kBefore) {
                     paid++;
                     // USDC at par, no haircut: free collateral is balance less reserved margin
@@ -320,6 +325,7 @@ contract Round34Finding4ClosingGasTest is Round34Finding1Base {
             uint256 snap = vm.snapshotState();
             vm.prank(liquidator);
             try clearingHouse.liquidate(alice, ETH_PERP, 3e18, 0) {
+                vm.roll(vm.getBlockNumber() + 1);
                 if (
                     clearingHouse.isLiquidatable(alice, ETH_PERP)
                         && clearingHouse.liquidationPenaltyOwedUnits(alice, ETH_PERP) != 0
@@ -364,6 +370,7 @@ contract Round34Finding4ClosingGasTest is Round34Finding1Base {
         vm.prank(liquidator);
         uint256 g0 = gasleft();
         clearingHouse.liquidate(alice, ETH_PERP, rest, 0);
+        vm.roll(vm.getBlockNumber() + 1);
         uint256 cold = g0 - gasleft();
         emit log_named_uint("cold closing liquidation gas", cold);
         assertEq(clearingHouse.getPosition(alice, ETH_PERP).size, 0, "not closed");

@@ -20,6 +20,7 @@ contract Round33Finding1cHiddenSiblingLossTest is Round33Finding1bBase {
         uint256 r0 = _routerHeld();
         vm.prank(liquidator);
         clearingHouse.liquidate(alice, ETH_PERP, 10e18, 0);
+        vm.roll(vm.getBlockNumber() + 1);
         assertEq(clearingHouse.getPosition(alice, ETH_PERP).size, 0, "A open");
         keeperGot = _keeperGot() - k0;
         routerGot = _routerHeld() - r0;
@@ -131,14 +132,17 @@ contract Round33Finding1cColdGasTest is Round33Finding1bColdGasTest {
         uint256 k1 = vault.balanceOf(liquidator, address(usdc));
         vm.prank(keeper2);
         clearingHouse.liquidate(alice, MARKET_E, 3e18, 0);
+        vm.roll(vm.getBlockNumber() + 1);
         _moveMarkTo(vammE, MARKET_E, oracleE.getPrice());
         vm.prank(keeper3);
         clearingHouse.liquidate(alice, MARKET_E, 3e18, 0);
+        vm.roll(vm.getBlockNumber() + 1);
         _moveMarkTo(vammE, MARKET_E, oracleE.getPrice());
         for (uint256 n; n < 20 && clearingHouse.getPosition(alice, MARKET_E).size != 0; n++) {
             int256 left = clearingHouse.getPosition(alice, MARKET_E).size;
             vm.prank(liquidator);
             clearingHouse.liquidate(alice, MARKET_E, uint128(uint256(left)), 0);
+            vm.roll(vm.getBlockNumber() + 1);
             if (clearingHouse.getPosition(alice, MARKET_E).size != 0) _moveMarkTo(vammE, MARKET_E, oracleE.getPrice());
         }
         vm.clearMockedCalls();
@@ -163,6 +167,7 @@ contract Round33Finding1cColdGasTest is Round33Finding1bColdGasTest {
         vm.prank(liquidator);
         uint256 g = gasleft();
         clearingHouse.liquidate(alice, ETH_PERP, 10e18, 0);
+        vm.roll(vm.getBlockNumber() + 1);
         uint256 used = g - gasleft();
         assertEq(clearingHouse.getPosition(alice, ETH_PERP).size, 0, "not liquidated");
         emit log_named_uint("cold liquidation gas, four siblings, after three keepers' outage liquidations", used);
@@ -261,6 +266,7 @@ contract Round33Finding1cOutageFuzzTest is Round33Finding1bBase {
         _breakB(c.outage);
         vm.prank(liquidator);
         clearingHouse.liquidate(alice, ETH_PERP, 10e18, 0);
+        vm.roll(vm.getBlockNumber() + 1);
         uint256 duringOutage = _keeperGot() + _routerHeld();
         uint256 owed = clearingHouse.liquidationPenaltyOwedUnits(alice, ETH_PERP);
         assertLe(duringOutage + owed, readable, "outage paid more than the readable liquidation");

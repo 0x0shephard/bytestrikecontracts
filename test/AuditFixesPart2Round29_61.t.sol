@@ -255,6 +255,7 @@ contract AuditFixesPart2Round29_61Test is BaseTest {
         vm.prank(liquidator);
         vm.expectRevert(ClearingHouse.NotLiquidatable.selector);
         clearingHouse.liquidate(victim, MARKET_B, 10e18, 0);
+        vm.roll(vm.getBlockNumber() + 1);
         assertEq(clearingHouse.getPosition(victim, MARKET_B).size, int256(10e18), "sibling B was liquidated");
     }
 }

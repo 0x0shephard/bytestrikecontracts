@@ -46,6 +46,7 @@ contract AuditFixesPart2Review4bTest is BaseTest {
         vm.recordLogs();
         vm.prank(liquidator);
         clearingHouse.liquidate(alice, ETH_PERP, ALICE_SIZE, 0);
+        vm.roll(vm.getBlockNumber() + 1);
         Vm.Log[] memory logs = vm.getRecordedLogs();
         for (uint256 i = 0; i < logs.length; i++) {
             if (logs[i].emitter == address(clearingHouse) && logs[i].topics[0] == IClearingHouse.LiquidationExecuted.selector) {

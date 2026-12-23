@@ -296,6 +296,8 @@ abstract contract BaseTest is Test {
             if (s == 0 || (calls > 0 && !clearingHouse.isLiquidatable(user, marketId))) return calls;
             vm.prank(liquidator);
             clearingHouse.liquidate(user, marketId, uint128(uint256(s > 0 ? s : -s)), 0);
+            // No open on the market goes through in a block with a liquidation on it.
+            vm.roll(vm.getBlockNumber() + 1);
             calls++;
             if (clearingHouse.getPosition(user, marketId).size == 0) return calls;
             (uint256 x, uint256 y) = vAMM(m.vamm).getReserves();
