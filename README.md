@@ -528,10 +528,16 @@ Flow:
        liquidated position's margin; while size stays open the release also covers what an
        underbacked balance (worth less than the reserved margin) is short of it;
      - when a liquidation pays its keeper, what free collateral above the owed units does not
-       cover is released from the surplus margin of any open position on the quote token, the
-       liquidated one included, sized so the owed units stay free collateral afterwards.
+       cover is released from the surplus margin of the account's other open positions on the
+       quote token, sized so the owed units stay free collateral afterwards. A liquidated position
+       that stays open is not drawn from for the keeper: its remainder pays only through the
+       penalty charge above, which runs before the partial-liquidation check, so a remainder the
+       liquidation cured is never stripped back below that check. The release is repeated (at
+       most three passes, one more unit asked each time) when the valuation's double floor (price,
+       haircut) leaves it a value-wei short, and it is not made at all when it would free no unit
+       of the keeper's share (it would only back the owed units).
    On an underbacked account the last two, and the collection at a close, can release more
-   margin than they pay out, also when nothing is paid. A share can be forgiven in exactly two
+   margin than they pay out; a release that would pay nothing is not made. A share can be forgiven in exactly two
    cases, both when its position closes:
      - a voluntary close of the account's last open position on the quote token. Its share is
        settled after the trade has realized the position's PnL and released its margin, so no

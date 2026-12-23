@@ -160,9 +160,11 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
         bool early = position.size == 0 && liquidationPenaltyOwedUnits[account][marketId] != 0;
         if (early) _endPenaltyEpisode(account, marketId, 0, m, room, routeUnits);
         // What free collateral above the owed units cannot pay is released from the surplus margin
-        // of any open position on the quote token, this one included (_collectQuote); on an
-        // underbacked account the release can exceed what the keeper receives, and stays in the
-        // balance as free collateral.
+        // of the account's other open positions on the quote token (_collectQuote). A position that
+        // stays open is not drawn from here: the penalty charge already cut what its remainder pays
+        // (_chargeLiquidationPenalty), and a further draw before the partial liquidation check below
+        // could only make a cured remainder fail it. On an underbacked account the release can
+        // exceed what the keeper receives, and stays in the balance as free collateral.
         if (liqIncentiveInQuote != 0) {
             _collectQuote(
                 account,
@@ -170,7 +172,8 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
                 m.quoteToken,
                 liqIncentiveInQuote,
                 _owedUnits(account, m.quoteToken, marketId) - (position.size != 0 ? routeUnits : 0),
-                room.need
+                room.need,
+                position.size != 0 ? marketId : bytes32(0)
             );
         }
 
@@ -593,14 +596,18 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
     ///      above `need` + `keepUnits` token units (read from the same balance; `keepUnits` are the
     ///      penalty share units the account still owes elsewhere, which stay in the balance until
     ///      paid). Returns what was received and what is left of `amount`. Free collateral beyond
-    ///      `keepUnits` pays first, then surplus margin, within the same cap.
+    ///      `keepUnits` pays first, then surplus margin of the open positions on the quote token other
+    ///      than `skipMarket` (a liquidated position that stays open, whose remainder the partial
+    ///      liquidation check protects), within the same cap. A draw that would free no unit of
+    ///      `amount` is not made, so no margin is cut for nothing.
     function _collectQuote(
         address account,
         address recipient,
         address quoteToken,
         uint256 amount,
         uint256 keepUnits,
-        uint256 need
+        uint256 need,
+        bytes32 skipMarket
     ) internal returns (uint256 actualReceived, uint256 shortfall) {
         uint256 balance = ICollateralVault(vault).balanceOf(account, quoteToken);
         // Capped above both the open losses (`need`) and the owed units (`keepUnits`), so neither the
@@ -610,35 +617,38 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
         uint256 want = amount < cap ? amount : cap;
         if (want == 0) return (0, amount);
         uint256 reserved = _reservedMarginForToken(account, quoteToken);
-        uint256 free = _freeUnitsAbove(balance, quoteToken, reserved);
-        uint256 available = free > keepUnits ? free - keepUnits : 0;
-        uint256 seized = want <= available ? want : available;
+        uint256 seized = _seizable(balance, quoteToken, reserved, keepUnits, want);
         if (seized < want) {
             if (keepUnits == 0) {
-                seized += _drawSurplusMargin(account, quoteToken, want - seized, balance - seized, bytes32(0));
+                seized += _drawSurplusMargin(account, quoteToken, want - seized, balance - seized, skipMarket);
             } else {
                 // The owed units must be free collateral after the seize, not only in the balance: the
-                // reserved margin is lowered to what balance - want - keepUnits is worth, so want and
-                // keepUnits both sit above the units still worth it (_freeUnitsAbove inverts
-                // _quoteValueX18). The draw releases reserved / max(reserved, value) of margin per unit
-                // of the balance left, which also covers what an underbacked balance is worth less
-                // than the reserved margin. The seize is then read from the margin actually left, so
-                // no unit is paid out unless keepUnits stay free.
+                // reserved margin is lowered to `target`, what balance - want - keepUnits is worth, so
+                // want and keepUnits both sit above the units still worth it (_freeUnitsAbove inverts
+                // _quoteValueX18). Each pass asks for the units whose release covers what reserved
+                // is still above target, at reserved / max(reserved, value) of margin per unit of the
+                // balance left (which also covers what an underbacked balance is worth less than the
+                // reserved margin). The valuation floors twice (price, haircut), so a pass can release
+                // a value-wei less than asked; the next pass asks again, one unit more per pass, until
+                // target is reached or the donors have nothing left. The first pass is made only if
+                // it frees some of `want`, so margin is never stripped to back owed units alone.
                 uint256 left = balance - seized;
-                uint256 value = _quoteValueX18(quoteToken, left);
                 uint256 target = _quoteValueX18(quoteToken, balance - want - keepUnits);
-                if (reserved > target) {
-                    _drawSurplusMargin(
-                        account,
-                        quoteToken,
-                        Calculations.mulDivRoundingUp(reserved - target, left, reserved > value ? reserved : value),
-                        left,
-                        bytes32(0)
-                    );
+                for (uint256 pass = 0; pass < 3 && reserved > target; pass++) {
+                    uint256 value = _quoteValueX18(quoteToken, left);
+                    uint256 units =
+                        Calculations.mulDivRoundingUp(reserved - target, left, reserved > value ? reserved : value) + pass;
+                    (, uint256 released) = _drawSurplus(account, quoteToken, units, left, skipMarket, false);
+                    if (
+                        released == 0
+                            || (pass == 0 && _seizable(balance, quoteToken, reserved - released, keepUnits, want) <= seized)
+                    ) break;
+                    _drawSurplus(account, quoteToken, units, left, skipMarket, true);
+                    reserved -= released;
                 }
-                free = _freeUnitsAbove(balance, quoteToken, _reservedMarginForToken(account, quoteToken));
-                available = free > keepUnits ? free - keepUnits : 0;
-                seized = want <= available ? want : available;
+                // The seize is read from the margin actually left, so no unit is paid out unless
+                // keepUnits stay free.
+                seized = _seizable(balance, quoteToken, reserved, keepUnits, want);
             }
         }
         // After a socialization the vault burns shares rounded up, so a seize can lower the balance by
@@ -654,6 +664,18 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
         }
         actualReceived = seized;
         shortfall = amount - seized;
+    }
+
+    /// @dev Units of `want` a balance of `balance` with `reserved` margin on it can pay from free
+    ///      collateral beyond `keepUnits` owed units.
+    function _seizable(uint256 balance, address quoteToken, uint256 reserved, uint256 keepUnits, uint256 want)
+        internal
+        view
+        returns (uint256)
+    {
+        uint256 free = _freeUnitsAbove(balance, quoteToken, reserved);
+        free = free > keepUnits ? free - keepUnits : 0;
+        return want < free ? want : free;
     }
 
     /// @dev Token units of the account's balance in `quoteToken` above the fewest units still worth
@@ -707,7 +729,13 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
         // The units the account still owes as other shares stay in the balance for their own payment;
         // capped at the balance above `need` (the open losses, _lossRoom).
         (seized,) = _collectQuote(
-            account, m.feeRouter, m.quoteToken, penaltyInQuoteDecimals, _owedUnits(account, m.quoteToken, marketId), need
+            account,
+            m.feeRouter,
+            m.quoteToken,
+            penaltyInQuoteDecimals,
+            _owedUnits(account, m.quoteToken, marketId),
+            need,
+            bytes32(0)
         );
 
         // Booked to the router's vault balance; pushed and split in one self-call, or left booked

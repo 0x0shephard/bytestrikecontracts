@@ -713,13 +713,27 @@ abstract contract ClearingHouseLogicBase {
         uint256 balanceLeft,
         bytes32 skipMarket
     ) internal returns (uint256 drawn) {
-        if (balanceLeft == 0) return 0;
+        (drawn,) = _drawSurplus(account, quoteToken, need, balanceLeft, skipMarket, true);
+    }
+
+    /// @dev _drawSurplusMargin, also returning the nominal margin released. Without `writes` nothing
+    ///      is written: it returns what the draw would take, so a caller can see whether a draw pays
+    ///      anything before it cuts a margin.
+    function _drawSurplus(
+        address account,
+        address quoteToken,
+        uint256 need,
+        uint256 balanceLeft,
+        bytes32 skipMarket,
+        bool writes
+    ) internal returns (uint256 drawn, uint256 released) {
+        if (balanceLeft == 0) return (0, 0);
         if (need > balanceLeft) need = balanceLeft;
         uint256 reserved = _reservedMarginForToken(account, quoteToken);
-        if (reserved == 0) return 0;
+        if (reserved == 0) return (0, 0);
         uint256 valueX18 = _quoteValueX18(quoteToken, balanceLeft);
         // A dust balance worth nothing backs no margin, so there is no value to draw.
-        if (valueX18 == 0) return 0;
+        if (valueX18 == 0) return (0, 0);
         // A balance worth less than the reserved margin backs each margin only in that ratio.
         uint256 backedX18 = valueX18 < reserved ? valueX18 : reserved;
         // The value the whole draw takes from the balance, and the value the draws so far may take:
@@ -783,10 +797,12 @@ abstract contract ClearingHouseLogicBase {
             if (units == 0) continue;
             takenX18 += x;
             uint256 take = Calculations.mulDivRoundingUp(x, reserved, backedX18);
+            released += take;
+            drawn += units;
+            if (!writes) continue;
             p.margin -= take;
             _totalReservedMargin[account] = _totalReservedMargin[account] >= take ? _totalReservedMargin[account] - take : 0;
             _spendMarginLock(account, markets[i], take);
-            drawn += units;
         }
     }
 
