@@ -166,6 +166,8 @@ contract SetupH100Live is Script {
         console.log("H100-PERP-LIVE market registered");
 
         // ── 9. Set risk parameters ───────────────────────────────────────────
+        uint256 minPosSize = vm.envOr("MIN_POSITION_SIZE", uint256(1e18)); // I-10: nonzero default <= POSITION_SIZE
+        require(minPosSize > 0 && minPosSize <= POSITION_SIZE, "bad MIN_POSITION_SIZE");
         ClearingHouse(payable(CH)).setRiskParams(
             H100_PERP_LIVE,
             IMR_BPS,
@@ -173,7 +175,7 @@ contract SetupH100Live is Script {
             LIQ_PENALTY_BPS,
             LIQ_PENALTY_CAP,
             0,
-            0
+            minPosSize
         );
         console.log("Risk params set: IMR=10% MMR=5%");
         ClearingHouse(payable(CH)).setLiquidationPriceBand(H100_PERP_LIVE, LIQ_PRICE_BAND_BPS);

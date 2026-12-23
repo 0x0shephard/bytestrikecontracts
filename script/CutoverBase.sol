@@ -808,12 +808,40 @@ abstract contract CutoverBase is Script {
         }
     }
 
-    /// @dev Only the ClearingHouse may request payouts from `fund`
+    /// @dev Only the ClearingHouse may request payouts from `fund` (retired extra funds may have 0 grantees)
     function _requireFundGrantees(address fund, address clearingHouse) internal view {
+        _requireFundGrantees(fund, clearingHouse, true);
+    }
+
+    function _requireFundGrantees(address fund, address clearingHouse, bool isLive) internal view {
         ICutoverFundGrants f = ICutoverFundGrants(fund);
-        require(
-            _fundGranteeCount(f) == 1 && f.isAuthorized(clearingHouse), "InsuranceFund: unexpected payout grantee"
-        );
+        uint256 count = _fundGranteeCount(f);
+        if (isLive) {
+            require(count == 1 && f.isAuthorized(clearingHouse), "InsuranceFund: unexpected payout grantee");
+        } else {
+            require(
+                count == 0 || (count == 1 && f.isAuthorized(clearingHouse)),
+                "InsuranceFund: unexpected payout grantee"
+            );
+        }
+    }
+
+    function _isLiveMarketFund(address registry, bytes32[] memory marketIds, address fund) internal view returns (bool) {
+        for (uint256 i = 0; i < marketIds.length; i++) {
+            if (IMarketRegistry(registry).getMarket(marketIds[i]).insuranceFund == fund) return true;
+        }
+        return false;
+    }
+
+    function _isLiveMarketRouter(address registry, bytes32[] memory marketIds, address router)
+        internal
+        view
+        returns (bool)
+    {
+        for (uint256 i = 0; i < marketIds.length; i++) {
+            if (IMarketRegistry(registry).getMarket(marketIds[i]).feeRouter == router) return true;
+        }
+        return false;
     }
 
     /// @dev Removes every whitelisted liquidator except `keep`
@@ -1091,7 +1119,7 @@ abstract contract CutoverBase is Script {
             ICutoverRouterSplits r = ICutoverRouterSplits(t.routers[i]);
             console.log("FeeRouter", t.routers[i]);
             console.log("  tradeToFundBps / liqToFundBps:", r.tradeToFundBps(), r.liqToFundBps());
-            if (e.set) {
+            if (e.set && (t.routers[i] == c.feeRouter || _isLiveMarketRouter(c.registry, t.marketIds, t.routers[i]))) {
                 require(
                     r.tradeToFundBps() == e.tradeToFundBps && r.liqToFundBps() == e.liqToFundBps,
                     "FeeRouter splits differ from EXPECT_*_TO_FUND_BPS"

@@ -138,7 +138,10 @@ contract VerifyProtocolKeyState is CutoverBase {
         _requireNonZero(c.pauseGuardian, "PAUSE_GUARDIAN_MULTISIG");
         _requireNonZero(c.treasury, "TREASURY_MULTISIG");
         _requireRouterTreasuries(t, c.treasury);
-        for (uint256 i = 0; i < t.funds.length; i++) _requireFundGrantees(t.funds[i], c.clearingHouse);
+        for (uint256 i = 0; i < t.funds.length; i++) {
+            bool isLive = t.funds[i] == c.insuranceFund || _isLiveMarketFund(c.registry, t.marketIds, t.funds[i]);
+            _requireFundGrantees(t.funds[i], c.clearingHouse, isLive);
+        }
         for (uint256 i = 0; i < t.vamms.length; i++) _requireVammBindings(t.vamms[i], c.registry, c.clearingHouse);
         _requireClearingHouseGrants(c.clearingHouse, c.newLiquidator, c.allowlistManager);
         _requireLiquidatorsRetired(c.clearingHouse, retiredLiquidators(c));

@@ -312,8 +312,8 @@ contract DeployBytestrike_BattleChain is BCScript {
         console.log("CU_ASSET_ID:         ", vm.toString(CU_ASSET_ID));
         console.log("CU-PERP market ID:   ", vm.toString(CU_PERP));
         console.log("========================================");
-        console.log("NOTE: Before trading, call commitPrice + updatePrices");
-        console.log("      on CuOracle for asset ID:", vm.toString(CU_ASSET_ID));
+        console.log("NOTE: Before listing, commit + reveal CU_ASSET_ID on CuOracle, then run:");
+        console.log("      forge script script/DeployBytestrike_BattleChain.s.sol --sig \"listAfterReveal()\" --broadcast");
         console.log("========================================\n");
 
         _saveDeployment(
@@ -324,6 +324,51 @@ contract DeployBytestrike_BattleChain is BCScript {
             address(insuranceFund), address(feeRouter),
             address(vammImpl), address(vamm), agreement
         );
+    }
+
+    /// @notice Phase B (L-14): lists CU-PERP and sets risk parameters once CU_ASSET_ID has a live revealed price.
+    function listAfterReveal() external {
+        ChainGuard.requireChain(ChainGuard.BATTLECHAIN_TESTNET);
+        string memory path = vm.envOr("DEPLOYMENT_FILE", string("./deployments/battlechain-testnet-deployment.json"));
+        string memory j = vm.readFile(path);
+        address usdc = vm.parseJsonAddress(j, ".usdc");
+        address cuToken = vm.parseJsonAddress(j, ".cuToken");
+        address cuAdapter = vm.parseJsonAddress(j, ".cuOracleAdapter");
+        address marketRegistry = vm.parseJsonAddress(j, ".marketRegistry");
+        address clearingHouse = vm.parseJsonAddress(j, ".clearingHouse");
+        address insuranceFund = vm.parseJsonAddress(j, ".insuranceFund");
+        address feeRouter = vm.parseJsonAddress(j, ".feeRouter");
+        address vamm = vm.parseJsonAddress(j, ".vamm");
+
+        uint256 minPosSize = vm.envOr("MIN_POSITION_SIZE", uint256(1e18));
+        require(minPosSize > 0, "MIN_POSITION_SIZE=0");
+
+        IndexWiring.requireListable(cuAdapter, marketRegistry);
+
+        vm.startBroadcast();
+        MarketRegistry(marketRegistry).addMarket(IMarketRegistry.AddMarketConfig({
+            marketId:      CU_PERP,
+            vamm:          vamm,
+            oracle:        cuAdapter,
+            baseAsset:     cuToken,
+            quoteToken:    usdc,
+            baseUnit:      1e18,
+            feeBps:        FEE_BPS,
+            feeRouter:     feeRouter,
+            insuranceFund: insuranceFund
+        }));
+        ClearingHouse(payable(clearingHouse)).setRiskParams(
+            CU_PERP,
+            IMR_BPS,
+            MMR_BPS,
+            LIQ_PENALTY_BPS,
+            LIQ_PENALTY_CAP,
+            0,
+            minPosSize
+        );
+        ClearingHouse(payable(clearingHouse)).setLiquidationPriceBand(CU_PERP, MMR_BPS - LIQ_PENALTY_BPS);
+        vm.stopBroadcast();
+        console.log("CU-PERP listed and risk params configured.");
     }
 
     // -------------------------------------------------------------------------

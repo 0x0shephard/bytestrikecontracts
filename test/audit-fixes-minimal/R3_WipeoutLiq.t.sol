@@ -966,9 +966,9 @@ contract R3_WipeoutLiqTest is BaseTest {
         assertGt(walletPaid, 5_000e18, "L-6a: loss paid from wallet");
         assertEq(vault.accounted(address(usdc)) - accBefore, walletPaid, "L-6a: custody recorded");
 
-        // --- (b) Mixed vault+wallet settlement underbacked (pre[1] < pre[2], 0 < moved < lossUnits) ---
-        // Full close of ETH while sibling BTC stays open: ETH consumes its pro-rata vault share and pays
-        // the remainder from wallet, preserving sibling BTC's exact backing ratio.
+        // --- (b) Mixed vault+wallet PARTIAL close underbacked (pre[1] < pre[2], 0 < moved < lossUnits) ---
+        // 50% partial close of ETH while sibling BTC stays open: ETH consumes its pro-rata vault share and pays
+        // the remainder from wallet, preserving sibling BTC's exact backing ratio and NOT reverting IMRBreach!
         vm.revertToState(snap);
         uint256 ethM = clearingHouse.getPosition(eve, ETH_PERP).margin;
         uint256 btcM = clearingHouse.getPosition(eve, BTC_PERP).margin;
@@ -986,26 +986,25 @@ contract R3_WipeoutLiqTest is BaseTest {
         usdc.mint(eve, 15_000e18);
         vm.startPrank(eve);
         usdc.approve(address(clearingHouse), type(uint256).max);
-        clearingHouse.closePosition(ETH_PERP, 10e18, 0, type(uint256).max);
+        clearingHouse.closePosition(ETH_PERP, 5e18, 0, type(uint256).max);
         vm.stopPrank();
 
         uint256 balAfterB = vault.balanceOf(eve, address(usdc));
-        assertEq(clearingHouse.getPosition(eve, ETH_PERP).size, 0, "L-6b: mixed close succeeded");
+        assertEq(clearingHouse.getPosition(eve, ETH_PERP).size, 5e18, "L-6b: mixed 50% partial close succeeded");
         assertApproxEqAbs(balAfterB, seedBal - ethVaultCap, 2, "L-6b: vault debited only ETH pro-rata share");
-        assertEq(clearingHouse.getPosition(eve, ETH_PERP).margin, 0, "L-6b: ETH margin zeroed cleanly");
-        assertEq(clearingHouse._totalReservedMargin(eve), btcM, "L-6b: BTC reserved intact");
-        // BTC backing ratio preserved: balAfterB / btcM >= seedBal / resBefore
+        assertEq(clearingHouse.getPosition(eve, BTC_PERP).margin, btcM, "L-6b: BTC margin intact");
+        // BTC backing ratio preserved: balAfterB / totalReserved >= seedBal / resBefore
         assertGe(
-            Calculations.mulDiv(balAfterB, resBefore, btcM) + 2,
+            Calculations.mulDiv(balAfterB, resBefore, clearingHouse._totalReservedMargin(eve)) + 2,
             seedBal,
             "L-6b: sibling BTC backing ratio preserved"
         );
 
-        // --- (c) Reserve-clamped vault balance (pre[1] >= pre[2], 0 < moved < lossUnits) ---
-        // Full close of ETH while sibling BTC stays open: vault debits ETH's reserve + free balance and
+        // --- (c) Reserve-clamped vault balance PARTIAL close (pre[1] >= pre[2], 0 < moved < lossUnits) ---
+        // 50% partial close of ETH while sibling BTC stays open: vault debits ETH's reserve + free balance and
         // clamps cleanly at sibling BTC's reserve while wallet pays the remaining loss.
         vm.revertToState(snap);
-        uint256 fullBal = resBefore + 200e18; // overbacked: free = 200, ETH cap = ethM + 200 < loss (~13000)
+        uint256 fullBal = resBefore + 200e18; // overbacked: free = 200, ETH cap = ethM + 200 < loss (~6500)
         usdc.mint(address(vault), fullBal);
         vm.startPrank(address(clearingHouse));
         vault.recordIn(address(usdc), fullBal);
@@ -1015,14 +1014,28 @@ contract R3_WipeoutLiqTest is BaseTest {
         usdc.mint(eve, 15_000e18);
         vm.startPrank(eve);
         usdc.approve(address(clearingHouse), type(uint256).max);
-        clearingHouse.closePosition(ETH_PERP, 10e18, 0, type(uint256).max);
+        clearingHouse.closePosition(ETH_PERP, 5e18, 0, type(uint256).max);
         vm.stopPrank();
 
-        assertEq(clearingHouse.getPosition(eve, ETH_PERP).size, 0, "L-6c: reserve-clamped close succeeded");
+        assertEq(clearingHouse.getPosition(eve, ETH_PERP).size, 5e18, "L-6c: reserve-clamped 50% partial close succeeded");
         assertEq(vault.balanceOf(eve, address(usdc)), btcM, "L-6c: vault balance clamped to sibling BTC reserve");
-        assertEq(clearingHouse.getPosition(eve, ETH_PERP).margin, 0, "L-6c: ETH margin zeroed cleanly");
-        assertEq(clearingHouse._totalReservedMargin(eve), btcM, "L-6c: totalReserved equals BTC margin == balAfter");
         assertFalse(clearingHouse.isLiquidatable(eve, BTC_PERP), "L-6c: sibling BTC remains 100% backed");
+
+        // --- (d) 1-unit vault balance mixed partial close (Claude Stage 4 R1 B-1 edge case) ---
+        vm.revertToState(snap);
+        uint256 dustBal = 1e18;
+        usdc.mint(address(vault), dustBal);
+        vm.startPrank(address(clearingHouse));
+        vault.recordIn(address(usdc), dustBal);
+        vault.settlePnL(eve, address(usdc), int256(dustBal));
+        vm.stopPrank();
+
+        usdc.mint(eve, 15_000e18);
+        vm.startPrank(eve);
+        usdc.approve(address(clearingHouse), type(uint256).max);
+        clearingHouse.closePosition(ETH_PERP, 5e18, 0, type(uint256).max);
+        vm.stopPrank();
+        assertEq(clearingHouse.getPosition(eve, ETH_PERP).size, 5e18, "L-6d: tiny-vault mixed 50% partial close succeeded");
     }
 
     // =========================================================================

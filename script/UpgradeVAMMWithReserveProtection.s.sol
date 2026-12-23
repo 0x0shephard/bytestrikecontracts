@@ -58,7 +58,9 @@ contract UpgradeVAMMWithReserveProtection is Script {
         }
 
         // Reset reserves to rescue from depleted state only when open interest is zero (S-19: changing
-        // depth while equal non-zero OI exists transfers PnL between counterparties).
+        // depth while equal non-zero OI exists transfers PnL between counterparties). Minimum reserves
+        // are also applied only after the reset: a floor may take at most half of the live reserve
+        // (vAMM.MAX_FLOOR_BPS, audit finding 27), which a depleted reserve would not allow.
         console.log("");
         if (proxy.totalLongOI() == 0 && proxy.totalShortOI() == 0) {
             console.log("Resetting reserves to rescue vAMM...");
@@ -70,18 +72,16 @@ contract UpgradeVAMMWithReserveProtection is Script {
 
             proxy.resetReserves(indexPriceX18, NEW_BASE_RESERVE);
             console.log("Reserves reset successfully!");
-        } else {
-            console.log("WARNING: Open interest is non-zero; skipping depth-changing resetReserves (close OI first).");
-        }
 
-        // Set minimum reserves after the reset: a floor may take at most half of the live reserve
-        // (vAMM.MAX_FLOOR_BPS, audit finding 27), which a depleted reserve would not allow.
-        console.log("");
-        console.log("Setting minimum reserves...");
-        console.log("  Min Base Reserve:", MIN_RESERVE_BASE / 1e18, "GPU-HRS");
-        console.log("  Min Quote Reserve:", MIN_RESERVE_QUOTE / 1e18, "USDC");
-        proxy.setMinReserves(MIN_RESERVE_BASE, MIN_RESERVE_QUOTE);
-        console.log("Minimum reserves set!");
+            console.log("");
+            console.log("Setting minimum reserves...");
+            console.log("  Min Base Reserve:", MIN_RESERVE_BASE / 1e18, "GPU-HRS");
+            console.log("  Min Quote Reserve:", MIN_RESERVE_QUOTE / 1e18, "USDC");
+            proxy.setMinReserves(MIN_RESERVE_BASE, MIN_RESERVE_QUOTE);
+            console.log("Minimum reserves set!");
+        } else {
+            console.log("WARNING: Open interest is non-zero; skipping resetReserves and setMinReserves (close OI first, then re-run).");
+        }
 
         // Verify the upgrade
         console.log("");

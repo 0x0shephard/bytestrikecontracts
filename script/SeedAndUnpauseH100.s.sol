@@ -76,6 +76,7 @@ contract SeedAndUnpauseH100 is Script {
         address insuranceFund = vm.parseJsonAddress(j, ".insuranceFund");
         address vammAddr      = vm.parseJsonAddress(j, ".vamm");
         uint256 minPosSize    = vm.envOr("MIN_POSITION_SIZE", uint256(1e18)); // I-10: nonzero default below SEED_SIZE
+        require(minPosSize > 0 && minPosSize <= SEED_SIZE, "bad MIN_POSITION_SIZE");
 
         address deployer  = msg.sender;
         address seedLong  = vm.addr(seedLongPk);

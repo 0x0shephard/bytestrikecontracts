@@ -27,11 +27,10 @@ import {IndexWiring} from "./IndexWiring.sol";
 ///     --broadcast \
 ///     --legacy
 ///
-/// After broadcast, reveal the oracle price with:
-///   cast send 0x2E3f3D9aC763C3c7D8F5A9D6A94dD745D76D9e8f \
-///     "updatePrices(bytes32,uint256,bytes32)" \
-///     <H100_ASSET_ID> 3000000000000000000 <NONCE> \
-///     --rpc-url $BATTLECHAIN_RPC_URL --account <keystore-name> --legacy
+/// After broadcast, wait >= 1 block, then reveal the oracle price and list H100-PERP with:
+///   H100_NONCE=<same-nonce> forge script script/DeployH100Market.s.sol \
+///     --sig "listAfterReveal(address,address)" <H100_VAMM> <H100_ADAPTER> \
+///     --rpc-url battlechain_testnet --account <keystore-name> --broadcast --legacy
 contract DeployH100Market is Script {
     // ── Existing deployed contracts ──────────────────────────────────────────
     CuOracle constant CU_ORACLE        = CuOracle(0x2E3f3D9aC763C3c7D8F5A9D6A94dD745D76D9e8f);
@@ -131,8 +130,8 @@ contract DeployH100Market is Script {
         bytes32 seedNonce = vm.envBytes32("H100_NONCE");
         require(seedNonce != bytes32(0), "H100_NONCE=0");
         uint256 minPosSize = vm.envOr("MIN_POSITION_SIZE", uint256(1e18)); // I-10
+        require(minPosSize > 0, "MIN_POSITION_SIZE=0");
 
-        ChainGuard.requireChain(ChainGuard.BATTLECHAIN_TESTNET);
         vm.startBroadcast();
         CU_ORACLE.updatePrices(H100_ASSET_ID, INITIAL_PRICE, seedNonce);
 

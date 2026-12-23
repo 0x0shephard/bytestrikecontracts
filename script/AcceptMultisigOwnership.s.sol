@@ -233,7 +233,8 @@ contract AcceptMultisigOwnership is CutoverBase {
         for (uint256 i = 0; i < t.funds.length; i++) {
             require(IOwnable2StepAccept(t.funds[i]).owner() == c.mainAdmin, "InsuranceFund not owned by main admin");
             _revokeFundGrantees(t.funds[i], c.clearingHouse);
-            _requireFundGrantees(t.funds[i], c.clearingHouse);
+            bool isLive = t.funds[i] == c.insuranceFund || _isLiveMarketFund(c.registry, t.marketIds, t.funds[i]);
+            _requireFundGrantees(t.funds[i], c.clearingHouse, isLive);
         }
         _revokeLiquidators(c.clearingHouse, c.newLiquidator);
         address[] memory retiredKeepers = retiredLiquidators(c);

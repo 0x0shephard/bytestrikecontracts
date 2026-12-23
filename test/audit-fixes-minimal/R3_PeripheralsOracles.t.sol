@@ -874,6 +874,98 @@ contract R3_PeripheralsOraclesTest is BaseTest {
         assertTrue(exhausted, "priceLiveSecondsBatch reports budget exhausted");
     }
 
+    function test_Stage4R1_SettlementUses256UptimeReadsAfterPublishDefersOn8() public {
+        uint256 t0 = 10 days;
+        (Oracle q, R3PhaseProxyNoAgg qFeed, R3UptimePhaseProxy uptime) = _setupL19LiveMarket(t0);
+
+        // One sequencer down/up cycle + 4 index segments: each segment walks 3 uptime rounds (4*3 = 12 > 8)
+        oracle.setMarketRegistry(address(0));
+        vm.warp(t0 + 100);
+        qFeed.push(1e8);
+        oracle.setPrice(INITIAL_ETH_PRICE + 5e18);
+
+        vm.warp(t0 + 200);
+        uptime.record(1, t0 + 200); // DOWN
+        qFeed.push(1e8);
+        oracle.setPrice(INITIAL_ETH_PRICE + 10e18);
+
+        vm.warp(t0 + 250);
+        uptime.record(0, t0 + 250); // UP -> grace ends at t0 + 250 + 3600 = t0 + 3850
+
+        vm.warp(t0 + 3_700);
+        qFeed.push(1e8); // keep quote feed fresh across the grace-period boundary
+
+        vm.warp(t0 + 4_000);
+        qFeed.push(1e8);
+        oracle.setPrice(INITIAL_ETH_PRICE + 15e18);
+
+        vm.warp(t0 + 4_200);
+        qFeed.push(1e8);
+        oracle.setMarketRegistry(address(marketRegistry));
+
+        // Publish callback (maxU = 8) cleanly defers without advancing clock
+        uint256 liveBefore = vamm.liveFundingSeconds();
+        vm.prank(address(marketRegistry));
+        vamm.onIndexPublish{gas: 500_000}();
+        assertEq(vamm.lastFundingTimestamp(), t0, "publish deferred when uptimeReads(8) exhausted");
+
+        // Ordinary settlement (maxU = 256) settles all live seconds cleanly without dropping segments
+        vm.prank(address(clearingHouse));
+        vamm.pokeFunding();
+        assertEq(vamm.lastFundingTimestamp(), t0 + 4_200, "pokeFunding settled full interval");
+        // Live stretches: (t0, t0+200] = 200s + (t0+3850, t0+4200] = 350s => 550s total
+        assertEq(vamm.liveFundingSeconds() - liveBefore, 550, "settlement accrued exact 550s across sequencer restart");
+        assertEq(q.sequencerFeedPhase(), 1);
+    }
+
+    function test_Stage4R1_SetSequencerUptimeFeedPreservesUnacknowledgedPhaseUpgradeWindow() public {
+        uint256 t0 = 10 days;
+        vm.warp(t0);
+        R3UptimePhaseProxy up1 = new R3UptimePhaseProxy();
+        R3UptimePhaseProxy up2 = new R3UptimePhaseProxy();
+        up1.record(0, t0 - 2 hours);
+        up2.record(0, t0 - 2 hours);
+
+        Oracle o = new Oracle();
+        o.setSequencerUptimeFeed(address(up1));
+        assertEq(o.sequencerFeedPhase(), 1);
+
+        // Sequencer feed upgrades to phase 2 (unacknowledged -> holds sequencerGraceEndsAt open at block.timestamp)
+        vm.warp(t0 + 1 hours);
+        up1.upgrade(0, t0 + 1 hours - 2 hours);
+        assertEq(o.sequencerGraceEndsAt(), t0 + 1 hours, "unacknowledged phase 2 holds reaction window open");
+
+        // Replacing sequencer feed while phase 2 is unacknowledged must record sequencerRestoredAt = block.timestamp
+        o.setSequencerUptimeFeed(address(up2));
+        assertEq(o.sequencerRestoredAt(), t0 + 1 hours, "setSequencerUptimeFeed preserved reaction window");
+    }
+
+    function test_Stage4R1_OracleBatchCapCompletionNotExhausted() public {
+        uint256 t0 = 10 days;
+        vm.warp(t0);
+        R3PhaseProxyNoAgg qFeed = new R3PhaseProxyNoAgg();
+        Oracle o = new Oracle();
+        qFeed.push(1e8);
+        o.setPriceFeed("USDC", address(qFeed));
+        o.setPriceStalePeriodForToken("USDC", 100);
+
+        // Two separated live runs of 60s each separated by a 200s stale gap (total 120s >= cap 100s)
+        vm.warp(t0 + 60);
+        qFeed.push(1e8); // run 1: (t0, t0+60] = 60s; stale at t0+160
+        vm.warp(t0 + 300);
+        qFeed.push(1e8); // gap (t0+160, t0+300]
+        vm.warp(t0 + 360); // run 2: (t0+300, t0+360] = 60s -> combined 120s >= cap 100s in just 3 reads!
+
+        uint256[] memory starts = new uint256[](1);
+        uint256[] memory ends = new uint256[](1);
+        starts[0] = t0;
+        ends[0] = t0 + 360;
+        // Budget of 3 reads is exact for the 3 rounds needed to satisfy cap=100; must NOT report exhausted
+        (uint256[] memory lives, bool exhausted) = o.priceLiveSecondsBatch("USDC", starts, ends, 100, 3, 8);
+        assertGe(lives[0], 100, "reached cap across two runs");
+        assertFalse(exhausted, "cap satisfied is not reported as exhausted");
+    }
+
     // =========================================================================
     // L-22: keepsPriceRecovery does not silently acknowledge unreadable phase
     // =========================================================================
@@ -1625,5 +1717,35 @@ contract R3_CutoverScriptsTest is CutoverFixture {
         c.allowlistManager = mgr;
         cutover.execute(c);
         assertEq(clearingHouse.allowlistManager(), mgr, "allowlistManager configured on cutover");
+    }
+
+    function test_Stage4R1_CutoverAcceptsRetiredExtraFundZeroGranteesAndRetiredRouterZeroSplits() public {
+        _handAllToDeployer();
+        // Deploy retired extra fund (de-authorized ClearingHouse -> 0 grantees) & retired extra router (0/0 splits)
+        vm.startPrank(deployer);
+        InsuranceFund retiredFund = new InsuranceFund(address(usdc), address(clearingHouse));
+        retiredFund.setAuthorized(address(clearingHouse), false);
+        assertEq(retiredFund.authorizedCount(), 0);
+        FeeRouter retiredRouter =
+            new FeeRouter(address(usdc), address(retiredFund), deployer, address(clearingHouse), 0, 0);
+        vm.stopPrank();
+
+        CutoverBase.Config memory c = _config();
+        c.extraInsuranceFunds = new address[](1);
+        c.extraInsuranceFunds[0] = address(retiredFund);
+        c.extraFeeRouters = new address[](1);
+        c.extraFeeRouters[0] = address(retiredRouter);
+        c.expected.set = true;
+        c.expected.tradeToFundBps = feeRouter.tradeToFundBps();
+        c.expected.liqToFundBps = feeRouter.liqToFundBps();
+        c.expected.maxPriceMoveBps = cuOracle.maxPriceMoveBps();
+        c.expected.minTimeInterval = cuOracle.minTimeInterval();
+        c.expected.minCommitRevealDelay = cuOracle.minCommitRevealDelay();
+        c.expected.maxCommitAge = cuOracle.maxCommitAge();
+
+        MultisigKeyCutover cutover = new MultisigKeyCutover();
+        cutover.execute(c);
+        assertEq(retiredFund.pendingOwner(), mainMs, "retired extra fund handed over with 0 grantees");
+        assertEq(retiredRouter.pendingOwner(), mainMs, "retired extra router handed over with 0/0 splits");
     }
 }

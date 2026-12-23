@@ -453,7 +453,10 @@ contract MultisigKeyCutover is CutoverBase {
     }
 
     function _requireNoForeignGrants(Config memory c, Targets memory t) internal view {
-        for (uint256 i = 0; i < t.funds.length; i++) _requireFundGrantees(t.funds[i], c.clearingHouse);
+        for (uint256 i = 0; i < t.funds.length; i++) {
+            bool isLive = t.funds[i] == c.insuranceFund || _isLiveMarketFund(c.registry, t.marketIds, t.funds[i]);
+            _requireFundGrantees(t.funds[i], c.clearingHouse, isLive);
+        }
         _requireClearingHouseGrants(c.clearingHouse, c.newLiquidator, c.allowlistManager);
         _requireLiquidatorsRetired(c.clearingHouse, retiredLiquidators(c));
         IMarketRegistryRoles r = IMarketRegistryRoles(c.registry);
@@ -542,7 +545,6 @@ contract MultisigKeyCutover is CutoverBase {
     ///      keeps no publishing right on it once its transfer is accepted (an owner may publish only
     ///      while its levers are live, and ORACLE_PUBLISHER is never a retiring key)
     function _handOverIndexPublisher(address oracle, address oraclePublisher) internal {
-        if (_ownedOrPending(oracle, oraclePublisher)) return;
         try ICutoverIndexPublisher(oracle).publisher() returns (address current) {
             if (current != oraclePublisher) {
                 ICutoverIndexPublisher(oracle).setPublisher(oraclePublisher);

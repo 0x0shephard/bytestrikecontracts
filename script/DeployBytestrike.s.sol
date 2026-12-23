@@ -23,7 +23,8 @@ import {ERC1967Proxy} from "@openzeppelin/contracts/proxy/ERC1967/ERC1967Proxy.s
 ///      ClearingHouse (logic, funding module, implementation and UUPS proxy), an InsuranceFund and a
 ///      FeeRouter for QUOTE_TOKEN, and one vAMM proxy, and wires them to each other. It registers no
 ///      collateral and adds no market: those steps are listed at the end of the run.
-///      Required env: QUOTE_TOKEN (the market quote token; no placeholder is used).
+///      Required env: QUOTE_TOKEN (the market quote token; no placeholder is used) and
+///      INDEX_ORACLE (a deployed listable IOracle + IOracleHistory adapter for the vAMM market).
 contract DeployBytestrike is Script, DeployConfig {
 
     // Deployed contract addresses
@@ -44,6 +45,8 @@ contract DeployBytestrike is Script, DeployConfig {
         Config memory config = getConfigForChain(block.chainid);
         address quoteToken = vm.envAddress("QUOTE_TOKEN");
         require(quoteToken.code.length != 0, "QUOTE_TOKEN has no code");
+        address indexOracle = vm.envAddress("INDEX_ORACLE");
+        require(indexOracle.code.length != 0, "INDEX_ORACLE has no code");
         TradingParams memory tradingParams = getDefaultTradingParams();
         VAMMParams memory vammParams = getDefaultVAMMParams();
 
@@ -133,11 +136,12 @@ contract DeployBytestrike is Script, DeployConfig {
         vammImplementation = new vAMM();
         console.log("vAMM implementation deployed at:", address(vammImplementation));
 
-        // Prepare initialization data
+        // Prepare initialization data (S-6: vAMM uses a listable IOracle/IOracleHistory index adapter,
+        // NOT the collateral Oracle)
         bytes memory initData = abi.encodeWithSelector(
             vAMM.initialize.selector,
             address(clearingHouse),
-            address(oracle),
+            indexOracle,
             vammParams.initialPriceX18,
             vammParams.initialBaseReserve,
             vammParams.liquidity,

@@ -33,6 +33,9 @@ contract CompleteSepoliaMarkets is Script {
     address constant INSURANCE_FUND = 0x132Ba3d3073FDa7440fb0594210C47eC19087eaD;
     address constant VAMM_IMPL      = 0xC943C963DAFc8043E349a9191D4c567f2CB693AA;
     address constant DUMMY_BASE     = 0x0000000000000000000000000000000000000001;
+    bytes32 constant H100_ASSET_ID  = keccak256("H100");
+    uint256 constant H100_PRICE_X18 = 422e16;
+    string constant PENDING_PATH    = "./deployments/sepolia-complete-pending.json";
 
     uint256 constant INITIAL_BASE_RESERVE = 10_000e18;
     uint128 constant LIQUIDITY = 1e24;
@@ -70,13 +73,31 @@ contract CompleteSepoliaMarkets is Script {
 
         _pauseBrokenOriginals();
 
+        // Commit H100 refresh to match CompleteSepoliaMarketsSeed's Phase B reveal.
+        bytes32 h100Nonce = _h100Nonce(nonceBase);
+        CuOracle(CU_ORACLE).commitPrice(
+            H100_ASSET_ID, keccak256(abi.encodePacked(H100_PRICE_X18, h100Nonce)), block.timestamp + 15 minutes
+        );
+
+        string memory serializedPending;
+        bool hasPending;
         for (uint256 i = 0; i < specs.length; i++) {
-            _prepareMarket(specs[i], nonceBase);
+            (address adapter, address vammProxy) = _prepareMarket(specs[i], nonceBase);
+            if (adapter != address(0)) {
+                vm.serializeAddress("pending", string.concat(specs[i].name, "_adapter"), adapter);
+                serializedPending = vm.serializeAddress("pending", string.concat(specs[i].name, "_vamm"), vammProxy);
+                hasPending = true;
+            }
         }
 
         vm.stopBroadcast();
 
-        console.log("Phase A complete: markets registered/paused and oracle prices committed.");
+        if (hasPending) {
+            vm.writeJson(serializedPending, PENDING_PATH);
+            console.log("Wrote pending unlisted market addresses to:", PENDING_PATH);
+        }
+
+        console.log("Phase A complete: markets prepared/paused and oracle prices committed.");
         console.log("Wait at least one Sepolia block, then run CompleteSepoliaMarketsSeed.");
     }
 
@@ -94,7 +115,7 @@ contract CompleteSepoliaMarkets is Script {
         console.log("Broken market cannot be paused through registry:", name);
     }
 
-    function _prepareMarket(Spec memory spec, bytes32 nonceBase) internal {
+    function _prepareMarket(Spec memory spec, bytes32 nonceBase) internal returns (address adapter, address vammProxy) {
         bytes32 marketId = keccak256(bytes(spec.name));
         bytes32 assetId = keccak256(bytes(spec.assetSymbol));
 
@@ -112,36 +133,12 @@ contract CompleteSepoliaMarkets is Script {
                 "CuOracle maxPriceMoveBps exceeds liqPenaltyBps"
             );
             _registerAssetIfNeeded(assetId);
-            address adapter = address(new CuOracleAdapter(CU_ORACLE, assetId, CU_ORACLE_MAX_AGE));
-            address vammProxy = _deployVamm(adapter, spec.priceX18);
+            adapter = address(new CuOracleAdapter(CU_ORACLE, assetId, CU_ORACLE_MAX_AGE));
+            vammProxy = _deployVamm(adapter, spec.priceX18);
             vAMM(vammProxy).setRegistry(REGISTRY);
-
-            IndexWiring.requireListable(adapter, REGISTRY);
             // L-14: addMarket requires a live revealed index price within 5% of initial mark.
-            // If CuOracle does not yet have a live price for this asset, commit below first, wait >= 1 block,
-            // reveal in CompleteSepoliaMarketsSeed, and then list the market.
-            MarketRegistry(REGISTRY).addMarket(IMarketRegistry.AddMarketConfig({
-                marketId: marketId,
-                vamm: vammProxy,
-                oracle: adapter,
-                baseAsset: DUMMY_BASE,
-                quoteToken: USDC,
-                baseUnit: 1e18,
-                feeBps: FEE_BPS,
-                feeRouter: FEE_ROUTER,
-                insuranceFund: INSURANCE_FUND
-            }));
-            MarketRegistry(REGISTRY).pauseMarket(marketId, true);
-            ClearingHouse(payable(CH)).setRiskParams(
-                marketId,
-                spec.imrBps,
-                spec.mmrBps,
-                spec.liqPenaltyBps,
-                spec.penaltyCap,
-                0,
-                1e18
-            );
-            console.log("Registered market:", spec.name);
+            // Listing, pause, and setRiskParams run in CompleteSepoliaMarketsSeed right after reveal.
+            console.log("Prepared unlisted market (listing deferred to Phase B after reveal):", spec.name);
         }
 
         bytes32 nonce = _nonce(nonceBase, marketId, assetId);
@@ -173,6 +170,10 @@ contract CompleteSepoliaMarkets is Script {
 
     function _nonce(bytes32 nonceBase, bytes32 marketId, bytes32 assetId) internal pure returns (bytes32) {
         return keccak256(abi.encode(nonceBase, marketId, assetId, "bytestrike-sepolia-complete-v1"));
+    }
+
+    function _h100Nonce(bytes32 nonceBase) internal pure returns (bytes32) {
+        return keccak256(abi.encode(nonceBase, H100_ASSET_ID, "bytestrike-sepolia-h100-refresh-v1"));
     }
 
     function _buildSpecs() internal pure returns (Spec[] memory s) {
@@ -207,6 +208,11 @@ contract CompleteSepoliaMarketsSeed is Script {
     address constant CH = 0xDf4DDD4019097B335dD507f916984A1A53E40a0d;
     address constant USDC = 0x947Cc17D8CbC0Fc1E64de138eE4947d3AF9C26EE;
     address constant VAULT = 0x44345dFCD97973329A88aaE8c1432ea90525Ed13;
+    address constant FEE_ROUTER = 0xBCEA366b30eb1dcAC6968AECcc215E8797553a5e;
+    address constant INSURANCE_FUND = 0x132Ba3d3073FDa7440fb0594210C47eC19087eaD;
+    address constant DUMMY_BASE = 0x0000000000000000000000000000000000000001;
+    uint16 constant FEE_BPS = 20;
+    string constant PENDING_PATH = "./deployments/sepolia-complete-pending.json";
     bytes32 constant H100_ASSET_ID = keccak256("H100");
     uint256 constant H100_PRICE_X18 = 422e16;
 
@@ -219,6 +225,10 @@ contract CompleteSepoliaMarketsSeed is Script {
         string name;
         string assetSymbol;
         uint256 priceX18;
+        uint256 imrBps;
+        uint256 mmrBps;
+        uint256 liqPenaltyBps;
+        uint256 penaltyCap;
     }
 
     function run() external {
@@ -234,9 +244,10 @@ contract CompleteSepoliaMarketsSeed is Script {
         vm.startBroadcast();
         CuOracle(CU_ORACLE).updatePrices(H100_ASSET_ID, H100_PRICE_X18, _h100Nonce(nonceBase));
         for (uint256 i = 0; i < specs.length; i++) {
-            bytes32 marketId = keccak256(bytes(specs[i].name));
-            bytes32 assetId = keccak256(bytes(specs[i].assetSymbol));
-            CuOracle(CU_ORACLE).updatePrices(assetId, specs[i].priceX18, _nonce(nonceBase, marketId, assetId));
+            _revealOne(specs[i], nonceBase);
+        }
+        for (uint256 i = 0; i < specs.length; i++) {
+            _listIfUnlisted(specs[i]);
         }
         vm.stopBroadcast();
         console.log("Prices revealed.");
@@ -258,6 +269,43 @@ contract CompleteSepoliaMarketsSeed is Script {
         }
 
         console.log("Phase B complete: markets seeded and unpaused.");
+    }
+
+    function _revealOne(SeedSpec memory spec, bytes32 nonceBase) internal {
+        bytes32 marketId = keccak256(bytes(spec.name));
+        bytes32 assetId = keccak256(bytes(spec.assetSymbol));
+        CuOracle(CU_ORACLE).updatePrices(assetId, spec.priceX18, _nonce(nonceBase, marketId, assetId));
+    }
+
+    function _listIfUnlisted(SeedSpec memory spec) internal {
+        bytes32 marketId = keccak256(bytes(spec.name));
+        if (MarketRegistry(REGISTRY).getMarket(marketId).vamm != address(0)) return;
+        string memory pendingJson = vm.readFile(PENDING_PATH);
+        address adapter = vm.parseJsonAddress(pendingJson, string.concat(".", spec.name, "_adapter"));
+        address vammProxy = vm.parseJsonAddress(pendingJson, string.concat(".", spec.name, "_vamm"));
+        IndexWiring.requireListable(adapter, REGISTRY);
+        MarketRegistry(REGISTRY).addMarket(IMarketRegistry.AddMarketConfig({
+            marketId: marketId,
+            vamm: vammProxy,
+            oracle: adapter,
+            baseAsset: DUMMY_BASE,
+            quoteToken: USDC,
+            baseUnit: 1e18,
+            feeBps: FEE_BPS,
+            feeRouter: FEE_ROUTER,
+            insuranceFund: INSURANCE_FUND
+        }));
+        MarketRegistry(REGISTRY).pauseMarket(marketId, true);
+        ClearingHouse(payable(CH)).setRiskParams(
+            marketId,
+            spec.imrBps,
+            spec.mmrBps,
+            spec.liqPenaltyBps,
+            spec.penaltyCap,
+            0,
+            1e18
+        );
+        console.log("Listed market after reveal:", spec.name);
     }
 
     function _seedOne(SeedSpec memory spec, uint256 seedLongPk, uint256 seedShortPk) internal {
@@ -294,25 +342,25 @@ contract CompleteSepoliaMarketsSeed is Script {
 
     function _buildSpecs() internal pure returns (SeedSpec[] memory s) {
         s = new SeedSpec[](19);
-        s[0] = SeedSpec("A100-PERP", "A100", 176e16);
-        s[1] = SeedSpec("AWS-H100-PERP", "AWS-H100", 385e16);
-        s[2] = SeedSpec("AWS-H200-PERP", "AWS-H200", 404e16);
-        s[3] = SeedSpec("AZURE-H100-PERP", "AZURE-H100", 212e16);
-        s[4] = SeedSpec("COREWEAVE-H200-PERP", "COREWEAVE-H200", 1453e16);
-        s[5] = SeedSpec("GCP-H100-PERP", "GCP-H100", 388e16);
-        s[6] = SeedSpec("GCP-H200-PERP", "GCP-H200", 660e16);
-        s[7] = SeedSpec("ORACLE-H200-PERP", "ORACLE-H200", 647e16);
-        s[8] = SeedSpec("T4-PERP", "T4", 45e16);
-        s[9] = SeedSpec("H100-GPU-PERP", "H100-GPU", 375e16);
-        s[10] = SeedSpec("H100-HyperScalers-PERP", "H100-HyperScalers", 420e16);
-        s[11] = SeedSpec("ORACLE-H200-PERPETUAL", "ORACLE_H200_HOUR", 292e16);
-        s[12] = SeedSpec("AWS-H200-PERPETUAL", "AWS_H200_HOUR", 265e16);
-        s[13] = SeedSpec("COREWEAVE-H200-PERPETUAL", "COREWEAVE_H200_HOUR", 257e16);
-        s[14] = SeedSpec("GCP-H200-PERPETUAL", "GCP_H200_HOUR", 455e16);
-        s[15] = SeedSpec("AZURE-H200-PERPETUAL", "AZURE_H200_HOUR", 505e16);
-        s[16] = SeedSpec("B200-PERP-V2", "B200", 715e16);
-        s[17] = SeedSpec("H200-PERP-V2", "H200", 353e16);
-        s[18] = SeedSpec("H100-non-HyperScalers-PERP-V2", "H100-non-HyperScalers", 295e16);
+        s[0] = SeedSpec("A100-PERP", "A100", 176e16, 1000, 500, 250, 1000e18);
+        s[1] = SeedSpec("AWS-H100-PERP", "AWS-H100", 385e16, 1000, 500, 250, 1000e18);
+        s[2] = SeedSpec("AWS-H200-PERP", "AWS-H200", 404e16, 1000, 500, 250, 1000e18);
+        s[3] = SeedSpec("AZURE-H100-PERP", "AZURE-H100", 212e16, 1000, 500, 250, 1000e18);
+        s[4] = SeedSpec("COREWEAVE-H200-PERP", "COREWEAVE-H200", 1453e16, 1000, 500, 250, 1000e18);
+        s[5] = SeedSpec("GCP-H100-PERP", "GCP-H100", 388e16, 1000, 500, 250, 1000e18);
+        s[6] = SeedSpec("GCP-H200-PERP", "GCP-H200", 660e16, 1000, 500, 250, 1000e18);
+        s[7] = SeedSpec("ORACLE-H200-PERP", "ORACLE-H200", 647e16, 1000, 500, 250, 1000e18);
+        s[8] = SeedSpec("T4-PERP", "T4", 45e16, 1000, 500, 250, 1000e18);
+        s[9] = SeedSpec("H100-GPU-PERP", "H100-GPU", 375e16, 1000, 350, 200, 10000e18);
+        s[10] = SeedSpec("H100-HyperScalers-PERP", "H100-HyperScalers", 420e16, 1000, 500, 250, 1000e18);
+        s[11] = SeedSpec("ORACLE-H200-PERPETUAL", "ORACLE_H200_HOUR", 292e16, 1000, 500, 250, 1000e18);
+        s[12] = SeedSpec("AWS-H200-PERPETUAL", "AWS_H200_HOUR", 265e16, 1000, 500, 250, 1000e18);
+        s[13] = SeedSpec("COREWEAVE-H200-PERPETUAL", "COREWEAVE_H200_HOUR", 257e16, 1000, 500, 250, 1000e18);
+        s[14] = SeedSpec("GCP-H200-PERPETUAL", "GCP_H200_HOUR", 455e16, 1000, 500, 250, 1000e18);
+        s[15] = SeedSpec("AZURE-H200-PERPETUAL", "AZURE_H200_HOUR", 505e16, 1000, 500, 250, 1000e18);
+        s[16] = SeedSpec("B200-PERP-V2", "B200", 715e16, 1000, 500, 250, 1000e18);
+        s[17] = SeedSpec("H200-PERP-V2", "H200", 353e16, 1000, 500, 250, 1000e18);
+        s[18] = SeedSpec("H100-non-HyperScalers-PERP-V2", "H100-non-HyperScalers", 295e16, 1000, 500, 250, 1000e18);
     }
 }
 
@@ -367,6 +415,10 @@ contract CommitAllSepoliaPrices is Script {
         string name;
         string assetSymbol;
         uint256 priceX18;
+        uint256 imrBps;
+        uint256 mmrBps;
+        uint256 liqPenaltyBps;
+        uint256 penaltyCap;
     }
 
     function run() external {
@@ -399,25 +451,25 @@ contract CommitAllSepoliaPrices is Script {
 
     function _buildSpecs() internal pure returns (SeedSpec[] memory s) {
         s = new SeedSpec[](19);
-        s[0] = SeedSpec("A100-PERP", "A100", 176e16);
-        s[1] = SeedSpec("AWS-H100-PERP", "AWS-H100", 385e16);
-        s[2] = SeedSpec("AWS-H200-PERP", "AWS-H200", 404e16);
-        s[3] = SeedSpec("AZURE-H100-PERP", "AZURE-H100", 212e16);
-        s[4] = SeedSpec("COREWEAVE-H200-PERP", "COREWEAVE-H200", 1453e16);
-        s[5] = SeedSpec("GCP-H100-PERP", "GCP-H100", 388e16);
-        s[6] = SeedSpec("GCP-H200-PERP", "GCP-H200", 660e16);
-        s[7] = SeedSpec("ORACLE-H200-PERP", "ORACLE-H200", 647e16);
-        s[8] = SeedSpec("T4-PERP", "T4", 45e16);
-        s[9] = SeedSpec("H100-GPU-PERP", "H100-GPU", 375e16);
-        s[10] = SeedSpec("H100-HyperScalers-PERP", "H100-HyperScalers", 420e16);
-        s[11] = SeedSpec("ORACLE-H200-PERPETUAL", "ORACLE_H200_HOUR", 292e16);
-        s[12] = SeedSpec("AWS-H200-PERPETUAL", "AWS_H200_HOUR", 265e16);
-        s[13] = SeedSpec("COREWEAVE-H200-PERPETUAL", "COREWEAVE_H200_HOUR", 257e16);
-        s[14] = SeedSpec("GCP-H200-PERPETUAL", "GCP_H200_HOUR", 455e16);
-        s[15] = SeedSpec("AZURE-H200-PERPETUAL", "AZURE_H200_HOUR", 505e16);
-        s[16] = SeedSpec("B200-PERP-V2", "B200", 715e16);
-        s[17] = SeedSpec("H200-PERP-V2", "H200", 353e16);
-        s[18] = SeedSpec("H100-non-HyperScalers-PERP-V2", "H100-non-HyperScalers", 295e16);
+        s[0] = SeedSpec("A100-PERP", "A100", 176e16, 1000, 500, 250, 1000e18);
+        s[1] = SeedSpec("AWS-H100-PERP", "AWS-H100", 385e16, 1000, 500, 250, 1000e18);
+        s[2] = SeedSpec("AWS-H200-PERP", "AWS-H200", 404e16, 1000, 500, 250, 1000e18);
+        s[3] = SeedSpec("AZURE-H100-PERP", "AZURE-H100", 212e16, 1000, 500, 250, 1000e18);
+        s[4] = SeedSpec("COREWEAVE-H200-PERP", "COREWEAVE-H200", 1453e16, 1000, 500, 250, 1000e18);
+        s[5] = SeedSpec("GCP-H100-PERP", "GCP-H100", 388e16, 1000, 500, 250, 1000e18);
+        s[6] = SeedSpec("GCP-H200-PERP", "GCP-H200", 660e16, 1000, 500, 250, 1000e18);
+        s[7] = SeedSpec("ORACLE-H200-PERP", "ORACLE-H200", 647e16, 1000, 500, 250, 1000e18);
+        s[8] = SeedSpec("T4-PERP", "T4", 45e16, 1000, 500, 250, 1000e18);
+        s[9] = SeedSpec("H100-GPU-PERP", "H100-GPU", 375e16, 1000, 350, 200, 10000e18);
+        s[10] = SeedSpec("H100-HyperScalers-PERP", "H100-HyperScalers", 420e16, 1000, 500, 250, 1000e18);
+        s[11] = SeedSpec("ORACLE-H200-PERPETUAL", "ORACLE_H200_HOUR", 292e16, 1000, 500, 250, 1000e18);
+        s[12] = SeedSpec("AWS-H200-PERPETUAL", "AWS_H200_HOUR", 265e16, 1000, 500, 250, 1000e18);
+        s[13] = SeedSpec("COREWEAVE-H200-PERPETUAL", "COREWEAVE_H200_HOUR", 257e16, 1000, 500, 250, 1000e18);
+        s[14] = SeedSpec("GCP-H200-PERPETUAL", "GCP_H200_HOUR", 455e16, 1000, 500, 250, 1000e18);
+        s[15] = SeedSpec("AZURE-H200-PERPETUAL", "AZURE_H200_HOUR", 505e16, 1000, 500, 250, 1000e18);
+        s[16] = SeedSpec("B200-PERP-V2", "B200", 715e16, 1000, 500, 250, 1000e18);
+        s[17] = SeedSpec("H200-PERP-V2", "H200", 353e16, 1000, 500, 250, 1000e18);
+        s[18] = SeedSpec("H100-non-HyperScalers-PERP-V2", "H100-non-HyperScalers", 295e16, 1000, 500, 250, 1000e18);
     }
 }
 
@@ -439,6 +491,10 @@ abstract contract SepoliaSeedBase is Script {
         string name;
         string assetSymbol;
         uint256 priceX18;
+        uint256 imrBps;
+        uint256 mmrBps;
+        uint256 liqPenaltyBps;
+        uint256 penaltyCap;
     }
 
     function _revealAll(bytes32 nonceBase) internal {
@@ -519,25 +575,25 @@ abstract contract SepoliaSeedBase is Script {
 
     function _buildSpecs() internal pure returns (SeedSpec[] memory s) {
         s = new SeedSpec[](19);
-        s[0] = SeedSpec("A100-PERP", "A100", 176e16);
-        s[1] = SeedSpec("AWS-H100-PERP", "AWS-H100", 385e16);
-        s[2] = SeedSpec("AWS-H200-PERP", "AWS-H200", 404e16);
-        s[3] = SeedSpec("AZURE-H100-PERP", "AZURE-H100", 212e16);
-        s[4] = SeedSpec("COREWEAVE-H200-PERP", "COREWEAVE-H200", 1453e16);
-        s[5] = SeedSpec("GCP-H100-PERP", "GCP-H100", 388e16);
-        s[6] = SeedSpec("GCP-H200-PERP", "GCP-H200", 660e16);
-        s[7] = SeedSpec("ORACLE-H200-PERP", "ORACLE-H200", 647e16);
-        s[8] = SeedSpec("T4-PERP", "T4", 45e16);
-        s[9] = SeedSpec("H100-GPU-PERP", "H100-GPU", 375e16);
-        s[10] = SeedSpec("H100-HyperScalers-PERP", "H100-HyperScalers", 420e16);
-        s[11] = SeedSpec("ORACLE-H200-PERPETUAL", "ORACLE_H200_HOUR", 292e16);
-        s[12] = SeedSpec("AWS-H200-PERPETUAL", "AWS_H200_HOUR", 265e16);
-        s[13] = SeedSpec("COREWEAVE-H200-PERPETUAL", "COREWEAVE_H200_HOUR", 257e16);
-        s[14] = SeedSpec("GCP-H200-PERPETUAL", "GCP_H200_HOUR", 455e16);
-        s[15] = SeedSpec("AZURE-H200-PERPETUAL", "AZURE_H200_HOUR", 505e16);
-        s[16] = SeedSpec("B200-PERP-V2", "B200", 715e16);
-        s[17] = SeedSpec("H200-PERP-V2", "H200", 353e16);
-        s[18] = SeedSpec("H100-non-HyperScalers-PERP-V2", "H100-non-HyperScalers", 295e16);
+        s[0] = SeedSpec("A100-PERP", "A100", 176e16, 1000, 500, 250, 1000e18);
+        s[1] = SeedSpec("AWS-H100-PERP", "AWS-H100", 385e16, 1000, 500, 250, 1000e18);
+        s[2] = SeedSpec("AWS-H200-PERP", "AWS-H200", 404e16, 1000, 500, 250, 1000e18);
+        s[3] = SeedSpec("AZURE-H100-PERP", "AZURE-H100", 212e16, 1000, 500, 250, 1000e18);
+        s[4] = SeedSpec("COREWEAVE-H200-PERP", "COREWEAVE-H200", 1453e16, 1000, 500, 250, 1000e18);
+        s[5] = SeedSpec("GCP-H100-PERP", "GCP-H100", 388e16, 1000, 500, 250, 1000e18);
+        s[6] = SeedSpec("GCP-H200-PERP", "GCP-H200", 660e16, 1000, 500, 250, 1000e18);
+        s[7] = SeedSpec("ORACLE-H200-PERP", "ORACLE-H200", 647e16, 1000, 500, 250, 1000e18);
+        s[8] = SeedSpec("T4-PERP", "T4", 45e16, 1000, 500, 250, 1000e18);
+        s[9] = SeedSpec("H100-GPU-PERP", "H100-GPU", 375e16, 1000, 350, 200, 10000e18);
+        s[10] = SeedSpec("H100-HyperScalers-PERP", "H100-HyperScalers", 420e16, 1000, 500, 250, 1000e18);
+        s[11] = SeedSpec("ORACLE-H200-PERPETUAL", "ORACLE_H200_HOUR", 292e16, 1000, 500, 250, 1000e18);
+        s[12] = SeedSpec("AWS-H200-PERPETUAL", "AWS_H200_HOUR", 265e16, 1000, 500, 250, 1000e18);
+        s[13] = SeedSpec("COREWEAVE-H200-PERPETUAL", "COREWEAVE_H200_HOUR", 257e16, 1000, 500, 250, 1000e18);
+        s[14] = SeedSpec("GCP-H200-PERPETUAL", "GCP_H200_HOUR", 455e16, 1000, 500, 250, 1000e18);
+        s[15] = SeedSpec("AZURE-H200-PERPETUAL", "AZURE_H200_HOUR", 505e16, 1000, 500, 250, 1000e18);
+        s[16] = SeedSpec("B200-PERP-V2", "B200", 715e16, 1000, 500, 250, 1000e18);
+        s[17] = SeedSpec("H200-PERP-V2", "H200", 353e16, 1000, 500, 250, 1000e18);
+        s[18] = SeedSpec("H100-non-HyperScalers-PERP-V2", "H100-non-HyperScalers", 295e16, 1000, 500, 250, 1000e18);
     }
 }
 

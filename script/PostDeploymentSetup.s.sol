@@ -16,7 +16,8 @@ import {IndexWiring} from "./IndexWiring.sol";
 contract PostDeploymentSetup is Script, DeployConfig {
 
     // Replace these with your deployed contract addresses
-    address constant ORACLE = address(0); // Replace with deployed Oracle
+    address constant ORACLE = address(0); // Replace with deployed collateral Oracle
+    address constant INDEX_ORACLE = address(0); // Replace with deployed listable index oracle adapter (IOracle + IOracleHistory)
     address constant MARKET_REGISTRY = address(0); // Replace with deployed MarketRegistry
     address constant COLLATERAL_VAULT = address(0); // Replace with deployed CollateralVault
     address constant INSURANCE_FUND = address(0); // Replace with deployed InsuranceFund
@@ -122,14 +123,16 @@ contract PostDeploymentSetup is Script, DeployConfig {
             }
             TradingParams memory tradingParams = getDefaultTradingParams();
 
-            // Create ETH perpetual market (oracle must report a live price within 5% of initial mark)
+            // Create ETH perpetual market (index oracle must implement IOracle + IOracleHistory
+            // and report a live price within 5% of initial mark; S-6 / L-14)
+            require(INDEX_ORACLE != address(0), "Set INDEX_ORACLE address");
             bytes32 marketId = keccak256("ETH-PERP");
-            IndexWiring.requireListable(ORACLE, address(registry));
+            IndexWiring.requireListable(INDEX_ORACLE, address(registry));
             registry.addMarket(IMarketRegistry.AddMarketConfig({
                 marketId: marketId,
                 vamm: VAMM_PROXY,
                 feeBps: tradingParams.feeBps,
-                oracle: ORACLE,
+                oracle: INDEX_ORACLE,
                 feeRouter: FEE_ROUTER,
                 insuranceFund: INSURANCE_FUND,
                 baseAsset: WETH,

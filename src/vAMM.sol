@@ -611,7 +611,8 @@ contract vAMM is Initializable, UUPSUpgradeable, HandoverOwnableUpgradeable, IVA
 	uint256 public constant MAX_FUNDING_ELAPSED = 1 hours; // 1 hour cap per update
 	uint256 internal constant SETTLE_MAX_PRICE_READS = 256;
 	uint256 internal constant PUBLISH_MAX_PRICE_READS = 32;
-	uint256 internal constant MAX_UPTIME_READS = 8;
+	uint256 internal constant SETTLE_MAX_UPTIME_READS = 256;
+	uint256 internal constant PUBLISH_MAX_UPTIME_READS = 8;
 
 	function pokeFunding() external onlyCH returns (uint256 longPay, uint256 longReceive, uint256 shortPay, uint256 shortReceive) {
 		_pokeFundingInternal(false);
@@ -768,10 +769,11 @@ contract vAMM is Initializable, UUPSUpgradeable, HandoverOwnableUpgradeable, IVA
 				mstore(ends, m)
 			}
 			uint256 maxP = fromPublish ? PUBLISH_MAX_PRICE_READS : SETTLE_MAX_PRICE_READS;
+			uint256 maxU = fromPublish ? PUBLISH_MAX_UPTIME_READS : SETTLE_MAX_UPTIME_READS;
 			bool batchOk;
 			uint256 g = gasleft();
 			try IOracleLiveTimeBatch(q.oracle).priceLiveSecondsBatch(
-				q.symbol, starts, ends, MAX_FUNDING_ELAPSED, maxP, MAX_UPTIME_READS
+				q.symbol, starts, ends, MAX_FUNDING_ELAPSED, maxP, maxU
 			) returns (uint256[] memory lives, bool exhausted) {
 				batchOk = true;
 				if (fromPublish && exhausted) return (new IndexSegment[](0), true);
