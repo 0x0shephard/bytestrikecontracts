@@ -100,6 +100,8 @@ contract Round38Finding70Test is BaseTest {
         retIndex.setPrice(7e18);
         vm.prank(liquidator);
         clearingHouse.liquidate(traderA, RET_MARKET, 10e18, 0);
+        // no open or close on the market in the block of a liquidation on it
+        vm.roll(vm.getBlockNumber() + 1);
         assertLt(vault.lossIndex(address(retTok)), vault.RAY(), "a loss was socialized");
         assertGt(vault.lossIndex(address(retTok)), vault.RAY() / 2);
     }
