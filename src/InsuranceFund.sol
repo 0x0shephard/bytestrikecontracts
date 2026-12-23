@@ -8,6 +8,7 @@ import {Ownable} from "@openzeppelin/contracts/access/Ownable2Step.sol";
 import {HandoverOwnable} from "./Libraries/HandoverOwnable.sol";
 import {EnumerableSet} from "@openzeppelin/contracts/utils/structs/EnumerableSet.sol";
 import {BudgetedTransfer, IBudgetedSender} from "./Libraries/BudgetedTransfer.sol";
+import {ReentrancyGuardTransient} from "@openzeppelin/contracts/utils/ReentrancyGuardTransient.sol";
 
 /// @dev MarketRegistry dependency records the fund reads before revoking a permission.
 interface IFundDependencies {
@@ -34,7 +35,12 @@ interface IFundRouterSplits {
 ///      Every owner function reverts while an ownership transfer is pending (HandoverOwnable), so an
 ///      outgoing owner cannot authorize itself, rescue tokens or rewire routers before the new owner
 ///      accepts.
-contract InsuranceFund is IInsuranceFund, IBudgetedSender, HandoverOwnable {
+///      Every entry point that reads or writes the tracked balance around a token transfer (donate,
+///      onFeeReceived, onSurplusReceived, payout, sync) is nonReentrant: a token that calls back
+///      into the sender or recipient during a transfer cannot nest a second inflow inside the first,
+///      whose balance delta would then count the inner transfer twice. budgetedSend, the self-call
+///      payout makes for each budgeted move, is left unguarded so payout can run it.
+contract InsuranceFund is IInsuranceFund, IBudgetedSender, HandoverOwnable, ReentrancyGuardTransient {
     using SafeERC20 for IERC20;
     using EnumerableSet for EnumerableSet.AddressSet;
 
@@ -67,7 +73,7 @@ contract InsuranceFund is IInsuranceFund, IBudgetedSender, HandoverOwnable {
     // ========= Admin/Mutative =========
     /// @inheritdoc IInsuranceFund
     /// @dev Uses pull-pattern: verifies actual token balance increase to prevent spoofed accounting.
-    function onFeeReceived(uint256 amount) external override {
+    function onFeeReceived(uint256 amount) external override nonReentrant {
         require(_routers[msg.sender], "IF: not router");
         require(amount > 0, "IF: amount=0");
         
@@ -99,7 +105,7 @@ contract InsuranceFund is IInsuranceFund, IBudgetedSender, HandoverOwnable {
     ///      e.g. 1 unit under a flat surcharge of 2) pays 0 when the token names the fund short with
     ///      ERC20InsufficientBalance; under a token that reports it otherwise, the payout reverts
     ///      until the fund is topped up (see the README's supported quote tokens).
-    function payout(address to, uint256 amount) external override returns (uint256 paid) {
+    function payout(address to, uint256 amount) external override nonReentrant returns (uint256 paid) {
         require(_authorized.contains(msg.sender), "IF: not authorized");
         require(to != address(0), "IF: to=0");
         require(amount > 0, "IF: amount=0");
@@ -128,7 +134,7 @@ contract InsuranceFund is IInsuranceFund, IBudgetedSender, HandoverOwnable {
     /// @inheritdoc IInsuranceFund
     /// @notice Allows anyone to donate quote tokens to the insurance fund.
     /// @dev Uses pull-pattern: transfers tokens from sender and verifies balance delta.
-    function donate(uint256 amount) external override {
+    function donate(uint256 amount) external override nonReentrant {
         require(amount > 0, "IF: amount=0");
 
         // Pull tokens from sender and verify actual receipt
@@ -177,7 +183,7 @@ contract InsuranceFund is IInsuranceFund, IBudgetedSender, HandoverOwnable {
     ///      and books it with this call (ClearingHouse.sweepFundingSurplus), so the tokens move once.
     ///      Only tokens that are in the fund and not yet tracked can be booked, and no more than
     ///      `amount`: other plain transfers stay untracked until the owner's `sync`.
-    function onSurplusReceived(uint256 amount) external override returns (uint256 booked) {
+    function onSurplusReceived(uint256 amount) external override nonReentrant returns (uint256 booked) {
         require(_authorized.contains(msg.sender), "IF: not authorized");
         uint256 tokenBalance = IERC20(_quoteToken).balanceOf(address(this));
         uint256 tracked = _totalReceived - _totalPaid;
@@ -192,7 +198,7 @@ contract InsuranceFund is IInsuranceFund, IBudgetedSender, HandoverOwnable {
     /// @inheritdoc IInsuranceFund
     /// @dev Books quote tokens that reached the fund without `donate`/`onFeeReceived` (plain
     /// transfers) into `_totalReceived`, so they become available for payouts.
-    function sync() external override onlyActiveOwner returns (uint256 booked) {
+    function sync() external override onlyActiveOwner nonReentrant returns (uint256 booked) {
         uint256 tokenBalance = IERC20(_quoteToken).balanceOf(address(this));
         uint256 tracked = _totalReceived - _totalPaid;
         if (tokenBalance > tracked) {
