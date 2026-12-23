@@ -128,7 +128,8 @@ struct MarketRiskParams {
 ```solidity
 mapping(address user => mapping(address token => uint256 shares)) internal _shares; // balances are shares of totalBalances
 mapping(address token => CollateralConfig) public collateralConfigs;
-address public clearinghouse;  // Only caller of deposits, withdrawals and ledger changes (set once)
+address public clearinghouse;  // Only caller of deposits, withdrawals and ledger changes (set once, by
+                               // DEFAULT_ADMIN_ROLE, to a ClearingHouse proxy whose vault() is this vault)
 address public oracle;         // For collateral price lookup
 ```
 

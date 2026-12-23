@@ -37,6 +37,8 @@ contract Round32Finding8DustLedgerTest is Test {
 
     function setUp() public {
         vault = new CollateralVault();
+        // the test plays the ClearingHouse, which must name the vault (CollateralVault.setClearinghouse)
+        vm.mockCall(address(this), abi.encodeWithSignature("vault()"), abi.encode(address(vault)));
         vault.setClearinghouse(address(this)); // the test plays the ClearingHouse
         token = new Round32FlatRecipientFeeToken();
         vault.registerCollateral(

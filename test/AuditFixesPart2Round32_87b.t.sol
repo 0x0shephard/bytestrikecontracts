@@ -3,7 +3,7 @@ pragma solidity 0.8.28;
 
 import {Test, Vm} from "forge-std/Test.sol";
 import {UpgradeVAMMWithReserveProtection} from "../script/UpgradeVAMMWithReserveProtection.s.sol";
-import {MigrateToNewVault} from "../script/MigrateToNewVault.s.sol";
+import {AuthorizeNewClearingHouse} from "../script/AuthorizeNewClearingHouse.s.sol";
 import {DiagnoseB200Liquidatable} from "../script/DiagnoseB200Liquidatable.s.sol";
 import {SetupH100Live} from "../script/SetupH100Live.s.sol";
 
@@ -55,9 +55,9 @@ contract AuditFixesPart2Round32_87bTest is Test {
         vm.expectRevert(WRONG_CHAIN);
         upgrade.run();
 
-        MigrateToNewVault migrate = new MigrateToNewVault();
+        AuthorizeNewClearingHouse authorize = new AuthorizeNewClearingHouse();
         vm.expectRevert(WRONG_CHAIN);
-        migrate.run();
+        authorize.run();
 
         DiagnoseB200Liquidatable diagnose = new DiagnoseB200Liquidatable();
         vm.expectRevert(WRONG_CHAIN);

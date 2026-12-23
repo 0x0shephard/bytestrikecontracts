@@ -405,6 +405,8 @@ contract AuditFixesPart2Round33_66cTest is Test {
         if (c.mode == 4) return;
         Round33cShapeToken token = new Round33cShapeToken();
         CollateralVault vault = new CollateralVault();
+        // the test plays the ClearingHouse, which must name the vault (CollateralVault.setClearinghouse)
+        vm.mockCall(address(this), abi.encodeWithSignature("vault()"), abi.encode(address(vault)));
         vault.setClearinghouse(address(this));
         uint256 held = c.balance + c.donation;
         token.mint(address(vault), held);

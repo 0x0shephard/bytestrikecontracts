@@ -198,6 +198,8 @@ contract AuditFixesPart2Round33_66Test is Test {
         {
             Round33ShapeToken token = new Round33ShapeToken();
             CollateralVault vault = new CollateralVault();
+            // the test plays the ClearingHouse, which must name the vault (CollateralVault.setClearinghouse)
+            vm.mockCall(address(this), abi.encodeWithSignature("vault()"), abi.encode(address(vault)));
             vault.setClearinghouse(address(this));
             token.mint(address(vault), balance);
             token.setShape(s);
@@ -251,6 +253,8 @@ contract AuditFixesPart2Round33_66Test is Test {
         {
             Round33ShapeToken token = new Round33ShapeToken();
             CollateralVault vault = new CollateralVault();
+            // the test plays the ClearingHouse, which must name the vault (CollateralVault.setClearinghouse)
+            vm.mockCall(address(this), abi.encodeWithSignature("vault()"), abi.encode(address(vault)));
             vault.setClearinghouse(address(this));
             token.mint(address(vault), balance);
             token.setShape(s);

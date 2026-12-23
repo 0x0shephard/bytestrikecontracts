@@ -202,10 +202,18 @@ contract CollateralVault is ICollateralVault, IBudgetedSender, AdminHandoverRule
     }
 
     /// @notice Wire the Clearinghouse that can initiate outflows. Can only be called once.
+    /// @dev DEFAULT_ADMIN_ROLE only (frozen during a default admin handover, AdminHandoverRules): the
+    ///      slot is write-once on a non-upgradeable vault, so VAULT_ADMIN_ROLE cannot set it. The
+    ///      target must be a contract that already names this vault (ClearingHouse.vault): an EOA,
+    ///      the ClearingHouse implementation instead of its proxy, another contract, or a proxy
+    ///      initialized with another vault would consume the slot and leave the vault unusable.
     /// @param _clearinghouse Clearinghouse proxy address (UUPS — address never changes).
-    function setClearinghouse(address _clearinghouse) external onlyAllowed override {
+    function setClearinghouse(address _clearinghouse) external onlyRole(DEFAULT_ADMIN_ROLE) override {
         require(clearinghouse == address(0), "CV: CH already set");
         require(_clearinghouse != address(0), "CV: CH=0");
+        require(_clearinghouse.code.length != 0, "CV: CH not a contract");
+        (bool ok, bytes memory ret) = _clearinghouse.staticcall(abi.encodeWithSignature("vault()"));
+        require(ok && ret.length == 32 && abi.decode(ret, (address)) == address(this), "CV: CH vault mismatch");
         clearinghouse = _clearinghouse;
         emit ClearinghouseSet(_clearinghouse);
     }

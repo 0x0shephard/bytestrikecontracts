@@ -208,6 +208,8 @@ contract AuditFixesPart2Round33_66bTest is Test {
     function test_PauseRevertsEvenWithTheBalanceBelowTheAmount() public {
         Round33bPausableToken token = new Round33bPausableToken();
         CollateralVault vault = new CollateralVault();
+        // the test plays the ClearingHouse, which must name the vault (CollateralVault.setClearinghouse)
+        vm.mockCall(address(this), abi.encodeWithSignature("vault()"), abi.encode(address(vault)));
         vault.setClearinghouse(address(this));
         token.mint(address(vault), 100);
         token.setPaused(true);
@@ -322,6 +324,8 @@ contract AuditFixesPart2Round33_66bTest is Test {
         if (c.mode == 4) return;
         Round33bShapeToken token = new Round33bShapeToken();
         CollateralVault vault = new CollateralVault();
+        // the test plays the ClearingHouse, which must name the vault (CollateralVault.setClearinghouse)
+        vm.mockCall(address(this), abi.encodeWithSignature("vault()"), abi.encode(address(vault)));
         vault.setClearinghouse(address(this));
         token.mint(address(vault), c.balance);
         token.setShape(c.s);

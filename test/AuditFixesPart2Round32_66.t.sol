@@ -67,6 +67,8 @@ contract AuditFixesPart2Round32_66VaultTest is Test {
 
     function setUp() public {
         vault = new CollateralVault();
+        // the test plays the ClearingHouse, which must name the vault (CollateralVault.setClearinghouse)
+        vm.mockCall(address(this), abi.encodeWithSignature("vault()"), abi.encode(address(vault)));
         vault.setClearinghouse(address(this));
     }
 
@@ -388,6 +390,8 @@ contract AuditFixesPart2Round32_66OneUnitTest is Test {
 
     function _vaultHolding(MockERC20 token, uint256 amount) internal returns (CollateralVault vault) {
         vault = new CollateralVault();
+        // the test plays the ClearingHouse, which must name the vault (CollateralVault.setClearinghouse)
+        vm.mockCall(address(this), abi.encodeWithSignature("vault()"), abi.encode(address(vault)));
         vault.setClearinghouse(address(this));
         vault.registerCollateral(
             ICollateralVault.CollateralConfig({

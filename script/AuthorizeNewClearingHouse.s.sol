@@ -11,7 +11,9 @@ import {ChainGuard} from "./ChainGuard.sol";
  * @notice Authorize the new ClearingHouse in CollateralVault and MarketRegistry
  *
  * This script must be run AFTER deploying the new ClearingHouse.
- * It connects the new ClearingHouse to existing infrastructure.
+ * It connects the new ClearingHouse to existing infrastructure. CollateralVault.setClearinghouse is
+ * write-once and only accepts a ClearingHouse proxy initialized with this vault (ClearingHouse.vault),
+ * so it only works on a vault that has no ClearingHouse yet.
  *
  * USAGE:
  * NEW_CH=<new_clearinghouse_address> \
