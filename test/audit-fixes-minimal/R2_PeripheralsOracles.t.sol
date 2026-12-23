@@ -1745,6 +1745,7 @@ contract R2_PeripheralsOraclesTest is BaseTest {
 
         address guardian = makeAddr("guardian");
         mr.grantRole(mr.PAUSE_GUARDIAN_ROLE(), guardian);
+        mr.grantRole(mr.MARKET_ADMIN_ROLE(), guardian);
         cv.grantRole(cv.VAULT_ADMIN_ROLE(), guardian);
 
         mr.beginDefaultAdminTransfer(newAdmin);

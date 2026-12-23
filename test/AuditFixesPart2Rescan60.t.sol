@@ -44,13 +44,20 @@ contract AuditFixesPart2Rescan60Test is BaseTest {
 
     function test_VammBoundToAnotherClearingHouseIsRejected() public {
         vm.startPrank(admin);
-        // A second ClearingHouse that reads the same registry
+        // A second ClearingHouse initialized before marketRegistry.setClearingHouse bound clearingHouse
+        // (R4-I-10 rejects new ClearingHouse.initialize against an already-bound registry)
         ClearingHouseLogic secondLogic = new ClearingHouseLogic();
         ClearingHouse secondImpl = new ClearingHouse(address(secondLogic), address(new ClearingHouseFunding()));
+        vm.mockCall(
+            address(marketRegistry),
+            abi.encodeWithSelector(IMarketRegistry.clearingHouse.selector),
+            abi.encode(address(0))
+        );
         ClearingHouse secondCH = ClearingHouse(address(new ERC1967Proxy(
             address(secondImpl),
             abi.encodeWithSelector(ClearingHouse.initialize.selector, address(vault), address(marketRegistry), admin)
         )));
+        vm.clearMockedCalls();
         vAMM wrongVamm = _newVamm(address(secondCH));
         wrongVamm.setRegistry(address(marketRegistry));
 

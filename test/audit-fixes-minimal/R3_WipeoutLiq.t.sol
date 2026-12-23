@@ -651,16 +651,18 @@ contract R3_WipeoutLiqTest is BaseTest {
         vm.stopPrank();
         assertLt(_signedWipeoutHole(address(env.token)), -4_000e18, "still negative while M1 OI open");
 
-        // Liquidate the last tiny M1 positions (0.1 ETH each) -> closes last OI on env.token, clearing negative hole!
+        // Liquidate the last tiny M1 positions (0.1 ETH each) -> R4-L-1 keeps negative hole credit across zero OI
+        // until reopen (`setPause` -> `pokeQuoteMarkets`) books the unowned excess and clears `hole = 0`.
         _liquidateAll(x1, m1);
         _liquidateAll(x2, m1);
 
         assertFalse(clearingHouse.hasOpenInterest(address(env.token)), "all OI closed");
-        assertEq(_signedWipeoutHole(address(env.token)), 0, "M-2: closing last OI cleared negative hole credit");
+        assertLt(_signedWipeoutHole(address(env.token)), -4_000e18, "R4-L-1: negative credit persists until reopen");
 
-        // Reopen fresh book on M2: a new shortfall must NOT inherit old negative credit
+        // Reopen fresh book on M2: pokeQuoteMarkets books unowned excess & clears hole = 0 so fresh book inherits 0 credit
         vm.prank(admin);
         vault.setPause(address(env.token), false, false);
+        assertEq(_signedWipeoutHole(address(env.token)), 0, "reopen cleared negative hole credit");
         address freshL = makeAddr("m2FreshL");
         address freshS = makeAddr("m2FreshS");
         _depQuote(env.token, freshL, 7_000e18);
@@ -1400,23 +1402,24 @@ contract R3_WipeoutLiqTest is BaseTest {
         vm.expectRevert(ClearingHouse.SweepBurnsRevenue.selector);
         ch.pushFeeEager(address(router), address(fst), booked, false);
 
-        // Trade 2: fee ~21_000 (>= 20 * S) -> single-hop burn S = 1_000 <= amount / 20 (1_050) -> eager push succeeds
-        // with total 2-hop burn == 2 * S <= 10% of fee!
+        // Trade 2: R4-L-8 reverts pushFeeEager on ANY nonzero transit burn (burned != 0),
+        // keeping the fee booked for explicit owner sweepFees instead of burning flat surcharge per trade.
         vm.prank(alice);
         ch.addMargin(mkt, 1_000e18);
         uint256 supplyBefore2 = fst.totalSupply();
         vm.prank(alice);
         ch.openPosition(mkt, true, 0.21e18, 0, block.timestamp);
 
-        uint256 burned2 = supplyBefore2 - fst.totalSupply();
-        assertEq(burned2, 2 * S, "L-18: eager push succeeded with 2-hop burn == 2*S");
-        assertEq(
-            ch.pendingTradeFees(address(router), address(fst)),
-            booked,
-            "L-18: new >=20*S fee swept eagerly while earlier booked fee untouched"
-        );
-        uint256 totalDelivered = fst.balanceOf(address(router)) + fst.balanceOf(address(fund)) + burned2;
-        assertLe(burned2 * 10, totalDelivered, "L-18: symmetric 2-hop burn <= 10% of fee");
+        assertEq(fst.totalSupply(), supplyBefore2, "R4-L-8: eager push burns 0 even on larger fee");
+        uint256 bookedAfter2 = ch.pendingTradeFees(address(router), address(fst));
+        assertGt(bookedAfter2, booked, "R4-L-8: new fee booked alongside earlier fee for batched owner sweep");
+
+        // Explicit owner sweepFees batches both fees into a single transfer pair
+        vm.prank(admin);
+        ch.sweepFees(address(router), address(fst));
+        uint256 burnedSweep = supplyBefore2 - fst.totalSupply();
+        assertEq(burnedSweep, 2 * S, "R4-L-8: single batched owner sweep paid 2*S once");
+        assertEq(ch.pendingTradeFees(address(router), address(fst)), 0, "all booked fees swept");
     }
 
     // =========================================================================
@@ -1875,8 +1878,10 @@ contract R3_WipeoutLiqTest is BaseTest {
 
         // B1: Uncapped partial on multi-market underbacked vault
         uint256 ratioMultiBefore = clearingHouse.getMarginRatio(carol, ETH_PERP);
+        uint256 keeperB1Before = vault.balanceOf(liquidator, address(usdc));
         vm.prank(liquidator);
         clearingHouse.liquidate(carol, ETH_PERP, 0.2e18, 0);
+        assertGt(vault.balanceOf(liquidator, address(usdc)), keeperB1Before, "R4-S-15: B1 paid keeper");
         assertGe(
             clearingHouse.getMarginRatio(carol, ETH_PERP) + 1e13,
             ratioMultiBefore,
@@ -1891,9 +1896,11 @@ contract R3_WipeoutLiqTest is BaseTest {
         _moveToReservePrice(vamm, ETH_PERP, bob, 1_820e18 * 9_700 / 10_000, 0.4e18);
         vm.roll(vm.getBlockNumber() + 1);
         uint256 ratioCappedBefore = clearingHouse.getMarginRatio(carol, ETH_PERP);
+        uint256 keeperB2Before = vault.balanceOf(liquidator, address(usdc));
 
         vm.prank(liquidator);
         clearingHouse.liquidate(carol, ETH_PERP, 1e18, 0);
+        assertGt(vault.balanceOf(liquidator, address(usdc)), keeperB2Before, "R4-S-15: B2 paid keeper");
         assertGt(_absSize(carol, ETH_PERP), 0, "capped partial left open remainder");
         assertGe(
             clearingHouse.getMarginRatio(carol, ETH_PERP) + 1e13,

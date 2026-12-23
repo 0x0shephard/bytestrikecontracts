@@ -142,6 +142,14 @@ contract R3PhaseAggregator {
         R memory r = rounds[id];
         return (id, r.answer, r.updatedAt, r.updatedAt, id);
     }
+
+    function minAnswer() external pure returns (int192) {
+        return 1;
+    }
+
+    function maxAnswer() external pure returns (int192) {
+        return type(int192).max;
+    }
 }
 
 /// @dev Chainlink-style proxy exposing phaseAggregators(uint16) across phase upgrades.
@@ -239,6 +247,14 @@ contract R3PhaseProxyNoAgg {
     function getRoundData(uint80 id) external view returns (uint80, int256, uint256, uint256, uint80) {
         R memory r = rounds[id];
         return (id, r.answer, r.updatedAt, r.updatedAt, id);
+    }
+
+    function minAnswer() external pure returns (int192) {
+        return 1;
+    }
+
+    function maxAnswer() external pure returns (int192) {
+        return type(int192).max;
     }
 }
 
@@ -658,7 +674,9 @@ contract R3_PeripheralsOraclesTest is BaseTest {
         oB.setPriceFeed("USDC", address(proxyB));
         oB.setPriceStalePeriodForToken("USDC", 1 hours);
 
-        // Upgrade at +29m WITHOUT calling recordPriceResume
+        // Upgrade at +29m WITHOUT calling recordPriceResume: R4-L-13 + R4-L-15 intersect both readable
+        // phases on (obsAt[prev], hi] so before-ack and after-ack produce identical live seconds (1,800s / 60s),
+        // while priceResumedAt still holds the reaction window open until recordPriceResume runs!
         vm.warp(t0 + 29 minutes);
         proxyA.upgrade(1e8);
         proxyB.upgrade(1e8);
@@ -666,25 +684,25 @@ contract R3_PeripheralsOraclesTest is BaseTest {
         vm.warp(t0 + 30 minutes);
         assertEq(
             oA.priceLiveSeconds("USDC", t0, t0 + 30 minutes, 1 hours),
-            1_740,
-            "unseen upgrade (phaseAggregators): 1,740s old phase, 0s new phase"
+            1_800,
+            "unseen upgrade (phaseAggregators): 1,800s when both phases readable"
         );
         assertEq(
             oA.priceLiveSeconds("USDC", t0 + 29 minutes, t0 + 30 minutes, 1 hours),
-            0,
-            "unacknowledged new phase contributes 0 (phaseAggregators)"
+            60,
+            "unseen upgrade (phaseAggregators): 60s when both phases readable"
         );
         assertEq(oA.priceResumedAt("USDC", 30 minutes), t0 + 30 minutes, "reaction window held open (A)");
 
         assertEq(
             oB.priceLiveSeconds("USDC", t0, t0 + 30 minutes, 1 hours),
-            1_740,
-            "unseen upgrade (fallback): 1,740s old phase, 0s new phase"
+            1_800,
+            "unseen upgrade (fallback): 1,800s when both phases readable"
         );
         assertEq(
             oB.priceLiveSeconds("USDC", t0 + 29 minutes, t0 + 30 minutes, 1 hours),
-            0,
-            "unacknowledged new phase contributes 0 (fallback)"
+            60,
+            "unseen upgrade (fallback): 60s when both phases readable"
         );
         assertEq(oB.priceResumedAt("USDC", 30 minutes), t0 + 30 minutes, "reaction window held open (B)");
     }
@@ -878,7 +896,8 @@ contract R3_PeripheralsOraclesTest is BaseTest {
         uint256 t0 = 10 days;
         (Oracle q, R3PhaseProxyNoAgg qFeed, R3UptimePhaseProxy uptime) = _setupL19LiveMarket(t0);
 
-        // One sequencer down/up cycle + 4 index segments: each segment walks 3 uptime rounds (4*3 = 12 > 8)
+        // Push 9 distinct sequencer uptime rounds across the interval so single-pass UptimeCursor
+        // genuinely exhausts maxU = 8 on onIndexPublish, while settlement (maxU = 256) settles all 550s.
         oracle.setMarketRegistry(address(0));
         vm.warp(t0 + 100);
         qFeed.push(1e8);
@@ -888,6 +907,12 @@ contract R3_PeripheralsOraclesTest is BaseTest {
         uptime.record(1, t0 + 200); // DOWN
         qFeed.push(1e8);
         oracle.setPrice(INITIAL_ETH_PRICE + 10e18);
+
+        // Additional down transitions inside the outage window (> 8 total uptime rounds to walk)
+        for (uint256 k = 1; k <= 7; k++) {
+            vm.warp(t0 + 200 + k * 5);
+            uptime.record(1, t0 + 200 + k * 5);
+        }
 
         vm.warp(t0 + 250);
         uptime.record(0, t0 + 250); // UP -> grace ends at t0 + 250 + 3600 = t0 + 3850
@@ -1120,12 +1145,14 @@ contract R3_PeripheralsOraclesTest is BaseTest {
     function test_L20_SupersededCrossSlotAnchorRevealTriesNonRevertingStepAndEmitsEvent() public {
         vm.warp(10_000);
         address pub = makeAddr("r3L20Pub");
+        address pub2 = makeAddr("r3L20Pub2");
         address anc = makeAddr("r3L20Anc");
 
         vm.startPrank(admin);
         CuOracle cu = new CuOracle(admin, 1);
         cu.registerAsset(R3_CU_ASSET);
         cu.grantRole(pub);
+        cu.grantRole(pub2);
         cu.setAnchorPublisher(anc);
         CuOracleAdapter adapter = new CuOracleAdapter(address(cu), R3_CU_ASSET, 3600);
         vm.stopPrank();
@@ -1146,7 +1173,7 @@ contract R3_PeripheralsOraclesTest is BaseTest {
         vm.prank(anc);
         cu.suspendPublisher(pub);
 
-        // --- Case 1: Eligible superseded anchor reveal moves anchor & preserves _windowAnchors ---
+        // --- Case 1: Eligible superseded anchor reveal moves anchor, preserves _windowAnchors, & locks out pub (R4-L-18) ---
         uint256 tA = vm.getBlockTimestamp();
         bytes32 ancNonce = _cuCommit(cu, anc, R3_CU_ASSET, 98e18);
 
@@ -1170,21 +1197,21 @@ contract R3_PeripheralsOraclesTest is BaseTest {
         assertEq(cu.getLatestPrice(R3_CU_ASSET).price, 100e18, "live price not mutated");
         assertEq(cu.getLatestPrice(R3_CU_ASSET).lastUpdatedAt, tA + 1, "live timestamp not mutated");
         assertEq(adapter.priceUpdateCount(), histCountBefore, "history not mutated");
-        assertFalse(cu.publisherSuspended(pub, R3_CU_ASSET), "lockout not triggered by superseded reveal");
+        assertTrue(cu.publisherSuspended(pub, R3_CU_ASSET), "R4-L-18: superseded anchor reveal still triggers lockout");
         (bytes32 remCommit, uint256 remTs) = cu.anchorCommitOf(R3_CU_ASSET);
         assertEq(remCommit, bytes32(0), "anchor slot cleared");
         assertEq(remTs, 0);
 
-        // --- Case 2: Ineligible superseded anchor reveal (inside step interval) does NOT revert ---
+        // --- Case 2: Ineligible superseded anchor reveal (inside step interval) does NOT revert (uses non-suspended pub2) ---
         uint256 tB = tA + 5;
         vm.warp(tB);
         bytes32 ancNonce2 = _cuCommit(cu, anc, R3_CU_ASSET, 97e18);
 
         vm.warp(tB + 1);
-        bytes32 pubNonce2 = _cuCommit(cu, pub, R3_CU_ASSET, 99e18);
+        bytes32 pubNonce2 = _cuCommit(cu, pub2, R3_CU_ASSET, 99e18);
 
         vm.warp(tB + 2);
-        vm.prank(pub);
+        vm.prank(pub2);
         cu.updatePrices(R3_CU_ASSET, 99e18, pubNonce2);
         uint256 histCountBefore2 = adapter.priceUpdateCount();
 
@@ -1197,7 +1224,8 @@ contract R3_PeripheralsOraclesTest is BaseTest {
         assertEq(cu.handoverWindowAnchor(R3_CU_ASSET), 100e18, "_windowAnchors preserved");
         assertEq(cu.getLatestPrice(R3_CU_ASSET).price, 99e18, "live price untouched");
         assertEq(adapter.priceUpdateCount(), histCountBefore2, "history untouched");
-        assertFalse(cu.publisherSuspended(pub, R3_CU_ASSET), "lockout not triggered");
+        assertTrue(cu.publisherSuspended(pub, R3_CU_ASSET), "R4-L-18: suspended pub remains locked out");
+        assertFalse(cu.publisherSuspended(pub2, R3_CU_ASSET), "non-suspended pub2 not locked out");
     }
 
     // =========================================================================
@@ -1392,6 +1420,7 @@ contract R3_PeripheralsOraclesTest is BaseTest {
         // Once emergency role holder exists -> beginDefaultAdminTransfer succeeds
         cv.grantRole(cv.VAULT_ADMIN_ROLE(), guardian);
         mr.grantRole(mr.PAUSE_GUARDIAN_ROLE(), guardian);
+        mr.grantRole(mr.MARKET_ADMIN_ROLE(), guardian);
 
         cv.beginDefaultAdminTransfer(newAdmin);
         mr.beginDefaultAdminTransfer(newAdmin);
@@ -1457,6 +1486,7 @@ contract R3_PeripheralsOraclesTest is BaseTest {
         MarketRegistry mr = new MarketRegistry();
         cv.grantRole(cv.VAULT_ADMIN_ROLE(), guardian);
         mr.grantRole(mr.PAUSE_GUARDIAN_ROLE(), guardian);
+        mr.grantRole(mr.MARKET_ADMIN_ROLE(), guardian);
 
         // Same-second double cancel sets adminHandoverCancelledTo = HANDOVER_CANCELLED_MIXED != next
         cv.beginDefaultAdminTransfer(next);
@@ -1489,6 +1519,7 @@ contract R3_PeripheralsOraclesTest is BaseTest {
         MarketRegistry mr2 = new MarketRegistry();
         cv2.grantRole(cv2.VAULT_ADMIN_ROLE(), guardian);
         mr2.grantRole(mr2.PAUSE_GUARDIAN_ROLE(), guardian);
+        mr2.grantRole(mr2.MARKET_ADMIN_ROLE(), guardian);
 
         cv2.beginDefaultAdminTransfer(next);
         mr2.beginDefaultAdminTransfer(next);

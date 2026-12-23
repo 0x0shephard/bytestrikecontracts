@@ -384,23 +384,23 @@ contract R2_WipeoutFundingTest is BaseTest {
         _drainVaultCustody(address(usdc), 0);
         _setWipeoutHole(address(usdc), 1, uint128(500 * USDC_UNIT));
 
-        // Liquidate last open position -> OI drops to 0 while hole stays 500 USDC and deficit == 0
+        // Liquidate last open position -> OI drops to 0 and R4-L-1 clears the stale positive hole immediately
         oracle.setPrice(2_000e18);
         vm.prank(liquidator);
         clearingHouse.liquidate(alice, ETH_PERP, 1e18, 0);
         assertFalse(clearingHouse.hasOpenInterest(address(usdc)), "OI is 0");
-        uint256 holeNow = clearingHouse.wipeoutHole(address(usdc));
-        assertGt(holeNow, 0, "hole still nonzero before reopen");
+        assertEq(clearingHouse.wipeoutHole(address(usdc)), 0, "R4-L-1: stale positive hole cleared at zero OI");
 
-        // Rescuer calls coverWipeoutHole: refused with AmountZero (0 deficit & 0 OI)
+        // Rescuer calls coverWipeoutHole: refused with AmountZero (0 deficit & 0 hole)
+        uint256 tryAmt = 500 * USDC_UNIT;
         address rescuer = makeAddr("rescuer");
-        usdc.mint(rescuer, holeNow);
+        usdc.mint(rescuer, tryAmt);
         vm.startPrank(rescuer);
-        usdc.approve(address(clearingHouse), holeNow);
+        usdc.approve(address(clearingHouse), tryAmt);
         vm.expectRevert(ClearingHouse.AmountZero.selector);
-        clearingHouse.coverWipeoutHole(address(usdc), holeNow);
+        clearingHouse.coverWipeoutHole(address(usdc), tryAmt);
         vm.stopPrank();
-        assertEq(usdc.balanceOf(rescuer), holeNow, "rescuer funds untouched");
+        assertEq(usdc.balanceOf(rescuer), tryAmt, "rescuer funds untouched");
 
         // Recognized zero-OI excess in vault is automatically booked to fundingSurplus on reopen
         usdc.mint(address(vault), 200 * USDC_UNIT);

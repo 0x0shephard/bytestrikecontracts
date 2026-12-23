@@ -134,11 +134,10 @@ contract ReexpressedAuditFixesPart2Round15_66FeesTest is ReexpressedRound15Surch
         uint256 fee = aliceBefore - vault.balanceOf(alice, address(usdc));
         assertGt(fee, 0, "no fee charged");
 
-        // the fee was pushed: the router holds tokens and split them with the fund. The surcharge came
-        // out of the fee itself, and the few units it left no room to send stay booked and backed
-        assertGt(usdc.balanceOf(router), 0, "fee was not pushed");
-        assertGt(insuranceFund.totalReceived(), 0, "fund got no share");
-        assertLt(_pending(router), fee / 100, "most of the fee stayed booked");
+        // R4-L-8: eager push reverts SweepBurnsRevenue on any nonzero transit burn, keeping the fee
+        // booked and backed in the vault for explicit owner sweepFees.
+        assertEq(usdc.balanceOf(router), 0, "eager push deferred surcharge fee");
+        assertEq(_pending(router), fee, "full fee booked for sweep");
         assertEq(vault.balanceOf(router, address(usdc)), _pending(router), "booked fee not backed");
         assertEq(
             usdc.balanceOf(address(vault)),
@@ -146,14 +145,17 @@ contract ReexpressedAuditFixesPart2Round15_66FeesTest is ReexpressedRound15Surch
             "claims not backed by the vault's tokens"
         );
 
-        // sweeping sends the rest, if the push left any
-        uint256 routerTokens = usdc.balanceOf(router);
-        if (_pending(router) != 0) {
-            clearingHouse.sweepFees(router, address(usdc));
-            assertGt(usdc.balanceOf(router), routerTokens, "sweep sent nothing");
-        }
+        // Owner sweep pushes the booked fee within its balance and splits it with the fund
+        vm.prank(admin);
+        clearingHouse.sweepFees(router, address(usdc));
+        assertGt(usdc.balanceOf(router), 0, "fee was not swept");
+        assertGt(insuranceFund.totalReceived(), 0, "fund got no share");
+        assertLt(_pending(router), fee / 100, "most of the fee stayed booked");
         assertEq(vault.balanceOf(router, address(usdc)), _pending(router), "booked fee not backed after the sweep");
-        while (_pending(router) != 0) clearingHouse.sweepFees(router, address(usdc));
+        while (_pending(router) != 0) {
+            vm.prank(admin);
+            clearingHouse.sweepFees(router, address(usdc));
+        }
         assertEq(vault.balanceOf(router, address(usdc)), 0, "router balance left");
     }
 
@@ -230,6 +232,10 @@ contract ReexpressedAuditFixesPart2Round15_66FeesTest is ReexpressedRound15Surch
         vm.prank(alice);
         clearingHouse.openPosition(ETH_PERP, true, 10e18, 0, block.timestamp);
         uint256 fee = aliceBefore - vault.balanceOf(alice, address(usdc));
+        // R4-L-8: eager push keeps surcharge fee booked; explicit owner sweep routes the full fund share.
+        assertEq(_pending(address(feeRouter)), fee, "eager push booked surcharge fee");
+        vm.prank(admin);
+        clearingHouse.sweepFees(address(feeRouter), address(usdc));
 
         assertLt(_pending(address(feeRouter)), fee / 100, "fee stayed booked");
         assertGe(insuranceFund.totalReceived(), fee * 94 / 100, "fund did not get the fee");

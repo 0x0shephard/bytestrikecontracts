@@ -208,6 +208,8 @@ contract InvariantHandler is Test {
         uint256 lsAmount;
         uint256 lsLeft;
         address lsToken;
+        // HaircutCreditUsed emitted in Step 2.5 before current ShortfallCovered
+        uint256 lastCreditUsed;
     }
 
     constructor(Sys memory s) {
@@ -1023,16 +1025,22 @@ contract InvariantHandler is Test {
         // valued as the margin checks value it: the oracle price, capped at par, less the haircut (a
         // quote-token depeg underbacks an account just as a socialization does)
         uint256 bal = vault.balanceOf(a, tk);
+        uint256 owed;
+        for (uint256 j = 0; j < 3; j++) {
+            if (mTok[j] == t) owed += ch.liquidationPenaltyOwedUnits(a, ids[j]);
+        }
+        uint256 unowed = bal > owed ? bal - owed : 0;
         uint256 value;
-        if (bal != 0) {
-            value = vault.getTokenValueX18(tk, bal);
-            uint256 par = bal * 1e18 / unit[t] * (10_000 - vault.getConfig(tk).haircutBps) / 10_000;
+        if (unowed != 0) {
+            value = vault.getTokenValueX18(tk, unowed);
+            uint256 par = unowed * 1e18 / unit[t] * (10_000 - vault.getConfig(tk).haircutBps) / 10_000;
             if (value > par) value = par;
         }
         if (value >= reserved) return;
         if (qOracle.getPrice(t == 0 ? "USDC" : "QT2") < 1e18) nUnderbackedDepeg++;
         _reopenWipedVault(t);
-        uint256 amount = reserved * 2 * unit[t] / 1e18 + 10 * unit[t];
+        uint256 deficit = owed > bal ? owed - bal : 0;
+        uint256 amount = deficit + (reserved * 2 * unit[t] + 1e18 - 1) / 1e18 + 10 * unit[t];
         tok[t].mint(a, amount);
         vm.prank(a);
         tok[t].approve(address(vault), amount);
@@ -1065,6 +1073,7 @@ contract InvariantHandler is Test {
 
     function _settle(address caller, address a, uint256 m, bool countIt) internal {
         uint256 t = mTok[m];
+        uint256 closedClaim = _absSize(a, m) == 0 ? ch.fundingClaims(a, ids[m]) : 0;
         bool[3] memory liqPre;
         bool[3] memory checkable;
         for (uint256 j = 0; j < 3; j++) {
@@ -1104,8 +1113,12 @@ contract InvariantHandler is Test {
         for (uint256 j = 0; j < 3; j++) {
             if (!checkable[j] || _absSize(a, j) == 0) continue;
             bool liqPost = ch.isLiquidatable(a, ids[j]);
-            // F6: the view replays the settlement exactly
-            if (liqPre[j] != liqPost) {
+            // F6: the view replays the settlement exactly. Exception: calling settleFunding on a
+            // closed market that holds an unclaimed fundingClaim collects that closed-market pot
+            // payout into the vault (like an external deposit) and can cure an active market's
+            // fundingDebt (true -> false); isLiquidatable(a, ids[j]) intentionally replays only
+            // _userActiveMarkets[a] to match liquidate(a, ids[j]).
+            if (liqPre[j] != liqPost && !(closedClaim != 0 && liqPre[j] && !liqPost)) {
                 _fail(
                     string.concat(
                         "VIEW-MIRROR: isLiquidatable before settlement ",
@@ -1345,6 +1358,8 @@ contract InvariantHandler is Test {
                 (uint256 applied,) = abi.decode(lg.data, (uint256, uint256));
                 c.holeCover[t] += applied;
                 nHoleCovered++;
+            } else if (sig == IClearingHouse.HaircutCreditUsed.selector) {
+                c.lastCreditUsed += abi.decode(lg.data, (uint256));
             } else if (sig == IClearingHouse.ProfitHaircut.selector) {
                 address q = address(uint160(uint256(lg.topics[3])));
                 uint256 t = q == address(tok[0]) ? 0 : 1;
@@ -1402,9 +1417,11 @@ contract InvariantHandler is Test {
         if (soc > 0) {
             nSocialized++;
             gSocialized[t] += soc;
-            _replayPotCuts(m, t, soc, unc, toPot, c);
+            uint256 replaySoc = soc > c.lastCreditUsed ? soc - c.lastCreditUsed : 0;
+            if (replaySoc > 0) _replayPotCuts(m, t, replaySoc, unc, toPot, c);
         }
         c.lsSeen = false;
+        c.lastCreditUsed = 0;
         if (toPot) {
             nToPot++;
             // Note: coverShortfall routes `units - unc` via _bookPot, which already emits FundingPotMoved
@@ -1590,15 +1607,15 @@ contract InvariantHandler is Test {
                 }
             }
             // SOLV-1 / SOLV-2: the ledger never goes negative and no call lowers it beyond fill rounding
-            // (or pre-waterfall negative wipe-out hole credit consumed on a trade-loss liquidation)
+            // (or Step 2.5 negative wipe-out hole credit consumed on a liquidation waterfall)
             int256 e = E36(t);
             int128 curRawHole = _rawHole(tk);
-            uint256 negCreditUsed = (s0.rawHole[t] < 0 && curRawHole > s0.rawHole[t])
+            uint256 negCreditUsed = (kind == K_LIQ && s0.rawHole[t] < 0 && curRawHole > s0.rawHole[t])
                 ? uint256(int256(curRawHole < 0 ? curRawHole : int128(0)) - int256(s0.rawHole[t]))
                 : 0;
-            int256 tolCall = (strictLedger ? int256(0) : int256(c.fills) * FILL_TOL36 + 1e18)
-                + int256(negCreditUsed * (1e36 / unit[t]));
-            if (e < s0.E[t] - tolCall) {
+            int256 baseTol = strictLedger ? int256(0) : int256(c.fills) * FILL_TOL36 + 1e18;
+            int256 tolDown = baseTol + int256(negCreditUsed * (1e36 / unit[t]));
+            if (e < s0.E[t] - tolDown) {
                 _fail(
                     string.concat(
                         "SOLV-2: E fell, token ",
@@ -1621,7 +1638,7 @@ contract InvariantHandler is Test {
             uint256 extraUnits = c.wipeExcess[t];
             if (c.holeCover[t] > holeDrop) extraUnits += c.holeCover[t] - holeDrop;
             if (c.haircut[t] > holeDrop) extraUnits += c.haircut[t] - holeDrop;
-            if (e > s0.E[t] + tolCall + int256((64 + extraUnits) * (1e36 / unit[t]))) {
+            if (e > s0.E[t] + baseTol + int256((64 + extraUnits) * (1e36 / unit[t]))) {
                 _fail(
                     string.concat(
                         "SOLV-2: E jumped up (value destroyed), token ",

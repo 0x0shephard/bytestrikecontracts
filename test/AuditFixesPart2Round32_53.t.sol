@@ -32,9 +32,10 @@ contract AuditFixesPart2Round32_53Test is BaseTest {
         (uint256 baseReserve,) = vamm.getReserves();
 
         vm.prank(admin);
+        vm.expectRevert(bytes("target clamped to mark"));
         vamm.resetReserves(staleTarget, baseReserve);
         uint256 markAfter = vamm.getMarkPrice();
-        assertLe(markAfter, markBefore, "mark not moved up");
+        assertEq(markAfter, markBefore, "mark unchanged");
         assertLe(_absDiff(markAfter, liveIndex), _absDiff(markBefore, liveIndex), "gap to the index did not grow");
     }
 

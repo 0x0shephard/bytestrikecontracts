@@ -226,6 +226,7 @@ contract G6OraclesHandoverTest is BaseTest {
         r.beginDefaultAdminTransfer(alice);
         r.revokeRole(r.PAUSE_GUARDIAN_ROLE(), address(this));
         r.grantRole(r.PAUSE_GUARDIAN_ROLE(), alice);
+        r.grantRole(r.MARKET_ADMIN_ROLE(), alice);
         r.beginDefaultAdminTransfer(alice);
 
         // BCB-M28: day-7 cancel imposes cancel-anchored 7-day cooldown & no direct redirect

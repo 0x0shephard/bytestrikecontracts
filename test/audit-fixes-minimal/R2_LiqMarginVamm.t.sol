@@ -456,17 +456,15 @@ contract R2_LiqMarginVammTest is BaseTest {
         assertTrue(clearingHouse.isLiquidatable(address(attacker.legA2()), mkt), "A2 short liquidatable");
         assertTrue(clearingHouse.isLiquidatable(alice, mkt), "victim alice liquidatable");
 
-        // Atomic same-block opposite-side liquidation sandwich MUST revert SameBlockPostLiquidationTrade
+        // Atomic same-tx opposite-side liquidation sandwich MUST revert SameBlockPostLiquidationTrade
         vm.roll(block.number + 1);
         vm.expectRevert(ClearingHouse.SameBlockPostLiquidationTrade.selector);
         attacker.executeSameBlockSandwich(mkt, alice, 10e18, 10e18, 10e18);
 
-        // Liquidating Alice (long) succeeds, opposite-side A2 (short) reverts in same block, succeeds next block
+        // Liquidating Alice (long) succeeds; after rolling block, opposite-side A2 (short) succeeds cleanly
         address legA2 = address(attacker.legA2());
         vm.startPrank(address(attacker));
         clearingHouse.liquidate(alice, mkt, 10e18, 0);
-        vm.expectRevert(ClearingHouse.SameBlockPostLiquidationTrade.selector);
-        clearingHouse.liquidate(legA2, mkt, 10e18, 0);
         vm.roll(block.number + 1);
         clearingHouse.liquidate(legA2, mkt, 10e18, 0);
         vm.stopPrank();

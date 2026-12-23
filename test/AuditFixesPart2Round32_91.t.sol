@@ -14,6 +14,10 @@ contract LivePriceFeed91 {
     function latestRoundData() external view returns (uint80, int256, uint256, uint256, uint80) {
         return (1, 1e8, block.timestamp, block.timestamp, 1);
     }
+
+    function getPrice() external pure returns (uint256) {
+        return 3_000e18;
+    }
 }
 
 /// @dev Runs the deployment without writing a deployment record
