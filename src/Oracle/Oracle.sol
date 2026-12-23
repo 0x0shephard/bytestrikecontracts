@@ -840,9 +840,9 @@ contract Oracle is HandoverOwnable {
         w.rAnsweredIn = ansIn;
     }
 
-    /// @dev Emits the next strictly descending readable price segment `(segLo, segHi]` inside `(lo, w.top]`.
-    ///      Retains `w`'s loaded round when `rUpdatedAt <= lo` so a subsequent walk with a lower bound
-    ///      (e.g., entering `(both, solo]` after `(solo, hi]`) resumes from `w.top = lo` seamlessly.
+    /// @dev Emits the next strictly descending coalesced readable price segment `(segLo, segHi]` inside
+    ///      `(lo, w.top]`. Retains `w`'s loaded round when `rUpdatedAt <= lo` (or when flushing before a
+    ///      disjoint lower segment) so subsequent walks resume seamlessly with zero extra reads.
     function _nextSeg(Scan memory s, Walk memory w, uint256 lo)
         internal
         view
@@ -859,13 +859,20 @@ contract Oracle is HandoverOwnable {
                             || ((wf & (W_ALLOW_TAIL | W_NO_EARLIER | W_LAST_READABLE))
                                 == (W_ALLOW_TAIL | W_NO_EARLIER | W_LAST_READABLE))
                     ) {
-                        segLo = lo;
-                        segHi = w.top;
+                        if (!hasSeg) {
+                            segLo = lo;
+                            segHi = w.top;
+                            hasSeg = true;
+                        } else if (w.top == segLo) {
+                            segLo = lo;
+                        } else {
+                            return (segLo, segHi, true);
+                        }
                         w.top = lo;
                         return (segLo, segHi, true);
                     }
                 }
-                return (0, 0, false);
+                return (segLo, segHi, hasSeg);
             }
 
             bool readable = _roundReadable(
@@ -874,32 +881,41 @@ contract Oracle is HandoverOwnable {
             if (readable) wf |= W_LAST_READABLE;
             else wf &= ~W_LAST_READABLE;
             if (phased && uint64(w.rId) == 1) wf |= W_REACHED_R1;
-            w.flags = wf;
 
             uint256 upAt = w.rUpdatedAt;
             if (upAt < w.top) {
                 uint256 nextTop = upAt > lo ? upAt : lo;
-                bool emitSeg;
                 if (readable) {
-                    segLo = nextTop;
-                    if (w.rStartedAt > segLo) segLo = w.rStartedAt;
-                    segHi = w.stalePeriod > type(uint256).max - upAt ? type(uint256).max : upAt + w.stalePeriod;
-                    if (segHi > w.top) segHi = w.top;
-                    if (segHi > segLo) emitSeg = true;
+                    uint256 rLo = nextTop;
+                    if (w.rStartedAt > rLo) rLo = w.rStartedAt;
+                    uint256 rHi = w.stalePeriod > type(uint256).max - upAt ? type(uint256).max : upAt + w.stalePeriod;
+                    if (rHi > w.top) rHi = w.top;
+                    if (rHi > rLo) {
+                        if (!hasSeg) {
+                            segLo = rLo;
+                            segHi = rHi;
+                            hasSeg = true;
+                        } else if (rHi == segLo) {
+                            segLo = rLo;
+                        } else {
+                            return (segLo, segHi, true);
+                        }
+                    }
                 }
+                w.flags = wf;
                 w.top = nextTop;
-                if (upAt <= lo) {
-                    if (emitSeg) return (segLo, segHi, true);
-                    return (0, 0, false);
-                }
+                if (upAt <= lo) return (segLo, segHi, hasSeg);
                 _stepBack(s, w, phased);
-                if (emitSeg) return (segLo, segHi, true);
+                if (hasSeg && (s.total + (segHi - segLo) >= s.cap || !readable)) {
+                    return (segLo, segHi, true);
+                }
                 continue;
             }
 
+            w.flags = wf;
             _stepBack(s, w, phased);
         }
-        return (0, 0, false);
+        return (segLo, segHi, hasSeg);
     }
 
     function _intersect(Scan memory s, Walk memory w, Walk memory o, uint256 lo) internal view {
