@@ -1355,8 +1355,10 @@ non-privileged seed wallets (`SEED_LONG_PK`, `SEED_SHORT_PK`) from the environme
   through `CollateralVault.withdrawWithin`, which sends less so that the vault's whole debit fits the
   booked amount (what was not debited stays booked and backed, and goes out with a later sweep);
   `InsuranceFund.payout` books what the fund actually lost and pays what fits its balance; and the
-  fee router sends the fund's share within the router's balance when the treasury's share cannot absorb
-  the surcharge.
+  fee router sends the fund's share within the fee being routed when the treasury's share of that fee
+  cannot absorb the surcharge (the budget is the fee the push delivered, never the router's balance,
+  so the treasury's earlier, unwithdrawn fees are never spent on a later push). Quote tokens that take
+  a fee from both the sender and the recipient remain unsupported.
   These budgeted transfers (`BudgetedTransfer.sendWithin`) follow one rule: less than the whole is
   sent only on proof that the whole does not fit what the holder may spend (the target: the smaller
   of its budget and its balance). It assumes the holder's balance falls by the amount sent plus a
@@ -1460,7 +1462,7 @@ non-privileged seed wallets (`SEED_LONG_PK`, `SEED_SHORT_PK`) from the environme
   runs no probe at all. The transfers that bring a fee share or a funding surplus to the fund are
   budgeted transfers like any other: under a sender-surcharge token, a market's funding surplus swept
   out of the vault (`sweepFundingSurplus`, through `CollateralVault::withdrawWithin`) and a fee share
-  that does not fit the router's balance (`FeeRouter`) are sized by probes when their whole does not
+  that does not fit the fee being routed (`FeeRouter`) are sized by probes when their whole does not
   fit. Under a
   sender-surcharge token whose whole does not fit, the payout is sized by probes like any budgeted
   transfer: roughly 5,000 to 35,000 gas more per probe, depending on the token, with at most 26

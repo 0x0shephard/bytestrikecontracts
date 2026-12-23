@@ -91,8 +91,8 @@ contract FeeRouter is IFeeRouter, IBudgetedSender, HandoverOwnable {
 			return;
 		}
 
-		uint256 toFund = _payFund((actualAmount * tradeToFundBps) / BPS_DENOMINATOR);
-		uint256 toTreasury = actualAmount - toFund;
+		(uint256 toFund, uint256 loss) = _payFund((actualAmount * tradeToFundBps) / BPS_DENOMINATOR, actualAmount);
+		uint256 toTreasury = actualAmount - loss;
 
 		emit TradeFeeRouted(actualAmount, toFund, toTreasury);
 	}
@@ -112,44 +112,37 @@ contract FeeRouter is IFeeRouter, IBudgetedSender, HandoverOwnable {
 			return;
 		}
 
-		uint256 toFund = _payFund((actualAmount * liqToFundBps) / BPS_DENOMINATOR);
-		uint256 toTreasury = actualAmount - toFund;
+		(uint256 toFund, uint256 loss) = _payFund((actualAmount * liqToFundBps) / BPS_DENOMINATOR, actualAmount);
+		uint256 toTreasury = actualAmount - loss;
 
 		emit LiquidationPenaltyRouted(actualAmount, toFund, toTreasury);
 	}
 
-	/// @dev Lets the insurance fund pull its share of a fee (pull pattern) and returns what it pulled.
-	///      A quote token that takes a surcharge from the sender on top of the amount costs the router
-	///      more than the fund pulls. The treasury's share normally absorbs it; when the fund's share
-	///      leaves too little for that (a split close to 100%), the pull of the whole share fails or
-	///      costs more than the router holds. The share is then sent as a budgeted transfer
-	///      (BudgetedTransfer.sendWithin, budget: the router's balance) whose every move, probes
-	///      included, is the fund's real pull (budgetedSend), so the fund's own checks run each time.
+	/// @dev Lets the insurance fund pull its share of a fee (pull pattern) and returns what it pulled
+	///      and what the router lost doing so. The pull's budget is the fee being routed (`budget`,
+	///      what this push delivered), never the router's balance: the treasury's earlier fees sit in
+	///      the same balance until withdrawTreasury, and a pull and its surcharge may only spend the
+	///      fee in hand, so no push can draw on them. A quote token that takes a surcharge from the
+	///      sender on top of the amount costs the router more than the fund pulls. The treasury's
+	///      share of this fee normally absorbs it; when the fund's share leaves too little for that
+	///      (a split close to 100%), the share is cut so that the pull and its surcharge fit the fee
+	///      (BudgetedTransfer.sendWithin), every move, probes included, being the fund's real pull
+	///      (budgetedSend), so the fund's own checks run each time. The treasury's part is the fee less
+	///      what the router lost.
 	///      What does not fit stays with the treasury only on proof that the whole share does not fit
-	///      the router's balance (see BudgetedTransfer); any other failure (a paused or blocked token, a
+	///      the fee (see BudgetedTransfer); any other failure (a paused or blocked token, a
 	///      per-transfer limit on a share the router could send, a fund refusing this router) reverts.
 	///      A share (or part) that the token delivers to the fund as nothing, e.g. dust under a fee
 	///      taken from the recipient, is refused by the fund ("IF: no tokens received"); that pull is
 	///      undone and the part stays with the treasury instead of reverting the fee's routing.
 	///      A share whose failure carries no proof reverts the routing even when it is dust: e.g. a flat
-	///      surcharge `s` reported with the token's own message and a router holding at most `s` (the
-	///      fund refuses zero pulls, so no move shows the surcharge). Such a fee stays booked in the
+	///      surcharge `s` reported with the token's own message and a fee of at most `s` (the fund
+	///      refuses zero pulls, so no move shows the surcharge). Such a fee stays booked in the
 	///      ClearingHouse, and ClearingHouse.sweepFees pushes each ledger on its own, so it cannot hold
 	///      back the sweep of the router's other ledger.
-	function _payFund(uint256 share) internal returns (uint256 pulled) {
-		if (share == 0) return 0;
-		IERC20 token = IERC20(quoteToken);
-		address fund = insuranceFund;
-		// The whole share first, directly: a pull that goes through cannot cost more than the router
-		// holds, the budget below. Any failure is handed, undone, to the budgeted transfer, which
-		// tries the whole again and classifies the failure.
-		token.forceApprove(fund, share);
-		try IInsuranceFund(fund).onFeeReceived(share) {
-			return share;
-		} catch {
-			token.forceApprove(fund, 0);
-		}
-		(pulled,) = BudgetedTransfer.sendWithin(token, fund, share, token.balanceOf(address(this)));
+	function _payFund(uint256 share, uint256 budget) internal returns (uint256 pulled, uint256 loss) {
+		if (share == 0) return (0, 0);
+		(pulled, loss) = BudgetedTransfer.sendWithin(IERC20(quoteToken), insuranceFund, share, budget);
 	}
 
 	/// @inheritdoc IBudgetedSender
