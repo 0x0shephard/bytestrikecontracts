@@ -199,8 +199,9 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
             notional,
             penalty,
             // The keeper's share and the protocol's in value, for the event only (_quoteValueX18 of
-            // the protocol's units).
-            penalty - _quoteValueX18(m.quoteToken, routeUnits),
+            // the protocol's units; a call whose running-total half rounds up to a whole unit can
+            // route a unit worth more than its own penalty, leaving the keeper nothing).
+            penalty > _quoteValueX18(m.quoteToken, routeUnits) ? penalty - _quoteValueX18(m.quoteToken, routeUnits) : 0,
             _quoteValueX18(m.quoteToken, routeUnits),
             shortfallStats[m.quoteToken].fromInsurance - insuranceBefore
         );
@@ -327,10 +328,13 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
             units = totalAfter - totalBefore;
             keeperUnits = units;
             if (feeRouter != address(0)) {
-                // Owed in token units only: every check that keeps it out of free collateral values
-                // the balance without them (_netOfOwed), and the episode end collects exactly these
-                // units.
-                routeUnits = units / 2;
+                // The protocol's half is taken of the episode's running total too (its units after
+                // less its units before), so the halves of an episode's calls sum to half its total
+                // (rounded down) however a keeper splits the liquidation: one-unit calls alternate
+                // between the keeper and the protocol instead of all going to the keeper. Owed in
+                // token units only: every check that keeps it out of free collateral values the
+                // balance without them (_netOfOwed), and the episode end collects exactly these units.
+                routeUnits = totalAfter / 2 - totalBefore / 2;
                 keeperUnits = units - routeUnits;
             }
         }

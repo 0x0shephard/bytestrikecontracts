@@ -503,6 +503,10 @@ Flow:
    settlement of that position's own market (closePosition or settleFunding on it).
    closePosition, settleFunding and liquidate on another market leave the position's episode
    open. A top-up that leaves it liquidatable keeps the episode open.
+   The halves are taken of the episode's running total in token units: each call's protocol half
+   is half the total after it less half the total before it (rounded down), so splitting a
+   liquidation into many small calls cannot move the protocol's half to the keeper (one-unit
+   calls alternate between them).
    A call that leaves size open collects only the keeper's half of its penalty; the protocol's
    half stays owed on the position until the episode ends, so the account's collateral first
    covers the loss of the later calls and the insurance fund never pays for loss that half would
