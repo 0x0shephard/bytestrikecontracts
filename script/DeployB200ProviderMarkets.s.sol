@@ -14,9 +14,11 @@ import {vAMM} from "../src/vAMM.sol";
 import {IClearingHouse} from "../src/Interfaces/IClearingHouse.sol";
 import {ICollateralVault} from "../src/Interfaces/ICollateralVault.sol";
 import {IMarketRegistry} from "../src/Interfaces/IMarketRegistry.sol";
+import {IVAMM} from "../src/Interfaces/IVAMM.sol";
 import {SeedLimits} from "./SeedLimits.sol";
 import {ChainGuard} from "./ChainGuard.sol";
 import {IndexWiring} from "./IndexWiring.sol";
+import {SafeOiCaps} from "./SafeOiCaps.sol";
 
 interface IMintableToken is IERC20 {
     function mint(address to, uint256 amount) external;
@@ -123,10 +125,7 @@ contract DeployB200ProviderMarkets is B200ProviderBase {
 
         IMarketRegistry.Market memory existing = MarketRegistry(REGISTRY).getMarket(marketId);
         if (existing.vamm == address(0)) {
-            require(
-                CuOracle(CU_ORACLE).maxPriceMoveBps() <= spec.liqPenaltyBps,
-                "CuOracle maxPriceMoveBps exceeds liqPenaltyBps"
-            );
+            SafeOiCaps.requireSafePriceStep(CuOracle(CU_ORACLE), spec.mmrBps, spec.liqPenaltyBps);
             if (!CuOracle(CU_ORACLE).supportedAssets(assetId)) {
                 CuOracle(CU_ORACLE).registerAsset(assetId);
             }
@@ -212,13 +211,19 @@ contract SeedB200ProviderMarkets is B200ProviderBase {
         vm.startBroadcast();
         _fundSeedWallet(seedLong);
         _fundSeedWallet(seedShort);
+        ClearingHouse ch = ClearingHouse(payable(CH));
         for (uint256 i = 0; i < specs.length; i++) {
             bytes32 marketId = keccak256(bytes(specs[i].name));
             bytes32 assetId = keccak256(bytes(specs[i].assetSymbol));
-            CuOracle(CU_ORACLE).updatePrices(assetId, specs[i].priceX18, _nonce(nonceBase, marketId, assetId));
-            console.log("Revealed:", specs[i].name);
-            if (MarketRegistry(REGISTRY).getMarket(marketId).vamm == address(0)) {
+            bytes32 nonce = _nonce(nonceBase, marketId, assetId);
+            IMarketRegistry.Market memory existing = MarketRegistry(REGISTRY).getMarket(marketId);
+            if (existing.vamm == address(0)) {
                 (address adapter, address vammProxy) = _parseB200Market(b200Json, i);
+                SafeOiCaps.requireSafePriceStep(CuOracle(CU_ORACLE), specs[i].mmrBps, specs[i].liqPenaltyBps);
+                if (SafeOiCaps.shouldReveal(CuOracle(CU_ORACLE), adapter, assetId, specs[i].priceX18, nonce)) {
+                    CuOracle(CU_ORACLE).updatePrices(assetId, specs[i].priceX18, nonce);
+                    console.log("Revealed:", specs[i].name);
+                }
                 IndexWiring.requireListable(adapter, REGISTRY);
                 MarketRegistry(REGISTRY).addMarket(IMarketRegistry.AddMarketConfig({
                     marketId: marketId,
@@ -232,10 +237,20 @@ contract SeedB200ProviderMarkets is B200ProviderBase {
                     insuranceFund: INSURANCE_FUND
                 }));
                 MarketRegistry(REGISTRY).pauseMarket(marketId, true);
-                ClearingHouse(payable(CH)).setRiskParams(
+                SafeOiCaps.configureSafeOiCaps(ch, marketId, IVAMM(vammProxy), specs[i].imrBps, specs[i].liqPenaltyBps);
+                ch.setRiskParams(
                     marketId, specs[i].imrBps, specs[i].mmrBps, specs[i].liqPenaltyBps, specs[i].penaltyCap, 0, 1e18
                 );
                 console.log("Listed after reveal:", specs[i].name);
+            } else {
+                (uint256 liveImr, uint256 liveMmr, uint256 livePen,,,) = ch.marketRiskParams(marketId);
+                require(liveMmr > 0, "SeedB200ProviderMarkets: live risk params unset");
+                SafeOiCaps.requireSafeIndexOracleStep(existing.oracle, liveMmr, livePen);
+                if (SafeOiCaps.shouldReveal(CuOracle(CU_ORACLE), existing.oracle, assetId, specs[i].priceX18, nonce)) {
+                    CuOracle(CU_ORACLE).updatePrices(assetId, specs[i].priceX18, nonce);
+                    console.log("Revealed:", specs[i].name);
+                }
+                SafeOiCaps.reconcileSafeOiCaps(ch, marketId, IVAMM(existing.vamm), liveImr, livePen);
             }
         }
         vm.stopBroadcast();

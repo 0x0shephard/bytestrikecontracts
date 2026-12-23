@@ -206,7 +206,9 @@ contract AcceptMultisigOwnership is CutoverBase {
                 // The old key owned the oracle until now and could have granted publishers
                 _revokePublishers(t.cuOracles[i], c.oraclePublisher, retiring);
                 _requirePublishers(t.cuOracles[i], c.oraclePublisher, retiring);
-                _requireAnchorPublisher(t.cuOracles[i], anchorPublisherOf(c));
+                address expectedAnchor = anchorPublisherOf(c);
+                _requireAnchorPublisher(t.cuOracles[i], expectedAnchor);
+                _confirmInheritedAnchorIfLive(t.cuOracles[i], expectedAnchor);
             }
             for (uint256 i = 0; i < t.oracles.length; i++) {
                 _acceptIfPending(c, t.oracles[i], c.oracleAdmin, "Index oracle");
@@ -327,5 +329,24 @@ contract AcceptMultisigOwnership is CutoverBase {
         }
         HandoverPin memory empty;
         return (false, empty);
+    }
+
+    /// @dev L-3: On CuOracles that track `anchorInherited`, confirm the verified `expectedAnchor` once
+    ///      the oracle admin's levers are live (no pending transfer and cooldown elapsed). Legacy
+    ///      CuOracles without `anchorInherited()` are skipped cleanly.
+    function _confirmInheritedAnchorIfLive(address cuOracle, address expectedAnchor) internal {
+        (bool okInh, bytes memory retInh) = cuOracle.staticcall(abi.encodeWithSignature("anchorInherited()"));
+        if (!okInh || retInh.length != 32 || !abi.decode(retInh, (bool))) return;
+        if (IOwnable2StepAccept(cuOracle).pendingOwner() != address(0)) return;
+        (bool okCd, bytes memory retCd) = cuOracle.staticcall(abi.encodeWithSignature("handoverCooldownUntil()"));
+        if (okCd && retCd.length == 32 && block.timestamp < abi.decode(retCd, (uint256))) return;
+        (bool okConfirm, bytes memory retConfirm) =
+            cuOracle.call(abi.encodeWithSignature("confirmAnchorPublisher(address)", expectedAnchor));
+        if (!okConfirm) {
+            assembly {
+                revert(add(retConfirm, 32), mload(retConfirm))
+            }
+        }
+        console.log("CuOracle inherited anchorPublisher confirmed:", cuOracle, expectedAnchor);
     }
 }

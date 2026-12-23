@@ -161,10 +161,17 @@ contract UpgradeClearingHouse is Script {
             if (!seen) {
                 quoteTokens[quoteCount++] = m.quoteToken;
                 uint256 wipeWord = uint256(vm.load(proxyAddr, keccak256(abi.encode(m.quoteToken, WIPEOUT_STATE_SLOT))));
-                require(
-                    uint128(wipeWord >> 128) <= uint128(type(int128).max),
-                    "wipeout hole exceeds int128.max: cannot reinterpret as signed int128"
-                );
+                uint128 rawHole = uint128(wipeWord >> 128);
+                if (rawHole > uint128(type(int128).max)) {
+                    // Already-signed implementations return 0 from wipeoutHole() for negative haircut credits;
+                    // legacy unsigned implementations return the raw value > int128.max.
+                    (bool okHole, bytes memory retHole) =
+                        proxyAddr.staticcall(abi.encodeWithSignature("wipeoutHole(address)", m.quoteToken));
+                    require(
+                        okHole && retHole.length == 32 && abi.decode(retHole, (uint256)) == 0,
+                        "wipeout hole exceeds int128.max: cannot reinterpret as signed int128"
+                    );
+                }
             }
             // 2. Every market reads an index the new vAMM can price, through a registry that pokes it.
             IndexWiring.requireWired(vamms[i], registry);

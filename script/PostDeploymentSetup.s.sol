@@ -9,7 +9,9 @@ import {MarketRegistry} from "../src/MarketRegistry.sol";
 import {vAMM} from "../src/vAMM.sol";
 import {ICollateralVault} from "../src/Interfaces/ICollateralVault.sol";
 import {IMarketRegistry} from "../src/Interfaces/IMarketRegistry.sol";
+import {IVAMM} from "../src/Interfaces/IVAMM.sol";
 import {IndexWiring} from "./IndexWiring.sol";
+import {SafeOiCaps} from "./SafeOiCaps.sol";
 
 /// @title PostDeploymentSetup
 /// @notice Configures ByteStrike protocol after initial deployment
@@ -127,9 +129,10 @@ contract PostDeploymentSetup is Script, DeployConfig {
                 FEE_ROUTER,
                 INSURANCE_FUND,
                 WETH,
-                USDC
+                USDC,
+                true
             );
-            console.log("ETH-PERP market added with risk params and liquidation price band");
+            console.log("ETH-PERP market added with safe OI caps, risk params, and liquidation price band");
         } else {
             console.log("\n  Skipping market creation - ClearingHouse or vAMM not set");
         }
@@ -157,8 +160,9 @@ contract PostDeploymentSetup is Script, DeployConfig {
         console.log("========================================\n");
     }
 
-    /// @dev Wires vAMM, lists ETH-PERP on `registry`, and sets valid risk params (1000/500/200 bps,
-    ///      $1,000 cap, 1e15 min position size) plus 300 bps liquidation price band (300 + 200 <= 500).
+    /// @dev Wires vAMM, lists ETH-PERP on `registry`, configures safe H-1 OI caps BEFORE setting
+    ///      risk params (1000/500/200 bps, $1,000 cap, 1e15 min position size) and 300 bps liquidation
+    ///      price band (300 + 200 <= 500). Preserves the 8-argument signature for tests.
     function _setupMarket(
         MarketRegistry registry,
         ClearingHouse ch,
@@ -168,6 +172,23 @@ contract PostDeploymentSetup is Script, DeployConfig {
         address insuranceFund,
         address weth,
         address usdc
+    ) internal {
+        _setupMarket(registry, ch, vammProxy, indexOracle, feeRouter, insuranceFund, weth, usdc, false);
+    }
+
+    /// @dev When `pauseIfNotReady` is true (used by `run()`), pauses the market immediately after
+    ///      `addMarket` and BEFORE `setRiskParams` (zero tradable gap, since `mmrBps == 0` reverts
+    ///      `RiskParamsNotSet`) whenever no liquidator is whitelisted or vAMM reserve floors are unset.
+    function _setupMarket(
+        MarketRegistry registry,
+        ClearingHouse ch,
+        address vammProxy,
+        address indexOracle,
+        address feeRouter,
+        address insuranceFund,
+        address weth,
+        address usdc,
+        bool pauseIfNotReady
     ) internal {
         if (vAMM(vammProxy).registry() == address(0)) {
             vAMM(vammProxy).setRegistry(address(registry));
@@ -186,6 +207,16 @@ contract PostDeploymentSetup is Script, DeployConfig {
             quoteToken: usdc,
             baseUnit: 1e18
         }));
+        if (
+            pauseIfNotReady
+                && (
+                    ch.whitelistedLiquidatorCount() == 0 || vAMM(vammProxy).minReserveBase() == 0
+                        || vAMM(vammProxy).minReserveQuote() == 0
+                )
+        ) {
+            registry.pauseMarket(marketId, true);
+        }
+        SafeOiCaps.configureSafeOiCaps(ch, marketId, IVAMM(vammProxy), 1000, 200);
         ch.setRiskParams(marketId, 1000, 500, 200, 1000e18, 0, 1e15);
         ch.setLiquidationPriceBand(marketId, 300);
     }

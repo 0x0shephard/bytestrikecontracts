@@ -8,6 +8,7 @@ import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 
 import {MockERC20} from "./MockERC20.sol";
 import {ChainGuard} from "./ChainGuard.sol";
+import {SafeOiCaps} from "./SafeOiCaps.sol";
 import {Oracle} from "../src/Oracle/Oracle.sol";
 import {CuOracle} from "../src/Oracle/CuOracle.sol";
 import {CuOracleAdapter} from "../src/Oracle/CuOracleAdapter.sol";
@@ -177,7 +178,7 @@ contract DeploySepoliaH100 is Script {
 
         // Commit-reveal oracle for the H100 index price.
         d.cuOracle = new CuOracle(d.deployer, CU_ORACLE_MIN_INTERVAL);
-        require(d.cuOracle.maxPriceMoveBps() <= LIQ_PENALTY_BPS, "CuOracle maxPriceMoveBps exceeds LIQ_PENALTY_BPS");
+        SafeOiCaps.requireSafePriceStep(d.cuOracle, MMR_BPS, LIQ_PENALTY_BPS);
         d.cuOracle.registerAsset(H100_ASSET_ID);
 
         // Adapter implements IOracle for vAMM consumption. L-01 fix: maxAge is
@@ -353,10 +354,12 @@ contract DeploySepoliaH100 is Script {
         console.log("============================================");
         console.log("Next steps:");
         console.log(" 1. Wait for at least 1 block (CuOracle minCommitRevealDelay).");
-        console.log(" 2. Run script/SeedAndUnpauseH100.s.sol with the SAME H100_NONCE:");
+        console.log(" 2. Whitelist a liquidator keeper (setWhitelistedLiquidator) BEFORE public SeedAndUnpauseH100");
+        console.log("    (or pass KEEP_ALLOWLIST_ENFORCED=true to seed privately, then whitelist a keeper and open trading).");
+        console.log(" 3. Run script/SeedAndUnpauseH100.s.sol with the SAME H100_NONCE:");
         console.log("    forge script script/SeedAndUnpauseH100.s.sol \\");
         console.log("      --rpc-url sepolia --account <keystore-name> --sender <deployer> --broadcast --legacy");
-        console.log(" 3. Whitelist a liquidator keeper or run MultisigKeyCutover.");
+        console.log(" 4. Hand ownership/admin authority to the multisigs (MultisigKeyCutover).");
         console.log("============================================");
         nonce; // keep parameter used without logging pre-reveal secret
     }

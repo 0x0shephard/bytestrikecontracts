@@ -119,6 +119,10 @@ contract VerifyProtocolKeyState is CutoverBase {
         for (uint256 i = 0; i < t.cuOracles.length; i++) {
             _requirePublishersRetired(t.cuOracles[i], c.oraclePublisher, c.oldAdmin, retiring);
             _requireAnchorPublisher(t.cuOracles[i], anchorPublisherOf(c));
+            (bool okInh, bytes memory retInh) = t.cuOracles[i].staticcall(abi.encodeWithSignature("anchorInherited()"));
+            if (okInh && retInh.length == 32) {
+                require(!abi.decode(retInh, (bool)), "CuOracle: inherited anchor publisher not confirmed");
+            }
         }
         if (t.oracles.length != 0) _requireNonZero(c.oraclePublisher, "ORACLE_PUBLISHER");
         _requireIndexPublishers(t, c.oraclePublisher);

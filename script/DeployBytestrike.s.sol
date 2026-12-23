@@ -190,8 +190,8 @@ contract DeployBytestrike is Script, DeployConfig {
         console.log("  Pause Guardian:   ", config.pauseGuardian);
         console.log("\n IMPORTANT POST-DEPLOYMENT STEPS:");
         console.log("1. Register collateral tokens in CollateralVault");
-        console.log("2. Add markets to MarketRegistry (addMarket), then set risk params and liquidation price band on ClearingHouse");
-        console.log("3. WARNING: No liquidator is whitelisted yet; call setWhitelistedLiquidator or run MultisigKeyCutover");
+        console.log("2. Add markets to MarketRegistry (addMarket), set safe OI caps (SafeOiCaps) and vAMM reserve floors, then set risk params and liquidation price band on ClearingHouse");
+        console.log("3. WARNING: No liquidator is whitelisted yet; call setWhitelistedLiquidator before public trading (or run MultisigKeyCutover)");
         console.log("4. Hand admin authority to the multisigs (MultisigKeyCutover)");
         console.log("========================================\n");
 

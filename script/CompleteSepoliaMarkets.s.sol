@@ -14,9 +14,11 @@ import {vAMM} from "../src/vAMM.sol";
 import {IClearingHouse} from "../src/Interfaces/IClearingHouse.sol";
 import {ICollateralVault} from "../src/Interfaces/ICollateralVault.sol";
 import {IMarketRegistry} from "../src/Interfaces/IMarketRegistry.sol";
+import {IVAMM} from "../src/Interfaces/IVAMM.sol";
 import {SeedLimits} from "./SeedLimits.sol";
 import {ChainGuard} from "./ChainGuard.sol";
 import {IndexWiring} from "./IndexWiring.sol";
+import {SafeOiCaps} from "./SafeOiCaps.sol";
 
 interface IMintableERC20 is IERC20 {
     function mint(address to, uint256 amount) external;
@@ -131,10 +133,7 @@ contract CompleteSepoliaMarkets is Script {
                 MarketRegistry(REGISTRY).pauseMarket(marketId, true);
             }
         } else {
-            require(
-                CuOracle(CU_ORACLE).maxPriceMoveBps() <= spec.liqPenaltyBps,
-                "CuOracle maxPriceMoveBps exceeds liqPenaltyBps"
-            );
+            SafeOiCaps.requireSafePriceStep(CuOracle(CU_ORACLE), spec.mmrBps, spec.liqPenaltyBps);
             _registerAssetIfNeeded(assetId);
             adapter = address(new CuOracleAdapter(CU_ORACLE, assetId, CU_ORACLE_MAX_AGE));
             vammProxy = _deployVamm(adapter, spec.priceX18);
@@ -242,30 +241,56 @@ contract CompleteSepoliaMarketsSeed is Script {
         require(nonceBase != bytes32(0), "NONCE_BASE=0");
 
         SeedSpec[] memory specs = _buildSpecs();
+        ClearingHouse ch = ClearingHouse(payable(CH));
+        address seedLong = vm.addr(seedLongPk);
+        address seedShort = vm.addr(seedShortPk);
 
         ChainGuard.requireChain(ChainGuard.SEPOLIA);
         vm.startBroadcast();
-        CuOracle(CU_ORACLE).updatePrices(H100_ASSET_ID, H100_PRICE_X18, _h100Nonce(nonceBase));
+        address h100Adapter = MarketRegistry(REGISTRY).getMarket(keccak256("H100-PERP")).oracle;
+        if (SafeOiCaps.shouldReveal(CuOracle(CU_ORACLE), h100Adapter, H100_ASSET_ID, H100_PRICE_X18, _h100Nonce(nonceBase))) {
+            CuOracle(CU_ORACLE).updatePrices(H100_ASSET_ID, H100_PRICE_X18, _h100Nonce(nonceBase));
+        }
         for (uint256 i = 0; i < specs.length; i++) {
             _revealOne(specs[i], nonceBase);
         }
         for (uint256 i = 0; i < specs.length; i++) {
-            _listIfUnlisted(specs[i]);
+            _listOrReconcile(specs[i]);
         }
         vm.stopBroadcast();
-        console.log("Prices revealed.");
+        console.log("Prices revealed and markets listed/reconciled.");
 
-        ChainGuard.requireChain(ChainGuard.SEPOLIA);
-        vm.startBroadcast(seedLongPk);
-        IERC20(USDC).approve(VAULT, DEPOSIT_USDC);
-        ClearingHouse(payable(CH)).deposit(USDC, DEPOSIT_USDC);
-        vm.stopBroadcast();
+        bool anyLongPending;
+        bool anyShortPending;
+        for (uint256 i = 0; i < specs.length; i++) {
+            bytes32 marketId = keccak256(bytes(specs[i].name));
+            if (ch.getPosition(seedLong, marketId).size == 0) anyLongPending = true;
+            if (ch.getPosition(seedShort, marketId).size == 0) anyShortPending = true;
+        }
 
-        ChainGuard.requireChain(ChainGuard.SEPOLIA);
-        vm.startBroadcast(seedShortPk);
-        IERC20(USDC).approve(VAULT, DEPOSIT_USDC);
-        ClearingHouse(payable(CH)).deposit(USDC, DEPOSIT_USDC);
-        vm.stopBroadcast();
+        if (anyLongPending) {
+            uint256 longBal = ICollateralVault(VAULT).balanceOf(seedLong, USDC);
+            if (longBal < DEPOSIT_USDC) {
+                uint256 delta = DEPOSIT_USDC - longBal;
+                ChainGuard.requireChain(ChainGuard.SEPOLIA);
+                vm.startBroadcast(seedLongPk);
+                IERC20(USDC).approve(VAULT, delta);
+                ch.deposit(USDC, delta);
+                vm.stopBroadcast();
+            }
+        }
+
+        if (anyShortPending) {
+            uint256 shortBal = ICollateralVault(VAULT).balanceOf(seedShort, USDC);
+            if (shortBal < DEPOSIT_USDC) {
+                uint256 delta = DEPOSIT_USDC - shortBal;
+                ChainGuard.requireChain(ChainGuard.SEPOLIA);
+                vm.startBroadcast(seedShortPk);
+                IERC20(USDC).approve(VAULT, delta);
+                ch.deposit(USDC, delta);
+                vm.stopBroadcast();
+            }
+        }
 
         for (uint256 i = 0; i < specs.length; i++) {
             _seedOne(specs[i], seedLongPk, seedShortPk);
@@ -277,16 +302,33 @@ contract CompleteSepoliaMarketsSeed is Script {
     function _revealOne(SeedSpec memory spec, bytes32 nonceBase) internal {
         bytes32 marketId = keccak256(bytes(spec.name));
         bytes32 assetId = keccak256(bytes(spec.assetSymbol));
-        CuOracle(CU_ORACLE).updatePrices(assetId, spec.priceX18, _nonce(nonceBase, marketId, assetId));
+        bytes32 nonce = _nonce(nonceBase, marketId, assetId);
+        address adapter = MarketRegistry(REGISTRY).getMarket(marketId).oracle;
+        if (adapter == address(0)) {
+            string memory pendingJson = vm.readFile(PENDING_PATH);
+            adapter = vm.parseJsonAddress(pendingJson, string.concat("$['", spec.name, "_adapter']"));
+        }
+        if (SafeOiCaps.shouldReveal(CuOracle(CU_ORACLE), adapter, assetId, spec.priceX18, nonce)) {
+            CuOracle(CU_ORACLE).updatePrices(assetId, spec.priceX18, nonce);
+        }
     }
 
-    function _listIfUnlisted(SeedSpec memory spec) internal {
+    function _listOrReconcile(SeedSpec memory spec) internal {
         bytes32 marketId = keccak256(bytes(spec.name));
-        if (MarketRegistry(REGISTRY).getMarket(marketId).vamm != address(0)) return;
+        ClearingHouse ch = ClearingHouse(payable(CH));
+        IMarketRegistry.Market memory existing = MarketRegistry(REGISTRY).getMarket(marketId);
+        if (existing.vamm != address(0)) {
+            (uint256 liveImr, uint256 liveMmr, uint256 livePen,,,) = ch.marketRiskParams(marketId);
+            require(liveMmr > 0, "CompleteSepoliaMarketsSeed: live risk params unset");
+            SafeOiCaps.requireSafeIndexOracleStep(existing.oracle, liveMmr, livePen);
+            SafeOiCaps.reconcileSafeOiCaps(ch, marketId, IVAMM(existing.vamm), liveImr, livePen);
+            return;
+        }
         string memory pendingJson = vm.readFile(PENDING_PATH);
         address adapter = vm.parseJsonAddress(pendingJson, string.concat("$['", spec.name, "_adapter']"));
         address vammProxy = vm.parseJsonAddress(pendingJson, string.concat("$['", spec.name, "_vamm']"));
         require(adapter.code.length != 0 && vammProxy.code.length != 0, "pending market contract has no code");
+        SafeOiCaps.requireSafePriceStep(CuOracle(CU_ORACLE), spec.mmrBps, spec.liqPenaltyBps);
         IndexWiring.requireListable(adapter, REGISTRY);
         MarketRegistry(REGISTRY).addMarket(IMarketRegistry.AddMarketConfig({
             marketId: marketId,
@@ -300,7 +342,8 @@ contract CompleteSepoliaMarketsSeed is Script {
             insuranceFund: INSURANCE_FUND
         }));
         MarketRegistry(REGISTRY).pauseMarket(marketId, true);
-        ClearingHouse(payable(CH)).setRiskParams(
+        SafeOiCaps.configureSafeOiCaps(ch, marketId, IVAMM(vammProxy), spec.imrBps, spec.liqPenaltyBps);
+        ch.setRiskParams(
             marketId,
             spec.imrBps,
             spec.mmrBps,
@@ -315,25 +358,34 @@ contract CompleteSepoliaMarketsSeed is Script {
     function _seedOne(SeedSpec memory spec, uint256 seedLongPk, uint256 seedShortPk) internal {
         bytes32 marketId = keccak256(bytes(spec.name));
         address seedVamm = SeedLimits.vammOf(REGISTRY, marketId);
+        ClearingHouse ch = ClearingHouse(payable(CH));
+        address seedLong = vm.addr(seedLongPk);
+        address seedShort = vm.addr(seedShortPk);
 
-        ChainGuard.requireChain(ChainGuard.SEPOLIA);
-        vm.startBroadcast();
-        MarketRegistry(REGISTRY).pauseMarket(marketId, false);
-        vm.stopBroadcast();
+        if (!MarketRegistry(REGISTRY).isActive(marketId)) {
+            ChainGuard.requireChain(ChainGuard.SEPOLIA);
+            vm.startBroadcast();
+            MarketRegistry(REGISTRY).pauseMarket(marketId, false);
+            vm.stopBroadcast();
+        }
 
-        ChainGuard.requireChain(ChainGuard.SEPOLIA);
-        vm.startBroadcast(seedLongPk);
-        ClearingHouse(payable(CH)).openPosition(marketId, true, SEED_SIZE, SeedLimits.longMaxQuoteIn(seedVamm, SEED_SIZE, SeedLimits.feeBpsOf(REGISTRY, marketId)), SeedLimits.deadline());
-        ClearingHouse(payable(CH)).addMargin(marketId, SEED_MARGIN_X18);
-        vm.stopBroadcast();
+        if (ch.getPosition(seedLong, marketId).size == 0) {
+            ChainGuard.requireChain(ChainGuard.SEPOLIA);
+            vm.startBroadcast(seedLongPk);
+            ch.openPosition(marketId, true, SEED_SIZE, SeedLimits.longMaxQuoteIn(seedVamm, SEED_SIZE, SeedLimits.feeBpsOf(REGISTRY, marketId)), SeedLimits.deadline());
+            ch.addMargin(marketId, SEED_MARGIN_X18);
+            vm.stopBroadcast();
+        }
 
-        ChainGuard.requireChain(ChainGuard.SEPOLIA);
-        vm.startBroadcast(seedShortPk);
-        ClearingHouse(payable(CH)).openPosition(marketId, false, SEED_SIZE, SeedLimits.shortMinQuoteOut(seedVamm, SEED_SIZE, SeedLimits.feeBpsOf(REGISTRY, marketId)), SeedLimits.deadline());
-        ClearingHouse(payable(CH)).addMargin(marketId, SEED_MARGIN_X18);
-        vm.stopBroadcast();
+        if (ch.getPosition(seedShort, marketId).size == 0) {
+            ChainGuard.requireChain(ChainGuard.SEPOLIA);
+            vm.startBroadcast(seedShortPk);
+            ch.openPosition(marketId, false, SEED_SIZE, SeedLimits.shortMinQuoteOut(seedVamm, SEED_SIZE, SeedLimits.feeBpsOf(REGISTRY, marketId)), SeedLimits.deadline());
+            ch.addMargin(marketId, SEED_MARGIN_X18);
+            vm.stopBroadcast();
+        }
 
-        console.log("Seeded:", spec.name);
+        console.log("Seeded/skipped:", spec.name);
     }
 
     function _nonce(bytes32 nonceBase, bytes32 marketId, bytes32 assetId) internal pure returns (bytes32) {
@@ -503,11 +555,18 @@ abstract contract SepoliaSeedBase is Script {
 
     function _revealAll(bytes32 nonceBase) internal {
         SeedSpec[] memory specs = _buildSpecs();
-        CuOracle(CU_ORACLE).updatePrices(H100_ASSET_ID, H100_PRICE_X18, _h100Nonce(nonceBase));
+        address h100Adapter = MarketRegistry(REGISTRY).getMarket(keccak256("H100-PERP")).oracle;
+        if (SafeOiCaps.shouldReveal(CuOracle(CU_ORACLE), h100Adapter, H100_ASSET_ID, H100_PRICE_X18, _h100Nonce(nonceBase))) {
+            CuOracle(CU_ORACLE).updatePrices(H100_ASSET_ID, H100_PRICE_X18, _h100Nonce(nonceBase));
+        }
         for (uint256 i = 0; i < specs.length; i++) {
             bytes32 marketId = keccak256(bytes(specs[i].name));
             bytes32 assetId = keccak256(bytes(specs[i].assetSymbol));
-            CuOracle(CU_ORACLE).updatePrices(assetId, specs[i].priceX18, _nonce(nonceBase, marketId, assetId));
+            bytes32 nonce = _nonce(nonceBase, marketId, assetId);
+            address adapter = MarketRegistry(REGISTRY).getMarket(marketId).oracle;
+            if (SafeOiCaps.shouldReveal(CuOracle(CU_ORACLE), adapter, assetId, specs[i].priceX18, nonce)) {
+                CuOracle(CU_ORACLE).updatePrices(assetId, specs[i].priceX18, nonce);
+            }
         }
     }
 
@@ -537,12 +596,20 @@ abstract contract SepoliaSeedBase is Script {
 
     function _seedOne(SeedSpec memory spec, uint256 seedLongPk, uint256 seedShortPk) internal {
         bytes32 marketId = keccak256(bytes(spec.name));
-        address seedVamm = SeedLimits.vammOf(REGISTRY, marketId);
+        IMarketRegistry.Market memory market = MarketRegistry(REGISTRY).getMarket(marketId);
+        require(market.vamm != address(0), "missing market");
+        address seedVamm = market.vamm;
         address seedLong = vm.addr(seedLongPk);
         address seedShort = vm.addr(seedShortPk);
+        ClearingHouse ch = ClearingHouse(payable(CH));
+
+        (uint256 liveImr, uint256 liveMmr, uint256 livePen,,,) = ch.marketRiskParams(marketId);
+        require(liveMmr > 0, "SepoliaSeedBase: live risk params unset");
+        SafeOiCaps.requireSafeIndexOracleStep(market.oracle, liveMmr, livePen);
 
         ChainGuard.requireChain(ChainGuard.SEPOLIA);
         vm.startBroadcast();
+        SafeOiCaps.reconcileSafeOiCaps(ch, marketId, IVAMM(seedVamm), liveImr, livePen);
         if (!MarketRegistry(REGISTRY).isActive(marketId)) {
             MarketRegistry(REGISTRY).pauseMarket(marketId, false);
         }
@@ -617,9 +684,21 @@ contract SeedSepoliaMarketFreshByIndex is SepoliaSeedBase {
         bytes32 marketId = keccak256(bytes(spec.name));
         IMarketRegistry.Market memory market = MarketRegistry(REGISTRY).getMarket(marketId);
         require(market.vamm != address(0), "missing market");
+        ClearingHouse ch = ClearingHouse(payable(CH));
+        (uint256 liveImr, uint256 liveMmr, uint256 livePen,,,) = ch.marketRiskParams(marketId);
+        require(liveMmr > 0, "SeedSepoliaMarketFreshByIndex: live risk params unset");
+        SafeOiCaps.requireSafeIndexOracleStep(market.oracle, liveMmr, livePen);
 
-        if (vAMM(market.vamm).totalLongOI() >= SEED_SIZE && vAMM(market.vamm).totalShortOI() >= SEED_SIZE) {
-            console.log("Already seeded:", spec.name);
+        bool alreadySeeded = vAMM(market.vamm).totalLongOI() >= SEED_SIZE && vAMM(market.vamm).totalShortOI() >= SEED_SIZE;
+        if (alreadySeeded) {
+            ChainGuard.requireChain(ChainGuard.SEPOLIA);
+            vm.startBroadcast();
+            SafeOiCaps.reconcileSafeOiCaps(ch, marketId, IVAMM(market.vamm), liveImr, livePen);
+            if (!MarketRegistry(REGISTRY).isActive(marketId)) {
+                MarketRegistry(REGISTRY).pauseMarket(marketId, false);
+            }
+            vm.stopBroadcast();
+            console.log("Already seeded (reconciled/unpaused):", spec.name);
             return;
         }
 
@@ -630,6 +709,7 @@ contract SeedSepoliaMarketFreshByIndex is SepoliaSeedBase {
 
         ChainGuard.requireChain(ChainGuard.SEPOLIA);
         vm.startBroadcast();
+        SafeOiCaps.reconcileSafeOiCaps(ch, marketId, IVAMM(market.vamm), liveImr, livePen);
         _fundFreshWallet(freshLong);
         _fundFreshWallet(freshShort);
         if (!MarketRegistry(REGISTRY).isActive(marketId)) {
@@ -750,6 +830,7 @@ contract CommitRemainingSepoliaPrices is Script {
 
 contract RevealRemainingSepoliaPrices is Script {
     address constant CU_ORACLE = 0x97f557594bA32e51c0eA215B1886111F24E957af;
+    address constant REGISTRY = 0x236b75D39203506ee3180Ef2E1c7460a188C43c6;
 
     struct SeedSpec {
         string name;
@@ -767,7 +848,11 @@ contract RevealRemainingSepoliaPrices is Script {
         for (uint256 i = 0; i < specs.length; i++) {
             bytes32 marketId = keccak256(bytes(specs[i].name));
             bytes32 assetId = keccak256(bytes(specs[i].assetSymbol));
-            CuOracle(CU_ORACLE).updatePrices(assetId, specs[i].priceX18, _nonce(nonceBase, marketId, assetId));
+            bytes32 nonce = _nonce(nonceBase, marketId, assetId);
+            address adapter = MarketRegistry(REGISTRY).getMarket(marketId).oracle;
+            if (SafeOiCaps.shouldReveal(CuOracle(CU_ORACLE), adapter, assetId, specs[i].priceX18, nonce)) {
+                CuOracle(CU_ORACLE).updatePrices(assetId, specs[i].priceX18, nonce);
+            }
         }
         vm.stopBroadcast();
     }

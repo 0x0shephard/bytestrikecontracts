@@ -7,17 +7,22 @@ import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {CuOracle} from "../src/Oracle/CuOracle.sol";
 import {ClearingHouse} from "../src/ClearingHouse.sol";
 import {MarketRegistry} from "../src/MarketRegistry.sol";
+import {vAMM} from "../src/vAMM.sol";
 import {IClearingHouse} from "../src/Interfaces/IClearingHouse.sol";
+import {ICollateralVault} from "../src/Interfaces/ICollateralVault.sol";
 import {IMarketRegistry} from "../src/Interfaces/IMarketRegistry.sol";
-import {IOracle} from "../src/Interfaces/IOracle.sol";
+import {IVAMM} from "../src/Interfaces/IVAMM.sol";
+import {IIndexSource} from "../src/Interfaces/IOracle.sol";
 import {IndexWiring} from "./IndexWiring.sol";
+import {SafeOiCaps} from "./SafeOiCaps.sol";
 import {SeedLimits} from "./SeedLimits.sol";
 import {ChainGuard} from "./ChainGuard.sol";
 
 /// @title SeedAndUnpauseH100
 /// @notice Phase 5 of the Sepolia H100-PERP rollout: reveal the CuOracle price,
-///         open paired seed long/short to satisfy audit M-12, then unpause the
-///         market for public trading.
+///         configure H-1 safe OI caps and vAMM reserve floors, open paired seed
+///         long/short to satisfy audit M-12, then unpause/open the market for
+///         public trading once launch-readiness checks pass.
 ///
 /// @dev MUST be run AT LEAST ONE BLOCK after DeploySepoliaH100 because
 ///      CuOracle::updatePrices requires `block.timestamp >= commitTime + 1s`.
@@ -30,7 +35,7 @@ import {ChainGuard} from "./ChainGuard.sol";
 ///      refuses to run unless `KEEP_ALLOWLIST_ENFORCED=true` (R5-S-1), preventing accidental disabling
 ///      of a pre-existing allowlist covering all markets. Note: if a prior run failed after Step 0
 ///      (which enables the allowlist) and must be rerun with `KEEP_ALLOWLIST_ENFORCED=true`, call
-///      `ch.setAllowlistEnforced(false)` manually afterwards if public trading is intended.
+///      `ch.setAllowlistEnforced(false)` manually afterwards once launch readiness holds.
 ///
 /// @dev Sepolia only (ChainGuard): it acts on the addresses in deployments/sepolia.json.
 /// @dev Sign as the deployer (oracle owner, ClearingHouse owner; unpauses market) via `--account <keystore-name>`.
@@ -57,38 +62,39 @@ contract SeedAndUnpauseH100 is Script {
     uint256 constant SEED_DEPOSIT_USDC = 1_000e6;       // $1,000 (USDC has 6 decimals)
     uint256 constant SEED_MARGIN_X18   = 200e18;        // $200 — well above 10% IMR of $42
 
-    // amountLimit semantics (per ClearingHouse.openPosition docs):
-    //   long  -> max quote tokens to SPEND   in WAD (1e18 units)
-    //   short -> min quote tokens to RECEIVE in WAD
-    // Both come from SeedLimits: SEED_SLIPPAGE_BPS from the fill expected at the reserves right
-    // before each seed trade.
+    struct RunCtx {
+        address cuOracle;
+        address h100Adapter;
+        address registryAddr;
+        address chAddr;
+        address vault;
+        address usdc;
+        address feeRouter;
+        address insuranceFund;
+        address targetVamm;
+        address liveAdapter;
+        address liveCu;
+        uint256 minPosSize;
+        uint256 effImrBps;
+        uint256 effMmrBps;
+        uint256 effPenBps;
+        bool alreadyListed;
+        bool keepAllowlist;
+    }
 
     function run() external {
-        // The addresses below come from the committed Sepolia deployment record: refuse any other chain
         ChainGuard.requireChain(ChainGuard.SEPOLIA);
         uint256 seedLongPk  = vm.envUint("SEED_LONG_PK");
         uint256 seedShortPk = vm.envUint("SEED_SHORT_PK");
         bytes32 nonce       = vm.envBytes32("H100_NONCE");
 
-        // Read deployment artifacts written by DeploySepoliaH100.
-        string memory j = vm.readFile("./deployments/sepolia.json");
-        address cuOracle      = vm.parseJsonAddress(j, ".cuOracle");
-        address h100Adapter   = vm.parseJsonAddress(j, ".h100Adapter");
-        address registryAddr  = vm.parseJsonAddress(j, ".registry");
-        address chAddr        = vm.parseJsonAddress(j, ".clearingHouse");
-        address vault         = vm.parseJsonAddress(j, ".vault");
-        address usdc          = vm.parseJsonAddress(j, ".usdc");
-        address feeRouter     = vm.parseJsonAddress(j, ".feeRouter");
-        address insuranceFund = vm.parseJsonAddress(j, ".insuranceFund");
-        address vammAddr      = vm.parseJsonAddress(j, ".vamm");
-        uint256 minPosSize    = vm.envOr("MIN_POSITION_SIZE", uint256(1e18)); // I-10: nonzero default below SEED_SIZE
-        require(minPosSize > 0 && minPosSize <= SEED_SIZE, "bad MIN_POSITION_SIZE");
-
         address deployer  = msg.sender;
         address seedLong  = vm.addr(seedLongPk);
         address seedShort = vm.addr(seedShortPk);
-
         require(seedLong != seedShort, "seed wallets must differ");
+
+        RunCtx memory ctx = _loadAndPreflight(deployer);
+        ClearingHouse ch = ClearingHouse(payable(ctx.chAddr));
 
         console.log("============================================");
         console.log(" Phase 5: reveal + list + seed + unpause");
@@ -97,10 +103,6 @@ contract SeedAndUnpauseH100 is Script {
         console.log("Seed long:  ", seedLong);
         console.log("Seed short: ", seedShort);
         console.log("");
-
-        ClearingHouse ch = ClearingHouse(payable(chAddr));
-        bool keepAllowlist = vm.envOr("KEEP_ALLOWLIST_ENFORCED", false);
-        _requireAllowlistGuard(ch.allowlistEnforced(), keepAllowlist);
 
         // ── Step 0: only the seed wallets may deposit or open until both seeds land ──
         ChainGuard.requireChain(ChainGuard.SEPOLIA);
@@ -113,25 +115,26 @@ contract SeedAndUnpauseH100 is Script {
         vm.stopBroadcast();
         console.log("Step 0: trader allowlist enforced with the seed wallets listed");
 
-        // ── Step 1: deployer reveals oracle price (skipped on rerun only if adapter already returns a fresh target price), then lists market & sets risk params (L-14) ──
+        // ── Step 1: reveal price against resolved live oracle, list if unlisted, reconcile H-1 caps & floors, unpause under allowlist ──
         ChainGuard.requireChain(ChainGuard.SEPOLIA);
         vm.startBroadcast();
-        if (!_alreadyFreshAtTarget(h100Adapter)) {
-            CuOracle(cuOracle).updatePrices(H100_ASSET_ID, INITIAL_PRICE_X18, nonce);
+        if (SafeOiCaps.shouldReveal(CuOracle(ctx.liveCu), ctx.liveAdapter, H100_ASSET_ID, INITIAL_PRICE_X18, nonce)) {
+            CuOracle(ctx.liveCu).updatePrices(H100_ASSET_ID, INITIAL_PRICE_X18, nonce);
         }
-        if (MarketRegistry(registryAddr).getMarket(H100_PERP).vamm == address(0)) {
-            IndexWiring.requireListable(h100Adapter, registryAddr);
-            MarketRegistry(registryAddr).addMarket(IMarketRegistry.AddMarketConfig({
+        if (!ctx.alreadyListed) {
+            IndexWiring.requireListable(ctx.liveAdapter, ctx.registryAddr);
+            MarketRegistry(ctx.registryAddr).addMarket(IMarketRegistry.AddMarketConfig({
                 marketId:      H100_PERP,
-                vamm:          vammAddr,
-                oracle:        h100Adapter,
+                vamm:          ctx.targetVamm,
+                oracle:        ctx.liveAdapter,
                 baseAsset:     H100_DUMMY_BASE,
-                quoteToken:    usdc,
+                quoteToken:    ctx.usdc,
                 baseUnit:      1e18,
                 feeBps:        FEE_BPS,
-                feeRouter:     feeRouter,
-                insuranceFund: insuranceFund
+                feeRouter:     ctx.feeRouter,
+                insuranceFund: ctx.insuranceFund
             }));
+            SafeOiCaps.configureSafeOiCaps(ch, H100_PERP, IVAMM(ctx.targetVamm), IMR_BPS, LIQ_PENALTY_BPS);
             ch.setRiskParams(
                 H100_PERP,
                 IMR_BPS,
@@ -139,59 +142,52 @@ contract SeedAndUnpauseH100 is Script {
                 LIQ_PENALTY_BPS,
                 LIQ_PENALTY_CAP,
                 0,
-                minPosSize
+                ctx.minPosSize
             );
             ch.setLiquidationPriceBand(H100_PERP, LIQ_PRICE_BAND_BPS);
+        } else {
+            SafeOiCaps.reconcileSafeOiCaps(ch, H100_PERP, IVAMM(ctx.targetVamm), ctx.effImrBps, ctx.effPenBps);
+        }
+        if (
+            (vAMM(ctx.targetVamm).minReserveBase() == 0 || vAMM(ctx.targetVamm).minReserveQuote() == 0)
+                && vAMM(ctx.targetVamm).owner() == deployer
+        ) {
+            (uint256 baseRes, uint256 quoteRes) = vAMM(ctx.targetVamm).getReserves();
+            // 25% of reserves <= vAMM.MAX_FLOOR_BPS (5_000 = 50%)
+            vAMM(ctx.targetVamm).setMinReserves(baseRes / 4, quoteRes / 4);
+        }
+        // Unpause paused reruns while the seed allowlist is enforced so Steps 2-3 can execute.
+        if (MarketRegistry(ctx.registryAddr).isPaused(H100_PERP)) {
+            MarketRegistry(ctx.registryAddr).pauseMarket(H100_PERP, false);
         }
         vm.stopBroadcast();
-        address vamm = SeedLimits.vammOf(registryAddr, H100_PERP);
-        console.log("Step 1: oracle price revealed at $4.22 and H100-PERP listed with risk params");
+        console.log("Step 1: oracle price ready, H100-PERP listed with safe OI caps & reserve floors");
 
-        // ── Step 2: seed long opens long ──────────────────────────────────────
+        // ── Step 2: idempotent seed long (reconciles deposit, open, and margin independently) ──
+        _seedSide(ctx, seedLongPk, seedLong, true);
+
+        // ── Step 3: idempotent seed short (reconciles deposit, open, and margin independently) ──
+        _seedSide(ctx, seedShortPk, seedShort, false);
+
+        // ── Step 4: verify launch readiness and release public access unless KEEP_ALLOWLIST_ENFORCED ──
         ChainGuard.requireChain(ChainGuard.SEPOLIA);
-        vm.startBroadcast(seedLongPk);
-        IERC20(usdc).approve(vault, SEED_DEPOSIT_USDC);
-        ClearingHouse(payable(chAddr)).deposit(usdc, SEED_DEPOSIT_USDC);
-        ClearingHouse(payable(chAddr)).openPosition(H100_PERP, true, SEED_SIZE, SeedLimits.longMaxQuoteIn(vamm, SEED_SIZE, SeedLimits.feeBpsOf(registryAddr, H100_PERP)), SeedLimits.deadline());
-        ClearingHouse(payable(chAddr)).addMargin(H100_PERP, SEED_MARGIN_X18);
-        vm.stopBroadcast();
-
-        IClearingHouse.PositionView memory longPos =
-            ClearingHouse(payable(chAddr)).getPosition(seedLong, H100_PERP);
-        console.log("Step 2: seed long opened");
-        console.log("  size: ");
-        console.logInt(longPos.size);
-        console.log("  entry price: ", longPos.entryPriceX18);
-
-        // ── Step 3: seed short opens short ────────────────────────────────────
-        ChainGuard.requireChain(ChainGuard.SEPOLIA);
-        vm.startBroadcast(seedShortPk);
-        IERC20(usdc).approve(vault, SEED_DEPOSIT_USDC);
-        ClearingHouse(payable(chAddr)).deposit(usdc, SEED_DEPOSIT_USDC);
-        ClearingHouse(payable(chAddr)).openPosition(H100_PERP, false, SEED_SIZE, SeedLimits.shortMinQuoteOut(vamm, SEED_SIZE, SeedLimits.feeBpsOf(registryAddr, H100_PERP)), SeedLimits.deadline());
-        ClearingHouse(payable(chAddr)).addMargin(H100_PERP, SEED_MARGIN_X18);
-        vm.stopBroadcast();
-
-        IClearingHouse.PositionView memory shortPos =
-            ClearingHouse(payable(chAddr)).getPosition(seedShort, H100_PERP);
-        console.log("Step 3: seed short opened");
-        console.log("  size: ");
-        console.logInt(shortPos.size);
-        console.log("  entry price: ", shortPos.entryPriceX18);
-
-        // ── Step 4: deployer opens the market to everyone ─────────────────────
-        ChainGuard.requireChain(ChainGuard.SEPOLIA);
+        if (!ctx.keepAllowlist) {
+            SafeOiCaps.requireLaunchReady(
+                ch, H100_PERP, IVAMM(ctx.targetVamm), ctx.effImrBps, ctx.effMmrBps, ctx.effPenBps
+            );
+            SafeOiCaps.requireSafePriceStep(CuOracle(ctx.liveCu), ctx.effMmrBps, ctx.effPenBps);
+        }
         vm.startBroadcast();
-        if (MarketRegistry(registryAddr).isPaused(H100_PERP)) {
-            MarketRegistry(registryAddr).pauseMarket(H100_PERP, false);
+        if (MarketRegistry(ctx.registryAddr).isPaused(H100_PERP)) {
+            MarketRegistry(ctx.registryAddr).pauseMarket(H100_PERP, false);
         }
-        if (!keepAllowlist && ch.allowlistEnforced()) ch.setAllowlistEnforced(false);
+        if (!ctx.keepAllowlist && ch.allowlistEnforced()) ch.setAllowlistEnforced(false);
         vm.stopBroadcast();
         console.log("Step 4: H100-PERP ready; allowlistEnforced:", ch.allowlistEnforced());
 
         console.log("");
         console.log("============================================");
-        if (keepAllowlist) {
+        if (ctx.keepAllowlist) {
             console.log(" Deployment complete. Allowlist remains enforced.");
         } else {
             console.log(" Deployment complete. Public trading open.");
@@ -202,15 +198,129 @@ contract SeedAndUnpauseH100 is Script {
         console.log("============================================");
     }
 
+    /// @dev Resolves live market addresses and runs fail-fast preflights BEFORE Step 0 mutates allowlist state.
+    function _loadAndPreflight(address deployer) internal view returns (RunCtx memory ctx) {
+        string memory j = vm.readFile("./deployments/sepolia.json");
+        ctx.cuOracle      = vm.parseJsonAddress(j, ".cuOracle");
+        ctx.h100Adapter   = vm.parseJsonAddress(j, ".h100Adapter");
+        ctx.registryAddr  = vm.parseJsonAddress(j, ".registry");
+        ctx.chAddr        = vm.parseJsonAddress(j, ".clearingHouse");
+        ctx.vault         = vm.parseJsonAddress(j, ".vault");
+        ctx.usdc          = vm.parseJsonAddress(j, ".usdc");
+        ctx.feeRouter     = vm.parseJsonAddress(j, ".feeRouter");
+        ctx.insuranceFund = vm.parseJsonAddress(j, ".insuranceFund");
+        address vammAddr  = vm.parseJsonAddress(j, ".vamm");
+
+        ctx.minPosSize = vm.envOr("MIN_POSITION_SIZE", uint256(1e18)); // I-10: nonzero default below SEED_SIZE
+        require(ctx.minPosSize > 0 && ctx.minPosSize <= SEED_SIZE, "bad MIN_POSITION_SIZE");
+
+        ClearingHouse ch = ClearingHouse(payable(ctx.chAddr));
+        ctx.keepAllowlist = vm.envOr("KEEP_ALLOWLIST_ENFORCED", false);
+        _requireAllowlistGuard(ch.allowlistEnforced(), ctx.keepAllowlist);
+
+        IMarketRegistry.Market memory existing = MarketRegistry(ctx.registryAddr).getMarket(H100_PERP);
+        ctx.alreadyListed = existing.vamm != address(0);
+        ctx.targetVamm = ctx.alreadyListed ? existing.vamm : vammAddr;
+        ctx.liveAdapter = ctx.alreadyListed ? existing.oracle : ctx.h100Adapter;
+
+        if (ctx.alreadyListed) {
+            (address livePub, bytes32 liveAsset) = IIndexSource(existing.oracle).indexSource();
+            require(livePub != address(0) && liveAsset == H100_ASSET_ID, "H100 live oracle mismatch");
+            ctx.liveCu = livePub;
+            (ctx.effImrBps, ctx.effMmrBps, ctx.effPenBps,,,) = ch.marketRiskParams(H100_PERP);
+            require(ctx.effMmrBps > 0, "H100 live risk params unset");
+            if (!ctx.keepAllowlist) {
+                require(
+                    ctx.effImrBps == IMR_BPS && ctx.effMmrBps == MMR_BPS && ctx.effPenBps == LIQ_PENALTY_BPS,
+                    "SafeOiCaps: risk params mismatch"
+                );
+            }
+        } else {
+            ctx.liveCu = ctx.cuOracle;
+            ctx.effImrBps = IMR_BPS;
+            ctx.effMmrBps = MMR_BPS;
+            ctx.effPenBps = LIQ_PENALTY_BPS;
+        }
+
+        // L-4: fail fast before Step 0 if live publisher price step exceeds short-side zero-shortfall bound.
+        SafeOiCaps.requireSafePriceStep(CuOracle(ctx.liveCu), ctx.effMmrBps, ctx.effPenBps);
+
+        // I-7: fail fast before Step 0 when opening to public trading if liquidator or floor-setting rights are missing.
+        if (!ctx.keepAllowlist) {
+            require(
+                ch.whitelistedLiquidatorCount() > 0,
+                "SafeOiCaps: whitelist a liquidator before public SeedAndUnpauseH100 (or set KEEP_ALLOWLIST_ENFORCED=true)"
+            );
+            if (vAMM(ctx.targetVamm).minReserveBase() == 0 || vAMM(ctx.targetVamm).minReserveQuote() == 0) {
+                require(
+                    vAMM(ctx.targetVamm).owner() == deployer,
+                    "SafeOiCaps: reserve floors unset and deployer does not own vAMM"
+                );
+            }
+        }
+    }
+
+    /// @dev Reconciles collateral deposit, position open, and margin top-up independently so reruns
+    ///      after an interruption between any two transactions never duplicate deposits or opens.
+    function _seedSide(RunCtx memory ctx, uint256 seedPk, address seedAddr, bool isLong) internal {
+        ClearingHouse ch = ClearingHouse(payable(ctx.chAddr));
+        IClearingHouse.PositionView memory pos = ch.getPosition(seedAddr, H100_PERP);
+        bool hasPos = isLong ? pos.size > 0 : pos.size < 0;
+        uint256 currentBal = ICollateralVault(ctx.vault).balanceOf(seedAddr, ctx.usdc);
+        uint256 targetMargin = _targetSeedMargin(ch, seedAddr, hasPos);
+
+        bool needDeposit = !hasPos && currentBal < SEED_DEPOSIT_USDC;
+        bool needOpen = !hasPos;
+        bool needMargin = pos.margin < targetMargin;
+        if (!needDeposit && !needOpen && !needMargin) {
+            console.log(isLong ? "Step 2: seed long already complete (skipped)" : "Step 3: seed short already complete (skipped)");
+            return;
+        }
+
+        ChainGuard.requireChain(ChainGuard.SEPOLIA);
+        vm.startBroadcast(seedPk);
+        if (needDeposit) {
+            uint256 delta = SEED_DEPOSIT_USDC - currentBal;
+            IERC20(ctx.usdc).approve(ctx.vault, delta);
+            ch.deposit(ctx.usdc, delta);
+        }
+        if (needOpen) {
+            uint256 feeBps = SeedLimits.feeBpsOf(ctx.registryAddr, H100_PERP);
+            uint256 limit = isLong
+                ? SeedLimits.longMaxQuoteIn(ctx.targetVamm, SEED_SIZE, feeBps)
+                : SeedLimits.shortMinQuoteOut(ctx.targetVamm, SEED_SIZE, feeBps);
+            ch.openPosition(H100_PERP, isLong, SEED_SIZE, limit, SeedLimits.deadline());
+        }
+        if (needMargin) {
+            IClearingHouse.PositionView memory afterOpen = ch.getPosition(seedAddr, H100_PERP);
+            uint256 want = needOpen ? afterOpen.margin + SEED_MARGIN_X18 : targetMargin;
+            if (afterOpen.margin < want) {
+                ch.addMargin(H100_PERP, want - afterOpen.margin);
+            }
+        }
+        vm.stopBroadcast();
+
+        IClearingHouse.PositionView memory finalPos = ch.getPosition(seedAddr, H100_PERP);
+        console.log(isLong ? "Step 2: seed long ready" : "Step 3: seed short ready");
+        console.log("  size: ");
+        console.logInt(finalPos.size);
+        console.log("  entry price: ", finalPos.entryPriceX18);
+    }
+
+    function _targetSeedMargin(ClearingHouse ch, address seedAddr, bool hasPos) internal view returns (uint256) {
+        if (!hasPos) return SEED_MARGIN_X18;
+        IClearingHouse.PositionView memory pos = ch.getPosition(seedAddr, H100_PERP);
+        uint256 absSize = uint256(pos.size > 0 ? pos.size : -pos.size);
+        uint256 baseImr = (absSize * pos.entryPriceX18 / 1e18) * IMR_BPS / 10_000;
+        return baseImr + SEED_MARGIN_X18;
+    }
+
     function _requireAllowlistGuard(bool allowlistWasEnforced, bool keepAllowlist) internal pure {
         require(!allowlistWasEnforced || keepAllowlist, "allowlist already enforced; set KEEP_ALLOWLIST_ENFORCED=true");
     }
 
+    /// @dev Forwarding wrapper preserved for R4_Fixes.t.sol compatibility.
     function _alreadyFreshAtTarget(address h100Adapter) internal view returns (bool) {
-        try IOracle(h100Adapter).getPrice() returns (uint256 px) {
-            return px == INITIAL_PRICE_X18;
-        } catch {
-            return false;
-        }
+        return SafeOiCaps.alreadyFreshAtTarget(h100Adapter, INITIAL_PRICE_X18);
     }
 }

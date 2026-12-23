@@ -17,6 +17,8 @@ import {ICollateralVault} from "../src/Interfaces/ICollateralVault.sol";
 import {ERC1967Proxy} from "@openzeppelin/contracts/proxy/ERC1967/ERC1967Proxy.sol";
 import {ChainGuard} from "./ChainGuard.sol";
 import {IndexWiring} from "./IndexWiring.sol";
+import {SafeOiCaps} from "./SafeOiCaps.sol";
+import {IVAMM} from "../src/Interfaces/IVAMM.sol";
 
 /// @title Deploy Protocol with Mock Oracle
 /// @notice Simplified deployment script using MockOracle instead of Chainlink
@@ -211,8 +213,9 @@ contract DeployWithMocks is Script {
         console.log("ETH-PERP market registered");
         console.log("");
 
-        // 6. Set Risk Parameters
-        console.log("6. Setting risk parameters...");
+        // 6. Set Safe OI Caps (H-1) & Risk Parameters
+        console.log("6. Setting safe OI caps and risk parameters...");
+        SafeOiCaps.configureSafeOiCaps(clearingHouse, ETH_PERP_MARKET_ID, IVAMM(address(vamm)), imrBps, uint256(liquidationPenaltyBps));
         uint256 minPosSize = vm.envOr("MIN_POSITION_SIZE", uint256(1e15)); // R4-S-11: nonzero dust-protection floor
         require(minPosSize > 0, "MIN_POSITION_SIZE=0");
         clearingHouse.setRiskParams(

@@ -60,7 +60,9 @@ contract DeployConfig is Script {
     }
 
     /// @notice Arbitrum One. Stale periods have no default here: set ETH_STALE_PERIOD, USDC_STALE_PERIOD
-    ///         and BTC_STALE_PERIOD from each feed's current heartbeat (docs.chain.link) before deploying.
+    ///         and BTC_STALE_PERIOD from each feed's current heartbeat (docs.chain.link) plus an operational
+    ///         margin before deploying (e.g., 600s for Arbitrum One USDC/USD, whose 255s heartbeat routinely
+    ///         sees 270-330s consecutive round gaps).
     function getArbitrumOneConfig() public view returns (Config memory) {
         return Config({
             priceFeeds: ChainlinkFeeds({
@@ -136,7 +138,7 @@ contract DeployConfig is Script {
 
     function getDefaultTradingParams() public pure returns (TradingParams memory) {
         return TradingParams({
-            feeBps: 10,                    // 0.1% trade fee
+            feeBps: 20,                    // 0.2% market trade fee (vAMM swap fee is 0)
             frMaxBpsPerHour: 100,          // 1% max funding rate per hour
             kFundingX18: 1e18,             // 1.0 funding scaling
             tradeToFundBps: 5000,          // 50% of trade fees to insurance

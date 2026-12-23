@@ -184,9 +184,9 @@ interface IClearingHouseAdmin is IOwnableDirect {
 /// publishers' band, but bounded: it commits in its own slot (no precedence over the publisher, which
 /// cannot block it either), each reveal moves the anchor by at most maxPriceMoveBps, within half of it of
 /// the publisher's latest price, at most once per HANDOVER_ANCHOR_STEP_INTERVAL (10 minutes), and at most
-/// maxHandoverDriftBps (default 50%) from the anchor at the window's start. With the default 2% band a
-/// 40% fall takes 26 steps (the index reaches it 4 h 10 min after the first; positions underwater only
-/// at the real price become liquidatable that much later) and a 40% rise 17 steps (2 h 40 min). Against
+/// maxHandoverDriftBps (default 50%) from the anchor at the window's start. With the default 190 bps (1.9%) band a
+/// 40% fall takes 27 steps (the index reaches it 4 h 20 min after the first; positions underwater only
+/// at the real price become liquidatable that much later) and a 40% rise 18 steps (2 h 50 min). Against
 /// an honest publisher that keeps landing non-superseded publications of the real price (revealing
 /// promptly so reveals are not continuously superseded), the anchor publisher cannot hold the index more
 /// than about one band from that price; with no publisher landing non-superseded reveals within the TTL
@@ -312,6 +312,7 @@ contract MultisigKeyCutover is CutoverBase {
         // so suspended-publisher lockout spans consecutive anchor steps.
         for (uint256 i = 0; i < t.cuOracles.length; i++) {
             _requireAnchorPublisher(t.cuOracles[i], anchorPublisherOf(c));
+            _requireAnchorConfirmed(t.cuOracles[i]);
             _requireCuOracleMaxAge(t.cuOracles[i], c.registry);
         }
         _requireExpectedImplementations(c, t);
@@ -323,6 +324,15 @@ contract MultisigKeyCutover is CutoverBase {
 
         _cutoverMarketRegistry(c.registry, c.mainAdmin, c.riskParamAdmin, c.pauseGuardian);
         _cutoverCollateralVault(c.vault, c.mainAdmin);
+        // R6-I-11 / I-6: ensure NEW_LIQUIDATOR is listed in both mapping and enumerable roster BEFORE
+        // _revokeForeignGrants sweeps old liquidators (and skip writes if already in place for cooldown reruns).
+        if (
+            !_ownedOrPending(c.clearingHouse, c.mainAdmin) && c.newLiquidator != address(0)
+                && !_liquidatorListed(c.clearingHouse, c.newLiquidator)
+        ) {
+            IClearingHouseAdmin(c.clearingHouse).setWhitelistedLiquidator(c.newLiquidator, true);
+            console.log("ClearingHouse new liquidator whitelisted:", c.newLiquidator);
+        }
         // Every change comes before the transfer that freezes the contract it touches
         _revokeForeignGrants(c, t);
         _cutoverClearingHouse(c.clearingHouse, c.mainAdmin, c.oldLiquidator, c.newLiquidator);
@@ -541,6 +551,23 @@ contract MultisigKeyCutover is CutoverBase {
         }
     }
 
+    function _requireAnchorConfirmed(address cuOracle) internal view {
+        (bool ok, bytes memory ret) = cuOracle.staticcall(abi.encodeWithSignature("anchorInherited()"));
+        if (ok && ret.length == 32) {
+            require(!abi.decode(ret, (bool)), "CuOracle: confirm inherited anchorPublisher before handover");
+        }
+    }
+
+    /// @dev True iff `who` is both whitelisted in the mapping and present in the enumerable liquidator roster.
+    function _liquidatorListed(address clearingHouse, address who) internal view returns (bool) {
+        ICutoverLiquidators ch = ICutoverLiquidators(clearingHouse);
+        if (!ch.whitelistedLiquidators(who)) return false;
+        for (uint256 i = ch.whitelistedLiquidatorCount(); i > 0; i--) {
+            if (ch.whitelistedLiquidatorAt(i - 1) == who) return true;
+        }
+        return false;
+    }
+
     function _cutoverClearingHouse(
         address clearingHouse,
         address mainAdmin,
@@ -548,11 +575,11 @@ contract MultisigKeyCutover is CutoverBase {
         address newLiquidator
     ) internal {
         if (_ownedOrPending(clearingHouse, mainAdmin)) return;
-        if (newLiquidator != address(0)) {
+        if (newLiquidator != address(0) && !_liquidatorListed(clearingHouse, newLiquidator)) {
             IClearingHouseAdmin(clearingHouse).setWhitelistedLiquidator(newLiquidator, true);
             console.log("ClearingHouse new liquidator whitelisted:", newLiquidator);
         }
-        if (oldLiquidator != address(0)) {
+        if (oldLiquidator != address(0) && IClearingHouseAdmin(clearingHouse).whitelistedLiquidators(oldLiquidator)) {
             IClearingHouseAdmin(clearingHouse).setWhitelistedLiquidator(oldLiquidator, false);
             console.log("ClearingHouse old liquidator removed:", oldLiquidator);
         }

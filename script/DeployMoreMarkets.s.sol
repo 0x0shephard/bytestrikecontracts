@@ -12,12 +12,13 @@ import {ClearingHouse} from "../src/ClearingHouse.sol";
 import {vAMM} from "../src/vAMM.sol";
 import {IMarketRegistry} from "../src/Interfaces/IMarketRegistry.sol";
 import {ChainGuard} from "./ChainGuard.sol";
+import {SafeOiCaps} from "./SafeOiCaps.sol";
 import {IndexWiring} from "./IndexWiring.sol";
 
 /// @title DeployMoreMarkets
 /// @notice Phase A: batch-deploys additional GPU-compute perpetual markets on top of an existing
 ///         Sepolia ByteStrike protocol. For each market it:
-///           1. Checks CuOracle.maxPriceMoveBps <= liqPenaltyBps and registers the asset in CuOracle.
+///           1. Checks CuOracle.maxPriceMoveBps against the exact short-side bound and registers the asset in CuOracle.
 ///           2. Deploys a per-market CuOracleAdapter.
 ///           3. Deploys a per-market vAMM ERC1967 proxy (reusing the shared impl) and wires its registry.
 ///           4. Commits the initial index price via CuOracle (audit I-12 — derived nonce from NONCE_BASE).
@@ -100,8 +101,8 @@ contract DeployMoreMarkets is Script {
         d.assetId  = keccak256(bytes(s.assetSymbol));
         d.nonce    = keccak256(abi.encode(nonceBase, d.assetId));
 
-        // 1. CuOracle: enforce S-8 price-move <= liquidation penalty, then register asset.
-        require(CuOracle(CU_ORACLE).maxPriceMoveBps() <= s.liqPenaltyBps, "CuOracle maxPriceMoveBps exceeds liqPenaltyBps");
+        // 1. CuOracle: enforce L-4 short-side price-step bound, then register asset.
+        SafeOiCaps.requireSafePriceStep(CuOracle(CU_ORACLE), s.mmrBps, s.liqPenaltyBps);
         CuOracle(CU_ORACLE).registerAsset(d.assetId);
 
         // 2. Per-market CuOracleAdapter.
