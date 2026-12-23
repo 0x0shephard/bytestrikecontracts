@@ -53,7 +53,6 @@ contract SetupH100Live is Script {
     bytes32 constant H100_PERP_LIVE = keccak256("H100-PERP-LIVE");
 
     // ── Market parameters ───────────────────────────────────────────────────
-    uint256 constant INITIAL_PRICE        = 3e18;
     uint256 constant INITIAL_BASE_RESERVE = 1_000e18;
     uint128 constant LIQUIDITY            = 1e24;
     uint16  constant FEE_BPS              = 20; // market fee: 0.2%, incl. the 10 bps formerly charged inside the vAMM
@@ -206,7 +205,7 @@ contract SetupH100Live is Script {
         console.log("FeeRouter:        ", address(feeRouter));
         console.log("H100-PERP-LIVE vAMM:", address(h100Vamm));
         console.log("Market ID:        ", vm.toString(H100_PERP_LIVE));
-        console.log("Position:         LONG 1e18 H100 @ ~$3.00");
+        console.log("Position:         LONG 1e18 H100 @ live priceX18:", livePriceX18);
         console.log("========================================");
     }
 }

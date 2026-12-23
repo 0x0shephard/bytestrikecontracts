@@ -9,6 +9,7 @@ import {ClearingHouse} from "../src/ClearingHouse.sol";
 import {MarketRegistry} from "../src/MarketRegistry.sol";
 import {IClearingHouse} from "../src/Interfaces/IClearingHouse.sol";
 import {IMarketRegistry} from "../src/Interfaces/IMarketRegistry.sol";
+import {IOracle} from "../src/Interfaces/IOracle.sol";
 import {IndexWiring} from "./IndexWiring.sol";
 import {SeedLimits} from "./SeedLimits.sol";
 import {ChainGuard} from "./ChainGuard.sol";
@@ -106,11 +107,14 @@ contract SeedAndUnpauseH100 is Script {
         vm.stopBroadcast();
         console.log("Step 0: trader allowlist enforced with the seed wallets listed");
 
-        // ── Step 1: deployer reveals oracle price (skipped on rerun if already at target), then lists market & sets risk params (L-14) ──
+        // ── Step 1: deployer reveals oracle price (skipped on rerun only if adapter already returns a fresh target price), then lists market & sets risk params (L-14) ──
         ChainGuard.requireChain(ChainGuard.SEPOLIA);
         vm.startBroadcast();
-        CuOracle.PriceData memory curPrice = CuOracle(cuOracle).getLatestPrice(H100_ASSET_ID);
-        if (curPrice.lastUpdatedAt == 0 || curPrice.price != INITIAL_PRICE_X18) {
+        bool alreadyFreshAtTarget;
+        try IOracle(h100Adapter).getPrice() returns (uint256 px) {
+            alreadyFreshAtTarget = (px == INITIAL_PRICE_X18);
+        } catch {}
+        if (!alreadyFreshAtTarget) {
             CuOracle(cuOracle).updatePrices(H100_ASSET_ID, INITIAL_PRICE_X18, nonce);
         }
         if (MarketRegistry(registryAddr).getMarket(H100_PERP).vamm == address(0)) {

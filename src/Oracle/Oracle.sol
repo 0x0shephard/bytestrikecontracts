@@ -1228,7 +1228,9 @@ contract Oracle is HandoverOwnable {
                 return;
             }
             if (s.upSince == 0 || s.upSince > block.timestamp) {
-                s.flags |= FLAG_UP_DONE;
+                uint256 sf = s.flags | FLAG_UP_DONE;
+                if ((sf & FLAG_UP_PHASED) != 0) sf &= ~FLAG_UP_NO_EARLIER;
+                s.flags = sf;
                 continue;
             }
             bool down = s.upStatus != 0;

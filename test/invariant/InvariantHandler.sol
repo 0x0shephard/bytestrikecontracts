@@ -184,6 +184,7 @@ contract InvariantHandler is Test {
         uint256 badDebt;
         uint256[3] index;
         int128[2] rawHole;
+        uint256[2] preExcess;
         uint256[12][2] bal;
         uint256[12][2] sh;
         uint256[9][3] claim;
@@ -202,6 +203,7 @@ contract InvariantHandler is Test {
         bool anySC;
         bool[2] needZero;
         uint256 potPaidToTarget;
+        uint256[3] potPaidMarketToTarget;
         bool targetRealizedProfit;
         // last LossSocialized seen (for the pro-rata replay)
         bool lsSeen;
@@ -1073,7 +1075,7 @@ contract InvariantHandler is Test {
 
     function _settle(address caller, address a, uint256 m, bool countIt) internal {
         uint256 t = mTok[m];
-        uint256 closedClaim = _absSize(a, m) == 0 ? ch.fundingClaims(a, ids[m]) : 0;
+        bool isClosed = _absSize(a, m) == 0;
         bool[3] memory liqPre;
         bool[3] memory checkable;
         for (uint256 j = 0; j < 3; j++) {
@@ -1114,11 +1116,11 @@ contract InvariantHandler is Test {
             if (!checkable[j] || _absSize(a, j) == 0) continue;
             bool liqPost = ch.isLiquidatable(a, ids[j]);
             // F6: the view replays the settlement exactly. Exception: calling settleFunding on a
-            // closed market that holds an unclaimed fundingClaim collects that closed-market pot
-            // payout into the vault (like an external deposit) and can cure an active market's
+            // closed market that actually pays out a positive FundingPotMoved amount to `a` injects
+            // external pot funds into the vault (like a deposit) and can cure an active market's
             // fundingDebt (true -> false); isLiquidatable(a, ids[j]) intentionally replays only
             // _userActiveMarkets[a] to match liquidate(a, ids[j]).
-            if (liqPre[j] != liqPost && !(closedClaim != 0 && liqPre[j] && !liqPost)) {
+            if (liqPre[j] != liqPost && !(isClosed && c.potPaidMarketToTarget[m] != 0 && liqPre[j] && !liqPost)) {
                 _fail(
                     string.concat(
                         "VIEW-MIRROR: isLiquidatable before settlement ",
@@ -1306,6 +1308,13 @@ contract InvariantHandler is Test {
             s0.stat[t] = _statSum(t);
             s0.hole[t] = ch.wipeoutHole(tk);
             s0.rawHole[t] = _rawHole(tk);
+            uint256 acct = vault.accounted(tk);
+            uint256 held = s0.T[t] < acct ? s0.T[t] : acct;
+            uint256 claims = s0.L[t];
+            for (uint256 k = 0; k < 3; k++) {
+                if (mTok[k] == t) claims += ch.fundingPot(ids[k]) + ch.fundingSurplus(ids[k]);
+            }
+            s0.preExcess[t] = held > claims ? held - claims : 0;
             s0.fPaid[t] = funds[t].totalPaid();
             s0.fRecv[t] = funds[t].totalReceived();
             for (uint256 h = 0; h < holders.length; h++) {
@@ -1348,7 +1357,10 @@ contract InvariantHandler is Test {
                 if (units > 0) nPotIn++;
                 if (units < 0) {
                     nPotPay++;
-                    if (acct == (kind == K_LIQ ? a2 : a1)) c.potPaidToTarget += uint256(-units);
+                    if (acct == (kind == K_LIQ ? a2 : a1)) {
+                        c.potPaidToTarget += uint256(-units);
+                        c.potPaidMarketToTarget[m] += uint256(-units);
+                    }
                     uint256 ai = _actorIdx(acct);
                     if (ai < actors.length && s0.claim[m][ai] != 0) nClaimPaid++;
                 }
@@ -1414,6 +1426,12 @@ contract InvariantHandler is Test {
         gFromInsurance[t] += fi;
         if (fi > 0) nFundDraw++;
         if (fs > 0) nSurplusDraw++;
+        if (c.lastCreditUsed > soc) {
+            _fail("SOLV-3: HaircutCreditUsed exceeded socialized");
+        }
+        if (toPot && c.lastCreditUsed > s0.preExcess[t] + 4) {
+            _fail("SOLV-3: toPot HaircutCreditUsed exceeded pre-draw excess");
+        }
         if (soc > 0) {
             nSocialized++;
             gSocialized[t] += soc;

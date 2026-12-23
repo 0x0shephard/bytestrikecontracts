@@ -399,12 +399,6 @@ contract R4_FixesTest is BaseTest {
     // =========================================================================
 
     function test_R4_L2_ToPotShortfallDoesNotDoubleCountPartialInsuranceDraw() public {
-        // Drain default insuranceFund to exactly 100 USDC (partial coverage)
-        uint256 bal = insuranceFund.balance();
-        if (bal > 100 * USDC_UNIT) {
-            vm.prank(address(clearingHouse));
-            insuranceFund.payout(treasury, bal - 100 * USDC_UNIT);
-        }
         // Setup Alice long & Bob short on ETH_PERP
         fundAndDeposit(alice, 2_000 * USDC_UNIT);
         fundAndDeposit(bob, 2_000 * USDC_UNIT);
@@ -419,6 +413,14 @@ contract R4_FixesTest is BaseTest {
         clearingHouse.openPosition(ETH_PERP, true, 50e18, 0, block.timestamp);
         vm.warp(block.timestamp + 1 hours);
         clearingHouse.settleFunding(ETH_PERP, alice);
+
+        // Drain insuranceFund AFTER opening positions so it holds exactly 100 USDC (partial coverage)
+        uint256 bal = insuranceFund.balance();
+        if (bal > 100 * USDC_UNIT) {
+            vm.prank(address(clearingHouse));
+            insuranceFund.payout(treasury, bal - 100 * USDC_UNIT);
+        }
+        assertEq(insuranceFund.balance(), 100 * USDC_UNIT, "insuranceFund at exact 100 USDC");
 
         // Wipe out vault, drain excess so vault holds 0 unowned tokens, set large negative hole (-5,000 USDC)
         uint256 liab = vault.totalBalances(address(usdc));
@@ -437,11 +439,46 @@ contract R4_FixesTest is BaseTest {
         _setSignedHole(address(usdc), 1, -int128(uint128(5_000 * USDC_UNIT)));
 
         // Inject 500 USDC of fundingDebt on Alice (unpaid -> toPot shortfall > 100 USDC insurance)
+        // Mapping `positions` is at ClearingHouse storage slot 3; `fundingDebt` is struct offset +6.
+        bytes32 posSlot = keccak256(abi.encode(ETH_PERP, keccak256(abi.encode(alice, uint256(3)))));
+        vm.store(address(clearingHouse), bytes32(uint256(posSlot) + 6), bytes32(uint256(500e18)));
+        assertEq(clearingHouse.getPosition(alice, ETH_PERP).fundingDebt, 500e18, "fundingDebt injected");
+
         // Make Alice liquidatable by moving index
+        uint256 surplusBefore = clearingHouse.fundingSurplus(ETH_PERP);
         oracle.setPrice(1_500e18);
         vm.roll(vm.getBlockNumber() + 1);
+        vm.recordLogs();
         vm.prank(liquidator);
         clearingHouse.liquidate(alice, ETH_PERP, 5e18, 0);
+        Vm.Log[] memory logs = vm.getRecordedLogs();
+
+        bool sawToPot;
+        uint256 pendingCredit;
+        for (uint256 i = 0; i < logs.length; i++) {
+            if (logs[i].emitter != address(clearingHouse)) continue;
+            if (logs[i].topics[0] == IClearingHouse.HaircutCreditUsed.selector) {
+                pendingCredit += abi.decode(logs[i].data, (uint256));
+            } else if (logs[i].topics[0] == IClearingHouse.ShortfallCovered.selector) {
+                (uint256 units, uint256 fi, uint256 fs, uint256 soc, uint256 unc, bool toPot) =
+                    abi.decode(logs[i].data, (uint256, uint256, uint256, uint256, uint256, bool));
+                if (toPot) {
+                    sawToPot = true;
+                    assertEq(units, 500 * USDC_UNIT, "R4-L-2: exact 500 USDC toPot shortfall");
+                    assertEq(fi, 100 * USDC_UNIT, "R4-L-2: partial 100 USDC insurance draw");
+                    assertEq(fs, surplusBefore, "R4-L-2: drew existing funding surplus");
+                    assertEq(pendingCredit, 0, "R4-L-2: zero haircut credit when pre-draw excess == 0");
+                    assertEq(soc, 0, "R4-L-2: zero socialized (no depositors, no unbacked credit)");
+                    assertEq(
+                        unc,
+                        500 * USDC_UNIT - 100 * USDC_UNIT - surplusBefore,
+                        "R4-L-2: remainder uncovered instead of inflating pot"
+                    );
+                }
+                pendingCredit = 0;
+            }
+        }
+        assertTrue(sawToPot, "R4-L-2: toPot ShortfallCovered must have executed");
 
         // Hard solvency invariant: vault raw balance MUST cover ALL balances + fundingPot + fundingSurplus
         uint256 finalClaims = vault.totalBalances(address(usdc)) + clearingHouse.fundingPot(ETH_PERP)
@@ -450,6 +487,89 @@ contract R4_FixesTest is BaseTest {
             usdc.balanceOf(address(vault)),
             finalClaims,
             "R4-L-2: fundingPot never inflated by unbacked haircut credit"
+        );
+    }
+
+    function test_R4_L2_ToPotShortfallUsesUnownedExcessBeforeDepositors() public {
+        // Alice opens long 5 ETH, Bob opens short 5 ETH, healthy depositor treasury holds 10,000 USDC
+        fundAndDeposit(alice, 2_000 * USDC_UNIT);
+        fundAndDeposit(bob, 2_000 * USDC_UNIT);
+        fundAndDeposit(treasury, 10_000 * USDC_UNIT);
+        vm.prank(alice);
+        clearingHouse.openPosition(ETH_PERP, true, 5e18, 0, block.timestamp);
+        vm.prank(bob);
+        clearingHouse.openPosition(ETH_PERP, false, 5e18, 0, block.timestamp);
+
+        // Drain insuranceFund to 0 AFTER trade fees so Step 2.5 is tested directly against live depositors
+        uint256 bal = insuranceFund.balance();
+        if (bal > 0) {
+            vm.prank(address(clearingHouse));
+            insuranceFund.payout(treasury, bal);
+        }
+
+        // Zero Alice's vault balance (making her bankrupt on fundingDebt) while treasury stays live & unpaused
+        uint256 aliceBal = vault.balanceOf(alice, address(usdc));
+        vm.prank(address(clearingHouse));
+        vault.settlePnL(alice, address(usdc), -int256(aliceBal));
+        assertEq(vault.balanceOf(alice, address(usdc)), 0, "alice bankrupt");
+
+        // Give vault real unowned excess of 600 USDC (> 500 USDC fundingDebt) and negative hole (-5,000 USDC)
+        uint256 claimsNow = vault.totalBalances(address(usdc)) + clearingHouse.fundingPot(ETH_PERP)
+            + clearingHouse.fundingSurplus(ETH_PERP);
+        uint256 targetHeld = claimsNow + 600 * USDC_UNIT;
+        uint256 curHeld = usdc.balanceOf(address(vault));
+        if (curHeld < targetHeld) {
+            usdc.mint(address(vault), targetHeld - curHeld);
+        } else if (curHeld > targetHeld) {
+            vm.prank(address(vault));
+            usdc.transfer(treasury, curHeld - targetHeld);
+        }
+        stdstore.target(address(vault)).sig("accounted(address)").with_key(address(usdc)).checked_write(targetHeld);
+        _setSignedHole(address(usdc), 1, -int128(uint128(5_000 * USDC_UNIT)));
+
+        uint256 depositorBefore = vault.balanceOf(treasury, address(usdc));
+        assertEq(depositorBefore, 10_000 * USDC_UNIT, "healthy depositor funded");
+
+        // Inject 500 USDC fundingDebt on bankrupt Alice (her vault balance is 0)
+        bytes32 posSlot = keccak256(abi.encode(ETH_PERP, keccak256(abi.encode(alice, uint256(3)))));
+        vm.store(address(clearingHouse), bytes32(uint256(posSlot) + 6), bytes32(uint256(500e18)));
+        int128 holeBefore = _signedHole(address(usdc));
+
+        vm.roll(vm.getBlockNumber() + 1);
+        vm.recordLogs();
+        vm.prank(liquidator);
+        clearingHouse.liquidate(alice, ETH_PERP, 5e18, 0);
+        Vm.Log[] memory logs = vm.getRecordedLogs();
+
+        bool sawToPot;
+        uint256 pendingCredit;
+        uint256 toPotCredit;
+        for (uint256 i = 0; i < logs.length; i++) {
+            if (logs[i].emitter != address(clearingHouse)) continue;
+            if (logs[i].topics[0] == IClearingHouse.HaircutCreditUsed.selector) {
+                pendingCredit += abi.decode(logs[i].data, (uint256));
+            } else if (logs[i].topics[0] == IClearingHouse.ShortfallCovered.selector) {
+                (uint256 units, uint256 fi,, uint256 soc, uint256 unc, bool toPot) =
+                    abi.decode(logs[i].data, (uint256, uint256, uint256, uint256, uint256, bool));
+                if (toPot) {
+                    sawToPot = true;
+                    toPotCredit = pendingCredit;
+                    assertEq(units, 500 * USDC_UNIT, "500 USDC toPot shortfall");
+                    assertEq(fi, 0, "empty insurance fund");
+                    assertEq(pendingCredit, 500 * USDC_UNIT, "Step 2.5 used 500 USDC unowned excess credit");
+                    assertEq(soc, 500 * USDC_UNIT, "credit folded into socialized");
+                    assertEq(unc, 0, "fully covered");
+                }
+                pendingCredit = 0;
+            }
+        }
+        assertTrue(sawToPot, "toPot ShortfallCovered fired");
+        assertEq(toPotCredit, 500 * USDC_UNIT, "toPot covered by unowned excess");
+        assertGe(_signedHole(address(usdc)), holeBefore + int128(uint128(500 * USDC_UNIT)), "hole rose by >= 500 USDC");
+        assertEq(
+            vault.balanceOf(treasury, address(usdc)),
+            depositorBefore,
+            "R4-L-2: healthy depositor completely uncut when unowned excess covers toPot shortfall"
         );
     }
 
@@ -1119,5 +1239,216 @@ contract R4_FixesTest is BaseTest {
         assertEq(mmr, 500);
         assertEq(pen, 200);
         assertEq(minSz, 1e15);
+    }
+
+    // =========================================================================
+    // Stage 4 R1 Regressions: Oracle phased uptime startedAt==0, 3-phase ack
+    // chain, mid-phase updatedAt==0, R4-I-2/I-3 reserve floor room, R4-L-10
+    // post-cancel cooldown, R4-I-8 settleOwed event, R4-S-9 stale target check
+    // =========================================================================
+
+    function test_R4_Oracle_PhasedUptimeZeroStartedAtAndThreePhaseChain() public {
+        uint256 t0 = 1_750_000_000;
+        vm.warp(t0);
+
+        // 1. Phased uptime round returning startedAt==0 beneath a DOWN round MUST NOT fabricate UP time
+        R4ArbitrumPhaseProxy pUp = new R4ArbitrumPhaseProxy();
+        pUp.addPhase(1, 1, 1e12);
+        pUp.activatePhase(1);
+        pUp.pushOn(1, 1e8, t0);
+        R4PhasedUptimeProxy up = new R4PhasedUptimeProxy();
+        uint80 r1Up = up.push(0, t0); // UP at setup so setSequencerUptimeFeed accepts the feed
+
+        Oracle oUp = new Oracle();
+        oUp.setPriceFeed("USDC", address(pUp));
+        oUp.setPriceStalePeriodForToken("USDC", 10 hours);
+        oUp.setSequencerUptimeFeed(address(up));
+
+        up.push(1, t0 + 500); // round 2: DOWN since t0+500
+        up.setRoundStartedAt(r1Up, 0); // round 1 returns startedAt==0 (unwritten/pruned)
+        vm.warp(t0 + 1_000);
+        assertEq(
+            oUp.priceLiveSeconds("USDC", t0, t0 + 1_000, 10 hours),
+            0,
+            "phased uptime startedAt==0 beneath DOWN round credits 0 (never fabricates UP)"
+        );
+
+        // 2. Fully acknowledged 3-phase chain (1 -> 2 -> 3) inside one window + before/after ack parity
+        uint256 t1 = t0 + 20_000;
+        vm.warp(t1);
+        R4ArbitrumPhaseProxy p3 = new R4ArbitrumPhaseProxy();
+        p3.addPhase(1, 1, 1e12);
+        p3.activatePhase(1);
+        p3.pushOn(1, 1e8, t1); // phase 1 live (t1, t1+300]
+        Oracle o3 = new Oracle();
+        o3.setPriceFeed("USDC", address(p3));
+        o3.setPriceStalePeriodForToken("USDC", 300);
+
+        p3.addPhase(2, 1, 1e12);
+        vm.warp(t1 + 200);
+        p3.pushOn(2, 1e8, t1 + 200); // phase 2 round 1 at t1+200 -> covers (t1+200, t1+500]
+        p3.activatePhase(2);
+        vm.warp(t1 + 400);
+        o3.recordPriceResume("USDC"); // obsAt[2] = t1+400, prev = 1
+
+        p3.addPhase(3, 1, 1e12);
+        vm.warp(t1 + 450);
+        p3.pushOn(3, 1e8, t1 + 450); // phase 3 round 1 at t1+450 -> covers (t1+450, t1+750]
+        p3.activatePhase(3);
+        vm.warp(t1 + 600);
+        // Window (t1+100, t1+600]:
+        //   (t1+400, t1+600]: phase 3 ∩ phase 2:
+        //     phase 3: round 1 at t1+450 (t1+450..t1+600) + open before t1+450 (t1+400..t1+450)
+        //     phase 2: round 1 at t1+200 -> stale after t1+500! So phase 2 readable only on (t1+400, t1+500] -> 100s
+        //   (t1+100, t1+400]: phase 2 ∩ phase 1:
+        //     phase 2: round 1 at t1+200 (t1+200..t1+400) + open before t1+200 (t1+100..t1+200)
+        //     phase 1: round 1 at t1 -> stale after t1+300! So phase 1 readable only on (t1+100, t1+300] -> 200s
+        // Total = 100 + 200 = 300s!
+        uint256 beforeAck = o3.priceLiveSeconds("USDC", t1 + 100, t1 + 600, 1 hours);
+        assertEq(beforeAck, 300, "3-phase chain (1->2->3) credits exact 300s");
+        o3.recordPriceResume("USDC"); // obsAt[3] = t1+600, prev = 2
+        uint256 afterAck = o3.priceLiveSeconds("USDC", t1 + 100, t1 + 600, 1 hours);
+        assertEq(afterAck, beforeAck, "3-phase chain before/after ack parity");
+
+        // 3. Mid-phase updatedAt==0 above round 1 MUST NOT trigger w.open
+        uint256 t2 = t0 + 40_000;
+        vm.warp(t2);
+        R4ArbitrumPhaseProxy pZ = new R4ArbitrumPhaseProxy();
+        pZ.addPhase(1, 1, 1e12);
+        pZ.activatePhase(1);
+        pZ.pushOn(1, 1e8, t2);
+        Oracle oZ = new Oracle();
+        oZ.setPriceFeed("USDC", address(pZ));
+        oZ.setPriceStalePeriodForToken("USDC", 1 hours);
+
+        R4ArbitrumPhaseAgg agg2Z = pZ.addPhase(2, 1, 1e12);
+        pZ.activatePhase(2);
+        agg2Z.pushAt(1, 1e8, t2 + 100, t2 + 100, 1);
+        agg2Z.pushAt(2, 1e8, 0, 0, 2); // mid-phase round 2 has updatedAt==0!
+        agg2Z.pushAt(3, 1e8, t2 + 300, t2 + 300, 3);
+        vm.warp(t2 + 400);
+        // Round 3 gives (t2+300, t2+400] = 100s; round 2 has updatedAt==0 -> unreadable, does NOT reach round 1
+        assertEq(
+            oZ.priceLiveSeconds("USDC", t2, t2 + 400, 1 hours),
+            100,
+            "mid-phase updatedAt==0 above round 1 never vouches for pre-round-2 stretch"
+        );
+    }
+
+    function test_R4_I2_And_I3_ReserveFloorRoomChecks() public {
+        // Set minPositionSize = 1e18, minReserveBase = 500e18 (MAX_FLOOR_BPS = 50% of initial 1,000e18 base reserve)
+        vm.startPrank(admin);
+        clearingHouse.setRiskParams(ETH_PERP, IMR_BPS, MMR_BPS, LIQUIDATION_PENALTY_BPS, PENALTY_CAP, 0, 1e18);
+        vamm.setMinReserves(500e18, 0);
+        clearingHouse.setLiquidationPriceBand(ETH_PERP, 0);
+        vm.stopPrank();
+
+        // Alice opens short 2e18 (x: 1000 -> 1002e18); Bob buys 499.5e18 (x: 1002 -> 502.5e18).
+        // Now room above floor = 2.5e18. Closing Alice's 2e18 short leaves 0.5e18 (< minPositionSize = 1e18).
+        fundAndDeposit(alice, 500_000 * USDC_UNIT);
+        fundAndDeposit(bob, 5_000_000 * USDC_UNIT);
+        vm.prank(alice);
+        clearingHouse.openPosition(ETH_PERP, false, 2e18, 0, block.timestamp);
+        vm.prank(bob);
+        clearingHouse.openPosition(ETH_PERP, true, 4995e17, 0, block.timestamp);
+
+        // R4-I-2: Flipping long 5e18 cleanly closes the 2e18 short to 0 and skips the 0.5e18 < minSize open leg
+        vm.prank(alice);
+        clearingHouse.openPosition(ETH_PERP, true, 5e18, 0, block.timestamp);
+        assertEq(clearingHouse.getPosition(alice, ETH_PERP).size, 0, "R4-I-2: flip cleanly closed to 0 without BelowMinSize");
+
+        // R4-I-3 (PoC_K07): Existing long Alice (1e18) adds 1e18 with 0.9e18 room (< needRoom = 1e18) while
+        // index is slightly above mark so _maxBandMarkBase = b ~ 0.25e18 < 0.9e18.
+        // Because _room(..., b) is true, _bandSwap falls through to normal _swap and fills the full 0.9e18 to the floor
+        // instead of cutting Alice's order down to b ~ 0.25e18 at the index!
+        // First have Bob sell 1.4e18 (x: 500.5 -> 501.9e18), then Alice opens long 1e18 (x: 501.9 -> 500.9e18 -> room = 0.9e18).
+        vm.prank(bob);
+        clearingHouse.openPosition(ETH_PERP, false, 14e17, 0, block.timestamp);
+        uint256 markPre = vamm.getMarkPrice();
+        oracle.setPrice(markPre); // keep oracle close to mark so Alice can open 1e18 cleanly
+        vm.prank(alice);
+        clearingHouse.openPosition(ETH_PERP, true, 1e18, 0, block.timestamp);
+        // Now x == 500.9e18 (room = 0.9e18 < minPositionSize = 1e18). Set index slightly above mark (~0.1% -> b ~ 0.25e18 < 0.9e18).
+        uint256 markNow = vamm.getMarkPrice();
+        oracle.setPrice(markNow * 10_010 / 10_000);
+        vm.prank(alice);
+        clearingHouse.openPosition(ETH_PERP, true, 1e18, 0, block.timestamp);
+        assertEq(
+            clearingHouse.getPosition(alice, ETH_PERP).size,
+            int256(19e17),
+            "R4-I-3: 1.0 add order with 0.9 room fills to full floor (1.0 + 0.9 = 1.9) instead of cutting at index"
+        );
+    }
+
+    function test_R4_L10_PostCancelCooldownBlocksRenounce() public {
+        address newAdmin = makeAddr("r4NewAdminCooldown");
+        address guardian = makeAddr("r4CooldownGuardian");
+        address mktAdmin = makeAddr("r4CooldownMktAdmin");
+
+        MarketRegistry reg = new MarketRegistry();
+        reg.grantRole(reg.PAUSE_GUARDIAN_ROLE(), guardian);
+        reg.grantRole(reg.MARKET_ADMIN_ROLE(), mktAdmin);
+        reg.revokeRole(reg.PAUSE_GUARDIAN_ROLE(), address(this));
+        reg.revokeRole(reg.MARKET_ADMIN_ROLE(), address(this));
+        reg.revokeRole(reg.PARAM_ADMIN_ROLE(), address(this));
+        reg.beginDefaultAdminTransfer(newAdmin);
+        reg.cancelDefaultAdminTransfer();
+
+        // During the 7-day post-cancel cooldown, last PAUSE_GUARDIAN / MARKET_ADMIN cannot renounce
+        bytes32 pgRole = reg.PAUSE_GUARDIAN_ROLE();
+        bytes32 maRole = reg.MARKET_ADMIN_ROLE();
+        vm.prank(guardian);
+        vm.expectRevert(AdminHandoverRules.AdminHandoverPending.selector);
+        reg.renounceRole(pgRole, guardian);
+
+        vm.prank(mktAdmin);
+        vm.expectRevert(AdminHandoverRules.AdminHandoverPending.selector);
+        reg.renounceRole(maRole, mktAdmin);
+    }
+
+    function test_R4_I8_SettleOwedEmitsDeferredTreasuryReleasedAndS9StalePriceCheck() public {
+        // R4-I-8: settleOwed emits FundOwedSettled then DeferredTreasuryReleased(pooled - loss) when pooled > loss.
+        // flatSurcharge = 500, tradeToFundBps = 1_000 (10%):
+        //   1. bal = 500, onTradeFee(500) -> 50 + 500 > 500 -> defers owed = 50, tradePool = 500.
+        //   2. mint 100 (bal = 600), onTradeFee(100) -> uneconomic catch-up (500 - 100 = 400 > 60) -> defers owed = 60, tradePool = 600.
+        //   3. settleOwed(): sends 60 + 500 surcharge (loss = 560), released = 600 - 560 = 40!
+        R4FlatSurchargeERC20 fsu = new R4FlatSurchargeERC20(500);
+        InsuranceFund fund = new InsuranceFund(address(fsu), address(clearingHouse));
+        FeeRouter router = new FeeRouter(address(fsu), address(fund), treasury, address(clearingHouse), 1_000, 1_000);
+        fund.setFeeRouter(address(router), true);
+        fsu.mint(address(router), 500);
+        vm.prank(address(clearingHouse));
+        router.onTradeFee(500);
+        fsu.mint(address(router), 100);
+        vm.prank(address(clearingHouse));
+        router.onTradeFee(100);
+        assertEq(router.tradeFundOwed(), 60);
+        assertEq(router.tradePool(), 600);
+
+        vm.expectEmit(false, false, false, true, address(router));
+        emit IFeeRouter.FundOwedSettled(60, 560);
+        vm.expectEmit(false, false, false, true, address(router));
+        emit IFeeRouter.DeferredTreasuryReleased(40);
+        router.settleOwed();
+        assertEq(router.tradeFundOwed(), 0);
+        assertEq(router.tradePool(), 0);
+
+        // R4-S-9: CuOracleAdapter rejects a stale stored price equal to target ($4.22) so rerun does NOT skip reveal
+        CuOracle cu = new CuOracle(address(this), 1);
+        bytes32 h100 = keccak256("H100");
+        cu.registerAsset(h100);
+        uint256 target = 4_22e16;
+        bytes32 nonce1 = keccak256("n1");
+        cu.commitPrice(h100, keccak256(abi.encodePacked(target, nonce1)), block.timestamp + 10);
+        vm.warp(block.timestamp + 2);
+        cu.updatePrices(h100, target, nonce1);
+        CuOracleAdapter adapter = new CuOracleAdapter(address(cu), h100, 1 hours);
+        assertEq(adapter.getPrice(), target, "fresh target price readable");
+
+        // Warp past maxAge: CuOracle still stores target, but adapter.getPrice() reverts -> SeedAndUnpauseH100 reveals
+        vm.warp(block.timestamp + 2 hours);
+        assertEq(cu.getLatestPrice(h100).price, target, "CuOracle still holds target");
+        vm.expectRevert();
+        adapter.getPrice();
     }
 }

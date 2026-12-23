@@ -289,11 +289,6 @@ contract MultisigKeyCutover is CutoverBase {
         if (ICutoverLiquidators(c.clearingHouse).allowlistEnforced()) {
             require(c.allowlistManager != address(0), "ALLOWLIST_MANAGER required while allowlistEnforced");
         }
-        if (c.oldLiquidator == address(0) && c.oldLiquidators.length == 0) {
-            console.log(
-                "WARNING: OLD_LIQUIDATOR and OLD_LIQUIDATORS are empty; pre-upgrade liquidators not in roster will not be checked."
-            );
-        }
         _requireNoPendingAdminDelay(c.registry, "MarketRegistry");
         _requireNoPendingAdminDelay(c.vault, "CollateralVault");
         console.log("MarketRegistry defaultAdminDelay:", ICutoverAdminHandover(c.registry).defaultAdminDelay());
