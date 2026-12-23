@@ -47,19 +47,19 @@ contract UpdateH200ProviderPrices is Script {
 
         // Update Oracle H200
         console.log("Updating Oracle H200 price to:", ORACLE_H200_PRICE / 1e18, "USD/hour");
-        oracle.updatePrice(ORACLE_H200_ASSET_ID, ORACLE_H200_PRICE);
+        oracle.updatePrice(ORACLE_H200_ASSET_ID, ORACLE_H200_PRICE, block.timestamp);
 
         // Update AWS H200
         console.log("Updating AWS H200 price to:", AWS_H200_PRICE / 1e18, "USD/hour");
-        oracle.updatePrice(AWS_H200_ASSET_ID, AWS_H200_PRICE);
+        oracle.updatePrice(AWS_H200_ASSET_ID, AWS_H200_PRICE, block.timestamp);
 
         // Update CoreWeave H200
         console.log("Updating CoreWeave H200 price to:", COREWEAVE_H200_PRICE / 1e18, "USD/hour");
-        oracle.updatePrice(COREWEAVE_H200_ASSET_ID, COREWEAVE_H200_PRICE);
+        oracle.updatePrice(COREWEAVE_H200_ASSET_ID, COREWEAVE_H200_PRICE, block.timestamp);
 
         // Update GCP H200
         console.log("Updating GCP H200 price to:", GCP_H200_PRICE / 1e18, "USD/hour");
-        oracle.updatePrice(GCP_H200_ASSET_ID, GCP_H200_PRICE);
+        oracle.updatePrice(GCP_H200_ASSET_ID, GCP_H200_PRICE, block.timestamp);
 
         vm.stopBroadcast();
 

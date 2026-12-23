@@ -31,6 +31,8 @@ contract UpdatableETHOracle is IOracle, IOracleHistory, IIndexSource, HandoverOw
     error MarketRegistryInUse();
     error InvalidMaxAge();
     error PriceStale();
+    /// @dev updatePrice landed after its deadline
+    error DeadlineExpired();
 
     /// @notice maxAge an oracle starts with
     uint256 public constant DEFAULT_MAX_AGE = 1 hours;
@@ -139,8 +141,13 @@ contract UpdatableETHOracle is IOracle, IOracleHistory, IIndexSource, HandoverOw
     }
 
     /// @notice Update the ETH price (publisher, or the owner while its levers are live)
+    /// @dev The price is stamped with the block it lands in, so a transaction held back (mempool
+    ///      congestion, a sequencer outage) would publish an old observation as fresh: it reverts once
+    ///      `deadline` has passed. Set it a short time after the observation.
     /// @param _newPrice New price in 1e18 format (e.g., 3.79e18 for $3.79)
-    function updatePrice(uint256 _newPrice) external onlyPublisher {
+    /// @param deadline Last timestamp at which the update may land
+    function updatePrice(uint256 _newPrice, uint256 deadline) external onlyPublisher {
+        if (block.timestamp > deadline) revert DeadlineExpired();
         if (_newPrice == 0) revert InvalidPrice();
         // The markets reading this oracle accrue funding up to now at the price being replaced
         address registry = marketRegistry;

@@ -156,7 +156,7 @@ contract AuditFixesPart2Round32_30dTest is CutoverFixture {
         // in the window the retiring key can no longer publish
         vm.prank(deployer);
         vm.expectRevert(NOT_PUBLISHER);
-        m.updatePrice(keccak256("X"), 1e30);
+        m.updatePrice(keccak256("X"), 1e30, block.timestamp);
 
         _multisigsAcceptByHand();
         vm.prank(mainMs);
@@ -173,9 +173,9 @@ contract AuditFixesPart2Round32_30dTest is CutoverFixture {
 
         vm.prank(deployer);
         vm.expectRevert(NOT_PUBLISHER);
-        m.updatePrice(keccak256("X"), 1e30);
+        m.updatePrice(keccak256("X"), 1e30, block.timestamp);
         vm.prank(publisher);
-        m.updatePrice(keccak256("X"), 5e18);
+        m.updatePrice(keccak256("X"), 5e18, block.timestamp);
         assertEq(w.getPrice(), 5e18, "ORACLE_PUBLISHER moves the index");
     }
 
@@ -392,9 +392,9 @@ contract AuditFixesPart2Round32_30dTest is CutoverFixture {
         // and the retiring key keeps nothing: no index publishing, no CuOracle role, no liquidation
         vm.startPrank(deployer);
         vm.expectRevert(NOT_PUBLISHER);
-        multiOracle.updatePrice(H100_ASSET, 1);
+        multiOracle.updatePrice(H100_ASSET, 1, block.timestamp);
         vm.expectRevert();
-        updatableOracle.updatePrice(1);
+        updatableOracle.updatePrice(1, block.timestamp);
         vm.stopPrank();
         assertFalse(cuOracle.allowedRoles(deployer), "retiring key no CuOracle publisher");
         assertFalse(cuOracle2.allowedRoles(deployer), "retiring key no CuOracle publisher");

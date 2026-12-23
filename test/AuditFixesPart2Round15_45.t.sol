@@ -796,7 +796,7 @@ contract AuditFixesPart2Round15_45IndexTest is Round15FundingClockBase {
 
         // the owner updates the price at +600; a settlement 200 seconds later accrues 200 seconds
         vm.warp(staleFrom + 600);
-        underlying.updatePrice(ASSET, INDEX);
+        underlying.updatePrice(ASSET, INDEX, block.timestamp);
         vm.warp(staleFrom + 800);
         settleFunding(address(0));
         _assertAccrued(200);

@@ -34,7 +34,7 @@ contract AuditFixesPart2Round32_45MultiTest is Round15FundingClockBase {
 
     function _updateAt(uint256 ts) internal {
         vm.warp(ts);
-        underlying.updatePrice(ASSET, INDEX);
+        underlying.updatePrice(ASSET, INDEX, block.timestamp);
     }
 
     /// @dev Inverted PoC: a second update after the one that ended the outage keeps the outage

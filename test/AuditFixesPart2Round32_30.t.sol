@@ -114,9 +114,9 @@ contract AuditFixesPart2Round32_30Test is CutoverFixture {
         // The retiring key can no longer move any index or take any market's reserve
         vm.startPrank(deployer);
         vm.expectRevert();
-        multiOracle.updatePrice(H100_ASSET, 1);
+        multiOracle.updatePrice(H100_ASSET, 1, block.timestamp);
         vm.expectRevert();
-        updatableOracle.updatePrice(1);
+        updatableOracle.updatePrice(1, block.timestamp);
         vm.expectRevert();
         insuranceFund2.setAuthorized(deployer, true);
         vm.expectRevert();
@@ -466,7 +466,7 @@ contract AuditFixesPart2Round32_30cTest is BaseTest {
 
         // the outgoing owner can neither publish nor configure, nor redirect straight away
         vm.expectRevert(MultiAssetOracle.NotPublisher.selector);
-        multi.updatePrice(ASSET, px);
+        multi.updatePrice(ASSET, px, block.timestamp);
         vm.expectRevert(PENDING);
         multi.setPublisher(address(this));
         vm.expectRevert(NOT_CANCELLABLE);
@@ -475,7 +475,7 @@ contract AuditFixesPart2Round32_30cTest is BaseTest {
         // the publisher keeps publishing: closes and liquidation checks keep working
         vm.warp(t0 + 31 minutes);
         vm.prank(pricePublisher);
-        multi.updatePrice(ASSET, px);
+        multi.updatePrice(ASSET, px, block.timestamp);
         assertEq(adapter.getPrice(), px);
         clearingHouse.isLiquidatable(carol, ETH_PERP);
 
@@ -490,7 +490,7 @@ contract AuditFixesPart2Round32_30cTest is BaseTest {
         vm.expectRevert(PENDING);
         multi.setPublisher(address(this));
         vm.expectRevert(MultiAssetOracle.NotPublisher.selector);
-        multi.updatePrice(ASSET, px);
+        multi.updatePrice(ASSET, px, block.timestamp);
         multi.transferOwnership(right);
         vm.prank(right);
         multi.acceptOwnership();
@@ -500,7 +500,7 @@ contract AuditFixesPart2Round32_30cTest is BaseTest {
 
         vm.warp(t0 + 2 days);
         vm.prank(pricePublisher);
-        multi.updatePrice(ASSET, px);
+        multi.updatePrice(ASSET, px, block.timestamp);
         vm.prank(alice);
         clearingHouse.closePosition(ETH_PERP, 10 ether, 0, block.timestamp);
 
@@ -509,7 +509,7 @@ contract AuditFixesPart2Round32_30cTest is BaseTest {
         vm.prank(right);
         multi.setPublisher(right);
         vm.prank(right);
-        multi.updatePrice(ASSET, px);
+        multi.updatePrice(ASSET, px, block.timestamp);
     }
 
     /// @notice The same for an UpdatableETHOracle index: its publisher keeps publishing through a
@@ -524,10 +524,10 @@ contract AuditFixesPart2Round32_30cTest is BaseTest {
         u.transferOwnership(address(0xdead));
 
         vm.expectRevert(UpdatableETHOracle.NotPublisher.selector);
-        u.updatePrice(1);
+        u.updatePrice(1, block.timestamp);
         vm.warp(block.timestamp + 1 hours);
         vm.prank(pricePublisher);
-        u.updatePrice(px);
+        u.updatePrice(px, block.timestamp);
         assertEq(u.getPrice(), px);
 
         u.transferOwnership(address(0));
@@ -535,7 +535,7 @@ contract AuditFixesPart2Round32_30cTest is BaseTest {
         vm.expectRevert(PENDING);
         u.setPublisher(address(this));
         vm.prank(pricePublisher);
-        u.updatePrice(px);
+        u.updatePrice(px, block.timestamp);
         clearingHouse.isLiquidatable(carol, ETH_PERP);
         vm.prank(alice);
         clearingHouse.closePosition(ETH_PERP, 10 ether, 0, block.timestamp);

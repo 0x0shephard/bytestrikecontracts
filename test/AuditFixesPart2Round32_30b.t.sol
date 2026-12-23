@@ -69,9 +69,9 @@ contract AuditFixesPart2Round32_30bTest is CutoverFixture {
         cuOracle.commitPrice(B200_ASSET, keccak256("x"));
         // the index oracles publish through ORACLE_PUBLISHER now; the old key cannot
         vm.expectRevert(abi.encodeWithSignature("NotPublisher()"));
-        multiOracle.updatePrice(H100_ASSET, 5e18);
+        multiOracle.updatePrice(H100_ASSET, 5e18, block.timestamp);
         vm.expectRevert(abi.encodeWithSignature("NotPublisher()"));
-        updatableOracle.updatePrice(2100e18);
+        updatableOracle.updatePrice(2100e18, block.timestamp);
         vm.expectRevert(PENDING);
         multiOracle.setPublisher(deployer);
         // nor redirect the transfer to reopen them
@@ -83,9 +83,9 @@ contract AuditFixesPart2Round32_30bTest is CutoverFixture {
 
         // the index oracles' publisher keeps publishing through the window
         vm.prank(publisher);
-        multiOracle.updatePrice(H100_ASSET, 5e18);
+        multiOracle.updatePrice(H100_ASSET, 5e18, block.timestamp);
         vm.prank(publisher);
-        updatableOracle.updatePrice(2100e18);
+        updatableOracle.updatePrice(2100e18, block.timestamp);
 
         // the publisher handed over keeps its rights through the window
         vm.prank(publisher);

@@ -31,6 +31,8 @@ contract MultiAssetOracle is HandoverOwnable {
     error MarketRegistryNotSet();
     error MarketRegistryInUse();
     error AssetInUse();
+    /// @dev A price update landed after its deadline
+    error DeadlineExpired();
 
     // --- State Variables ---
     /// @notice Mapping from assetId to price in 1e18 format
@@ -165,9 +167,19 @@ contract MultiAssetOracle is HandoverOwnable {
     // --- Price Updates ---
 
     /// @notice Update the price for a registered asset (publisher, or the owner while its levers are live)
+    /// @dev Prices are stamped with the block they land in (lastUpdated, which MultiAssetOracleAdapter
+    ///      ages them by), so a transaction held back (mempool congestion, a sequencer outage) would
+    ///      publish an old observation as fresh: it reverts once `deadline` has passed. Set it a short
+    ///      time after the observation, well inside the adapters' maxAge.
     /// @param assetId The asset identifier
     /// @param newPrice New price in 1e18 format (e.g., 3.79e18 for $3.79)
-    function updatePrice(bytes32 assetId, uint256 newPrice) external onlyPublisher assetExists(assetId) {
+    /// @param deadline Last timestamp at which the update may land
+    function updatePrice(bytes32 assetId, uint256 newPrice, uint256 deadline)
+        external
+        onlyPublisher
+        assetExists(assetId)
+    {
+        if (block.timestamp > deadline) revert DeadlineExpired();
         if (newPrice == 0) revert InvalidPrice();
 
         _notifyPublish(assetId);
@@ -179,9 +191,15 @@ contract MultiAssetOracle is HandoverOwnable {
     }
 
     /// @notice Batch update prices for multiple assets
+    /// @dev Reverts once `deadline` has passed, as updatePrice
     /// @param assetIds Array of asset identifiers
     /// @param newPrices Array of new prices in 1e18 format
-    function batchUpdatePrices(bytes32[] calldata assetIds, uint256[] calldata newPrices) external onlyPublisher {
+    /// @param deadline Last timestamp at which the batch may land
+    function batchUpdatePrices(bytes32[] calldata assetIds, uint256[] calldata newPrices, uint256 deadline)
+        external
+        onlyPublisher
+    {
+        if (block.timestamp > deadline) revert DeadlineExpired();
         require(assetIds.length == newPrices.length, "Length mismatch");
 
         for (uint256 i = 0; i < assetIds.length; i++) {

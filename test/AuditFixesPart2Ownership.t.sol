@@ -79,19 +79,19 @@ contract AuditFixesPart2OwnershipTest is BaseTest {
         vm.expectRevert(abi.encodeWithSignature("OwnershipHandoverPending()"));
         eth.setPublisher(newOwner);
         vm.expectRevert(abi.encodeWithSignature("NotPublisher()"));
-        eth.updatePrice(2100e18);
+        eth.updatePrice(2100e18, block.timestamp);
         vm.stopPrank();
         vm.prank(pricePublisher);
-        eth.updatePrice(2100e18);
+        eth.updatePrice(2100e18, block.timestamp);
 
         vm.prank(newOwner);
         vm.expectRevert(abi.encodeWithSignature("NotPublisher()"));
-        eth.updatePrice(2200e18);
+        eth.updatePrice(2200e18, block.timestamp);
 
         vm.startPrank(newOwner);
         mao.acceptOwnership();
         eth.acceptOwnership();
-        eth.updatePrice(2200e18);
+        eth.updatePrice(2200e18, block.timestamp);
         vm.stopPrank();
         assertEq(mao.owner(), newOwner);
         assertEq(eth.getPrice(), 2200e18);

@@ -51,7 +51,7 @@ contract Round38Finding106Test is BaseTest {
         ethOracle.getPrice();
 
         vm.prank(publisher);
-        ethOracle.updatePrice(INITIAL_ETH_PRICE);
+        ethOracle.updatePrice(INITIAL_ETH_PRICE, vm.getBlockTimestamp());
         (,, uint256 fresh) = ethOracle.priceUpdateAt(ethOracle.priceUpdateCount() - 1);
         assertEq(fresh, vm.getBlockTimestamp() + 2 hours);
 
@@ -87,7 +87,7 @@ contract Round38Finding106Test is BaseTest {
         vm.stopPrank();
 
         vm.prank(publisher);
-        ethOracle.updatePrice(1_400e18);
+        ethOracle.updatePrice(1_400e18, vm.getBlockTimestamp());
         assertTrue(clearingHouse.isLiquidatable(alice, ETH_PERP));
     }
 }

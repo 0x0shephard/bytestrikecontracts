@@ -46,7 +46,7 @@ contract AuditFixesPart2Round32_45PushTest is Round15FundingClockBase {
 
     function _updateAt(uint256 ts) internal {
         vm.warp(ts);
-        underlying.updatePrice(ASSET, INDEX);
+        underlying.updatePrice(ASSET, INDEX, block.timestamp);
     }
 
     /// @dev Long-pays funding for `secs` seconds at `index` (below the mark)
@@ -106,7 +106,7 @@ contract AuditFixesPart2Round32_45PushTest is Round15FundingClockBase {
 
         vm.warp(t + 5 minutes);
         uint256 lower = INDEX * 98 / 100;
-        underlying.updatePrice(ASSET, lower);
+        underlying.updatePrice(ASSET, lower, block.timestamp);
         assertEq(vamm.lastFundingTimestamp(), t + 5 minutes, "publish did not poke the market");
         assertEq(vamm.liveFundingSeconds() - live0, 5 minutes);
         assertApproxEqAbs(
@@ -135,11 +135,11 @@ contract AuditFixesPart2Round32_45PushTest is Round15FundingClockBase {
         vm.warp(t + 2 minutes);
         vm.expectEmit(true, true, true, false, address(marketRegistry));
         emit MarketRegistry.IndexPokeFailed(address(underlying), ASSET, address(vamm));
-        underlying.updatePrice(ASSET, INDEX * 99 / 100);
+        underlying.updatePrice(ASSET, INDEX * 99 / 100, block.timestamp);
         vm.warp(t + 5 minutes);
-        underlying.updatePrice(ASSET, INDEX * 97 / 100);
+        underlying.updatePrice(ASSET, INDEX * 97 / 100, block.timestamp);
         vm.warp(t + 20 minutes); // stale from t + 15m
-        underlying.updatePrice(ASSET, INDEX * 96 / 100);
+        underlying.updatePrice(ASSET, INDEX * 96 / 100, block.timestamp);
         vm.clearMockedCalls();
         assertEq(vamm.lastFundingTimestamp(), t, "a failed poke moved the clock");
 
@@ -181,8 +181,8 @@ contract AuditFixesPart2Round32_45PushTest is Round15FundingClockBase {
     function test_PublishNeedsGasForEveryPoke() public {
         vm.warp(vm.getBlockTimestamp() + 1 minutes);
         vm.expectRevert(bytes("Index poke gas"));
-        underlying.updatePrice{gas: 300_000}(ASSET, INDEX);
-        underlying.updatePrice{gas: 1_000_000}(ASSET, INDEX);
+        underlying.updatePrice{gas: 300_000}(ASSET, INDEX, block.timestamp);
+        underlying.updatePrice{gas: 1_000_000}(ASSET, INDEX, block.timestamp);
         assertEq(vamm.lastFundingTimestamp(), vm.getBlockTimestamp());
     }
 
@@ -210,7 +210,7 @@ contract AuditFixesPart2Round32_45PushTest is Round15FundingClockBase {
             vm.revertToState(snap);
             vm.warp(t + 7 minutes);
             if (mode == 1) settleFunding(alice); // before the publish
-            underlying.updatePrice(ASSET, lower);
+            underlying.updatePrice(ASSET, lower, block.timestamp);
             if (mode == 2) settleFunding(alice); // after it
             vm.warp(t + 9 minutes);
             settleFunding(address(0));
@@ -270,7 +270,7 @@ contract AuditFixesPart2Round32_45QuoteOutageTest is BaseTest {
 
         if (pokesFail) vm.mockCallRevert(address(vamm), abi.encodeWithSignature("onIndexPublish()"), "down");
         vm.warp(t0 + 30 minutes); // the quote round goes stale from here
-        underlying.updatePrice(ASSET, mark * 110 / 100);
+        underlying.updatePrice(ASSET, mark * 110 / 100, block.timestamp);
         vm.clearMockedCalls();
         vm.warp(t0 + 60 minutes);
         settleFunding(address(0));
@@ -384,7 +384,7 @@ contract AuditFixesPart2Round32_45RegistryTest is BaseTest {
 
         // one publish pokes them all
         vm.warp(vm.getBlockTimestamp() + 5 minutes);
-        underlying.updatePrice(ASSET, INITIAL_ETH_PRICE);
+        underlying.updatePrice(ASSET, INITIAL_ETH_PRICE, block.timestamp);
         address[] memory list = marketRegistry.indexListeners(address(underlying), ASSET);
         for (uint256 i = 0; i < list.length; i++) {
             assertEq(vAMM(list[i]).lastFundingTimestamp(), vm.getBlockTimestamp());
@@ -447,10 +447,10 @@ contract AuditFixesPart2Round32_45GasTest is BaseTest {
         fundAndDeposit(bob, 50000 * USDC_UNIT);
         openShortPosition(bob, ethQty(20), 0);
         // accruals in both directions first, so the measured ones update storage that is already set
-        underlying.updatePrice(ASSET, 1800 * PRICE_PRECISION);
+        underlying.updatePrice(ASSET, 1800 * PRICE_PRECISION, block.timestamp);
         vm.warp(vm.getBlockTimestamp() + 1 minutes);
         settleFunding(address(0));
-        underlying.updatePrice(ASSET, INITIAL_ETH_PRICE);
+        underlying.updatePrice(ASSET, INITIAL_ETH_PRICE, block.timestamp);
         vm.warp(vm.getBlockTimestamp() + 1 minutes);
         settleFunding(address(0));
     }
@@ -476,10 +476,10 @@ contract AuditFixesPart2Round32_45GasTest is BaseTest {
         uint256 t = vm.getBlockTimestamp();
         for (uint256 i = 1; i < updates; i++) {
             vm.warp(t + i * 20);
-            underlying.updatePrice(ASSET, 1800 * PRICE_PRECISION);
+            underlying.updatePrice(ASSET, 1800 * PRICE_PRECISION, block.timestamp);
         }
         vm.warp(t + updates * 20);
-        underlying.updatePrice(ASSET, 1200 * PRICE_PRECISION);
+        underlying.updatePrice(ASSET, 1200 * PRICE_PRECISION, block.timestamp);
         vm.warp(t + updates * 20 + 10);
         assertTrue(isLiquidatable(alice), "alice liquidatable");
 
@@ -538,10 +538,10 @@ contract AuditFixesPart2Round32_45LiquidationGasTest is BaseTest {
         uint256 t = vm.getBlockTimestamp();
         for (uint256 i = 1; i < updates; i++) {
             vm.warp(t + i * 20);
-            underlying.updatePrice(ASSET, INITIAL_ETH_PRICE);
+            underlying.updatePrice(ASSET, INITIAL_ETH_PRICE, block.timestamp);
         }
         vm.warp(t + updates * 20);
-        underlying.updatePrice(ASSET, 1200 * PRICE_PRECISION);
+        underlying.updatePrice(ASSET, 1200 * PRICE_PRECISION, block.timestamp);
         fundAndDeposit(bob, 50000 * USDC_UNIT);
         openShortPosition(bob, ethQty(20), 0);
         vm.warp(t + updates * 20 + 10);
@@ -640,7 +640,7 @@ contract AuditFixesPart2Round32_45PublisherGasTest is BaseTest {
             vm.cool(vAMM(list[i]).oracle());
         }
         uint256 g = gasleft();
-        underlying.updatePrice(ASSET, INITIAL_ETH_PRICE * 99 / 100);
+        underlying.updatePrice(ASSET, INITIAL_ETH_PRICE * 99 / 100, block.timestamp);
         used = g - gasleft();
     }
 

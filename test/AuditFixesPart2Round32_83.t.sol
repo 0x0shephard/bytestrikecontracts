@@ -113,7 +113,7 @@ contract AuditFixesPart2Round32_83Test is BaseTest {
         // restored at t0 + 7 hours, 10% above the mark
         vm.warp(t0 + 7 hours);
         uint256 restored = (mark * 110) / 100;
-        underlying.updatePrice(asset, restored);
+        underlying.updatePrice(asset, restored, block.timestamp);
 
         uint256 shortPayBefore = vamm.cumulativeShortPayPerUnitX18();
         vm.warp(t0 + 7 hours + 25 minutes);
@@ -138,10 +138,10 @@ contract AuditFixesPart2Round32_83Test is BaseTest {
         uint256 shortPay0 = vamm.cumulativeShortPayPerUnitX18();
 
         vm.warp(t0 + 10 minutes);
-        eth.updatePrice(mark * 110 / 100);
+        eth.updatePrice(mark * 110 / 100, block.timestamp);
         assertEq(vamm.lastFundingTimestamp(), t0 + 10 minutes, "update did not poke");
         assertEq(vamm.cumulativeShortPayPerUnitX18(), shortPay0, "the replaced price charged nothing");
-        eth.updatePrice(mark * 120 / 100); // same second: replaces the previous price
+        eth.updatePrice(mark * 120 / 100, block.timestamp); // same second: replaces the previous price
         vm.warp(t0 + 20 minutes);
         _poke();
         assertEq(vamm.cumulativeShortPayPerUnitX18() - shortPay0, _shortsPay(mark, mark * 120 / 100, 10 minutes));
@@ -153,8 +153,8 @@ contract AuditFixesPart2Round32_83Test is BaseTest {
         bytes32 id = keccak256("A");
         multi.registerAsset(id, 1e18);
         vm.warp(vm.getBlockTimestamp() + 1);
-        multi.updatePrice(id, 2e18);
-        multi.updatePrice(id, 3e18); // same second: replaces the previous entry
+        multi.updatePrice(id, 2e18, block.timestamp);
+        multi.updatePrice(id, 3e18, block.timestamp); // same second: replaces the previous entry
         MultiAssetOracleAdapter adapter = new MultiAssetOracleAdapter(address(multi), id, 0);
         assertEq(adapter.priceUpdateCount(), 2);
         (uint256 at, uint256 price, uint256 readableUntil) = adapter.priceUpdateAt(1);
@@ -164,7 +164,7 @@ contract AuditFixesPart2Round32_83Test is BaseTest {
 
         UpdatableETHOracle eth = new UpdatableETHOracle(5e18);
         vm.warp(vm.getBlockTimestamp() + 1);
-        eth.updatePrice(6e18);
+        eth.updatePrice(6e18, block.timestamp);
         assertEq(eth.priceUpdateCount(), 2);
         (, price,) = eth.priceUpdateAt(1);
         assertEq(price, 6e18);
