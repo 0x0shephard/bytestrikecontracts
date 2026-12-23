@@ -228,6 +228,8 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
         r.owed = _owedUnits(account, r.quote, marketId);
         // Debt each market carries after the first pass: its unpaid funding plus its unpaid holding fee.
         uint256[] memory debt = new uint256[](n);
+        // The claim each market's position is left with after the first pass.
+        uint256[] memory claim = new uint256[](n);
         // The funding rounding credit each market's position holds as the replay goes
         // (ClearingHouseLogicBase._chargeToPot).
         uint256[] memory credit = new uint256[](n);
@@ -257,7 +259,9 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
                 uint256 claimLeft;
                 (surplus, claimLeft) = _replayPotPayment(r, i, uint256(x), surplus, fundingPot[markets[i]]);
                 // The uncovered surplus share is set off against the claim left first.
-                surplus = surplus > claimLeft ? surplus - claimLeft : 0;
+                uint256 off = surplus < claimLeft ? surplus : claimLeft;
+                claim[i] = claimLeft - off;
+                surplus -= off;
                 if (surplus != 0) debt[i] = _replayCreditedDebit(r, i, surplus, credit);
             } else if (uint256(-x) + surplus != 0) {
                 debt[i] = _replayCreditedDebit(r, i, uint256(-x) + surplus, credit);
@@ -265,8 +269,13 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
             // The fee is already net of the position's holding fee rounding credit (_holdingFeeDue).
             if (fee != 0) debt[i] += _replayDebit(r, i, fee);
         }
-        // The retry of the markets left in debt.
+        // The retry of the markets left in debt. It settles the market again, which nets the debt
+        // against the claim the first pass left (ClearingHouseFunding._settleFundingInternal; a claim
+        // is left only where the pot ran short, so nothing more is paid from it): only the part of the
+        // debt beyond that claim is charged to the balance again.
         for (uint256 i = 0; i < n; i++) {
+            if (debt[i] == 0) continue;
+            debt[i] -= claim[i] < debt[i] ? claim[i] : debt[i];
             if (debt[i] != 0) debt[i] = _replayCreditedDebit(r, i, debt[i], credit);
         }
         debtLeft = debt[target];
