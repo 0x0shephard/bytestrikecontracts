@@ -261,11 +261,18 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
 
     /// @notice Modifier to restrict access to the allowlist manager or the owner (the owner only while
     ///         its levers are not frozen by a handover).
+    ///         The owner never acts as the manager while frozen, even if it is named manager.
     modifier onlyAllowlistManager() {
-        if (msg.sender != allowlistManager && (msg.sender != owner() || _handoverFrozen())) {
+        if (msg.sender == owner() ? _handoverFrozen() : msg.sender != allowlistManager) {
             revert NotAllowlistManager();
         }
         _;
+    }
+
+    /// @dev An ownership transfer cannot start while the owner is the allowlist manager: that path is not
+    ///      an owner lever, so the outgoing owner would keep editing the allowlist through it
+    function _requireHandoverReady() internal view override {
+        if (allowlistManager == owner()) revert NotAllowlistManager();
     }
 
     /// @notice Modifier to restrict risk-increasing trader functions (openPosition) while the allowlist is enforced.
@@ -1062,8 +1069,10 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
     // =========================================================================
 
     /// @notice Sets the address that can manage the trader allowlist.
-    /// @param manager The new manager, or address(0) to leave management with the owner.
+    /// @param manager The new manager, or address(0) to leave management with the owner. Not the owner
+    ///        itself, which manages the allowlist anyway while its levers are live.
     function setAllowlistManager(address manager) external onlyAdmin {
+        if (manager == msg.sender) revert NotAllowlistManager();
         allowlistManager = manager;
         emit AllowlistManagerUpdated(manager);
     }

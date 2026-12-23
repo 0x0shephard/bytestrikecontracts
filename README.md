@@ -862,7 +862,9 @@ Liquidation Penalty
 3. The commit's maker, or an anchor setter (the owner while its levers are live, and the
    `anchorPublisher`, which outside a handover window may also reveal another party's commitment)
    reveals: `updatePrices(assetId, price, nonce)`. In a handover window only the maker reveals a
-   publisher's commitment, and the anchor publisher reveals only its own slot.
+   publisher's commitment, and the anchor publisher reveals only its own slot. A reveal whose
+   commitment is older than the asset's current price (`StaleReveal`) is refused, so the price's
+   commit time never moves backwards and an adapter never reads a fresh reveal as stale.
 
 **Publisher bounds**: a publisher reveal (by anyone other than an anchor setter) must be within `maxPriceMoveBps` (default 300 = 3%)
 of both the asset's last price and the anchor (`ownerAnchorPrices`), so chained publisher reveals
@@ -882,10 +884,12 @@ of the shortest adapter (below). In that window the anchor publisher is bounded:
   from `minTimeInterval` (its reveals are limited by the step interval and the drift cap below, and its
   commitments reach no one else); the commit-reveal delay and expiry still apply;
 - each of its reveals must be within `maxPriceMoveBps` of the current anchor and of the last price
-  (a price revealed by a publisher suspended in the window does not count: the last price revealed by
+  (a price revealed by a revoked publisher, or by one suspended in the window, does not count: the last price revealed by
   anyone else is used instead, and none if that revealer is suspended too), and, while a publisher
   revealed within `HANDOVER_PUBLISHER_PRICE_TTL` (1 hour), within half of `maxPriceMoveBps` of the
-  latest non-suspended publisher price;
+  latest publisher price revealed by a granted, non-suspended publisher. An anchor setter's reveal
+  clears the publisher price it supersedes, so a price from before the latest anchor never bounds the
+  anchor publisher;
 - the anchor moves at most once per `HANDOVER_ANCHOR_STEP_INTERVAL` (10 minutes, `anchorMovedAt`). A
   reveal at exactly the current anchor (a refresh) does not move it, so it is not a step: it is exempt
   from the interval and does not restart it (only reveals that change the anchor count), so it never
@@ -942,7 +946,7 @@ colluding publisher, whose worst case is the documented one band per interval an
 `maxHandoverDriftBps` from the window-start anchor.
 
 **How long a window lasts**: from the transfer's start until the acceptance, plus any cooldown after a
-cancel (7 days from the cancelled transfer's start). An owner in a cooldown (the incoming multisig after
+cancel (7 days from the cancellation). An owner in a cooldown (the incoming multisig after
 accepting, or an address a retiring key restarted the transfer to) can start and cancel another transfer,
 which extends the cooldown; the window continues with the same index, so the same drift base
 (`handoverWindowAnchor`) and the same suspensions. This is deliberate: an extension only keeps that
@@ -1216,13 +1220,24 @@ non-privileged seed wallets (`SEED_LONG_PK`, `SEED_SHORT_PK`) from the environme
   or revoke publishers, commit or reveal as owner, publish a `MultiAssetOracle` / `UpdatableETHOracle`
   price as owner, or register or remove an asset, and it cannot redirect the transfer until
   `HANDOVER_CANCEL_DELAY` (7 days) after it started. It can take a transfer back at once (to zero or
-  to itself), but the levers then stay frozen until 7 days after the cancelled transfer started,
-  unless the address that finally accepts is the one whose transfer was taken back: that acceptance
+  to itself), but the levers then stay frozen until 7 days after the cancellation (counted from the
+  cancel, so a transfer left pending for a week still leaves a full week of cooldown), unless the address that finally accepts is the one whose transfer was taken back: that acceptance
   ends the cooldown, so a cancel and a restart to the same multisig leaves the multisig nothing
   frozen, while a restart to any other address (one the retiring key controls, or the right address
   after a typo) stays frozen until the cooldown ends. `MarketRegistry` / `CollateralVault`
-  (`AdminHandoverRules`) apply the same rule to `cancelDefaultAdminTransfer`. The acceptance and the
-  verifier require every accepted contract and the registry/vault default admin to have no transfer
+  (`AdminHandoverRules`) apply the same rule to `cancelDefaultAdminTransfer`, also when it cancels a
+  scheduled default admin renouncement. There the frozen default admin also loses every other role it
+  holds while the window lasts (its `VAULT_ADMIN_ROLE`, `MARKET_ADMIN_ROLE`, `PAUSE_GUARDIAN_ROLE` and
+  the rest read as not held), a transfer cannot start while it still holds any role besides the
+  default admin (`AdminHoldsOtherRoles`: revoke them, or grant them to the incoming admin, first), and
+  the default admin role cannot be renounced at all (`DefaultAdminRenounceDisabled`). Roles held
+  besides the owner's are frozen the same way elsewhere: `FeeRouter.withdrawTreasury` refuses the
+  owner during a window, a transfer cannot start while the owner is the treasury admin, and
+  `ClearingHouse` refuses one while its owner is the allowlist manager (and never lets the owner name itself). An
+  incoming owner accepts with `acceptOwnership(startedAt)`, naming the `handoverStartedAt` of the
+  transfer it reviewed, so a cancel and restart to the same address while its acceptance is in flight
+  cannot make it accept a different window (`HandoverMismatch`); the acceptance script does this. The
+  acceptance and the verifier require every accepted contract and the registry/vault default admin to have no transfer
   pending and no cooldown left. Granted publishers (CuOracle publishers, and the `ORACLE_PUBLISHER`
   the cutover names on every `MultiAssetOracle` / `UpdatableETHOracle`) keep publishing through the
   window. A `MultiAssetOracle` / `UpdatableETHOracle` refuses to start a transfer while its publisher

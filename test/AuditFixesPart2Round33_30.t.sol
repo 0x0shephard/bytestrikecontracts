@@ -105,6 +105,8 @@ contract AuditFixesPart2Round33_30Test is CutoverFixture {
         for (uint256 i = 0; i < main.length; i++) IOwnable2StepT(main[i]).transferOwnership(deployer);
         marketRegistry.grantRole(marketRegistry.MARKET_ADMIN_ROLE(), deployer);
         vault.grantRole(vault.VAULT_ADMIN_ROLE(), deployer);
+        // A default admin transfer starts only once mainMs holds no other role
+        _dropOtherAdminRoles(mainMs);
         marketRegistry.beginDefaultAdminTransfer(deployer);
         vault.beginDefaultAdminTransfer(deployer);
         vm.stopPrank();

@@ -109,7 +109,7 @@ contract VerifyProtocolKeyState is CutoverBase {
         _printLiquidator(c.clearingHouse, c.newLiquidator);
         _printVammOwners(t, c.mainAdmin, c.oldAdmin);
 
-        _requireOwnership(t, c.clearingHouse, c.collateralOracle, c.mainAdmin, c.oracleAdmin);
+        _requireOwnership(t, c.clearingHouse, c.transferCollateralOracle ? c.collateralOracle : address(0), c.mainAdmin, c.oracleAdmin);
         _requireRoles(c.registry, c.vault, c.oldAdmin, c.mainAdmin);
         _requireNoForeignGrants(c, t);
         address[] memory retiring = retiringPublishers(c);
@@ -152,7 +152,8 @@ contract VerifyProtocolKeyState is CutoverBase {
         _requireSoleHolder(c.vault, v.VAULT_ADMIN_ROLE(), c.mainAdmin, "CollateralVault: vault admin set differs");
     }
 
-    /// @dev Every handed-over contract is owned (not only pending) by its multisig.
+    /// @dev Every handed-over contract is owned (not only pending) by its multisig. `collateralOracle` is
+    ///      zero when the collateral Oracle is not handed over (TRANSFER_COLLATERAL_ORACLE=false).
     function _requireOwnership(
         Targets memory t,
         address clearingHouse,
@@ -173,7 +174,10 @@ contract VerifyProtocolKeyState is CutoverBase {
         for (uint256 i = 0; i < t.oracles.length; i++) {
             require(IVerifyOwnable(t.oracles[i]).owner() == oracleAdmin, "Index oracle owner != oracle admin");
         }
-        require(IVerifyOwnable(collateralOracle).owner() == oracleAdmin, "Collateral Oracle owner != oracle admin");
+        // Zero when TRANSFER_COLLATERAL_ORACLE is false: a legacy collateral Oracle stays with its owner
+        if (collateralOracle != address(0)) {
+            require(IVerifyOwnable(collateralOracle).owner() == oracleAdmin, "Collateral Oracle owner != oracle admin");
+        }
     }
 
     /// @dev No retired CuOracle publisher may still be authorized: OLD_ADMIN, OLD_ORACLE_PUBLISHER and

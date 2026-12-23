@@ -8,6 +8,7 @@ interface IOwnable2StepAccept {
     function owner() external view returns (address);
     function pendingOwner() external view returns (address);
     function acceptOwnership() external;
+    function acceptOwnership(uint256 startedAt) external;
 }
 
 interface IAcceptAccessControl {
@@ -191,7 +192,8 @@ contract AcceptMultisigOwnership is CutoverBase {
             for (uint256 i = 0; i < t.oracles.length; i++) _acceptIfPending(t.oracles[i], c.oracleAdmin, "Index oracle");
             if (t.oracles.length != 0) _requireNonZero(c.oraclePublisher, "ORACLE_PUBLISHER");
             _requireIndexPublishers(t, c.oraclePublisher);
-            _acceptIfPending(c.collateralOracle, c.oracleAdmin, "Collateral Oracle");
+            // With TRANSFER_COLLATERAL_ORACLE=false the collateral Oracle was never handed over
+            if (c.transferCollateralOracle) _acceptIfPending(c.collateralOracle, c.oracleAdmin, "Collateral Oracle");
         }
 
         vm.stopBroadcast();
@@ -278,7 +280,13 @@ contract AcceptMultisigOwnership is CutoverBase {
             return;
         }
         require(ownable.pendingOwner() == expectedOwner, "pending owner mismatch");
-        ownable.acceptOwnership();
+        // Bind the acceptance to the transfer checked here (acceptOwnership(startedAt)), so it reverts if
+        // that transfer is taken back and another started before it lands. A contract without a recorded
+        // start (handoverStartedAt zero or absent) takes the plain acceptance.
+        (bool ok, bytes memory ret) = target.staticcall(abi.encodeWithSignature("handoverStartedAt()"));
+        uint256 startedAt = ok && ret.length == 32 ? abi.decode(ret, (uint256)) : 0;
+        if (startedAt != 0) ownable.acceptOwnership(startedAt);
+        else ownable.acceptOwnership();
         require(ownable.owner() == expectedOwner, "accept failed");
         console.log(label, "accepted", target);
     }

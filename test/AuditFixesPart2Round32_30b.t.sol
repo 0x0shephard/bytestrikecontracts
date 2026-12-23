@@ -120,16 +120,22 @@ contract AuditFixesPart2Round32_30bTest is CutoverFixture {
         vm.warp(block.timestamp + 7 days);
         vm.startPrank(deployer);
         feeRouter2.transferOwnership(address(0));
+        // The cooldown counts from the cancel, however long the transfer was pending (finding 30,
+        // round 38): the levers stay frozen for another week
+        vm.expectRevert(PENDING);
         feeRouter2.setSplits(0, 0);
         vm.stopPrank();
         AcceptMultisigOwnership accept = new AcceptMultisigOwnership();
         CutoverBase.Config memory c = _config();
         vm.expectRevert(bytes("FeeRouter: no handover pending"));
         accept.execute(c);
+        vm.warp(block.timestamp + 7 days);
+        vm.prank(deployer);
+        feeRouter2.setSplits(0, 0);
     }
 
     /// @notice Taking a transfer back at once (for a mistyped address) does not reopen the levers: they
-    ///         stay frozen until a week after the start, and the acceptance stops
+    ///         stay frozen until a week after the cancel (here also the start), and the acceptance stops
     function test_ImmediateCancelKeepsTheLeversFrozen() public {
         _keep(cutover.execute(_config()));
         uint256 startedAt = feeRouter2.handoverStartedAt();

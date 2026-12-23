@@ -174,12 +174,15 @@ contract AuditFixesPart2Round33_30gTest is BaseTest {
         bool pubPending;
         uint256 samples;
         uint256 lockedSamples;
-        uint256 evilReveals;
+        uint256 evilAttempts;
         uint256 maxAgeSeen;
         while (vm.getBlockTimestamp() + 10 minutes < until) {
             // hostile anchor publisher: reveal its commitment exactly at the bound, then re-commit
             if (evilPending && vm.getBlockTimestamp() >= evilCommitAt + bound) {
-                if (_tryUpdate(evil, p, evilNonce)) evilReveals++;
+                // An aged commitment the honest publisher has revealed past is refused as stale (finding
+                // 30, round 38); either way the index stays fresh
+                _tryUpdate(evil, p, evilNonce);
+                evilAttempts++;
                 evilPending = false;
             }
             if (!evilPending) {
@@ -205,7 +208,7 @@ contract AuditFixesPart2Round33_30gTest is BaseTest {
             samples++;
         }
         assertGt(samples, 1900, "about a week sampled");
-        assertGt(evilReveals, 100, "the anchor publisher kept revealing");
+        assertGt(evilAttempts, 100, "the anchor publisher kept trying");
         assertLe(maxAgeSeen, MAX_AGE, "index never older than maxAge");
         vm.prank(alice);
         clearingHouse.closePosition(ETH_PERP, ethQty(1), 0, block.timestamp);

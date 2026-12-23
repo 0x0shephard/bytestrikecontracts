@@ -981,8 +981,10 @@ abstract contract CutoverBase is Script {
     /// @dev After acceptance: no default admin transfer pending on `target` and no cooldown left from a
     ///      cancelled one
     function _requireAdminLive(address target, string memory label) internal view {
-        (address pending,) = ICutoverAdminHandover(target).pendingDefaultAdmin();
+        (address pending, uint48 schedule) = ICutoverAdminHandover(target).pendingDefaultAdmin();
         require(pending == address(0), string.concat(label, ": a default admin transfer is still pending"));
+        // A pending transfer to address(0) (a scheduled renouncement) shows a zero pending admin but a schedule
+        require(schedule == 0, string.concat(label, ": a default admin renouncement is scheduled"));
         uint256 until = ICutoverAdminHandover(target).adminHandoverCooldownUntil();
         require(
             until <= block.timestamp,

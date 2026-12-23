@@ -86,6 +86,8 @@ contract CuOracle is HandoverOwnable {
     error MarketRegistryInUse();
     error MarketRegistryNotSet();
     error AssetInUse();
+    /// @dev A reveal whose commitment is older than the asset's current price stamp
+    error StaleReveal(uint256 commitTime, uint256 lastUpdatedAt);
 
     // --- Constants ---
     uint256 public constant BPS_DENOMINATOR = 10_000;
@@ -190,7 +192,7 @@ contract CuOracle is HandoverOwnable {
     uint256 public constant HANDOVER_ANCHOR_STEP_INTERVAL = 10 minutes;
     /// @notice Default maxHandoverDriftBps: 50% either way over one handover window, far beyond a realistic
     ///         weekly move of GPU rental rates. A window runs until the acceptance plus any cooldown (7 days
-    ///         from a cancelled transfer's start); an owner in a cooldown can start and cancel another
+    ///         from the cancellation); an owner in a cooldown can start and cancel another
     ///         transfer, which extends it, but the window keeps its index, so the cap still counts from the
     ///         original window-start anchor and the extension never widens the anchor publisher's range.
     uint256 public constant DEFAULT_MAX_HANDOVER_DRIFT_BPS = 5_000;
@@ -511,6 +513,12 @@ contract CuOracle is HandoverOwnable {
         if (keccak256(abi.encodePacked(_price, _nonce)) != commit) {
             revert InvalidPrice();
         }
+        // The price stamp (the commit time the adapters age it by) never moves back: a commitment older
+        // than the current price, held in the other slot of a handover window or made before an anchor
+        // setter's later one was revealed, would otherwise rewind lastUpdatedAt and stale every adapter
+        // long before the newer price expires
+        uint256 lastStamp = latestPrices[_assetId].lastUpdatedAt;
+        if (commitTime < lastStamp) revert StaleReveal(commitTime, lastStamp);
 
         // A publisher can only reach this point with its own commitment, so the anchor moves only on a
         // price an anchor setter itself chose to publish (its own commitment, or, outside a handover
@@ -524,6 +532,8 @@ contract CuOracle is HandoverOwnable {
             if (senderSetsAnchor) {
                 ownerAnchorPrices[_assetId] = _price;
                 anchorMovedAt[_assetId] = block.timestamp;
+                // The anchor was re-centred: an earlier publisher price no longer bounds anything
+                delete _lastPublisherPrices[_assetId];
             } else {
                 _checkPriceMove(latestPrices[_assetId].price, _price, maxPriceMoveBps);
                 _checkPriceMove(ownerAnchorPrices[_assetId], _price, maxPriceMoveBps);
@@ -877,13 +887,17 @@ contract CuOracle is HandoverOwnable {
         // The last price, unless a publisher suspended in this window revealed it: then the last price
         // revealed by anyone else (the anchor publisher's own, or a non-suspended publisher's), and none
         // if that revealer is suspended too. A suspended publisher's price never bounds the anchor publisher
+        // A price counts only while its revealer still holds the publisher role and is not suspended: a
+        // revoked publisher cannot be suspended, so its price would otherwise bound the anchor publisher for
+        // good. A price an anchor setter revealed equals the anchor it set (anchor setters alone move the
+        // anchor, and each of their reveals replaces this price), so skipping it loses no bound.
         ReferencePrice storage ref = _referencePrices[_assetId];
-        if (!_suspendedInWindow(ref.revealer)) _checkPriceMove(ref.price, _price, band);
+        if (_boundsAnchorPublisher(ref.revealer)) _checkPriceMove(ref.price, _price, band);
         _checkPriceMove(anchor, _price, band);
         PublisherPrice storage pp = _lastPublisherPrices[_assetId];
         if (
             pp.price != 0 && block.timestamp <= pp.revealedAt + HANDOVER_PUBLISHER_PRICE_TTL
-                && !_suspendedInWindow(pp.publisher)
+                && _boundsAnchorPublisher(pp.publisher)
         ) {
             _checkPriceMove(pp.price, _price, band / 2);
         }
@@ -905,6 +919,11 @@ contract CuOracle is HandoverOwnable {
 
         ownerAnchorPrices[_assetId] = _price;
         anchorMovedAt[_assetId] = block.timestamp;
+    }
+
+    /// @dev Whether a price revealed by `revealer` still bounds the anchor publisher in a handover window
+    function _boundsAnchorPublisher(address revealer) internal view returns (bool) {
+        return allowedRoles[revealer] && !_suspendedInWindow(revealer);
     }
 
     /**

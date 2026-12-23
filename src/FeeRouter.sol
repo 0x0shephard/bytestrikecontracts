@@ -211,6 +211,13 @@ contract FeeRouter is IFeeRouter, IBudgetedSender, HandoverOwnable {
 		emit InsuranceFundSet(fund);
 	}
 
+	/// @dev An ownership transfer cannot start while the owner is the treasury admin: the treasury admin
+	///      is not an owner lever, so the outgoing owner would keep withdrawing through it during the
+	///      handover and after it retires. Name a separate treasury admin first.
+	function _requirePublishingSurvivesHandover() internal view override {
+		require(treasuryAdmin != owner(), "FR: owner is treasury admin");
+	}
+
 	/// @inheritdoc IFeeRouter
 	function setTreasuryAdmin(address _treasuryAdmin) external override onlyActiveOwner {
 		require(_treasuryAdmin != address(0), "FR: treasury admin=0");
@@ -219,8 +226,11 @@ contract FeeRouter is IFeeRouter, IBudgetedSender, HandoverOwnable {
 	}
 
 	/// @inheritdoc IFeeRouter
+	/// @dev The owner, also when it is the treasury admin, withdraws only while its levers are live, so
+	///      an outgoing owner cannot drain the treasury while a transfer is pending or cooling down.
 	function withdrawTreasury(address to, uint256 amount) external override {
-		require(msg.sender == treasuryAdmin || msg.sender == _activeOwner(), "FR: not treasury admin");
+		if (msg.sender == owner()) require(!_handoverFrozen(), "FR: not treasury admin");
+		else require(msg.sender == treasuryAdmin, "FR: not treasury admin");
 		require(to != address(0), "FR: to=0");
 		require(amount > 0, "FR: amount=0");
 		IERC20(quoteToken).safeTransfer(to, amount);

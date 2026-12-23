@@ -6,6 +6,7 @@ import {ClearingHouse} from "../src/ClearingHouse.sol";
 import {MultiAssetOracle} from "../src/Oracle/MultiAssetOracle.sol";
 import {UpdatableETHOracle} from "../src/Oracle/UpdatableETHOracle.sol";
 import {Ownable} from "@openzeppelin/contracts/access/Ownable.sol";
+import {AdminHandoverRules} from "../src/Libraries/AdminHandoverRules.sol";
 import {IAccessControlDefaultAdminRules} from
     "@openzeppelin/contracts/access/extensions/IAccessControlDefaultAdminRules.sol";
 
@@ -110,6 +111,11 @@ contract AuditFixesPart2OwnershipTest is BaseTest {
         vm.expectRevert();
         vault.renounceRole(role, admin);
 
+        // A default admin transfer starts only once the admin holds no other role
+        vm.expectRevert(AdminHandoverRules.AdminHoldsOtherRoles.selector);
+        marketRegistry.beginDefaultAdminTransfer(newOwner);
+        marketRegistry.revokeRole(marketRegistry.MARKET_ADMIN_ROLE(), admin);
+        marketRegistry.revokeRole(marketRegistry.PARAM_ADMIN_ROLE(), admin);
         marketRegistry.beginDefaultAdminTransfer(newOwner);
         vault.beginDefaultAdminTransfer(newOwner);
         vm.stopPrank();

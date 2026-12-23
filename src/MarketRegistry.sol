@@ -106,7 +106,7 @@ contract MarketRegistry is IMarketRegistry, IIndexPublishListener, AdminHandover
     /// @dev Helper modifier: either MARKET_ADMIN or DEFAULT_ADMIN.
     modifier onlyAllowed() {
         require(
-            hasRole(MARKET_ADMIN_ROLE, msg.sender) || _isActiveAdmin(msg.sender),
+            _hasLiveRole(MARKET_ADMIN_ROLE, msg.sender) || _isActiveAdmin(msg.sender),
             "Not market admin"
         );
         _;
@@ -119,7 +119,7 @@ contract MarketRegistry is IMarketRegistry, IIndexPublishListener, AdminHandover
     /// @notice Constructor grants DEFAULT_ADMIN to the deployer to bootstrap role assignments.
     /// @dev DEFAULT_ADMIN_ROLE has a single holder and moves only in two steps
     ///      (beginDefaultAdminTransfer, then acceptDefaultAdminTransfer by the new admin after the
-    ///      delay); renouncing it goes through the same delayed two steps.
+    ///      delay); it cannot be renounced (AdminHandoverRules).
     constructor() AccessControlDefaultAdminRules(INITIAL_DEFAULT_ADMIN_DELAY, msg.sender) {}
 
     // Role membership is enumerable (getRoleMemberCount, getRoleMember) so a key handover can list and
@@ -149,9 +149,14 @@ contract MarketRegistry is IMarketRegistry, IIndexPublishListener, AdminHandover
         super.revokeRole(role, account);
     }
 
+    function _holdsOtherRoles(address account) internal view override returns (bool) {
+        return hasRole(MARKET_ADMIN_ROLE, account) || hasRole(PARAM_ADMIN_ROLE, account)
+            || hasRole(PAUSE_GUARDIAN_ROLE, account);
+    }
+
     function renounceRole(bytes32 role, address account)
         public
-        override(AccessControl, AccessControlDefaultAdminRules, IAccessControl)
+        override(AccessControl, AdminHandoverRules, IAccessControl)
     {
         super.renounceRole(role, account);
     }
@@ -507,12 +512,12 @@ contract MarketRegistry is IMarketRegistry, IIndexPublishListener, AdminHandover
         require(market.vamm != address(0), "No such market");
         if (paused) {
             require(
-                hasRole(PAUSE_GUARDIAN_ROLE, msg.sender) || _isActiveAdmin(msg.sender),
+                _hasLiveRole(PAUSE_GUARDIAN_ROLE, msg.sender) || _isActiveAdmin(msg.sender),
                 "No pause role"
             );
         } else {
             require(
-                hasRole(MARKET_ADMIN_ROLE, msg.sender) || _isActiveAdmin(msg.sender),
+                _hasLiveRole(MARKET_ADMIN_ROLE, msg.sender) || _isActiveAdmin(msg.sender),
                 "No unpause role"
             );
         }

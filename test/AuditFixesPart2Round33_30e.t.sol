@@ -142,6 +142,15 @@ contract AuditFixesPart2Round33_30eTest is BaseTest {
                     vm.warp(vm.getBlockTimestamp() + 1);
                     hostileNonce = _commit(second, hostilePrice);
                     vm.warp(vm.getBlockTimestamp() + 1);
+                } else {
+                    // its pending commitment predates the honest price now shown, so revealing it is
+                    // refused (finding 30, round 38: the price's commit time never moves back); it
+                    // commits again
+                    vm.prank(second);
+                    vm.expectPartialRevert(CuOracle.StaleReveal.selector);
+                    cu.updatePrices(ASSET, hostilePrice, hostileNonce);
+                    hostileNonce = _commit(second, hostilePrice);
+                    vm.warp(vm.getBlockTimestamp() + 1);
                 }
                 _revealCommitted(second, hostilePrice, hostileNonce);
             } else {

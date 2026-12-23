@@ -97,7 +97,7 @@ contract CollateralVault is ICollateralVault, IBudgetedSender, AdminHandoverRule
 
     /// @dev Allow DEFAULT_ADMIN_ROLE or VAULT_ADMIN_ROLE.
     modifier onlyAllowed() {
-        require(_isActiveAdmin(msg.sender) || hasRole(VAULT_ADMIN_ROLE, msg.sender), "CV: not allowed");
+        require(_isActiveAdmin(msg.sender) || _hasLiveRole(VAULT_ADMIN_ROLE, msg.sender), "CV: not allowed");
         _;  
     }
 
@@ -113,7 +113,7 @@ contract CollateralVault is ICollateralVault, IBudgetedSender, AdminHandoverRule
     /// @notice Initializes the admin to the deployer.
     /// @dev DEFAULT_ADMIN_ROLE has a single holder and moves only in two steps
     ///      (beginDefaultAdminTransfer, then acceptDefaultAdminTransfer by the new admin after the
-    ///      delay); renouncing it goes through the same delayed two steps.
+    ///      delay); it cannot be renounced (AdminHandoverRules).
     constructor() AccessControlDefaultAdminRules(INITIAL_DEFAULT_ADMIN_DELAY, msg.sender) {}
 
     // Role membership is enumerable (getRoleMemberCount, getRoleMember) so a key handover can list and
@@ -143,9 +143,13 @@ contract CollateralVault is ICollateralVault, IBudgetedSender, AdminHandoverRule
         super.revokeRole(role, account);
     }
 
+    function _holdsOtherRoles(address account) internal view override returns (bool) {
+        return hasRole(VAULT_ADMIN_ROLE, account);
+    }
+
     function renounceRole(bytes32 role, address account)
         public
-        override(AccessControl, AccessControlDefaultAdminRules, IAccessControl)
+        override(AccessControl, AdminHandoverRules, IAccessControl)
     {
         super.renounceRole(role, account);
     }

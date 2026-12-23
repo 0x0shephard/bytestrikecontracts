@@ -10,17 +10,21 @@ import {Ownable2Step} from "@openzeppelin/contracts/access/Ownable2Step.sol";
 ///      accepts is exactly what was configured when the transfer started.
 ///      A transfer to a wrong address can be taken back at once (transferOwnership to zero or to the
 ///      current owner), so a mistyped handover never strands the contract, but taking it back does not
-///      reopen the levers: they stay frozen until HANDOVER_CANCEL_DELAY after the cancelled transfer
-///      started, unless the address that accepts ownership is the one whose transfer was taken back
+///      reopen the levers: they stay frozen for HANDOVER_CANCEL_DELAY from the moment it was taken back
+///      (however long it was pending, so a cancel never unfreezes anything at once), unless the address
+///      that accepts ownership is the one whose transfer was taken back
 ///      (the cooldown binds the outgoing owner, not the owner it was handing over to). The outgoing
 ///      owner therefore cannot use a cancel, or a cancel and a new transfer to another address it
 ///      controls, to change anything in the window, while a transfer taken back and restarted to the
 ///      same new owner leaves that owner nothing frozen once it accepts.
-///      Redirecting a pending transfer straight to another address is refused for the same delay.
+///      Redirecting a pending transfer straight to another address is refused for HANDOVER_CANCEL_DELAY
+///      after it started. The incoming owner can bind its acceptance to the transfer it reviewed
+///      (acceptOwnership(startedAt)), so an acceptance signed for one transfer never completes a later one.
 ///      Contracts with a price or publishing role keep it outside these levers, so a handover never
 ///      stops prices.
 abstract contract HandoverOwnable is Ownable2Step {
-    /// @notice How long a started transfer keeps the owner levers frozen (and cannot be redirected)
+    /// @notice How long the owner levers stay frozen after a transfer is taken back, counted from the
+    ///         cancellation (and how long after its start a pending transfer cannot be redirected)
     uint256 public constant HANDOVER_CANCEL_DELAY = 7 days;
 
     /// @notice When the pending transfer started (0: none pending)
@@ -37,6 +41,8 @@ abstract contract HandoverOwnable is Ownable2Step {
 
     error OwnershipHandoverPending();
     error HandoverNotCancellable();
+    /// @dev acceptOwnership(startedAt) named a transfer other than the pending one
+    error HandoverMismatch();
 
     event HandoverStarted(address indexed pendingOwner, uint256 startedAt);
     event HandoverCancelled(address indexed pendingOwner, uint256 leversFrozenUntil);
@@ -48,14 +54,15 @@ abstract contract HandoverOwnable is Ownable2Step {
     }
 
     /// @notice Starts a transfer. While one is pending: naming the same pending owner again leaves it as
-    ///         it is; naming zero or the current owner takes it back (the levers stay frozen until
-    ///         HANDOVER_CANCEL_DELAY after its start); naming another address is refused until then.
+    ///         it is; naming zero or the current owner takes it back (the levers stay frozen for
+    ///         HANDOVER_CANCEL_DELAY from now); naming another address is refused until
+    ///         HANDOVER_CANCEL_DELAY after its start.
     function transferOwnership(address newOwner) public virtual override onlyOwner {
         address pending = pendingOwner();
         if (pending != address(0)) {
             if (newOwner == pending) return;
-            uint256 frozenUntil = handoverStartedAt + HANDOVER_CANCEL_DELAY;
             if (newOwner == address(0) || newOwner == owner()) {
+                uint256 frozenUntil = block.timestamp + HANDOVER_CANCEL_DELAY;
                 if (block.timestamp >= handoverCooldownUntil) handoverCancelledTo = pending;
                 else if (handoverCancelledTo != pending) handoverCancelledTo = HANDOVER_CANCELLED_MIXED;
                 if (frozenUntil > handoverCooldownUntil) handoverCooldownUntil = frozenUntil;
@@ -64,7 +71,7 @@ abstract contract HandoverOwnable is Ownable2Step {
                 emit HandoverCancelled(pending, handoverCooldownUntil);
                 return;
             }
-            if (block.timestamp < frozenUntil) revert HandoverNotCancellable();
+            if (block.timestamp < handoverStartedAt + HANDOVER_CANCEL_DELAY) revert HandoverNotCancellable();
         }
         if (newOwner == address(0) || newOwner == owner()) return;
         _requirePublishingSurvivesHandover();
@@ -78,7 +85,19 @@ abstract contract HandoverOwnable is Ownable2Step {
     ///         an address it redirected to, from acting after a cancel.
     function acceptOwnership() public virtual override {
         super.acceptOwnership();
-        if (handoverCancelledTo == msg.sender) {
+        _endCooldownFor(msg.sender);
+    }
+
+    /// @notice Accepts the pending transfer only if it is the one that started at `startedAt`
+    ///         (handoverStartedAt), so an acceptance prepared for one transfer reverts once that transfer
+    ///         was taken back, even if another one to the same address was started since
+    function acceptOwnership(uint256 startedAt) external virtual {
+        if (startedAt != handoverStartedAt) revert HandoverMismatch();
+        acceptOwnership();
+    }
+
+    function _endCooldownFor(address newOwner) private {
+        if (handoverCancelledTo == newOwner) {
             delete handoverCooldownUntil;
             delete handoverCancelledTo;
         }
@@ -98,8 +117,10 @@ abstract contract HandoverOwnable is Ownable2Step {
         return pendingOwner() != address(0) || block.timestamp < handoverCooldownUntil;
     }
 
-    /// @dev Contracts whose owner may publish prices require a publisher outside the owner levers
-    ///      before a transfer starts, so prices keep flowing while the levers are frozen
+    /// @dev Checked when a transfer starts. Contracts whose owner may publish prices require a publisher
+    ///      outside the owner levers, so prices keep flowing while the levers are frozen; contracts that
+    ///      grant a right outside the owner levers (a treasury admin, an authorized caller) refuse while
+    ///      the owner holds it, so the outgoing owner keeps no lever through it
     function _requirePublishingSurvivesHandover() internal view virtual {}
 
     function _transferOwnership(address newOwner) internal virtual override {

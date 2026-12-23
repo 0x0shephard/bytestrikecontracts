@@ -271,6 +271,14 @@ contract AuditFixesPart2Round33_30cTest is BaseTest {
         vm.prank(ms);
         cu.updatePrices(ASSET, 2005 * PRICE_PRECISION, msNonce);
         assertEq(cu.ownerAnchorPrices(ASSET), 2005 * PRICE_PRECISION);
+        // The publisher's commitment predates the price now shown: revealing it would move the price's
+        // commit time back, so it is refused (finding 30, round 38); a fresh one goes through
+        vm.prank(pub);
+        vm.expectPartialRevert(CuOracle.StaleReveal.selector);
+        cu.updatePrices(ASSET, 2010 * PRICE_PRECISION, pubNonce);
+        vm.warp(vm.getBlockTimestamp() + 1);
+        pubNonce = _commit(pub, 2010 * PRICE_PRECISION);
+        vm.warp(vm.getBlockTimestamp() + 1);
         vm.prank(pub);
         cu.updatePrices(ASSET, 2010 * PRICE_PRECISION, pubNonce);
         assertEq(cu.ownerAnchorPrices(ASSET), 2005 * PRICE_PRECISION, "a publisher reveal never moves the anchor");

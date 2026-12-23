@@ -252,6 +252,8 @@ abstract contract CutoverFixture is BaseTest {
         marketRegistry.grantRole(marketRegistry.PARAM_ADMIN_ROLE(), deployer);
         marketRegistry.grantRole(marketRegistry.PAUSE_GUARDIAN_ROLE(), deployer);
         vault.grantRole(vault.VAULT_ADMIN_ROLE(), deployer);
+        // A default admin transfer starts only once the outgoing admin holds no other role
+        _dropOtherAdminRoles(admin);
         marketRegistry.beginDefaultAdminTransfer(deployer);
         vault.beginDefaultAdminTransfer(deployer);
         vm.stopPrank();
@@ -268,6 +270,15 @@ abstract contract CutoverFixture is BaseTest {
         // The cutover's first step: the retiring key nominates ORACLE_ANCHOR_PUBLISHER as anchor publisher
         // on every CuOracle (MultisigKeyCutover.nominate) and it accepts
         _nominateAndAcceptAnchorPublisher(anchorMs);
+    }
+
+    /// @dev Revokes every registry and vault role `who` (the pranked default admin) holds besides the
+    ///      default admin role, as the cutover does before it starts a default admin transfer
+    function _dropOtherAdminRoles(address who) internal {
+        marketRegistry.revokeRole(marketRegistry.MARKET_ADMIN_ROLE(), who);
+        marketRegistry.revokeRole(marketRegistry.PARAM_ADMIN_ROLE(), who);
+        marketRegistry.revokeRole(marketRegistry.PAUSE_GUARDIAN_ROLE(), who);
+        vault.revokeRole(vault.VAULT_ADMIN_ROLE(), who);
     }
 
     /// @dev The deployer nominates `who` as both CuOracles' anchor publisher and `who` accepts

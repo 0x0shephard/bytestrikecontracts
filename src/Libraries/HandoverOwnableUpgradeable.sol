@@ -9,15 +9,19 @@ import {Ownable2StepUpgradeable} from "@openzeppelin/contracts-upgradeable/acces
 /// @dev Same rules as HandoverOwnable: between transferOwnership and acceptOwnership every function
 ///      gated by onlyActiveOwner (and _authorizeUpgrade) reverts, so what the new owner accepts is what
 ///      was configured, and running, when the transfer started. A mistyped transfer can be taken back at
-///      once (to zero or the current owner), but the levers then stay frozen until
-///      HANDOVER_CANCEL_DELAY after its start, whoever owns the proxy by then, unless the address that
-///      accepts is the one whose transfer was taken back (then the cooldown ends); redirecting a pending
-///      transfer to another address is refused for that delay. The new owner may accept at any time
-///      (Ownable2Step has no delay), which ends the freeze of an uncancelled transfer.
+///      once (to zero or the current owner), but the levers then stay frozen for HANDOVER_CANCEL_DELAY
+///      from the cancellation, whoever owns the proxy by then, unless the address that accepts is the
+///      one whose transfer was taken back (then the cooldown ends); redirecting a pending transfer to
+///      another address is refused for HANDOVER_CANCEL_DELAY after its start. The new owner may accept at
+///      any time (Ownable2Step has no delay), which ends the freeze of an uncancelled transfer, and can
+///      bind its acceptance to the transfer it reviewed (acceptOwnership(startedAt)).
+///      A transfer cannot start while the owner also holds a role the contract grants outside the owner
+///      levers (_requireHandoverReady), so the outgoing owner keeps no lever through it.
 ///      The handover state lives in an ERC-7201 namespaced slot, like OpenZeppelin's own owner and
 ///      pending owner, so the proxy's sequential storage layout does not move.
 abstract contract HandoverOwnableUpgradeable is Ownable2StepUpgradeable {
-    /// @notice How long a started transfer keeps the owner levers frozen (and cannot be redirected)
+    /// @notice How long the owner levers stay frozen after a transfer is taken back, counted from the
+    ///         cancellation (and how long after its start a pending transfer cannot be redirected)
     uint256 public constant HANDOVER_CANCEL_DELAY = 7 days;
 
     /// @custom:storage-location erc7201:bytestrike.storage.HandoverOwnable
@@ -37,6 +41,8 @@ abstract contract HandoverOwnableUpgradeable is Ownable2StepUpgradeable {
 
     error OwnershipHandoverPending();
     error HandoverNotCancellable();
+    /// @dev acceptOwnership(startedAt) named a transfer other than the pending one
+    error HandoverMismatch();
 
     event HandoverStarted(address indexed pendingOwner, uint256 startedAt);
     event HandoverCancelled(address indexed pendingOwner, uint256 leversFrozenUntil);
@@ -73,15 +79,16 @@ abstract contract HandoverOwnableUpgradeable is Ownable2StepUpgradeable {
     }
 
     /// @notice Starts a transfer. While one is pending: naming the same pending owner again leaves it as
-    ///         it is; naming zero or the current owner takes it back (the levers stay frozen until
-    ///         HANDOVER_CANCEL_DELAY after its start); naming another address is refused until then.
+    ///         it is; naming zero or the current owner takes it back (the levers stay frozen for
+    ///         HANDOVER_CANCEL_DELAY from now); naming another address is refused until
+    ///         HANDOVER_CANCEL_DELAY after its start.
     function transferOwnership(address newOwner) public virtual override onlyOwner {
         address pending = pendingOwner();
         HandoverOwnableStorage storage $ = _getHandoverStorage();
         if (pending != address(0)) {
             if (newOwner == pending) return;
-            uint256 frozenUntil = $.handoverStartedAt + HANDOVER_CANCEL_DELAY;
             if (newOwner == address(0) || newOwner == owner()) {
+                uint256 frozenUntil = block.timestamp + HANDOVER_CANCEL_DELAY;
                 if (block.timestamp >= $.handoverCooldownUntil) $.handoverCancelledTo = pending;
                 else if ($.handoverCancelledTo != pending) $.handoverCancelledTo = HANDOVER_CANCELLED_MIXED;
                 if (frozenUntil > $.handoverCooldownUntil) $.handoverCooldownUntil = frozenUntil;
@@ -90,9 +97,10 @@ abstract contract HandoverOwnableUpgradeable is Ownable2StepUpgradeable {
                 emit HandoverCancelled(pending, $.handoverCooldownUntil);
                 return;
             }
-            if (block.timestamp < frozenUntil) revert HandoverNotCancellable();
+            if (block.timestamp < $.handoverStartedAt + HANDOVER_CANCEL_DELAY) revert HandoverNotCancellable();
         }
         if (newOwner == address(0) || newOwner == owner()) return;
+        _requireHandoverReady();
         $.handoverStartedAt = block.timestamp;
         super.transferOwnership(newOwner);
         emit HandoverStarted(newOwner, block.timestamp);
@@ -103,8 +111,20 @@ abstract contract HandoverOwnableUpgradeable is Ownable2StepUpgradeable {
     ///         an address it redirected to, from acting after a cancel.
     function acceptOwnership() public virtual override {
         super.acceptOwnership();
+        _endCooldownFor(msg.sender);
+    }
+
+    /// @notice Accepts the pending transfer only if it is the one that started at `startedAt`
+    ///         (handoverStartedAt), so an acceptance prepared for one transfer reverts once that transfer
+    ///         was taken back, even if another one to the same address was started since
+    function acceptOwnership(uint256 startedAt) external virtual {
+        if (startedAt != _getHandoverStorage().handoverStartedAt) revert HandoverMismatch();
+        acceptOwnership();
+    }
+
+    function _endCooldownFor(address newOwner) private {
         HandoverOwnableStorage storage $ = _getHandoverStorage();
-        if ($.handoverCancelledTo == msg.sender) {
+        if ($.handoverCancelledTo == newOwner) {
             delete $.handoverCooldownUntil;
             delete $.handoverCancelledTo;
         }
@@ -118,6 +138,10 @@ abstract contract HandoverOwnableUpgradeable is Ownable2StepUpgradeable {
     function _handoverFrozen() internal view returns (bool) {
         return pendingOwner() != address(0) || block.timestamp < _getHandoverStorage().handoverCooldownUntil;
     }
+
+    /// @dev Contracts that grant a role outside the owner levers refuse to start a transfer while the
+    ///      owner holds it
+    function _requireHandoverReady() internal view virtual {}
 
     function _transferOwnership(address newOwner) internal virtual override {
         delete _getHandoverStorage().handoverStartedAt;

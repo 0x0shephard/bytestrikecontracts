@@ -72,6 +72,9 @@ contract AuditFixesPart2KeyCutoverTest is BaseTest {
             [marketRegistry.MARKET_ADMIN_ROLE(), marketRegistry.PARAM_ADMIN_ROLE(), marketRegistry.PAUSE_GUARDIAN_ROLE()];
         for (uint256 i; i < 3; i++) marketRegistry.grantRole(regRoles[i], to);
         vault.grantRole(vault.VAULT_ADMIN_ROLE(), to);
+        // A default admin transfer starts only once `from` holds no other role
+        for (uint256 i; i < 3; i++) marketRegistry.revokeRole(regRoles[i], from);
+        vault.revokeRole(vault.VAULT_ADMIN_ROLE(), from);
         marketRegistry.beginDefaultAdminTransfer(to);
         vault.beginDefaultAdminTransfer(to);
         vm.stopPrank();
@@ -225,6 +228,11 @@ contract AuditFixesPart2KeyCutoverTest is BaseTest {
         insuranceFund.transferOwnership(deployer);
         marketRegistry.grantRole(marketRegistry.MARKET_ADMIN_ROLE(), deployer);
         vault.grantRole(vault.VAULT_ADMIN_ROLE(), deployer);
+        // A default admin transfer starts only once mainMs holds no other role
+        marketRegistry.revokeRole(marketRegistry.MARKET_ADMIN_ROLE(), mainMs);
+        marketRegistry.revokeRole(marketRegistry.PARAM_ADMIN_ROLE(), mainMs);
+        marketRegistry.revokeRole(marketRegistry.PAUSE_GUARDIAN_ROLE(), mainMs);
+        vault.revokeRole(vault.VAULT_ADMIN_ROLE(), mainMs);
         marketRegistry.beginDefaultAdminTransfer(deployer);
         vault.beginDefaultAdminTransfer(deployer);
         vm.stopPrank();
