@@ -110,11 +110,7 @@ contract SeedAndUnpauseH100 is Script {
         // ── Step 1: deployer reveals oracle price (skipped on rerun only if adapter already returns a fresh target price), then lists market & sets risk params (L-14) ──
         ChainGuard.requireChain(ChainGuard.SEPOLIA);
         vm.startBroadcast();
-        bool alreadyFreshAtTarget;
-        try IOracle(h100Adapter).getPrice() returns (uint256 px) {
-            alreadyFreshAtTarget = (px == INITIAL_PRICE_X18);
-        } catch {}
-        if (!alreadyFreshAtTarget) {
+        if (!_alreadyFreshAtTarget(h100Adapter)) {
             CuOracle(cuOracle).updatePrices(H100_ASSET_ID, INITIAL_PRICE_X18, nonce);
         }
         if (MarketRegistry(registryAddr).getMarket(H100_PERP).vamm == address(0)) {
@@ -189,10 +185,22 @@ contract SeedAndUnpauseH100 is Script {
 
         console.log("");
         console.log("============================================");
-        console.log(" Deployment complete. Public trading open.");
+        if (keepAllowlist) {
+            console.log(" Deployment complete. Allowlist remains enforced.");
+        } else {
+            console.log(" Deployment complete. Public trading open.");
+        }
         console.log("============================================");
         console.log("Both sides of OI are non-zero (audit M-12).");
         console.log("Funding will accrue from the next ClearingHouse funding settlement.");
         console.log("============================================");
+    }
+
+    function _alreadyFreshAtTarget(address h100Adapter) internal view returns (bool) {
+        try IOracle(h100Adapter).getPrice() returns (uint256 px) {
+            return px == INITIAL_PRICE_X18;
+        } catch {
+            return false;
+        }
     }
 }

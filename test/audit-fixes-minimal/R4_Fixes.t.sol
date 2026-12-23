@@ -30,6 +30,7 @@ import {BudgetedTransfer} from "../../src/Libraries/BudgetedTransfer.sol";
 import {MockOracle} from "../mocks/MockOracle.sol";
 import {MockERC20} from "../../script/MockERC20.sol";
 import {PostDeploymentSetup} from "../../script/PostDeploymentSetup.s.sol";
+import {SeedAndUnpauseH100} from "../../script/SeedAndUnpauseH100.s.sol";
 
 /// @dev Realistic Arbitrum One ACL-restricted Chainlink aggregator mock:
 ///      - `minAnswer()` and `maxAnswer()` are unrestricted public views.
@@ -226,6 +227,13 @@ contract R4PostDeploymentHarness is PostDeploymentSetup {
         address usdcAddr
     ) external {
         _setupMarket(registry, ch, vammProxy, indexOracle, feeRouterAddr, insuranceFundAddr, wethAddr, usdcAddr);
+    }
+}
+
+/// @dev Harness exposing SeedAndUnpauseH100._alreadyFreshAtTarget for R4-S-9 verification.
+contract R4SeedAndUnpauseHarness is SeedAndUnpauseH100 {
+    function alreadyFreshAtTargetPublic(address h100Adapter) external view returns (bool) {
+        return _alreadyFreshAtTarget(h100Adapter);
     }
 }
 
@@ -1433,7 +1441,9 @@ contract R4_FixesTest is BaseTest {
         assertEq(router.tradeFundOwed(), 0);
         assertEq(router.tradePool(), 0);
 
-        // R4-S-9: CuOracleAdapter rejects a stale stored price equal to target ($4.22) so rerun does NOT skip reveal
+        // R4-S-9: Exercise SeedAndUnpauseH100._alreadyFreshAtTarget directly via harness:
+        // fresh $4.22 skips reveal (true), while expired $4.22 triggers reveal (false) even though CuOracle still holds $4.22.
+        R4SeedAndUnpauseHarness seedHarness = new R4SeedAndUnpauseHarness();
         CuOracle cu = new CuOracle(address(this), 1);
         bytes32 h100 = keccak256("H100");
         cu.registerAsset(h100);
@@ -1443,12 +1453,17 @@ contract R4_FixesTest is BaseTest {
         vm.warp(block.timestamp + 2);
         cu.updatePrices(h100, target, nonce1);
         CuOracleAdapter adapter = new CuOracleAdapter(address(cu), h100, 1 hours);
-        assertEq(adapter.getPrice(), target, "fresh target price readable");
+        assertTrue(
+            seedHarness.alreadyFreshAtTargetPublic(address(adapter)),
+            "R4-S-9: fresh target price skips reveal"
+        );
 
-        // Warp past maxAge: CuOracle still stores target, but adapter.getPrice() reverts -> SeedAndUnpauseH100 reveals
+        // Warp past maxAge: CuOracle still stores target, but script helper returns false -> rerun reveals!
         vm.warp(block.timestamp + 2 hours);
         assertEq(cu.getLatestPrice(h100).price, target, "CuOracle still holds target");
-        vm.expectRevert();
-        adapter.getPrice();
+        assertFalse(
+            seedHarness.alreadyFreshAtTargetPublic(address(adapter)),
+            "R4-S-9: stale target price does NOT skip reveal"
+        );
     }
 }

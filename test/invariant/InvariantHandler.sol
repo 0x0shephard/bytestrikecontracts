@@ -184,7 +184,7 @@ contract InvariantHandler is Test {
         uint256 badDebt;
         uint256[3] index;
         int128[2] rawHole;
-        uint256[2] preExcess;
+        uint256[2] preDeficit;
         uint256[12][2] bal;
         uint256[12][2] sh;
         uint256[9][3] claim;
@@ -212,6 +212,7 @@ contract InvariantHandler is Test {
         address lsToken;
         // HaircutCreditUsed emitted in Step 2.5 before current ShortfallCovered
         uint256 lastCreditUsed;
+        bool[2] sawToPotCredit;
     }
 
     constructor(Sys memory s) {
@@ -1314,7 +1315,7 @@ contract InvariantHandler is Test {
             for (uint256 k = 0; k < 3; k++) {
                 if (mTok[k] == t) claims += ch.fundingPot(ids[k]) + ch.fundingSurplus(ids[k]);
             }
-            s0.preExcess[t] = held > claims ? held - claims : 0;
+            s0.preDeficit[t] = claims > held ? claims - held : 0;
             s0.fPaid[t] = funds[t].totalPaid();
             s0.fRecv[t] = funds[t].totalReceived();
             for (uint256 h = 0; h < holders.length; h++) {
@@ -1429,8 +1430,8 @@ contract InvariantHandler is Test {
         if (c.lastCreditUsed > soc) {
             _fail("SOLV-3: HaircutCreditUsed exceeded socialized");
         }
-        if (toPot && c.lastCreditUsed > s0.preExcess[t] + 4) {
-            _fail("SOLV-3: toPot HaircutCreditUsed exceeded pre-draw excess");
+        if (toPot && c.lastCreditUsed != 0) {
+            c.sawToPotCredit[t] = true;
         }
         if (soc > 0) {
             nSocialized++;
@@ -1648,6 +1649,19 @@ contract InvariantHandler is Test {
                         vm.toString(c.fills)
                     )
                 );
+            }
+            if (c.sawToPotCredit[t]) {
+                uint256 physAfter = tok[t].balanceOf(address(vault));
+                uint256 acctAfter = vault.accounted(tk);
+                uint256 heldAfter = physAfter < acctAfter ? physAfter : acctAfter;
+                uint256 claimsAfter = vault.totalBalances(tk);
+                for (uint256 k = 0; k < 3; k++) {
+                    if (mTok[k] == t) claimsAfter += ch.fundingPot(ids[k]) + ch.fundingSurplus(ids[k]);
+                }
+                uint256 postDeficit = claimsAfter > heldAfter ? claimsAfter - heldAfter : 0;
+                if (postDeficit > s0.preDeficit[t]) {
+                    _fail("SOLV-3: toPot HaircutCreditUsed created unbacked claims");
+                }
             }
             // E grows only by rounding in the vault's favour, dust-wipeout excess (held until zero-OI reopen),
             // or beyond-hole recapitalization/profit haircuts (no value silently destroyed)
