@@ -176,8 +176,10 @@ contract ClearingHouseFunding is ClearingHouseLogicBase {
     ///      and only from free collateral, up to what the loss room allows
     ///      (ClearingHouseLiquidation._endPenaltyEpisode, `kind` 1 or 2): paying owed units from free
     ///      collateral leaves the balance net of them unchanged, no margin is drawn, and nothing is
-    ///      forgiven. What it does not collect stays owed for the position's next episode end. One
-    ///      settlement is final: a second one in the same block changes nothing.
+    ///      forgiven. What it does not collect stays owed for the position's next episode end. A second
+    ///      settlement in the same block accrues no new funding, but can still pay an unpaid funding
+    ///      claim if the market's pot has since been funded (or collect remaining debt/owed units if
+    ///      free collateral increased).
     ///      Mode 4 (withdraw) is mode 0; `marketId` then carries the withdrawn token and is ignored.
     function settleAccountFunding(address account, bytes32 marketId, uint256 mode) external {
         address quote;
@@ -582,7 +584,11 @@ contract ClearingHouseFunding is ClearingHouseLogicBase {
     ///      can only go to the router. When transit burn is nonzero (`vaultLoss > received`, e.g., on
     ///      sender-surcharge / fee-burning tokens), only `activeOwner()` may sweep (others revert
     ///      `SweepBurnsRevenue()`); during an ownership handover `activeOwner()` is zero, so nobody
-    ///      can sweep such tokens until the handover ends. A socialized cut of the router's vault
+    ///      can sweep such tokens until the handover ends. Exception: in the post-socialization
+    ///      dual-ledger `(1, 1)` dust escape below, the combined 2-unit withdrawal requires
+    ///      `rec == 2 && deb == 2` and zero remaining balance, so even `activeOwner()` still reverts
+    ///      `SweepBurnsRevenue()` in that dust case if the transfer burns or delivers fewer than 2 units.
+    ///      A socialized cut of the router's vault
     ///      balance is shared pro rata by the ledgers it cut (_livePending, _bookPending). With a quote
     ///      token that takes a surcharge from the sender, the part of the booked amount the surcharge
     ///      did not leave room to send stays booked (_sendFee).
@@ -617,6 +623,9 @@ contract ClearingHouseFunding is ClearingHouseLogicBase {
                     emit FeesSwept(feeRouter, token, 1, 1);
                     return;
                 }
+                // Even activeOwner() reverts here: the (1, 1) dust escape requires a clean 2-unit
+                // delivery (`rec == 2 && deb == 2`) and zero remaining balance to credit 1 unit to
+                // each ledger callback.
                 revert SweepBurnsRevenue();
             }
         }

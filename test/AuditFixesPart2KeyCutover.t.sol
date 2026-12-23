@@ -12,8 +12,10 @@ import {VerifyProtocolKeyState} from "../script/VerifyProtocolKeyState.s.sol";
 import {ClearingHouseLogic} from "../src/ClearingHouseLogic.sol";
 
 /// @notice Runs the key cutover scripts against a locally deployed protocol (Cyfrin bytestrike part 2).
-/// @dev Scripts broadcast from DEFAULT_SENDER in tests, so it plays the deployer EOA. Everything runs in a
-///      single test because the scripts read process-wide environment variables.
+/// @dev Scripts broadcast from DEFAULT_SENDER in tests, so it plays the deployer EOA. The full
+///      env-driven cutover flow runs in a single test because `loadConfig()` reads process-wide
+///      environment variables; the R2 pin-enforcement test passes an explicit in-memory Config with
+///      empty disk paths so parallel runs never collide.
 contract AuditFixesPart2KeyCutoverTest is BaseTest {
     CuOracle internal cuOracle;
     Oracle internal collateralOracle;
@@ -286,25 +288,24 @@ contract AuditFixesPart2KeyCutoverTest is BaseTest {
         vm.removeFile(SNAPSHOT_PATH);
     }
 
-    /// @notice R2-1 / R2-2: recordHandoverPins requires exact per-target recipient (main vs oracle),
+    /// @notice R2-1 / R2-2 / I-17: recordHandoverPins requires exact per-target recipient (main vs oracle),
     ///         omits targets already accepted by their exact recipient, and rejects wrong-multisig ownership.
+    ///         Constructs an explicit in-memory Config (zero vm.setEnv and empty snapshot/pins paths so
+    ///         no files are written) so parallel Forge runs never collide.
     function test_R2_recordHandoverPins_enforcesExactRecipientAndPartialAccept() public {
         address deployer = DEFAULT_SENDER;
         _handOver(admin, deployer);
-        _setEnv(mainMs, oracleMs, deployer);
-        string memory pinsPath = string.concat(SNAPSHOT_PATH, ".r2.pins");
-        vm.setEnv("CUTOVER_HANDOVER_PINS", pinsPath);
+        CutoverBase.Config memory cfg = _buildExplicitConfig(mainMs, oracleMs, deployer);
 
         MultisigKeyCutover cutover = new MultisigKeyCutover();
-        cutover.nominate();
+        cutover.executeNominate(cfg);
         vm.prank(makeAddr("oracleAnchorPublisher"));
         cuOracle.acceptAnchorPublisher();
-        cutover.run();
+        cutover.execute(cfg);
 
         // Accept one oracle target early; remaining pending targets still pin cleanly
         vm.prank(oracleMs);
         cuOracle.acceptOwnership();
-        CutoverBase.Config memory cfg = cutover.loadConfig(address(0));
         CutoverBase.HandoverPin[] memory pins = cutover.recordHandoverPins(cfg);
         assertGt(pins.length, 0, "expected remaining pending pins");
         for (uint256 i = 0; i < pins.length; i++) {
@@ -312,9 +313,7 @@ contract AuditFixesPart2KeyCutoverTest is BaseTest {
         }
 
         // Swapping mainAdmin and oracleAdmin in config must fail (ClearingHouse pending to mainMs, not oracleMs)
-        CutoverBase.Config memory swapped = cutover.loadConfig(address(0));
-        swapped.mainAdmin = oracleMs;
-        swapped.oracleAdmin = mainMs;
+        CutoverBase.Config memory swapped = _buildExplicitConfig(oracleMs, mainMs, deployer);
         vm.expectRevert(bytes("ownable handover not pending"));
         cutover.recordHandoverPins(swapped);
 
@@ -323,8 +322,57 @@ contract AuditFixesPart2KeyCutoverTest is BaseTest {
         clearingHouse.acceptOwnership();
         vm.expectRevert(bytes("ownable handover nonce zero"));
         cutover.recordHandoverPins(swapped);
+    }
 
-        if (vm.exists(pinsPath)) vm.removeFile(pinsPath);
-        if (vm.exists(SNAPSHOT_PATH)) vm.removeFile(SNAPSHOT_PATH);
+    function _buildExplicitConfig(address main, address oracleAdmin, address oldAdmin)
+        internal
+        returns (CutoverBase.Config memory c)
+    {
+        c.oldAdmin = oldAdmin;
+        c.mainAdmin = main;
+        c.oracleAdmin = oracleAdmin;
+        c.anchorPublisher = makeAddr("oracleAnchorPublisher");
+        c.riskParamAdmin = main;
+        c.pauseGuardian = makeAddr("pauseMultisig");
+        c.treasury = makeAddr("treasuryMultisig");
+        c.oraclePublisher = makeAddr("publisher");
+        c.oldOraclePublisher = makeAddr("legacyPublisher");
+        c.newLiquidator = liquidator;
+        c.clearingHouse = address(clearingHouse);
+        c.vault = address(vault);
+        c.registry = address(marketRegistry);
+        c.feeRouter = address(feeRouter);
+        c.insuranceFund = address(insuranceFund);
+        c.cuOracle = address(cuOracle);
+        c.collateralOracle = address(collateralOracle);
+        c.transferCollateralOracle = true;
+        c.acceptMain = true;
+        c.acceptOracles = true;
+        c.listedMarketIds = new bytes32[](1);
+        c.listedMarketIds[0] = ETH_PERP;
+        // Leave snapshotPath and handoverPinsPath empty so execute()/recordHandoverPins() skip disk I/O
+        // entirely, avoiding any file collision even across concurrent Forge processes.
+        c.snapshotPath = "";
+        c.handoverPinsPath = "";
+
+        bytes32 slot = 0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc;
+        address chImpl = address(uint160(uint256(vm.load(address(clearingHouse), slot))));
+        address vImpl = address(uint160(uint256(vm.load(address(vamm), slot))));
+        (address logic, address funding, address liquidation) = clearingHouse.modules();
+        address views = ClearingHouseLogic(logic).viewsModule();
+        c.pins.chImpl = chImpl;
+        c.pins.chImplCodehash = chImpl.codehash;
+        c.pins.vammImpls = new address[](1);
+        c.pins.vammImpls[0] = vImpl;
+        c.pins.vammImplCodehashes = new bytes32[](1);
+        c.pins.vammImplCodehashes[0] = vImpl.codehash;
+        c.pins.logic = logic;
+        c.pins.logicCodehash = logic.codehash;
+        c.pins.funding = funding;
+        c.pins.fundingCodehash = funding.codehash;
+        c.pins.liquidation = liquidation;
+        c.pins.liquidationCodehash = liquidation.codehash;
+        c.pins.views = views;
+        c.pins.viewsCodehash = views.codehash;
     }
 }

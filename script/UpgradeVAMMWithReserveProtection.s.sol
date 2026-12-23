@@ -16,7 +16,7 @@ contract UpgradeVAMMWithReserveProtection is Script {
     // Existing proxy address
     address constant VAMM_PROXY = 0x3f9b634b9f09e7F8e84348122c86d3C2324841b5;
 
-    // Minimum reserves to prevent depletion (10% of current target)
+    // Minimum reserves to prevent depletion (1% of the 1B-base target reset)
     uint256 constant MIN_RESERVE_BASE = 10_000_000e18;  // 10M GPU-HRS minimum
     uint256 constant MIN_RESERVE_QUOTE = 37_900_000e18; // 37.9M USDC minimum (at $3.79 price)
 

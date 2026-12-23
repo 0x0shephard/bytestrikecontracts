@@ -21,6 +21,8 @@ import {vAMM} from "../../src/vAMM.sol";
 import {Oracle} from "../../src/Oracle/Oracle.sol";
 import {CuOracle} from "../../src/Oracle/CuOracle.sol";
 import {CuOracleAdapter} from "../../src/Oracle/CuOracleAdapter.sol";
+import {MultiAssetOracle} from "../../src/Oracle/MultiAssetOracle.sol";
+import {UpdatableETHOracle} from "../../src/Oracle/UpdatableETHOracle.sol";
 import {IClearingHouse} from "../../src/Interfaces/IClearingHouse.sol";
 import {ICollateralVault} from "../../src/Interfaces/ICollateralVault.sol";
 import {IMarketRegistry} from "../../src/Interfaces/IMarketRegistry.sol";
@@ -274,10 +276,42 @@ contract R5CutoverMaxAgeHarness is MultisigKeyCutover {
     }
 }
 
+/// @dev Minimal stub vAMM lacking funding-epoch & OI getters (L-3 regression fixture).
+contract R6StubVamm {
+    address public registry;
+    address public clearinghouse;
+    address public oracle;
+
+    constructor(address r, address c, address o) {
+        registry = r;
+        clearinghouse = c;
+        oracle = o;
+    }
+
+    function getMarkPrice() external pure returns (uint256) {
+        return 2_000e18;
+    }
+}
+
+/// @dev Control stub vAMM implementing all 8 funding-epoch & OI getters probed by MarketRegistry.addMarket (L-3).
+contract R6FullStubVamm is R6StubVamm {
+    constructor(address r, address c, address o) R6StubVamm(r, c, o) {}
+
+    function cumulativeLongPayPerUnitX18() external pure returns (uint256) { return 0; }
+    function cumulativeShortPayPerUnitX18() external pure returns (uint256) { return 0; }
+    function cumulativeLongReceivePerUnitX18() external pure returns (uint256) { return 0; }
+    function cumulativeShortReceivePerUnitX18() external pure returns (uint256) { return 0; }
+    function cumulativeLongSurplusPerUnitX18() external pure returns (uint256) { return 0; }
+    function cumulativeShortSurplusPerUnitX18() external pure returns (uint256) { return 0; }
+    function totalLongOI() external pure returns (uint256) { return 0; }
+    function totalShortOI() external pure returns (uint256) { return 0; }
+}
+
 /// @title R4_FixesTest
-/// @notice Permanent regression suite for Round 4 & Round 5 fixes:
+/// @notice Permanent regression suite for Round 4, Round 5 & Final Fresh-Audit fixes:
 ///         R4-M-1, R4-L-2/4/8/10..17/19/21, R4-I-2..10/18, R4-S-2/6/9,
-///         and R5-L-7/8/9, R5-S-1/5/6. (R4-L-1 & R4-L-18 are covered in R3/Round33 tests.)
+///         R5-L-7/8/9, R5-S-1/5/6, and Final Audit L-3/L-4/L-5/I-2/I-4.
+///         (R4-L-1 & R4-L-18 are covered in R3/Round33 tests.)
 contract R4_FixesTest is BaseTest {
     using stdStorage for StdStorage;
     bytes32 internal constant MKT_A = keccak256("R4-MKT-A");
@@ -1851,5 +1885,137 @@ contract R4_FixesTest is BaseTest {
         seedHarness.requireAllowlistGuardPublic(true, true);
         vm.expectRevert(bytes("allowlist already enforced; set KEEP_ALLOWLIST_ENFORCED=true"));
         seedHarness.requireAllowlistGuardPublic(true, false);
+    }
+
+    // =========================================================================
+    // Final Fresh-Audit Fixes: L-3 (MarketRegistry vAMM funding probe),
+    // L-4 (CuOracle.removeAnchorPublisher clears nomination), L-5 (vAMM
+    // price-only reset with balanced OI >= reserveBase), I-2 (suspended maker
+    // commit replaceable in handover), I-4 (oracle setMarketRegistry probe)
+    // =========================================================================
+
+    function test_FinalAudit_L3_L4_L5_I2_I4_Regressions() public {
+        // --- L-3: MarketRegistry.addMarket rejects stub vAMM lacking funding-epoch / OI getters (and accepts control with them) ---
+        R6StubVamm stubVamm = new R6StubVamm(address(marketRegistry), address(clearingHouse), address(oracle));
+        vm.prank(admin);
+        vm.expectRevert();
+        marketRegistry.addMarket(
+            IMarketRegistry.AddMarketConfig({
+                marketId: keccak256("R6-STUB-MKT"),
+                vamm: address(stubVamm),
+                oracle: address(oracle),
+                baseAsset: address(weth),
+                quoteToken: address(usdc),
+                baseUnit: 1e18,
+                feeBps: 0,
+                feeRouter: address(feeRouter),
+                insuranceFund: address(insuranceFund)
+            })
+        );
+        // Control: identical stub implementing the 8 funding-epoch & OI getters lists cleanly at exact 2,000e18 mark
+        R6FullStubVamm fullStub = new R6FullStubVamm(address(marketRegistry), address(clearingHouse), address(oracle));
+        bytes32 ctrlId = keccak256("R6-STUB-CTRL");
+        vm.prank(admin);
+        marketRegistry.addMarket(
+            IMarketRegistry.AddMarketConfig({
+                marketId: ctrlId,
+                vamm: address(fullStub),
+                oracle: address(oracle),
+                baseAsset: address(weth),
+                quoteToken: address(usdc),
+                baseUnit: 1e18,
+                feeBps: 0,
+                feeRouter: address(feeRouter),
+                insuranceFund: address(insuranceFund)
+            })
+        );
+        assertEq(marketRegistry.getMarket(ctrlId).vamm, address(fullStub), "L-3 control: full stub lists cleanly");
+
+        // --- L-4 + I-2: removeAnchorPublisher clears pendingAnchorPublisher; suspended publisher commit replaceable ---
+        vm.warp(1_760_000_000);
+        address pub1 = makeAddr("r6Pub1");
+        address pub2 = makeAddr("r6Pub2");
+        address keyA = makeAddr("r6KeyA");
+        address keyB = makeAddr("r6KeyB");
+        address newOwner = makeAddr("r6NewOwner");
+        bytes32 asset = keccak256("R6-ETH");
+
+        CuOracle cu = new CuOracle(address(this), 1);
+        cu.registerAsset(asset);
+        cu.setMarketRegistry(address(marketRegistry));
+        cu.grantRole(pub1);
+        cu.grantRole(pub2);
+        bytes32 nSeed = keccak256("r6seed");
+        cu.commitPrice(asset, keccak256(abi.encodePacked(uint256(2_000e18), nSeed)), vm.getBlockTimestamp() + 10);
+        vm.warp(vm.getBlockTimestamp() + 2);
+        cu.updatePrices(asset, 2_000e18, nSeed);
+
+        cu.setAnchorPublisher(keyA);
+        vm.prank(keyA);
+        cu.acceptAnchorPublisher();
+        cu.setAnchorPublisher(keyB); // open nomination
+        assertEq(cu.pendingAnchorPublisher(), keyB);
+
+        // L-4: removeAnchorPublisher MUST clear pendingAnchorPublisher so keyB cannot accept
+        cu.removeAnchorPublisher();
+        assertEq(cu.anchorPublisher(), address(0), "L-4: anchorPublisher cleared");
+        assertEq(cu.pendingAnchorPublisher(), address(0), "L-4: pendingAnchorPublisher cleared");
+        vm.prank(keyB);
+        vm.expectRevert(CuOracle.NotPendingAnchorPublisher.selector);
+        cu.acceptAnchorPublisher();
+
+        // I-2: during handover with idle anchor, a suspended publisher's pending commit can be replaced by pub2
+        cu.setAnchorPublisher(keyA);
+        vm.prank(keyA);
+        cu.acceptAnchorPublisher();
+        cu.transferOwnership(newOwner);
+        vm.prank(keyA);
+        cu.suspendPublisher(pub1); // anchor has NOT revealed -> publisherSuspended(pub1) is false, _suspendedInWindow(pub1) is true
+
+        vm.warp(vm.getBlockTimestamp() + 10);
+        bytes32 c1 = keccak256(abi.encodePacked(uint256(2_010e18), keccak256("c1")));
+        vm.prank(pub1);
+        cu.commitPrice(asset, c1, vm.getBlockTimestamp() + 10);
+
+        // pub2 (non-suspended) MUST be able to replace pub1's pending commit after minTimeInterval
+        vm.warp(vm.getBlockTimestamp() + 2);
+        bytes32 c2 = keccak256(abi.encodePacked(uint256(2_005e18), keccak256("c2")));
+        vm.prank(pub2);
+        cu.commitPrice(asset, c2, vm.getBlockTimestamp() + 10);
+        assertEq(cu.commitOwners(asset), pub2, "I-2: non-suspended publisher replaced suspended publisher's commit");
+
+        // --- L-5: price-only resetReserves succeeds when balanced OI >= reserveBase ---
+        fundAndDeposit(alice, 5_000_000 * USDC_UNIT);
+        fundAndDeposit(bob, 5_000_000 * USDC_UNIT);
+        // Initial base reserve is 1,000e18; open balanced 1,020e18 per side (> reserveBase)
+        for (uint256 i = 0; i < 51; i++) {
+            vm.prank(alice);
+            clearingHouse.openPosition(ETH_PERP, true, 20e18, 0, vm.getBlockTimestamp());
+            vm.prank(bob);
+            clearingHouse.openPosition(ETH_PERP, false, 20e18, 0, vm.getBlockTimestamp());
+        }
+        (uint256 baseRes,) = vamm.getReserves();
+        assertGt(vamm.totalShortOI(), baseRes, "balanced OI exceeds base reserve");
+        assertEq(vamm.totalLongOI(), vamm.totalShortOI(), "OI balanced");
+
+        vm.warp(vm.getBlockTimestamp() + vamm.RESET_COOLDOWN() + 1);
+        uint256 target = vamm.getMarkPrice() * 105 / 100;
+        oracle.setPrice(target);
+        vm.prank(admin);
+        vamm.resetReserves(target, baseRes);
+        assertApproxEqAbs(vamm.getMarkPrice(), target, 1e6, "L-5: price-only reset succeeded with balanced OI > reserveBase");
+
+        // --- I-4: MultiAssetOracle & UpdatableETHOracle setMarketRegistry reject non-registry addresses ---
+        MultiAssetOracle mao = new MultiAssetOracle();
+        vm.expectRevert();
+        mao.setMarketRegistry(address(0xBEEF));
+        mao.setMarketRegistry(address(marketRegistry));
+        assertEq(mao.marketRegistry(), address(marketRegistry), "I-4: MultiAssetOracle accepted valid registry");
+
+        UpdatableETHOracle ueo = new UpdatableETHOracle(2_000e18);
+        vm.expectRevert();
+        ueo.setMarketRegistry(address(0xBEEF));
+        ueo.setMarketRegistry(address(marketRegistry));
+        assertEq(ueo.marketRegistry(), address(marketRegistry), "I-4: UpdatableETHOracle accepted valid registry");
     }
 }

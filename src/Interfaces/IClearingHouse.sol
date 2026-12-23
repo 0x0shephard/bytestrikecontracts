@@ -71,7 +71,11 @@ interface IClearingHouse {
         // Fee accrued per unit of base since the market's first rate, in quote value (1e18): the rate
         // times the index price integrated over the live funding time (vAMM.liveIndexSeconds)
         uint256 cumulativeX18;
-        uint256 updatedAt; // last time cumulativeX18 was brought up to date (not moved while the rate is 0)
+        // Timestamp of the last holding-fee sync: updated on every _accrueHoldingFee call while
+        // rateBpsPerYear != 0 (even if cumulativeX18 did not grow, e.g. during pauses, outages, or
+        // unreadable liveIndexSeconds) and on setHoldingFeeRate when the prior rate was 0 (even if
+        // the new rate is also 0).
+        uint256 updatedAt;
     }
 
     /// @notice Margin a position received through depositMargin, which bypasses the vault's deposit
@@ -179,7 +183,10 @@ interface IClearingHouse {
     ///         receiver is paid from the pot (`claimX18` = claim left) or when booked protocol funding
     ///         surplus leaves the pot (`_bookPot` when `paid < units`, e.g., flushing carried
     ///         `fundingSurplusCarryX18` into `fundingSurplus`, emitted under the settling `account`
-    ///         with `claimX18 == 0`).
+    ///         with `claimX18 == 0`). Not emitted when a wipe-out Step-4 pot cut
+    ///         (`ClearingHouseViews.coverShortfall`) lowers `fundingPot` to absorb a liquidation
+    ///         shortfall (those cuts are reported in `ShortfallCovered.socialized` and
+    ///         `shortfallStats.socialized` instead).
     event FundingPotMoved(bytes32 indexed marketId, address indexed account, int256 units, uint256 claimX18);
     event PendingFeesRerouted(
         address indexed fromRouter, address indexed toRouter, address indexed token, uint256 tradeFees, uint256 liqPenalties

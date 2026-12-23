@@ -29,8 +29,9 @@ interface IVaultClearingHouse {
 /// - Admins configure per-token risk params, caps, and per-token pause flags.
 /// - Only Clearinghouse can move funds out (withdrawFor / withdrawWithin / seize / settlePnL / socializeLoss).
 /// - Valuation helpers call an external Oracle by symbol and apply haircuts.
-/// - While a default admin transfer is pending the outgoing default admin has no powers at all
-///   (AdminHandoverRules); VAULT_ADMIN_ROLE holders keep working, so a token can still be paused.
+/// - While a default admin transfer is pending or cooling down, all `DEFAULT_ADMIN_ROLE`-gated powers
+///   are frozen (AdminHandoverRules), though the outgoing default admin can still cancel a pending
+///   transfer or restart a nomination; `VAULT_ADMIN_ROLE` holders keep working, so a token can still be paused.
 contract CollateralVault is ICollateralVault, IBudgetedSender, AdminHandoverRules, AccessControlEnumerable {
 
     using SafeERC20 for IERC20;

@@ -179,8 +179,11 @@ abstract contract ClearingHouseLogicBase {
     /// @dev Rolls a market's funding epoch on wipeout pot drain / empty-pot reopen, snapshotting plain
     ///      stored vAMM cumulative indices (zero oracle calls) and clearing per-epoch pot state. Rolling
     ///      the epoch cancels pre-roll receiver claims and payer funding debt owed to receivers,
-    ///      preserving only the protocol's surplus share (`fundingDebtSurplus`). Skips duplicate epoch
-    ///      increments when nothing has accrued since the last snapshot.
+    ///      preserving the protocol's surplus share (`fundingDebtSurplus`, plus any pre-roll accrued
+    ///      surplus) only up to the remaining net `due` after voided pre-roll receive/claim credit is
+    ///      netted against pre-roll pay/debt first (0 when pre-roll credit covers or exceeds debt; see
+    ///      `_effectivePosition`). Skips duplicate epoch increments when nothing has accrued since the
+    ///      last snapshot.
     function _rollFundingEpoch(bytes32 id) internal {
         IClearingHouse.FundingState storage fs = _fundingState[id];
         fs.protectedPotUnits = 0;
@@ -214,8 +217,9 @@ abstract contract ClearingHouseLogicBase {
     /// @dev Pure storage epoch-folded position funding state (zero oracle/vAMM calls). Folds across
     ///      any missed rollover epochs: nets pre-roll receive + claim - pay - debt at each snapshot,
     ///      voiding positive pre-roll residuals (receiver claims) and cancelling payer funding debt owed
-    ///      to receivers; only the protocol's surplus share (`fundingDebtSurplus`, capped at net `due`)
-    ///      is preserved across an epoch roll.
+    ///      to receivers; the protocol's surplus share (`fundingDebtSurplus` plus pre-roll accrued
+    ///      surplus) is preserved across an epoch roll only up to the remaining net `due` after voided
+    ///      pre-roll receive/claim credit is netted against pre-roll pay/debt first (0 when `preNet >= 0`).
     function _effectivePosition(address account, bytes32 id, IClearingHouse.PositionView storage pos)
         internal
         view

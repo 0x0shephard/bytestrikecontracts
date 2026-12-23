@@ -21,18 +21,23 @@ interface IFundingKeeperOracle {
  *      kept on purpose: it bounds what the first settlement after an unobserved oracle outage can
  *      charge. This keeper must therefore run at least every KEEPER_INTERVAL (30 minutes) so no
  *      market's gap reaches the cap. settleFunding(marketId, address(0)) only advances the market's
- *      funding indices; while the quote-token oracle is down it accrues up to the moment the feed
- *      went down and skips the rest, so keeper runs during an outage never drop live time.
+ *      funding indices; during a normal outage it accrues up to the moment the feed went down and
+ *      skips the rest, except that during an outage with an unacknowledged Chainlink phase upgrade
+ *      (when `recordPriceResume` has not yet run), keeper runs DO advance the clock and lose live
+ *      time once the old phase goes stale (unless `recordPriceResume` runs promptly once readable,
+ *      which `settleAll()` performs automatically below).
  *      Before settling markets, settleAll() inspects the CollateralVault's Oracle via read-only
  *      `staticcall` probes and broadcasts `recordSequencerResume()` or `recordPriceResume(quoteSymbol)`
  *      ONLY when an unacknowledged Chainlink phase mismatch is detected and the feed is readable
  *      (R5-L-9). On normal runs with no phase change—or on mock/legacy oracles that do not implement
  *      those view getters—no extra broadcast transactions are recorded, so `forge script --broadcast`
  *      never fails simulation on a reverting probe.
- *      It settles no account: a payer's unpaid funding is recorded, and advanced into the vault by
- *      the insurance fund, only when that account is settled (settleFunding(marketId, account),
- *      permissionless, or the liquidation that settles it first). Such payers are liquidatable and
- *      are found through isLiquidatable by the liquidation keepers (see README, "Funding").
+ *      It settles no account: funding moves only through each market's per-market funding pot when
+ *      accounts are settled (via permissionless settleFunding(marketId, account), trading/margin
+ *      actions, or liquidation). Unpaid funding is carried as `fundingDebt` on the payer and is never
+ *      advanced by the insurance fund at settlement; the insurance fund only covers bankrupt
+ *      liquidation shortfalls through the shortfall waterfall when an unhealthy payer is liquidated
+ *      (such payers are found through isLiquidatable by liquidation keepers; see README, "Funding").
  *
  *      Run (e.g. from cron every 30 minutes):
  *        CLEARING_HOUSE=<proxy> MARKET_IDS=<id1>,<id2>,... \

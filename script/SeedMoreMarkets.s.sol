@@ -19,11 +19,11 @@ import {ChainGuard} from "./ChainGuard.sol";
 ///         unpauses each market.
 ///
 /// @dev Sequence (minimises race window):
-///        1. Deployer reveals ALL prices first (markets stay paused — oracle live
-///           but no one can trade because pauseMarket gate is enforced).
+///        1. For each market, deployer reveals its price, then (if unlisted) lists it
+///           (`addMarket`), pauses it (`pauseMarket`), and sets its risk params (`setRiskParams`).
 ///        2. seed_long does one big USDC.approve + ClearingHouse.deposit.
 ///        3. seed_short same.
-///        4. For each market: deployer.unpause -> seed_long opens long -> seed_short opens short.
+///        4. For each market: deployer.unpause -> seed_long opens long + addMargin -> seed_short opens short + addMargin.
 ///
 /// @dev Sign as the deployer via `--account <keystore-name>`. Required env: SEED_LONG_PK, SEED_SHORT_PK, NONCE_BASE
 /// @dev NOTE (R4-S-8): The hardcoded Sepolia constants below point at an older Sepolia deployment whose
@@ -43,7 +43,7 @@ contract SeedMoreMarkets is Script {
 
     uint128 constant SEED_SIZE       = 100e18;          // 100 base units per side per market
     uint256 constant SEED_MARGIN_X18 = 300e18;          // $300 margin per market per side
-    uint256 constant DEPOSIT_USDC    = 7_000 * 1e6;     // 7,000 USDC per seed wallet (~$5,700 of margin needed for 19 markets, $1,300 buffer)
+    uint256 constant DEPOSIT_USDC    = 7_000 * 1e6;     // 7,000 USDC per seed wallet (~$5,700 addMargin + ~$931 open IMR + ~$17 fees across 19 markets on the long seed wallet, which opens first; ~$352 nominal buffer, ~$282 after 1% USDC haircut; higher buffer on the short wallet)
 
     // Slippage limits: SeedLimits, SEED_SLIPPAGE_BPS from the fill expected at the reserves when each
     // seed trade is sent, so a trade sequenced ahead of it makes it revert instead of filling at a loss.
@@ -66,7 +66,7 @@ contract SeedMoreMarkets is Script {
         console.log(" Batch seed: ", s.length, "markets");
         console.log("============================================");
 
-        // ── Phase A: deployer reveals every oracle price, then lists & pauses each market (L-14) ──
+        // ── Phase A: for each market, deployer reveals its oracle price, then lists, pauses & configures risk params (L-14) ──
         string memory batchJson = vm.readFile("./deployments/sepolia-batch.json");
         ChainGuard.requireChain(ChainGuard.SEPOLIA);
         vm.startBroadcast();

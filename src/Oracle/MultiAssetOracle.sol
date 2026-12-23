@@ -143,6 +143,8 @@ contract MultiAssetOracle is HandoverOwnable {
             current != address(0) && current != _marketRegistry
                 && IMarketRegistryAssetUse(current).isOracleAssetRead(address(this), bytes32(0))
         ) revert MarketRegistryInUse();
+        // I-4: verify the new address implements the MarketRegistry interface before binding
+        IMarketRegistryAssetUse(_marketRegistry).isOracleAssetRead(address(this), bytes32(0));
         marketRegistry = _marketRegistry;
         emit MarketRegistrySet(_marketRegistry);
     }

@@ -130,6 +130,8 @@ contract UpdatableETHOracle is IOracle, IOracleHistory, IIndexSource, HandoverOw
             current != address(0) && current != _marketRegistry
                 && IMarketRegistryIndexUse(current).isOracleAssetRead(address(this), bytes32(0))
         ) revert MarketRegistryInUse();
+        // I-4: verify the new address implements the MarketRegistry interface before binding
+        IMarketRegistryIndexUse(_marketRegistry).isOracleAssetRead(address(this), bytes32(0));
         marketRegistry = _marketRegistry;
         emit MarketRegistrySet(_marketRegistry);
     }

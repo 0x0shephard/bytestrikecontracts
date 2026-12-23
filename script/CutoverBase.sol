@@ -710,7 +710,9 @@ abstract contract CutoverBase is Script {
     /// @dev Every address must hold code; the registry, ClearingHouse and vault must name each other;
     ///      the vault must price through COLLATERAL_ORACLE; every market's router and fund must belong
     ///      together and to this ClearingHouse, and its vAMM to this registry and ClearingHouse; every
-    ///      CuOracle or MultiAssetOracle found behind an index must name this registry; FEE_ROUTER,
+    ///      CuOracle or MultiAssetOracle found behind an index that names a registry must name this
+    ///      registry (an oracle naming no registry, `marketRegistry() == address(0)`, or not exposing
+    ///      `marketRegistry()` also passes `_requireOracleNamesRegistry`); FEE_ROUTER,
     ///      INSURANCE_FUND and CU_ORACLE (unless zero) must be a router, a fund and a CuOracle of those
     ///      markets; and any EXTRA_FEE_ROUTERS / EXTRA_INSURANCE_FUNDS must hold code and name this
     ///      ClearingHouse (empty lists log a warning so retired/standby routers or funds are not missed).
@@ -803,8 +805,8 @@ abstract contract CutoverBase is Script {
         return false;
     }
 
-    /// @dev A CuOracle / MultiAssetOracle that names a registry must name this one (an oracle that does
-    ///      not expose marketRegistry() is not checked)
+    /// @dev A CuOracle / MultiAssetOracle that names a registry must name this one (an oracle naming no
+    ///      registry (`named == address(0)`) or not exposing `marketRegistry()` also passes).
     function _requireOracleNamesRegistry(address oracle, address registry) private view {
         try ICutoverOracleRegistry(oracle).marketRegistry() returns (address named) {
             require(named == address(0) || named == registry, "index oracle names another registry");

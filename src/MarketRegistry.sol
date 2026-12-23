@@ -42,9 +42,11 @@ interface ICuOracleCadence {
 /// @title MarketRegistry
 /// @notice Registers, updates, and pauses perpetual markets (vAMM + Oracle + params) keyed by marketId.
 /// @dev Uses AccessControlDefaultAdminRules for role-separated permissions with a two-step, delayed
-///      default admin transfer. While that transfer is pending the outgoing default admin has no
-///      powers at all (AdminHandoverRules); the market, parameter and pause guardian roles keep
-///      working, so markets can still be paused in an emergency. Events are inherited from the interface.
+///      default admin transfer. While that transfer is pending or cooling down, all
+///      `DEFAULT_ADMIN_ROLE`-gated powers are frozen (AdminHandoverRules), though the outgoing default
+///      admin can still cancel a pending transfer or restart a nomination; the market, parameter and
+///      pause guardian roles keep working, so markets can still be paused in an emergency. Events are
+///      inherited from the interface.
 contract MarketRegistry is IMarketRegistry, IIndexPublishListener, AdminHandoverRules, AccessControlEnumerable {
     /// @notice Maximum allowed deviation between a vAMM's initial mark price and its live index at listing (5%).
     uint256 public constant MAX_INITIAL_MARK_DEVIATION_BPS = 500;
@@ -223,6 +225,15 @@ contract MarketRegistry is IMarketRegistry, IIndexPublishListener, AdminHandover
         require(vamm.registry() == address(this), "vAMM registry mismatch");
         require(clearingHouse != address(0), "CH not set");
         require(vamm.clearinghouse() == clearingHouse, "vAMM CH mismatch");
+        // L-3: probe funding-epoch views required by ClearingHouse._rollFundingEpoch plus IVAMM OI compatibility checks
+        vamm.cumulativeLongPayPerUnitX18();
+        vamm.cumulativeShortPayPerUnitX18();
+        vamm.cumulativeLongReceivePerUnitX18();
+        vamm.cumulativeShortReceivePerUnitX18();
+        vamm.cumulativeLongSurplusPerUnitX18();
+        vamm.cumulativeShortSurplusPerUnitX18();
+        vamm.totalLongOI();
+        vamm.totalShortOI();
         require(
             ICollateralVault(IRegistryVaultHolder(clearingHouse).vault()).getConfig(config.quoteToken).baseUnit > 0,
             "Quote not registered"

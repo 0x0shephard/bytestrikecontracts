@@ -42,7 +42,7 @@ import {IndexWiring} from "./IndexWiring.sol";
 /// @dev Audit-driven invariants enforced here:
 ///        L-14 market listing (addMarket, which starts markets unpaused), risk params, and seed
 ///             trades run in Phase 5 (SeedAndUnpauseH100) right after the oracle price is revealed
-///        L-17 mark price non-zero (1000 H100-hr * $4.22 = $42_200 reserveQuote)
+///        L-17 mark price non-zero (10_000 H100-hr * $4.22 = $42_200 reserveQuote)
 ///        L-18 frMaxBpsPerHour = 100, kFundingX18 = 1e18 (both non-zero)
 ///        I-12 nonce sourced from env var, never hard-coded
 ///        M-12 seed long+short opened in Phase 5 (SeedAndUnpauseH100) under trader allowlist

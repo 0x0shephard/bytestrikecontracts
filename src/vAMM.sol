@@ -24,8 +24,9 @@ interface IVaultHolder {
 
 /// @title vAMM (Uniswap v2-style, constant product, no ticks)
 /// @notice Virtual reserves X/Y, fee-on-input swaps, funding, and simple admin. CH-only entry.
-/// @dev Every owner function and upgrades revert while an ownership transfer is pending
-///      (HandoverOwnableUpgradeable), so an outgoing owner cannot change the market before the new
+/// @dev Every owner configuration function and upgrade reverts while an ownership transfer is pending
+///      or cooling down (HandoverOwnableUpgradeable); the outgoing owner can still cancel a pending
+///      transfer, which starts the post-cancel cooldown, so it cannot change the market before the new
 ///      owner accepts.
 contract vAMM is Initializable, UUPSUpgradeable, HandoverOwnableUpgradeable, IVAMM {
 	using Calculations for uint256;
@@ -85,7 +86,7 @@ contract vAMM is Initializable, UUPSUpgradeable, HandoverOwnableUpgradeable, IVA
 	/// @notice Largest reserve floor, in bps of the live reserve: a floor may take at most half of it,
 	///         so trades keep real headroom above it.
 	uint256 public constant MAX_FLOOR_BPS = 5_000;
-	/// @notice Largest funding clamp per hour (1%), well inside the margin buffer above maintenance.
+	/// @notice Largest funding clamp per hour (1% = 100 bps).
 	uint256 public constant MAX_FR_BPS_PER_HOUR = 100;
 
 	// ========= Funding surplus (appended storage) =========
@@ -728,10 +729,13 @@ contract vAMM is Initializable, UUPSUpgradeable, HandoverOwnableUpgradeable, IVA
 	///      MAX_INDEX_UPDATES_PER_ACCRUAL are read, and anything older is not charged. `liveNow` tells
 	///      whether getPrice() answers now: if it does not while the history calls the current price
 	///      readable (an oracle failing outside its history), the current price's stretch is not
-	///      charged either. Every rule here can only leave seconds out, never charge one — assuming a
-	///      Chainlink quote-feed proxy never switches to a new aggregator with zero rounds yet (if it
-	///      did, the gap before round 1 of that phase could be charged, up to MAX_FUNDING_ELAPSED /
-	///      1 hour).
+	///      charged either. Every rule here can only leave seconds out, never charge an unreadable one
+	///      when the vault oracle implements price history (`priceLiveSecondsBatch`) and the oldest
+	///      readable Chainlink round precedes the interval (assuming a Chainlink quote-feed proxy never
+	///      switches to a new aggregator with zero rounds yet; if it did, the gap before round 1 of that
+	///      phase could be charged, up to MAX_FUNDING_ELAPSED / 1 hour). A legacy vault oracle lacking
+	///      `priceLiveSecondsBatch`, or time before the oldest readable Chainlink round on an earliest
+	///      phase, can still count past outage seconds if the price is readable now.
 	function _fundingSegments(uint256 to, bool liveNow, bool fromPublish)
 		internal
 		view
@@ -1006,7 +1010,9 @@ contract vAMM is Initializable, UUPSUpgradeable, HandoverOwnableUpgradeable, IVA
 	/// @dev Brings funding up to date before a reserve change, so the cumulative indices are a true
 	///      time-integral of the mark. ClearingHouse settles funding before every trade, so this is a
 	///      no-op in practice; if it is not, it accrues over the same live seconds as a settlement
-	///      (the index cache is only refreshed by settlements).
+	///      (the index cache is not updated here; it is refreshed by `_pokeFundingInternal` via
+	///      `pokeFunding`/`onIndexPublish`/`_flushFunding`, `pauseSwaps(false)`, `setOracle`, and
+	///      `initialize`).
 	function _accrueFunding() internal {
 		if (block.timestamp > lastFundingTimestamp) _accrueTo(block.timestamp, _indexPrice(), false);
 	}
@@ -1240,8 +1246,10 @@ contract vAMM is Initializable, UUPSUpgradeable, HandoverOwnableUpgradeable, IVA
 				"depth cannot hold the price"
 			);
 		}
-		// Deep enough for every open short to buy back (OI is balanced here, and zero for depth changes)
-		require(newBaseReserve > totalShortOI, "depth below OI");
+		// Deep enough for every open short to buy back on depth changes (price-only resets keep depth)
+		if (newBaseReserve != reserveBase) {
+			require(newBaseReserve > totalShortOI, "depth below OI");
+		}
 		_checkReserveBounds(newBaseReserve, newQuoteReserve);
 
 		// Ensure new reserves meet minimum requirements

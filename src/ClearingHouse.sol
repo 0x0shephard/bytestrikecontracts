@@ -85,8 +85,10 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
     ///      zero-OI excess reclaim by ClearingHouse.
     mapping(bytes32 marketId => uint256 amount) public fundingSurplus; // slot 15
 
-    /// @notice Trade fees booked to a fee router's vault balance because pushing them out failed.
-    /// @dev Mirrored in ClearingHouseLogic, which routes trade fees.
+    /// @notice Trade fees (when pushing them out failed) and accrued holding fees booked to a fee
+    ///         router's vault balance, awaiting `sweepFees`.
+    /// @dev Mirrored in ClearingHouseLogicBase (written by ClearingHouseLogic for trade fees and
+    ///      ClearingHouseFunding for holding fees and fee sweeps).
     mapping(address feeRouter => mapping(address token => uint256 amount)) public pendingTradeFees; // slot 16
     /// @notice Liquidation penalty shares booked to a fee router's vault balance because pushing them out failed.
     mapping(address feeRouter => mapping(address token => uint256 amount)) public pendingLiqPenalties; // slot 17
@@ -324,7 +326,8 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
     /// @notice Initializer replacing constructor for upgradeable deployment.
     /// @param _vault The address of the CollateralVault contract.
     /// @param _marketRegistry The address of the MarketRegistry contract.
-    /// @param admin The address that will receive the default admin role.
+    /// @param admin The address set as the contract `owner` (`HandoverOwnableUpgradeable` /
+    ///              `Ownable2StepUpgradeable`; there is no role-based admin on ClearingHouse).
     function initialize(address _vault, address _marketRegistry, address admin) external initializer {
         if (_vault == address(0) || _vault.code.length == 0) revert InvalidVault();
         if (_marketRegistry == address(0) || _marketRegistry.code.length == 0) revert InvalidRegistry();

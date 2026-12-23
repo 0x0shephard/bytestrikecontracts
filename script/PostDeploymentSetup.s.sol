@@ -150,10 +150,10 @@ contract PostDeploymentSetup is Script, DeployConfig {
             console.log("ClearingHouse not configured (deploy it first)");
         }
         console.log("\n  Remember to:");
-        console.log("1. Deploy ClearingHouse contract");
-        console.log("2. Update ClearingHouse address in all contracts");
+        console.log("1. Seed the InsuranceFund and set open-interest caps and vAMM reserve floors");
+        console.log("2. Whitelist liquidators (setWhitelistedLiquidator) and start the funding keeper");
         console.log("3. Test trading functionality");
-        console.log("4. Transfer ownership/admin roles if needed");
+        console.log("4. Hand ownership/admin authority to the multisigs (MultisigKeyCutover)");
         console.log("========================================\n");
     }
 

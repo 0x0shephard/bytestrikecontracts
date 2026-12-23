@@ -46,7 +46,8 @@ interface ICuOracleFreshness {
  *   (`_tryHandoverAnchorStep`) so a publisher cannot suppress an eligible anchor move, provided the
  *   new anchor keeps a non-empty dual-band overlap with `latestPrices[_assetId].price` (though the
  *   overlap can narrow to a single valid price, publishers clamping to the dual-band overlap can
- *   always refresh the index before `maxAge`);
+ *   always refresh the index before `maxAge`, provided `2 * minTimeInterval + minCommitRevealDelay
+ *   <= maxAge`);
  * - each of its reveals must stay within maxPriceMoveBps of the current anchor and, when the last
  *   reference price came from an active non-suspended publisher (`_boundsAnchorStep(ref.revealer)`),
  *   within maxPriceMoveBps of that price; and, while an active non-suspended publisher published a
@@ -183,7 +184,8 @@ contract CuOracle is HandoverOwnable {
     ///         outgoing owner keeps no price right through the handover.
     address public anchorPublisher;
     /// @notice The address the owner nominated as anchor publisher, until it accepts (zero: none). Cleared
-    ///         when a transfer starts or is taken back, so a nomination never outlives the owner that made it.
+    ///         when removeAnchorPublisher() is called or when a transfer starts or is taken back, so a
+    ///         nomination never outlives a removal or the owner that made it.
     address public pendingAnchorPublisher;
     /// @notice When each asset's anchor last moved
     mapping(bytes32 => uint256) public anchorMovedAt;
@@ -480,7 +482,7 @@ contract CuOracle is HandoverOwnable {
         address maker = commitOwners[_assetId];
         bool senderSetsAnchor = _setsAnchor(msg.sender);
         bool makerAuthorized = _handoverFrozen()
-            ? allowedRoles[maker] && maker != anchorPublisher && !publisherSuspended(maker, _assetId)
+            ? allowedRoles[maker] && maker != anchorPublisher && !_suspendedInWindow(maker)
             : _setsAnchor(maker) || allowedRoles[maker];
         bool live = priceCommits[_assetId] != 0 && block.timestamp <= slotTimestamps[_assetId] + maxCommitAge
             && makerAuthorized;
@@ -659,11 +661,12 @@ contract CuOracle is HandoverOwnable {
     }
 
     /**
-     * @dev Removes the anchor publisher at once (the owner alone moves the anchor afterwards, and no
-     * transfer can start until another one accepts).
+     * @dev Removes the anchor publisher and clears any pending nomination at once (the owner alone
+     * moves the anchor afterwards, and no transfer can start until another one accepts).
      */
     function removeAnchorPublisher() external onlyActiveOwner {
         delete anchorPublisher;
+        delete pendingAnchorPublisher;
         emit AnchorPublisherSet(address(0));
     }
 
@@ -992,8 +995,10 @@ contract CuOracle is HandoverOwnable {
      * @dev Non-reverting handover anchor step for superseded cross-slot anchor reveals: applies the
      *      same bounds as _checkHandoverAnchorStep, plus a dual-band overlap guard ensuring at least one
      *      price remains simultaneously within `maxPriceMoveBps` of both `latestPrices[_assetId].price`
-     *      and the new anchor (so a superseded reveal followed by anchor silence cannot lock out regular
-     *      publishers until the index goes stale). Commits writes only after every check passes.
+     *      and the new anchor (so a superseded reveal followed by anchor silence cannot leave regular
+     *      publishers without a valid overlap price to refresh before `maxAge`, provided
+     *      `2 * minTimeInterval + minCommitRevealDelay <= maxAge`). Commits writes only after every
+     *      check passes.
      */
     function _tryHandoverAnchorStep(bytes32 _assetId, uint256 _price) internal returns (bool) {
         uint256 band = maxPriceMoveBps;
