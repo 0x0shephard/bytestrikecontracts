@@ -17,6 +17,7 @@ import {IMarketRegistry} from "../src/Interfaces/IMarketRegistry.sol";
 import {SeedLimits} from "./SeedLimits.sol";
 import {ChainGuard} from "./ChainGuard.sol";
 import {IndexWiring} from "./IndexWiring.sol";
+import {IndexStepCap} from "./IndexStepCap.sol";
 
 interface IMintableToken is IERC20 {
     function mint(address to, uint256 amount) external;
@@ -101,6 +102,10 @@ contract DeployB200ProviderMarkets is B200ProviderBase {
 
         ChainGuard.requireChain(ChainGuard.SEPOLIA);
         vm.startBroadcast();
+        // the CuOracle's largest honest index step must not exceed any penalty listed on it
+        uint256 minPenaltyBps = type(uint256).max;
+        for (uint256 k = 0; k < specs.length; k++) if (specs[k].liqPenaltyBps < minPenaltyBps) minPenaltyBps = specs[k].liqPenaltyBps;
+        IndexStepCap.capTo(CU_ORACLE, minPenaltyBps);
         for (uint256 i = 0; i < specs.length; i++) {
             (marketIds[i], assetIds[i], nonces[i], adapters[i], vamms[i]) = _prepareOne(specs[i], nonceBase);
         }

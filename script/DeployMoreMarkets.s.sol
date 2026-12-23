@@ -13,6 +13,7 @@ import {vAMM} from "../src/vAMM.sol";
 import {IMarketRegistry} from "../src/Interfaces/IMarketRegistry.sol";
 import {ChainGuard} from "./ChainGuard.sol";
 import {IndexWiring} from "./IndexWiring.sol";
+import {IndexStepCap} from "./IndexStepCap.sol";
 
 /// @title DeployMoreMarkets
 /// @notice Batch-deploys the additional GPU-compute perpetual markets on top of the
@@ -82,6 +83,10 @@ contract DeployMoreMarkets is Script {
 
         ChainGuard.requireChain(ChainGuard.SEPOLIA);
         vm.startBroadcast();
+        // the CuOracle's largest honest index step must not exceed any penalty listed on it
+        uint256 minPenaltyBps = type(uint256).max;
+        for (uint256 k = 0; k < s.length; k++) if (s[k].liqPenaltyBps < minPenaltyBps) minPenaltyBps = s[k].liqPenaltyBps;
+        IndexStepCap.capTo(CU_ORACLE, minPenaltyBps);
 
         for (uint256 i = 0; i < s.length; i++) {
             (marketIds[i], assetIds[i], nonces[i], adapters[i], vammProxies[i]) =

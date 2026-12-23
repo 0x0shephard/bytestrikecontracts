@@ -180,9 +180,9 @@ contract CuOracle is HandoverOwnable {
     ///         this interval, and by at most maxPriceMoveBps of its current value. A real move of X beyond
     ///         the band therefore takes n = ceil(ln(1 - X) / ln(1 - maxPriceMoveBps)) steps down (with
     ///         ln(1 + X) and ln(1 + maxPriceMoveBps) up), and the index reaches the new price n - 1
-    ///         intervals after the first step: with the default 3% band, a 40% fall takes 17 steps
-    ///         (0.97^17 = 0.596), reached 2 h 40 min after the first, and a 40% rise 12 steps
-    ///         (1.03^12 = 1.426), reached after 1 h 50 min. Until then the index (the ClearingHouse risk
+    ///         intervals after the first step: with the default 1% band, a 40% fall takes 51 steps
+    ///         (0.99^51 = 0.599), reached 8 h 20 min after the first, and a 40% rise 34 steps
+    ///         (1.01^34 = 1.403), reached after 5 h 30 min. Until then the index (the ClearingHouse risk
     ///         price) trails the real price by up to the remaining gap, so a position underwater only at
     ///         the real price becomes liquidatable that much later. The anchor publisher's slot is exempt
     ///         from minTimeInterval in a window and a suspended publisher's price does not bound it, so this
