@@ -72,7 +72,8 @@ contract AuditFixesPart2Rescan70Test is BaseTest {
         vm.startPrank(admin);
         vm.expectRevert(bytes("CV: baseUnit != decimals"));
         vault.registerCollateral(cfg);
-        vm.expectRevert(bytes("CV: baseUnit != decimals"));
+        // an unregistered token cannot be configured through the update path at all
+        vm.expectRevert(bytes("CV: not registered"));
         vault.setCollateralParams(address(six), cfg);
         cfg.baseUnit = 1e6;
         vault.registerCollateral(cfg);

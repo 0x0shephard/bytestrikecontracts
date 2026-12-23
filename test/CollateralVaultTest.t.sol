@@ -141,8 +141,8 @@ contract CollateralVaultTest is BaseTest {
         );
     }
 
-    // Note: setCollateralParams does not validate if token is registered
-    // It will create a new entry even for unregistered tokens
+    // Note: setCollateralParams only updates a registered token; an unregistered one reverts
+    // ("CV: not registered", AuditFixesPart2Round38_97)
 
     function test_SetPause() public {
         vm.prank(admin);

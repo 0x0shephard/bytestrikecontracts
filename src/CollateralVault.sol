@@ -233,11 +233,14 @@ contract CollateralVault is ICollateralVault, IBudgetedSender, AdminHandoverRule
     }
 
     /// @notice Update an existing token's configuration.
-    /// @dev The stored pause flags of a registered token are kept (see _storeConfig).
+    /// @dev The stored pause flags of a registered token are kept (see _storeConfig). Only a token
+    ///      already registered (registerCollateral) can be updated: registration, with its
+    ///      CollateralRegistered event and its entry in registeredTokens, happens only there.
     /// @param token Collateral token address to update.
     /// @param cfg New configuration values.
     function setCollateralParams(address token, CollateralConfig calldata cfg) external onlyAllowed override {
         require(cfg.token == token, "CV: token mismatch");
+        require(collateralConfigs[token].token != address(0), "CV: not registered");
         CollateralConfig memory stored = _storeConfig(cfg);
         emit CollateralParamsUpdated(
             token,
