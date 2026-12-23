@@ -64,7 +64,10 @@ interface IInsuranceFund {
     function rescueToken(address token, address to, uint256 amount) external;
 
     // ========= Views =========
-    /// @notice Quote token held by this fund for payouts (per-market fund recommended).
+    /// @notice Quote token held by this fund for payouts (one shared InsuranceFund per quote token
+    ///         is recommended: separate funds on the same quote token cause cross-fund excess
+    ///         redirection via `reclaimVaultExcess`/zero-OI reopen to the first listed market's fund
+    ///         and liquidation-order sensitivity across funds).
     function quoteToken() external view returns (address);
 
     /// @notice Current clearinghouse address.

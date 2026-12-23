@@ -10,6 +10,7 @@ import {ChainGuard} from "./ChainGuard.sol";
  * @title RegisterUSDCInOldVault
  * @notice Registers USDC in the old CollateralVault that ClearingHouse uses
  */
+/// @notice DEPRECATED — Targets a legacy Sepolia deployment; do not use for current deployments.
 contract RegisterUSDCInOldVault is Script {
     address constant OLD_VAULT = 0xfe2c9c2A1f0c700d88C78dCBc2E7bD1a8BB30DF0;
     address constant MOCK_USDC = 0x8C68933688f94BF115ad2F9C8c8e251AE5d4ade7;

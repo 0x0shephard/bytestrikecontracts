@@ -37,21 +37,23 @@ interface ICuOracleFreshness {
  *   may overwrite its own slot). If the other slot publishes a
  *   newer commit first, a cross-slot reveal with `commitTime < prevTime` is superseded
  *   (`PriceRevealSuperseded`): it clears its commitment and advances its slot watermark without
- *   mutating the live price or calling the publish hook—except in two cases where it reverts
+ *   mutating the live price or calling the publish hook—except in three cases where it reverts
  *   `CommitExpired` instead: (1) a pre-window commit superseded during the handover window
- *   (`inWindow && commitTime < _handoverWindowStartedAt && commitTime < prevTime`), or (2) a
- *   superseded cross-slot commit older than `handoverPriceBound()` at reveal time. On the anchor slot,
+ *   (`inWindow && commitTime < _handoverWindowStartedAt && commitTime < prevTime`), (2) a commit
+ *   older than `maxCommitAge` (`block.timestamp > commitTime + maxCommitAge`), or (3) a superseded
+ *   cross-slot commit older than `handoverPriceBound()` at reveal time. On the anchor slot,
  *   a non-reverting superseded reveal still attempts the handover anchor step non-revertingly
- *   (`_tryHandoverAnchorStep`) so a publisher cannot suppress an eligible anchor move; note that when
- *   this moves the anchor without moving the published index, the dual-band window (within
- *   `maxPriceMoveBps` of both published index and anchor) can narrow for other publishers until the
- *   anchor publisher reveals again;
+ *   (`_tryHandoverAnchorStep`) so a publisher cannot suppress an eligible anchor move, provided the
+ *   new anchor keeps a non-empty dual-band overlap with `latestPrices[_assetId].price` (though the
+ *   overlap can narrow to a single valid price, publishers clamping to the dual-band overlap can
+ *   always refresh the index before `maxAge`);
  * - each of its reveals must stay within maxPriceMoveBps of the current anchor and, when the last
  *   reference price came from an active non-suspended publisher (`_boundsAnchorStep(ref.revealer)`),
- *   within maxPriceMoveBps of that price; and, while an active non-suspended publisher revealed within
- *   HANDOVER_PUBLISHER_PRICE_TTL, within half of maxPriceMoveBps of the latest publisher price, so
- *   against a publisher that keeps revealing the real price the anchor stays within half a band of
- *   it and the index within one band of it;
+ *   within maxPriceMoveBps of that price; and, while an active non-suspended publisher published a
+ *   non-superseded reveal within HANDOVER_PUBLISHER_PRICE_TTL, within half of maxPriceMoveBps of that
+ *   latest published publisher price, so against a publisher that keeps landing non-superseded
+ *   publications of the real price the anchor stays within half a band of it and the index within one
+ *   band of it;
  * - the anchor moves at most once per HANDOVER_ANCHOR_STEP_INTERVAL (its slot is exempt from
  *   minTimeInterval, so that is its only cadence limit besides the commit-reveal delay); a reveal at
  *   exactly the current anchor (a refresh) does not move it and is not limited by the interval, so the
@@ -228,7 +230,8 @@ contract CuOracle is HandoverOwnable {
     }
 
     mapping(bytes32 => WindowAnchor) internal _windowAnchors;
-    /// @dev The asset's latest publisher reveal (not an anchor setter's): its price and when it landed
+    /// @dev The asset's latest published (non-superseded) publisher reveal (not an anchor setter's): its
+    ///      price and when it landed. Superseded publisher reveals do not refresh this entry.
     struct PublisherPrice {
         uint256 price;
         uint256 revealedAt;
@@ -254,18 +257,19 @@ contract CuOracle is HandoverOwnable {
     mapping(address => uint256) public suspendedInWindow;
     /// @dev Handover window in which the anchor publisher last revealed for `_assetId` (published or superseded).
     mapping(bytes32 => uint256) internal _lastAnchorRevealWindow;
-    /// @dev The last price revealed by anyone not suspended in the open window when revealing, and who
-    ///      revealed it
+    /// @dev The last price published (non-superseded) by anyone not suspended in the open window when
+    ///      revealing, and who revealed it. Superseded reveals do not update `_referencePrices`.
     struct ReferencePrice {
         uint256 price;
         address revealer;
     }
 
-    /// @dev Single stored reference price overwritten by every non-suspended revealer (including the
-    ///      anchor publisher and owner), and who revealed it. `_checkHandoverAnchorStep` checks an
-    ///      anchor reveal against it only when `revealer` currently holds `allowedRoles` and is not
-    ///      suspended in the open window (`_boundsAnchorStep`); when `revealer` lacks `allowedRoles`
-    ///      (as an anchor publisher normally does) or is suspended, this last-price check is skipped.
+    /// @dev Single stored reference price overwritten by every published (non-superseded) non-suspended
+    ///      revealer (including the anchor publisher and owner), and who revealed it. Superseded reveals do
+    ///      not overwrite `_referencePrices`. `_checkHandoverAnchorStep` checks an anchor reveal against it
+    ///      only when `revealer` currently holds `allowedRoles` and is not suspended in the open window
+    ///      (`_boundsAnchorStep`); when `revealer` lacks `allowedRoles` (as an anchor publisher normally
+    ///      does) or is suspended, this last-price check is skipped.
     mapping(bytes32 => ReferencePrice) internal _referencePrices;
     /// @dev Latest revealed commit timestamp per slot so a cross-slot handover refresh cannot expire
     ///      the other slot's pending commit while same-slot and non-handover rewinds stay blocked.
@@ -347,9 +351,10 @@ contract CuOracle is HandoverOwnable {
     ///         latest commit timestamp is handoverPriceBound() old, the suspended publisher may commit
     ///         and reveal within the band again, but its price still does not bound the anchor publisher:
     ///         an anchor publisher reveal is checked against `_referencePrices` (overwritten by every
-    ///         non-suspended revealer, including the anchor) only when that writer currently holds
-    ///         `allowedRoles` and is not suspended, as well as against the anchor, and the half-band rule
-    ///         ignores a publisher that is suspended or lacks `allowedRoles` (_checkHandoverAnchorStep).
+    ///         published, non-superseded, non-suspended revealer, including the anchor) only when that writer
+    ///         currently holds `allowedRoles` and is not suspended, as well as against the anchor, and the
+    ///         half-band rule ignores a publisher that is suspended or lacks `allowedRoles`
+    ///         (_checkHandoverAnchorStep).
     ///         The anchor publisher cannot land a price already older than that bound in a window
     ///         (updatePrices), so it cannot hold the lockout with pre-aged prices.
     function publisherSuspended(address account, bytes32 _assetId) public view returns (bool) {
@@ -923,17 +928,19 @@ contract CuOracle is HandoverOwnable {
      * @dev Bounds an anchor publisher reveal in a handover window, then moves the anchor:
      * - within maxPriceMoveBps of the current anchor, and of `_referencePrices` when its `revealer`
      *   currently holds `allowedRoles` and is not suspended in the open window (`_boundsAnchorStep`).
-     *   `_referencePrices` is a single entry overwritten by every non-suspended revealer (including the
-     *   anchor publisher itself), so the last-price check is skipped whenever that writer lacks
-     *   `allowedRoles` (as an anchor publisher normally does) or is suspended;
-     * - while a publisher revealed within HANDOVER_PUBLISHER_PRICE_TTL, within half of maxPriceMoveBps of
-     *   the latest publisher price. A publisher reveals within the band of the anchor, so the anchor
-     *   publisher can still follow the publishers' price in full steps of maxPriceMoveBps (one per
-     *   publisher reveal); but against a publisher that keeps revealing the real price R it cannot drift
-     *   away: with b = maxPriceMoveBps the anchor stays within b / 2 of R, which the publisher can then
-     *   reveal again ((1 - b/2)(1 + b) >= 1), so the index stays within one band of R. Without the
-     *   half-band rule each step could compound a (1 - b)(1 + b) = 1 - b^2 drift, and steps between two
-     *   publisher reveals would compound fully;
+     *   `_referencePrices` is a single entry overwritten by every published (non-superseded) non-suspended
+     *   revealer (including the anchor publisher itself), so the last-price check is skipped whenever that
+     *   writer lacks `allowedRoles` (as an anchor publisher normally does) or is suspended;
+     * - while a publisher published (non-superseded) a reveal within HANDOVER_PUBLISHER_PRICE_TTL, within
+     *   half of maxPriceMoveBps of the latest publisher price. Note that superseded publisher reveals do
+     *   not refresh `_lastPublisherPrices`, so a publisher whose reveals are continuously superseded stops
+     *   bounding the anchor after HANDOVER_PUBLISHER_PRICE_TTL. A publisher reveals within the band of the
+     *   anchor, so the anchor publisher can still follow the publishers' price in full steps of
+     *   maxPriceMoveBps (one per publisher reveal); but against a publisher that keeps publishing the real
+     *   price R it cannot drift away: with b = maxPriceMoveBps the anchor stays within b / 2 of R, which
+     *   the publisher can then reveal again ((1 - b/2)(1 + b) >= 1), so the index stays within one band of
+     *   R. Without the half-band rule each step could compound a (1 - b)(1 + b) = 1 - b^2 drift, and steps
+     *   between two publisher reveals would compound fully;
      * - at most once per HANDOVER_ANCHOR_STEP_INTERVAL. A reveal at exactly the current anchor (a refresh)
      *   does not move it, so it is not a step: it is exempt from the interval and does not restart it (only
      *   reveals that change the anchor count), so it keeps the index fresh between steps whatever the
@@ -983,7 +990,10 @@ contract CuOracle is HandoverOwnable {
 
     /**
      * @dev Non-reverting handover anchor step for superseded cross-slot anchor reveals: applies the
-     *      same bounds as _checkHandoverAnchorStep, committing writes only after every check passes.
+     *      same bounds as _checkHandoverAnchorStep, plus a dual-band overlap guard ensuring at least one
+     *      price remains simultaneously within `maxPriceMoveBps` of both `latestPrices[_assetId].price`
+     *      and the new anchor (so a superseded reveal followed by anchor silence cannot lock out regular
+     *      publishers until the index goes stale). Commits writes only after every check passes.
      */
     function _tryHandoverAnchorStep(bytes32 _assetId, uint256 _price) internal returns (bool) {
         uint256 band = maxPriceMoveBps;
@@ -991,6 +1001,17 @@ contract CuOracle is HandoverOwnable {
         ReferencePrice storage ref = _referencePrices[_assetId];
         if (_boundsAnchorStep(ref.revealer) && !_withinPriceMove(ref.price, _price, band)) return false;
         if (!_withinPriceMove(anchor, _price, band)) return false;
+        // R5-L-8: A superseded reveal does not update `latestPrices[_assetId].price`. Reject moving the
+        // anchor if the closed intervals [live ± floor(live*band/10000)] and [_price ± floor(_price*band/10000)]
+        // would become disjoint, leaving no valid price for regular publishers.
+        uint256 live = latestPrices[_assetId].price;
+        if (live != 0) {
+            uint256 lo = live < _price ? live : _price;
+            uint256 hi = live < _price ? _price : live;
+            uint256 dLo = Calculations.mulDiv(lo, band, BPS_DENOMINATOR);
+            uint256 dHi = Calculations.mulDiv(hi, band, BPS_DENOMINATOR);
+            if (hi - lo > dLo && hi - lo - dLo > dHi) return false;
+        }
         PublisherPrice storage pp = _lastPublisherPrices[_assetId];
         if (
             pp.price != 0 && block.timestamp <= pp.revealedAt + HANDOVER_PUBLISHER_PRICE_TTL

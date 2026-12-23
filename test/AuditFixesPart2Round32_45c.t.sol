@@ -127,7 +127,9 @@ contract AuditFixesPart2Round32_45cTest is BaseTest {
         vm.mockCallRevert(
             address(marketRegistry), abi.encodeWithSignature("indexListeners(address,bytes32)"), ""
         );
-        vm.expectRevert(bytes("IndexWiring: the registry predates onIndexPublish: move the market to a current registry first"));
+        vm.expectRevert(
+            bytes("IndexWiring: the registry predates onIndexPublish; full redeployment and cutover required")
+        );
         harness.requireWired(address(vamm), address(marketRegistry));
         vm.clearMockedCalls();
 

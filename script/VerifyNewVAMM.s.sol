@@ -17,6 +17,7 @@ interface IVAMM {
 
 /// @title VerifyNewVAMM
 /// @notice Verify the new vAMM is working correctly
+/// @notice DEPRECATED — Targets a legacy Sepolia deployment; do not use for current deployments.
 contract VerifyNewVAMM is Script {
     
     function run() external view {

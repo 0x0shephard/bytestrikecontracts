@@ -98,13 +98,14 @@ interface IClearingHouse {
 
     /// @notice Running totals of the liquidation shortfall waterfall for one quote token, in token
     ///         units. `fromInsurance`: paid by insurance funds into the vault. `fromSurplus`: taken from
-    ///         unswept funding surplus. `socialized`: includes pro-rata cuts of vault balances,
-    ///         sequential cuts of funding pots once balances are exhausted, outside `coverWipeoutHole`
-    ///         payments absorbing `uncovered`, and winners' profit haircuts (`ProfitHaircut`) absorbing
-    ///         `uncovered`. `uncovered`: a trade loss beyond every balance, pot and surplus in the token (X in the solvency ledger). `unfundedFunding`:
-    ///         a liquidated payer's unpaid funding that nothing covered; it is not a liability of the
-    ///         vault (receivers' unpaid claims stay pending within the same funding epoch, but can be
-    ///         voided when the market's funding epoch rolls over).
+    ///         unswept funding surplus. `socialized`: includes losses paid from prior wipe-out haircut
+    ///         credit (`HaircutCreditUsed`), pro-rata cuts of vault balances, sequential cuts of funding
+    ///         pots once balances are exhausted, outside `coverWipeoutHole` payments absorbing
+    ///         `uncovered`, and winners' profit haircuts (`ProfitHaircut`) absorbing `uncovered`.
+    ///         `uncovered`: a trade loss beyond every balance, pot and surplus in the token (X in the
+    ///         solvency ledger). `unfundedFunding`: a liquidated payer's unpaid funding that nothing
+    ///         covered; it is not a liability of the vault (receivers' unpaid claims stay pending within
+    ///         the same funding epoch, but can be voided when the market's funding epoch rolls over).
     struct ShortfallStats {
         uint256 fromInsurance;
         uint256 fromSurplus;
@@ -114,8 +115,10 @@ interface IClearingHouse {
     }
 
     /// @notice Wipe-out epoch and signed wipe-out hole (token units) per quote token: `hole > 0` is an
-    ///         uncovered wipe-out hole (blocks early reopen while OI remains); `hole < 0` is an
-    ///         over-haircut credit absorbed by subsequent losses or cleared once OI reaches 0.
+    ///         uncovered wipe-out hole (blocks early reopen while OI remains, and is cleared once open
+    ///         interest reaches 0 in `ClearingHouseLogic._applyTrade`); `hole < 0` is an over-haircut
+    ///         credit absorbed by subsequent losses that stays until a reopen at zero open interest
+    ///         (`pokeQuoteMarkets`) or `reclaimVaultExcess`.
     struct WipeoutState {
         uint128 epoch;
         int128 hole;
@@ -169,8 +172,14 @@ interface IClearingHouse {
         uint256 uncovered,
         bool toPot
     );
-    /// @notice Funding a payer paid into the market's pot (`units`), or a receiver was paid from it
-    ///         (`units` negative), in quote-token units; `claimX18` is the receiver's claim left.
+    /// @notice Net change in a market's funding pot in quote-token units (`units`), with `claimX18`
+    ///         reporting the receiver's remaining claim (0 for non-receiver moves): positive when a
+    ///         payer's debit or liquidation funding-shortfall cover (`coverShortfall` with `toPot`,
+    ///         emitted under the liquidated payer's `account`) adds to the pot; negative when a
+    ///         receiver is paid from the pot (`claimX18` = claim left) or when booked protocol funding
+    ///         surplus leaves the pot (`_bookPot` when `paid < units`, e.g., flushing carried
+    ///         `fundingSurplusCarryX18` into `fundingSurplus`, emitted under the settling `account`
+    ///         with `claimX18 == 0`).
     event FundingPotMoved(bytes32 indexed marketId, address indexed account, int256 units, uint256 claimX18);
     event PendingFeesRerouted(
         address indexed fromRouter, address indexed toRouter, address indexed token, uint256 tradeFees, uint256 liqPenalties

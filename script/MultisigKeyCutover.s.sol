@@ -54,6 +54,12 @@ interface ICuOracleAdmin {
     function anchorPublisher() external view returns (address);
     function pendingAnchorPublisher() external view returns (address);
     function setAnchorPublisher(address nominee) external;
+    function HANDOVER_ANCHOR_STEP_INTERVAL() external view returns (uint256);
+    function minCommitRevealDelay() external view returns (uint256);
+}
+
+interface IRegistryMaxAge {
+    function minActiveMaxAge(address oracle) external view returns (uint256);
 }
 
 /// @dev CuOracle deployed from the current sources; earlier deployments do not implement it.
@@ -181,21 +187,24 @@ interface IClearingHouseAdmin is IOwnableDirect {
 /// maxHandoverDriftBps (default 50%) from the anchor at the window's start. With the default 2% band a
 /// 40% fall takes 26 steps (the index reaches it 4 h 10 min after the first; positions underwater only
 /// at the real price become liquidatable that much later) and a 40% rise 17 steps (2 h 40 min). Against
-/// an honest publisher the anchor publisher cannot hold the index more than about one band from the price
-/// that publisher reveals; with no publisher revealing (or one it suspended, below) it cannot move the
-/// anchor beyond the drift cap, and
+/// an honest publisher that keeps landing non-superseded publications of the real price (revealing
+/// promptly so reveals are not continuously superseded), the anchor publisher cannot hold the index more
+/// than about one band from that price; with no publisher landing non-superseded reveals within the TTL
+/// (or one it suspended, below) it cannot move the anchor beyond the drift cap, and
 /// a real move beyond that cap within one window is followed only up to it. If ORACLE_PUBLISHER (the only
 /// publisher, not revocable in the window) turns hostile or gets stuck re-revealing an old price, which
 /// through the half-band rule would hold the anchor near that price for the whole window, the anchor
 /// publisher calls CuOracle.suspendPublisher(ORACLE_PUBLISHER): until the window ends that publisher's price
-/// no longer bounds the anchor publisher and it cannot publish only while the asset's price is the anchor
-/// publisher's and stamped less than CuOracle.handoverPriceBound() ago (min(1 hour, half the smallest
-/// adapter maxAge); the anchor publisher cannot reveal a commitment older than that in the window), so the
-/// anchor publisher follows the move in the same steps (one full band per 10 minutes whatever
-/// minTimeInterval is: its slot ignores it in the window, and a suspended publisher's price never bounds
-/// it, even when the publisher re-enters between steps) and the publisher can refresh the index before it
-/// goes stale (its slot free by then: minTimeInterval since the last commitment there, which holds with
-/// the defaults). An anchor publisher reveal at exactly the current anchor (a refresh) is not a step: it
+/// no longer bounds the anchor publisher and it cannot publish while the anchor publisher has revealed in the
+/// current window (whether published or superseded) with a commit timestamp less than CuOracle.handoverPriceBound()
+/// ago (min(1 hour, half the smallest adapter maxAge); the anchor publisher cannot reveal a commitment older than
+/// that in the window), so the anchor publisher follows the move in the same steps (one full band per 10 minutes
+/// whatever minTimeInterval is: its slot ignores it in the window, and a suspended publisher's price never bounds
+/// it, even when the publisher re-enters between steps) and the publisher can refresh the index before it goes
+/// stale (its slot free by then: minTimeInterval since the last commitment there, which holds with the defaults).
+/// Preflight requires every bounded adapter on a CuOracle to have `maxAge >= 2 * (HANDOVER_ANCHOR_STEP_INTERVAL +
+/// minCommitRevealDelay)` so the suspended-publisher lockout spans consecutive anchor steps without requiring
+/// extra refreshes (R5-L-7). An anchor publisher reveal at exactly the current anchor (a refresh) is not a step: it
 /// is exempt from the 10-minute interval and does not restart it, so if ORACLE_PUBLISHER falls silent the
 /// anchor publisher keeps every market fresh by refreshing at least once per maxAge - minCommitRevealDelay
 /// of the shortest adapter (suspending the publisher first if its last price is over half a band away).
@@ -298,8 +307,13 @@ contract MultisigKeyCutover is CutoverBase {
         if (t.cuOracles.length != 0) anchorPublisherOf(c);
         // Every CuOracle's anchor publisher must already have accepted the role (nominate(), then
         // acceptAnchorPublisher by the nominee): a CuOracle refuses to start a transfer without an
-        // accepted one, and checking here stops a mistyped address before anything is sent
-        for (uint256 i = 0; i < t.cuOracles.length; i++) _requireAnchorPublisher(t.cuOracles[i], anchorPublisherOf(c));
+        // accepted one, and checking here stops a mistyped address before anything is sent.
+        // Also enforce R5-L-7: any bounded CuOracleAdapter must have maxAge >= 2 * (stepInterval + revealDelay)
+        // so suspended-publisher lockout spans consecutive anchor steps.
+        for (uint256 i = 0; i < t.cuOracles.length; i++) {
+            _requireAnchorPublisher(t.cuOracles[i], anchorPublisherOf(c));
+            _requireCuOracleMaxAge(t.cuOracles[i], c.registry);
+        }
         _requireExpectedImplementations(c, t);
         // No market may enter the handover with a stale index: publish first
         _requireIndexesReadable(c, t);
@@ -666,6 +680,17 @@ contract MultisigKeyCutover is CutoverBase {
             ownable.transferOwnership(newOwner);
             console.log(label, target, newOwner);
         }
+    }
+
+    function _requireCuOracleMaxAge(address cuOracle, address registry) internal view {
+        (bool ok, bytes memory ret) =
+            registry.staticcall(abi.encodeCall(IRegistryMaxAge.minActiveMaxAge, (cuOracle)));
+        require(ok && ret.length == 32, "MarketRegistry missing minActiveMaxAge");
+        uint256 minAge = abi.decode(ret, (uint256));
+        if (minAge == 0) return;
+        uint256 step = ICuOracleAdmin(cuOracle).HANDOVER_ANCHOR_STEP_INTERVAL();
+        uint256 delay = ICuOracleAdmin(cuOracle).minCommitRevealDelay();
+        require(minAge >= 2 * (step + delay), "CuOracle adapter maxAge too short for handover lockout");
     }
 
 }

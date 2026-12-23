@@ -757,10 +757,16 @@ abstract contract CutoverBase is Script {
                 "WARNING: EXTRA_INSURANCE_FUNDS is empty; any retired/standby InsuranceFund not listed on a market will not be cut over or verified."
             );
         }
-        if (c.oldLiquidator == address(0) && c.oldLiquidators.length == 0) {
-            console.log(
-                "WARNING: OLD_LIQUIDATOR and OLD_LIQUIDATORS are empty; pre-upgrade liquidators not in roster will not be checked."
-            );
+        if (c.oldLiquidators.length == 0) {
+            if (c.oldLiquidator == address(0)) {
+                console.log(
+                    "WARNING: OLD_LIQUIDATOR and OLD_LIQUIDATORS are empty; pre-upgrade liquidators not in roster will not be checked."
+                );
+            } else {
+                console.log(
+                    "WARNING: OLD_LIQUIDATORS is empty; any other pre-upgrade liquidators not in roster will not be checked."
+                );
+            }
         }
         for (uint256 i = 0; i < c.extraFeeRouters.length; i++) {
             _requireCode(c.extraFeeRouters[i], "EXTRA_FEE_ROUTERS");

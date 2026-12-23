@@ -26,6 +26,11 @@ import {ChainGuard} from "./ChainGuard.sol";
 ///      the trader allowlist enforced and only the seed wallets listed (nobody else trades yet), and
 ///      with slippage limits a few bps from the expected fill (SeedLimits). Set KEEP_ALLOWLIST_ENFORCED=true
 ///      to keep the allowlist enforced after seeding (defaults to false, opening public trading).
+///      If the ClearingHouse already has `allowlistEnforced() == true` before this run, the script
+///      refuses to run unless `KEEP_ALLOWLIST_ENFORCED=true` (R5-S-1), preventing accidental disabling
+///      of a pre-existing allowlist covering all markets. Note: if a prior run failed after Step 0
+///      (which enables the allowlist) and must be rerun with `KEEP_ALLOWLIST_ENFORCED=true`, call
+///      `ch.setAllowlistEnforced(false)` manually afterwards if public trading is intended.
 ///
 /// @dev Sepolia only (ChainGuard): it acts on the addresses in deployments/sepolia.json.
 /// @dev Sign as the deployer (oracle owner, ClearingHouse owner; unpauses market) via `--account <keystore-name>`.
@@ -95,6 +100,7 @@ contract SeedAndUnpauseH100 is Script {
 
         ClearingHouse ch = ClearingHouse(payable(chAddr));
         bool keepAllowlist = vm.envOr("KEEP_ALLOWLIST_ENFORCED", false);
+        _requireAllowlistGuard(ch.allowlistEnforced(), keepAllowlist);
 
         // ── Step 0: only the seed wallets may deposit or open until both seeds land ──
         ChainGuard.requireChain(ChainGuard.SEPOLIA);
@@ -194,6 +200,10 @@ contract SeedAndUnpauseH100 is Script {
         console.log("Both sides of OI are non-zero (audit M-12).");
         console.log("Funding will accrue from the next ClearingHouse funding settlement.");
         console.log("============================================");
+    }
+
+    function _requireAllowlistGuard(bool allowlistWasEnforced, bool keepAllowlist) internal pure {
+        require(!allowlistWasEnforced || keepAllowlist, "allowlist already enforced; set KEEP_ALLOWLIST_ENFORCED=true");
     }
 
     function _alreadyFreshAtTarget(address h100Adapter) internal view returns (bool) {

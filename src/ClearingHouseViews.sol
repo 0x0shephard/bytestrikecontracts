@@ -524,8 +524,9 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
     ///      than the position) is filled as two swaps, the closing size first and then the rest, so
     ///      the closed position is realized at the closing swap's price and the new position entered
     ///      at the opening swap's price, as closePosition followed by openPosition would; if the
-    ///      closing swap is clamped or leaves no room above the reserve floor for an opening swap, the
-    ///      opening one is skipped. A reduction (a close, or the closing swap of a flip) may cross the
+    ///      closing swap is clamped, leaves no room above the reserve floor for an opening swap, or
+    ///      leaves remaining room above the reserve floor smaller than both `minPositionSize` and the
+    ///      rest of the order, the opening one is skipped. A reduction (a close, or the closing swap of a flip) may cross the
     ///      vAMM reserve floors as far as the mark stays inside the market's price band around the
     ///      index (_bandSwap); a trade that adds exposure may trade through a floor only to restore the
     ///      mark strictly toward the index when the reserve is at/below floor or within the minimal

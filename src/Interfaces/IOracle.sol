@@ -10,6 +10,8 @@ interface IOracle {
 interface IOracleAvailability {
     /// @notice Timestamp from which getPrice(symbol) has been unreadable (stale round, sequencer down
     ///         or in its grace period), or 0 when the price is readable or that moment is unknown.
+    ///         During an unacknowledged Chainlink phase upgrade, this can be earlier than the first
+    ///         unreadable instant (solo seconds on the unacknowledged phase are not credited).
     function priceUnavailableSince(string memory symbol) external view returns (uint256);
 }
 
@@ -73,7 +75,8 @@ interface IIndexSource {
 /// @notice The market registry hook an index publisher calls before each publish.
 interface IIndexPublishListener {
     /// @notice `msg.sender` is about to publish a new price of `assetId`: every vAMM reading it accrues
-    ///         funding up to now at the current price first.
+    ///         funding up to now at the current price first (or defers accrual, emitting
+    ///         `FundingPublishDeferred`, if the quote-oracle read budget is exhausted).
     function onIndexPublish(bytes32 assetId) external;
 }
 

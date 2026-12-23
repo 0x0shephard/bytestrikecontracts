@@ -136,7 +136,9 @@ interface ICollateralVault {
     function seize(address from, address to, address token, uint256 amount) external;
 
     /// @notice Settle realized PnL by crediting (profit) or debiting (loss) a user's balance (CH only).
-    /// @dev No token transfer occurs. Credits are backed by other traders' debited losses.
+    /// @dev No token transfer occurs. The vault does not enforce that credits are backed by other
+    ///      traders' debited losses; solvency is enforced by ClearingHouse, and credits can also come
+    ///      from funding settlements and fees.
     /// @param user Account whose balance is adjusted.
     /// @param token Collateral token for the settlement.
     /// @param amount Signed PnL in token's native decimals. Positive = profit, negative = loss.
@@ -147,13 +149,14 @@ interface ICollateralVault {
     /// @notice Lowers every balance in `token` pro rata so that their sum falls by `amount` (capped at
     ///         that sum), through the token's share index. ClearingHouse only, for a liquidation
     ///         shortfall that insurance and funding surplus did not cover. Returns the amount removed,
-    ///         which is the whole sum when less than one unit in 1e18 would be left, or when less than
-    ///         max(baseUnit / 1e4, min(baseUnit, 1e6)) raw units would be left while the clearing house reports
-    ///         open interest on the token (a wipe-out, which voids every balance and pauses the
-    ///         token's deposits). A positive `amount` with no balance left removes nothing and also
-    ///         pauses deposits; `amount` 0 is a no-op. This is the only path that wipes the ledger out
-    ///         (CollateralVault.wipedOut): an ordinary debit never does, however little it leaves.
-    ///         Deposits stay refused until the admin reopens them.
+    ///         which is the whole sum when `floor(lossIndex * left / total) == 0` (i.e. `left == 0` or
+    ///         `left / total < 1 / lossIndex`, which depends on the current `lossIndex` in `[1e18, 1e27]`),
+    ///         or when less than max(baseUnit / 1e4, min(baseUnit, 1e6)) raw units would be left while
+    ///         the clearing house reports open interest on the token (a wipe-out, which voids every
+    ///         balance and pauses the token's deposits). A positive `amount` with no balance left
+    ///         removes nothing and also pauses deposits; `amount` 0 is a no-op. This is the only path
+    ///         that wipes the ledger out (CollateralVault.wipedOut): an ordinary debit never does,
+    ///         however little it leaves. Deposits stay refused until the admin reopens them.
     function socializeLoss(address token, uint256 amount) external returns (uint256 removed);
     /// @notice The vault's liability in `token`, derived from the holders' shares: at least the sum
     ///         of balanceOf over every holder, above it by less than one unit per holder (only after

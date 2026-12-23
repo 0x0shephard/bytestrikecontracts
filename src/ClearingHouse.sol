@@ -53,7 +53,9 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
     /// @notice Precision for price and value calculations (1e18)
     uint256 public constant PRECISION = 1e18;
 
-    /// @notice Total uncompensated bad debt accumulated across all liquidations
+    /// @notice Cumulative statistic of socialized plus uncovered liquidation shortfalls across all
+    ///         liquidations (includes losses covered from prior wipe-out haircut credit and does not
+    ///         decrease when `coverWipeoutHole` pays).
     uint256 public totalBadDebt; // slot 8
 
     /// @notice Total long open interest per market (base units, 1e18).
@@ -1135,8 +1137,10 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
     }
 
     /// @notice Settles funding payments for a user in a perpetual market.
-    /// @dev Also settles the account's other markets on the same quote token, so a funding debt carried
-    ///      in one market is paid by a credit due in another whatever order they are settled in.
+    /// @dev Also settles the account's other markets on the same quote token and retries markets left
+    ///      carrying funding debt using remaining free collateral. A funding credit due in another
+    ///      market is reserved as that market's margin (not automatically used to pay a funding debt in
+    ///      this market; see `ClearingHouseFunding.settleAccountFunding`).
     function settleFunding(bytes32 marketId, address account) public override nonReentrant {
         _settleAccountFunding(account, marketId, 2);
     }

@@ -22,6 +22,7 @@ import {ChainGuard} from "./ChainGuard.sol";
  * Run with:
  * forge script script/CleanupCollateralTokens.s.sol:CleanupCollateralTokens --rpc-url sepolia --broadcast -vvvv
  */
+/// @notice DEPRECATED — Targets a legacy Sepolia deployment; do not use for current deployments.
 contract CleanupCollateralTokens is Script {
     // Deployed contract
     address constant COLLATERAL_VAULT = 0xfe2c9c2A1f0c700d88C78dCBc2E7bD1a8BB30DF0;

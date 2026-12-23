@@ -21,6 +21,7 @@ interface IMarketRegistryOracle {
  *      MarketRegistry.setOracle (the only way to move the vAMM's oracle). The ETH price must already be
  *      revealed in the CuOracle: setOracle reverts while the adapter cannot report a price.
  */
+/// @notice DEPRECATED — Targets a legacy Sepolia deployment; do not use for current deployments.
 contract ConfigureOraclesProperly is Script {
     address constant VAMM = 0x3f9b634b9f09e7F8e84348122c86d3C2324841b5;
     address constant CU_ORACLE = 0x7d1cc77Cb9C0a30a9aBB3d052A5542aB5E254c9c;

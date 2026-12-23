@@ -12,6 +12,7 @@ import {ChainGuard} from "./ChainGuard.sol";
  * @title SetupForFinalTest
  * @notice Deposit USDC to old vault and fund InsuranceFund
  */
+/// @notice DEPRECATED — Targets a legacy Sepolia deployment; do not use for current deployments.
 contract SetupForFinalTest is Script {
     address constant OLD_VAULT = 0xfe2c9c2A1f0c700d88C78dCBc2E7bD1a8BB30DF0;
     address constant INSURANCE_FUND = 0x3C1085dF918a38A95F84945E6705CC857b664074;

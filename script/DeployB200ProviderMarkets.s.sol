@@ -218,9 +218,7 @@ contract SeedB200ProviderMarkets is B200ProviderBase {
             CuOracle(CU_ORACLE).updatePrices(assetId, specs[i].priceX18, _nonce(nonceBase, marketId, assetId));
             console.log("Revealed:", specs[i].name);
             if (MarketRegistry(REGISTRY).getMarket(marketId).vamm == address(0)) {
-                string memory p = string.concat("$['", vm.toString(i), "']");
-                address adapter = vm.parseJsonAddress(b200Json, string.concat(p, ".adapter"));
-                address vammProxy = vm.parseJsonAddress(b200Json, string.concat(p, ".vamm"));
+                (address adapter, address vammProxy) = _parseB200Market(b200Json, i);
                 IndexWiring.requireListable(adapter, REGISTRY);
                 MarketRegistry(REGISTRY).addMarket(IMarketRegistry.AddMarketConfig({
                     marketId: marketId,
@@ -323,6 +321,16 @@ contract SeedB200ProviderMarkets is B200ProviderBase {
 
         IERC20(USDC).approve(VAULT, depositAmount);
         ClearingHouse(payable(CH)).deposit(USDC, depositAmount);
+    }
+
+    function _parseB200Market(string memory b200Json, uint256 index)
+        internal
+        pure
+        returns (address adapter, address vammProxy)
+    {
+        string memory p = string.concat("$['", vm.toString(index), "']");
+        adapter = vm.parseJsonAddress(b200Json, string.concat(p, ".adapter"));
+        vammProxy = vm.parseJsonAddress(b200Json, string.concat(p, ".vamm"));
     }
 
     function _freshPk(bytes32 nonceBase, bool isLong) internal pure returns (uint256) {

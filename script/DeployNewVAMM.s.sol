@@ -9,6 +9,7 @@ import {ChainGuard} from "./ChainGuard.sol";
 
 /// @title DeployNewVAMM
 /// @notice Deploy a new vAMM with $3.75 initial price
+/// @notice DEPRECATED — Targets a legacy Sepolia deployment; do not use for current deployments.
 contract DeployNewVAMM is Script {
     
     function run() external {

@@ -203,7 +203,6 @@ contract InvariantHandler is Test {
         bool anySC;
         bool[2] needZero;
         uint256 potPaidToTarget;
-        uint256[3] potPaidMarketToTarget;
         bool targetRealizedProfit;
         // last LossSocialized seen (for the pro-rata replay)
         bool lsSeen;
@@ -1079,12 +1078,47 @@ contract InvariantHandler is Test {
         bool isClosed = _absSize(a, m) == 0;
         bool[3] memory liqPre;
         bool[3] memory checkable;
+        bool anyLiqPre;
+        uint256 firstLiqActive = 3;
         for (uint256 j = 0; j < 3; j++) {
             if (mTok[j] != t || _absSize(a, j) == 0 || reg.isPaused(ids[j])) continue;
             try ch.isLiquidatable(a, ids[j]) returns (bool l) {
                 liqPre[j] = l;
                 checkable[j] = true;
+                if (l && !anyLiqPre) {
+                    anyLiqPre = true;
+                    firstLiqActive = j;
+                }
             } catch {}
+        }
+        uint256 claimPreM = isClosed ? ch.fundingClaims(a, ids[m]) : 0;
+        // R5-S-7: When settling a closed market that holds a nonzero claim for `a` while an active
+        // sibling market is liquidatable, probe the active-only settlement on a snapshot first so we
+        // know the exact post-free-collateral residual debt and margin ratio without closed market `m`.
+        bool probedClosedCure;
+        bool[3] memory stillLiqWithoutClosed;
+        uint256[3] memory residualDebtPre;
+        uint256[3] memory mrPreSettled;
+        bool[3] memory mrPreOk;
+        if (isClosed && anyLiqPre && claimPreM != 0) {
+            uint256 probeSnap = vm.snapshotState();
+            vm.prank(caller);
+            try ch.settleFunding(ids[firstLiqActive], a) {
+                probedClosedCure = true;
+                for (uint256 j = 0; j < 3; j++) {
+                    if (!checkable[j] || _absSize(a, j) == 0) continue;
+                    try ch.isLiquidatable(a, ids[j]) returns (bool l) {
+                        stillLiqWithoutClosed[j] = l;
+                    } catch {}
+                    residualDebtPre[j] = ch.getPosition(a, ids[j]).fundingDebt;
+                    try ch.getMarginRatio(a, ids[j]) returns (uint256 mr) {
+                        mrPreSettled[j] = mr;
+                        mrPreOk[j] = true;
+                    } catch {}
+                }
+            } catch {}
+            vm.revertToState(probeSnap);
+            _dropLogs();
         }
         uint256 balBefore = vault.balanceOf(a, address(tok[t]));
         _pre();
@@ -1113,15 +1147,33 @@ contract InvariantHandler is Test {
                 )
             );
         }
+        uint256 claimPostM = isClosed ? ch.fundingClaims(a, ids[m]) : 0;
+        // Exact WAD receiver payout from closed market `m` to `a` (immune to protocol surplus FundingPotMoved)
+        uint256 closedClaimPaidX18 = claimPreM > claimPostM ? claimPreM - claimPostM : 0;
+        uint256 totalCuredResidualDebt;
         for (uint256 j = 0; j < 3; j++) {
             if (!checkable[j] || _absSize(a, j) == 0) continue;
             bool liqPost = ch.isLiquidatable(a, ids[j]);
-            // F6: the view replays the settlement exactly. Exception: calling settleFunding on a
-            // closed market that actually pays out a positive FundingPotMoved amount to `a` injects
-            // external pot funds into the vault (like a deposit) and can cure an active market's
-            // fundingDebt (true -> false); isLiquidatable(a, ids[j]) intentionally replays only
-            // _userActiveMarkets[a] to match liquidate(a, ids[j]).
-            if (liqPre[j] != liqPost && !(isClosed && c.potPaidMarketToTarget[m] != 0 && liqPre[j] && !liqPost)) {
+            // F6 + R5-S-7: the view replays the settlement exactly. Exception: calling settleFunding on a
+            // closed market that actually pays out `a`'s funding claim injects external pot funds into
+            // the vault (like a deposit) and can cure an active market's residual fundingDebt or margin
+            // deficit (true -> false); isLiquidatable(a, ids[j]) intentionally replays only
+            // _userActiveMarkets[a] to match liquidate(a, ids[j]). Verify against the active-only
+            // snapshot probe: `a` remained liquidatable without closed market `m`, `m` actually paid a
+            // nonzero claim (`claimPreM - claimPostM`), and that payout covers `residualDebtPre[j]`
+            // (if nonzero) or strictly raised `getMarginRatio` (when curing a collateral/margin deficit).
+            bool validClosedPotCure = false;
+            if (probedClosedCure && closedClaimPaidX18 != 0 && liqPre[j] && !liqPost && stillLiqWithoutClosed[j]) {
+                if (residualDebtPre[j] != 0) {
+                    totalCuredResidualDebt += residualDebtPre[j];
+                    validClosedPotCure = closedClaimPaidX18 >= totalCuredResidualDebt;
+                } else if (mrPreOk[j]) {
+                    try ch.getMarginRatio(a, ids[j]) returns (uint256 mrPost) {
+                        validClosedPotCure = mrPost > mrPreSettled[j];
+                    } catch {}
+                }
+            }
+            if (liqPre[j] != liqPost && !validClosedPotCure) {
                 _fail(
                     string.concat(
                         "VIEW-MIRROR: isLiquidatable before settlement ",
@@ -1360,7 +1412,6 @@ contract InvariantHandler is Test {
                     nPotPay++;
                     if (acct == (kind == K_LIQ ? a2 : a1)) {
                         c.potPaidToTarget += uint256(-units);
-                        c.potPaidMarketToTarget[m] += uint256(-units);
                     }
                     uint256 ai = _actorIdx(acct);
                     if (ai < actors.length && s0.claim[m][ai] != 0) nClaimPaid++;

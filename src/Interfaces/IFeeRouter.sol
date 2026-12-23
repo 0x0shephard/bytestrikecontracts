@@ -32,7 +32,11 @@ interface IFeeRouter {
     ///      (and its paired deferred treasury pool).
     event LiquidationPenaltyRouted(uint256 totalAmount, uint256 toInsuranceFund, uint256 toTreasury);
 
-    /// @notice Emitted when a fund share is deferred due to budget exhaustion on a surcharge token.
+    /// @notice Emitted when a fund share is deferred on a surcharge token, either due to budget
+    ///         exhaustion or because a catch-up transfer from an existing pool is judged uneconomic
+    ///         (net surcharge above the current receipt exceeds `toFund`, reverting `UneconomicCatchUp`).
+    ///         In the uneconomic case, topping up the router does not resolve the deferral until
+    ///         `settleOwed()` or a larger incoming receipt.
     /// @dev The 3rd argument (`totalOwed`) emits that ledger's updated owed balance (`tradeFundOwed`
     ///      or `liqFundOwed`), not the combined sum `totalOwed()`.
     event FundShareDeferred(bool indexed isLiquidationPenalty, uint256 fundShare, uint256 totalOwed);

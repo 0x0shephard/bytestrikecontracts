@@ -12,6 +12,7 @@ interface IUpdatableOracle {
 }
 
 /// @title Update Oracle Price to $3.78
+/// @notice DEPRECATED — Targets a legacy Sepolia deployment; do not use for current deployments.
 contract UpdateOracleTo378 is Script {
 
     // Index oracle address for H100 GPU rental price

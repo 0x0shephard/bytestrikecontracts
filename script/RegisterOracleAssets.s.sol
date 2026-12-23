@@ -9,6 +9,7 @@ import {ChainGuard} from "./ChainGuard.sol";
  * @title RegisterOracleAssets
  * @notice Registers assets in the deployed MultiAssetOracle
  */
+/// @notice DEPRECATED — Targets a legacy Sepolia deployment; do not use for current deployments.
 contract RegisterOracleAssets is Script {
     address constant MULTI_ASSET_ORACLE = 0xB44d652354d12Ac56b83112c6ece1fa2ccEfc683;
 

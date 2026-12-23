@@ -101,7 +101,7 @@ contract UpgradeClearingHouse is Script {
             // requires a full redeployment and cutover rather than an in-place upgrade.
             require(
                 okAcc && retAcc.length >= 32 && okRes && retRes.length >= 32,
-                "CollateralVault incompatible: deploy updated CollateralVault with accounted/quoteOracleRestoredAt"
+                "CollateralVault incompatible: full redeployment and cutover required (missing accounted/quoteOracleRestoredAt)"
             );
         }
         uint256 count = IMarketCount(registry).marketCount();

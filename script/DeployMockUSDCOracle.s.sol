@@ -42,6 +42,7 @@ contract MockPriceFeed {
     }
 }
 
+/// @notice DEPRECATED — Targets a legacy Sepolia deployment; do not use for current deployments.
 contract DeployMockUSDCOracle is Script {
     function run() external {
         ChainGuard.requireChain(ChainGuard.SEPOLIA);

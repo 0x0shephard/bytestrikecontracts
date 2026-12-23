@@ -17,6 +17,7 @@ interface IVAMM {
 /// @notice Point a market (its risk oracle and its vAMM's funding oracle) to the correct Oracle.
 /// @dev The vAMM's oracle can only be moved through MarketRegistry.setOracle. MARKET_REGISTRY and
 ///      MARKET_ID (bytes32) name the market whose vAMM is vammAddress.
+/// @notice DEPRECATED — Targets a legacy Sepolia deployment; do not use for current deployments.
 contract UpdateVAMMOracle is Script {
     
     function run() external {

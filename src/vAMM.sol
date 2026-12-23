@@ -143,7 +143,8 @@ contract vAMM is Initializable, UUPSUpgradeable, HandoverOwnableUpgradeable, IVA
 	event FundingSkipped(uint64 timestamp);
 	/// @notice Emitted when an `onIndexPublish` funding accrual defers because the quote oracle read
 	///         budget was exhausted; `lastFundingTimestamp` stays at `accruedUntil` so the next
-	///         settlement catches up with full parity.
+	///         settlement catches up up to `MAX_FUNDING_ELAPSED` (1 hour) and
+	///         `MAX_INDEX_UPDATES_PER_ACCRUAL` (8 index updates).
 	event FundingPublishDeferred(uint64 accruedUntil, uint64 timestamp);
 	/// @notice The index oracle answers getPrice() but lists no price history (IOracleHistory), so the
 	///         accrual found no stretch to price: no funding and no holding fee seconds were booked. A
@@ -664,7 +665,9 @@ contract vAMM is Initializable, UUPSUpgradeable, HandoverOwnableUpgradeable, IVA
 	///         replace. Registry-only (MarketRegistry.onIndexPublish, called by the publisher before it
 	///         makes the new price visible), so each accrual interval normally holds a single index.
 	///         If the quote oracle read budget is exhausted under the bounded publish callback, defers
-	///         without advancing lastFundingTimestamp so the next settlement catches up with parity.
+	///         without advancing lastFundingTimestamp (emitting `FundingPublishDeferred`) so the next
+	///         settlement catches up up to `MAX_FUNDING_ELAPSED` (1 hour) and
+	///         `MAX_INDEX_UPDATES_PER_ACCRUAL` (8 index updates).
 	function onIndexPublish() external {
 		require(msg.sender == registry, "Not registry");
 		_pokeFundingInternal(true);
@@ -725,7 +728,10 @@ contract vAMM is Initializable, UUPSUpgradeable, HandoverOwnableUpgradeable, IVA
 	///      MAX_INDEX_UPDATES_PER_ACCRUAL are read, and anything older is not charged. `liveNow` tells
 	///      whether getPrice() answers now: if it does not while the history calls the current price
 	///      readable (an oracle failing outside its history), the current price's stretch is not
-	///      charged either. Every rule here can only leave seconds out, never charge one.
+	///      charged either. Every rule here can only leave seconds out, never charge one — assuming a
+	///      Chainlink quote-feed proxy never switches to a new aggregator with zero rounds yet (if it
+	///      did, the gap before round 1 of that phase could be charged, up to MAX_FUNDING_ELAPSED /
+	///      1 hour).
 	function _fundingSegments(uint256 to, bool liveNow, bool fromPublish)
 		internal
 		view
@@ -1163,7 +1169,10 @@ contract vAMM is Initializable, UUPSUpgradeable, HandoverOwnableUpgradeable, IVA
 	/// (10%) per call (with a 1-wei minimum step, which can exceed 10% at a mark below 10 wei) to
 	/// prevent instant liquidations: a target further from the mark at execution is clamped to that
 	/// limit, so the call is one step toward the target (pass the index itself) and a trade landing
-	/// first cannot make it move the mark away from the target. Any clamped target differing from the
+	/// first cannot make it move the mark away from the target. For a price-only call
+	/// (`newBaseReserve == reserveBase`) requesting a different price (`newPriceX18 != currentPrice`),
+	/// if clamping (against the live or unreadable index) reduces the target back to the current mark,
+	/// the call reverts with `"target clamped to mark"`. Any clamped target differing from the
 	/// current mark must also produce a changed mark after reserve rounding (reverts otherwise). A trade
 	/// that lands first can still revert the call through the open interest checks below, after which
 	/// the owner resubmits.

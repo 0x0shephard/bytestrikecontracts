@@ -52,6 +52,7 @@ interface IMarketRegistryOracle {
     function setOracle(bytes32 marketId, address newOracle) external;
 }
 
+/// @notice DEPRECATED — Targets a legacy Sepolia deployment; do not use for current deployments.
 contract DeploySimpleETHOracle is Script {
     address constant VAMM = 0x3f9b634b9f09e7F8e84348122c86d3C2324841b5;
     address constant MARKET_REGISTRY = 0x937F40013B088832919992E0Bd0D0F48520dC964;

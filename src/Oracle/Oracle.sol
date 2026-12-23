@@ -542,9 +542,11 @@ contract Oracle is HandoverOwnable {
 
     /**
      * @notice Seconds of (`_from`, `_to`] in which getPrice(symbol) could be read.
-     * @dev ClearingHouse markets accrue funding and the holding fee over these seconds only, so every
-     *      readable interval since a market's last accrual is charged and every unreadable one is
-     *      left out, however many of each there were and whether the price is readable now or not.
+     * @dev ClearingHouse markets accrue funding and the holding fee over these seconds only, capped
+     *      by callers at 1 hour per settlement (`vAMM.MAX_FUNDING_ELAPSED` passed as `_cap`), so
+     *      within that 1-hour cap every readable interval since a market's last accrual is charged
+     *      and every unreadable one is left out, however many of each there were and whether the
+     *      price is readable now or not.
      *      Each moment is classified under the settings it was read with (feedEpochs, uptimeEpochs):
      *      - the token's feed round current at that moment had a positive answer inside that phase's
      *        aggregator bounds, was complete, and was at most the stale period old;

@@ -686,9 +686,12 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
     ///        state the owner picks can make the close collect less. On an underbacked account the
     ///        margin the close released backs the other positions first, so the close can revert
     ///        although the balance holds the share's units; depositing or closing the other positions
-    ///        first lets it through. Reductions to any size the market allows, top-ups, deposits and
-    ///        liquidations are never blocked by it; the close goes through once the balance pays
-    ///        the share (or once the account's other positions on the quote token are closed);
+    ///        first lets it through. Top-ups, deposits, and liquidations are never blocked by it,
+    ///        whereas outside an active wipe-out a reduction at a loss (or one with a trade fee not
+    ///        covered by realized profit) reverts when the account's quote balance does not exceed the
+    ///        owed penalty share (or cannot cover the loss/fee above the owed share); the close goes
+    ///        through once the balance pays the share (or once the account's other positions on the
+    ///        quote token are closed);
     ///      - a voluntary close of the account's last open position on the quote token collects
     ///        what the whole remaining balance pays (no margin is reserved on it and no other share
     ///        is owed in it, so every unit counts at its face, without a quote price) and forgives

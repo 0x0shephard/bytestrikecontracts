@@ -31,6 +31,10 @@ import {MockOracle} from "../mocks/MockOracle.sol";
 import {MockERC20} from "../../script/MockERC20.sol";
 import {PostDeploymentSetup} from "../../script/PostDeploymentSetup.s.sol";
 import {SeedAndUnpauseH100} from "../../script/SeedAndUnpauseH100.s.sol";
+import {SeedMoreMarkets} from "../../script/SeedMoreMarkets.s.sol";
+import {SeedB200ProviderMarkets} from "../../script/DeployB200ProviderMarkets.s.sol";
+import {FundingKeeper} from "../../script/FundingKeeper.s.sol";
+import {MultisigKeyCutover} from "../../script/MultisigKeyCutover.s.sol";
 
 /// @dev Realistic Arbitrum One ACL-restricted Chainlink aggregator mock:
 ///      - `minAnswer()` and `maxAnswer()` are unrestricted public views.
@@ -230,15 +234,50 @@ contract R4PostDeploymentHarness is PostDeploymentSetup {
     }
 }
 
-/// @dev Harness exposing SeedAndUnpauseH100._alreadyFreshAtTarget for R4-S-9 verification.
+/// @dev Harness exposing SeedAndUnpauseH100 helpers for R4-S-9 & R5-S-1 verification.
 contract R4SeedAndUnpauseHarness is SeedAndUnpauseH100 {
     function alreadyFreshAtTargetPublic(address h100Adapter) external view returns (bool) {
         return _alreadyFreshAtTarget(h100Adapter);
     }
+
+    function requireAllowlistGuardPublic(bool allowlistWasEnforced, bool keepAllowlist) external pure {
+        _requireAllowlistGuard(allowlistWasEnforced, keepAllowlist);
+    }
+}
+
+/// @dev Harness exposing SeedMoreMarkets._parseBatchMarket directly (R5-S-5).
+contract R5SeedMoreMarketsHarness is SeedMoreMarkets {
+    function parseBatchMarketPublic(string memory batchJson, uint256 index)
+        external
+        pure
+        returns (address, address, uint256, uint256, uint256, uint256)
+    {
+        return _parseBatchMarket(batchJson, index);
+    }
+}
+
+/// @dev Harness exposing SeedB200ProviderMarkets._parseB200Market directly (R5-S-5).
+contract R5SeedB200Harness is SeedB200ProviderMarkets {
+    function parseB200MarketPublic(string memory b200Json, uint256 index)
+        external
+        pure
+        returns (address, address)
+    {
+        return _parseB200Market(b200Json, index);
+    }
+}
+
+/// @dev Harness exposing MultisigKeyCutover._requireCuOracleMaxAge directly (R5-L-7).
+contract R5CutoverMaxAgeHarness is MultisigKeyCutover {
+    function requireCuOracleMaxAgePublic(address cuOracle, address registry) external view {
+        _requireCuOracleMaxAge(cuOracle, registry);
+    }
 }
 
 /// @title R4_FixesTest
-/// @notice Permanent regression suite for Round 4 fixes (R4-M-1, R4-L-1/2/4/8/10..19/21, R4-I-2..10/16/18, R4-S-2/6).
+/// @notice Permanent regression suite for Round 4 & Round 5 fixes:
+///         R4-M-1, R4-L-2/4/8/10..17/19/21, R4-I-2..10/18, R4-S-2/6/9,
+///         and R5-L-7/8/9, R5-S-1/5/6. (R4-L-1 & R4-L-18 are covered in R3/Round33 tests.)
 contract R4_FixesTest is BaseTest {
     using stdStorage for StdStorage;
     bytes32 internal constant MKT_A = keccak256("R4-MKT-A");
@@ -1001,15 +1040,25 @@ contract R4_FixesTest is BaseTest {
             qFeed.pushOn(1, 1e8, t0 + i * 10);
         }
 
+        uint256 liveSecsBefore = vamm.liveFundingSeconds();
+        uint256 liveIdxBefore = vamm.liveIndexSeconds();
         vm.expectEmit(false, false, false, true, address(vamm));
         emit vAMM.FundingPublishDeferred(accBefore, uint64(t0 + 400));
         vm.prank(address(marketRegistry));
         vamm.onIndexPublish();
         assertEq(vamm.lastFundingTimestamp(), accBefore, "clock unchanged on deferred publish");
+        assertEq(vamm.liveFundingSeconds(), liveSecsBefore, "liveFundingSeconds unchanged on deferred publish");
+
+        // R5-S-6: verify the next settleFunding catches up all 400 live seconds and advances liveIndexSeconds
+        clearingHouse.settleFunding(ETH_PERP, address(0));
+        assertEq(vamm.lastFundingTimestamp(), uint64(t0 + 400), "R5-S-6: settleFunding caught up timestamp");
+        assertEq(vamm.liveFundingSeconds(), liveSecsBefore + 400, "R5-S-6: settleFunding caught up 400 liveFundingSeconds");
+        assertGt(vamm.liveIndexSeconds(), liveIdxBefore, "R5-S-6: settleFunding grew liveIndexSeconds");
     }
 
     // =========================================================================
-    // R4-L-19: lockMarginTopUp reverts QuoteOracleUnavailable on quote outage
+    // R4-L-19 + R5-S-6: lockMarginTopUp reverts QuoteOracleUnavailable on quote
+    //                   outage (both without and with stored fundingDebt)
     // =========================================================================
 
     function test_R4_L19_LockMarginTopUpRevertsDuringQuoteOnlyOutage() public {
@@ -1025,6 +1074,23 @@ contract R4_FixesTest is BaseTest {
         usdc.mint(alice, 100 * USDC_UNIT);
         vm.startPrank(alice);
         usdc.approve(address(vault), 100 * USDC_UNIT);
+        vm.expectRevert(ClearingHouseLogicBase.QuoteOracleUnavailable.selector);
+        clearingHouse.depositMargin(ETH_PERP, 100 * USDC_UNIT);
+        vm.stopPrank();
+
+        // R5-S-6: also verify when Alice has stored fundingDebt > 0 (positions[alice][ETH_PERP].fundingDebt)
+        vm.clearMockedCalls();
+        // Drain Alice's vault balance so she cannot pay funding and accrues stored fundingDebt
+        uint256 aliceBal = vault.balanceOf(alice, address(usdc));
+        vm.prank(address(clearingHouse));
+        vault.seize(alice, treasury, address(usdc), aliceBal);
+        oracle.setPrice(vamm.getMarkPrice() * 90 / 100); // mark > index -> longs pay shorts
+        vm.warp(block.timestamp + 1 hours);
+        clearingHouse.settleFunding(ETH_PERP, alice);
+        assertGt(clearingHouse.getPosition(alice, ETH_PERP).fundingDebt, 0, "R5-S-6: Alice has stored fundingDebt");
+
+        vm.mockCallRevert(address(oracle), abi.encodeWithSignature("getPrice(string)", "USDC"), "down");
+        vm.startPrank(alice);
         vm.expectRevert(ClearingHouseLogicBase.QuoteOracleUnavailable.selector);
         clearingHouse.depositMargin(ETH_PERP, 100 * USDC_UNIT);
         vm.stopPrank();
@@ -1185,11 +1251,23 @@ contract R4_FixesTest is BaseTest {
     // =========================================================================
 
     function test_R4_S2_And_S6_BracketJsonPathAndPostDeploymentSetupMarket() public {
-        // R4-S-2: $['0'] bracket JSONPath parses numeric-key batch JSON
-        string memory sample = '{"0":{"adapter":"0x00000000000000000000000000000000000000A1","imrBps":1000}}';
-        string memory p = string.concat("$['", vm.toString(uint256(0)), "']");
-        assertEq(vm.parseJsonAddress(sample, string.concat(p, ".adapter")), address(0xA1));
-        assertEq(vm.parseJsonUint(sample, string.concat(p, ".imrBps")), 1000);
+        // R4-S-2 + R5-S-5: invoke SeedMoreMarkets._parseBatchMarket & SeedB200ProviderMarkets._parseB200Market directly
+        string memory batchSample =
+            '{"0":{"adapter":"0x00000000000000000000000000000000000000A1","vamm":"0x00000000000000000000000000000000000000B2","imrBps":1000,"mmrBps":500,"liqPenaltyBps":250,"penaltyCap":1000000}}';
+        R5SeedMoreMarketsHarness seedMore = new R5SeedMoreMarketsHarness();
+        (address a1, address v1, uint256 imr1, uint256 mmr1, uint256 liq1, uint256 cap1) =
+            seedMore.parseBatchMarketPublic(batchSample, 0);
+        assertEq(a1, address(0xA1));
+        assertEq(v1, address(0xB2));
+        assertEq(imr1, 1000);
+        assertEq(mmr1, 500);
+        assertEq(liq1, 250);
+        assertEq(cap1, 1_000_000);
+
+        R5SeedB200Harness seedB200 = new R5SeedB200Harness();
+        (address a2, address v2) = seedB200.parseB200MarketPublic(batchSample, 0);
+        assertEq(a2, address(0xA1));
+        assertEq(v2, address(0xB2));
 
         // R4-S-6: PostDeploymentSetup._setupMarket executes addMarket + setRiskParams + setLiquidationPriceBand cleanly
         R4PostDeploymentHarness harness = new R4PostDeploymentHarness();
@@ -1465,5 +1543,313 @@ contract R4_FixesTest is BaseTest {
             seedHarness.alreadyFreshAtTargetPublic(address(adapter)),
             "R4-S-9: stale target price does NOT skip reveal"
         );
+    }
+
+    // =========================================================================
+    // R5-L-8: Superseded anchor reveal cannot empty dual-band overlap window
+    // =========================================================================
+
+    function test_R5_L8_SupersededAnchorStepPreservesDualBandOverlap() public {
+        address pub = makeAddr("r5Pub");
+        address anchor = makeAddr("r5Anchor");
+        address newOwner = makeAddr("r5NewOwner");
+        bytes32 asset = keccak256("R5-H100");
+        uint256 maxAge = 1 hours;
+
+        vm.warp(1_750_000_000);
+        // Scenario 1 (control): overlapping superseded anchor step (98e18 vs live 102e18 at 2% band -> touches at 99.96e18) succeeds.
+        CuOracle cu = new CuOracle(address(this), 1);
+        cu.setMarketRegistry(address(marketRegistry));
+        cu.updateMaxPriceMoveBps(200);
+        cu.registerAsset(asset);
+        cu.grantRole(pub);
+        cu.setAnchorPublisher(anchor);
+        vm.prank(anchor);
+        cu.acceptAnchorPublisher();
+
+        bytes32 n0 = keccak256("seed0");
+        cu.commitPrice(asset, keccak256(abi.encodePacked(uint256(100e18), n0)), block.timestamp + 10);
+        vm.warp(block.timestamp + 2);
+        cu.updatePrices(asset, 100e18, n0);
+
+        // Bind a real 1h adapter through a listed market so handoverPriceBound() == 30 minutes
+        CuOracleAdapter adapter = new CuOracleAdapter(address(cu), asset, maxAge);
+        vm.startPrank(admin);
+        vAMM vCu1 = vAMM(
+            address(
+                new ERC1967Proxy(
+                    address(new vAMM()),
+                    abi.encodeCall(vAMM.initialize, (address(clearingHouse), address(adapter), 100e18, 1_000e18, 1e24, 0, 100, 1e18))
+                )
+            )
+        );
+        vCu1.setRegistry(address(marketRegistry));
+        marketRegistry.addMarket(
+            IMarketRegistry.AddMarketConfig({
+                marketId: keccak256("R5-CU-MKT1"),
+                vamm: address(vCu1),
+                oracle: address(adapter),
+                baseAsset: address(weth),
+                quoteToken: address(usdc),
+                baseUnit: 1e18,
+                feeBps: 0,
+                feeRouter: address(feeRouter),
+                insuranceFund: address(insuranceFund)
+            })
+        );
+        vm.stopPrank();
+        assertEq(cu.handoverPriceBound(), 30 minutes, "listed 1h adapter sets handoverPriceBound to 30m");
+
+        cu.transferOwnership(newOwner);
+        vm.prank(anchor);
+        cu.suspendPublisher(pub);
+
+        // Anchor commits 98e18 at tA1; pub commits & reveals 102e18 at tP1 > tA1; anchor reveals superseded 98e18.
+        vm.warp(vm.getBlockTimestamp() + 31 minutes);
+        uint256 tA1 = vm.getBlockTimestamp();
+        bytes32 nA1 = keccak256("a1");
+        vm.prank(anchor);
+        cu.commitPrice(asset, keccak256(abi.encodePacked(uint256(98e18), nA1)), tA1 + 20);
+        vm.warp(tA1 + 2);
+        bytes32 nP1 = keccak256("p1");
+        vm.prank(pub);
+        cu.commitPrice(asset, keccak256(abi.encodePacked(uint256(102e18), nP1)), tA1 + 22);
+        vm.warp(tA1 + 4);
+        vm.prank(pub);
+        cu.updatePrices(asset, 102e18, nP1);
+        assertEq(cu.getLatestPrice(asset).price, 102e18);
+
+        vm.expectEmit(true, true, false, true, address(cu));
+        emit CuOracle.PriceRevealSuperseded(asset, anchor, 98e18, tA1, true);
+        vm.prank(anchor);
+        cu.updatePrices(asset, 98e18, nA1);
+        assertEq(cu.ownerAnchorPrices(asset), 98e18, "Control: overlapping superseded anchor step succeeds");
+        assertEq(cu.getLatestPrice(asset).price, 102e18, "live price unchanged on superseded reveal");
+        (bytes32 remC1, uint256 remT1) = cu.anchorCommitOf(asset);
+        assertEq(remC1, bytes32(0), "control anchor commit cleared");
+        assertEq(remT1, 0, "control anchor commit time cleared");
+
+        // Scenario 2 (disjoint rejection): at 250 bps, 975 ([951, 999]) and 1025 ([1000, 1050]) are disjoint via floor rounding.
+        bytes32 asset2 = keccak256("R5-DISJOINT");
+        CuOracle cu2 = new CuOracle(address(this), 1);
+        cu2.setMarketRegistry(address(marketRegistry));
+        cu2.updateMaxPriceMoveBps(250);
+        cu2.registerAsset(asset2);
+        cu2.grantRole(pub);
+        cu2.setAnchorPublisher(anchor);
+        vm.prank(anchor);
+        cu2.acceptAnchorPublisher();
+        bytes32 nS2 = keccak256("seed2");
+        cu2.commitPrice(asset2, keccak256(abi.encodePacked(uint256(1000), nS2)), block.timestamp + 10);
+        vm.warp(block.timestamp + 2);
+        cu2.updatePrices(asset2, 1000, nS2);
+
+        CuOracleAdapter adapter2 = new CuOracleAdapter(address(cu2), asset2, 2 hours);
+        vm.startPrank(admin);
+        vAMM vCu2 = vAMM(
+            address(
+                new ERC1967Proxy(
+                    address(new vAMM()),
+                    abi.encodeCall(vAMM.initialize, (address(clearingHouse), address(adapter2), 1000, 1_000e18, 1e24, 0, 100, 1e18))
+                )
+            )
+        );
+        vCu2.setRegistry(address(marketRegistry));
+        marketRegistry.addMarket(
+            IMarketRegistry.AddMarketConfig({
+                marketId: keccak256("R5-CU-MKT2"),
+                vamm: address(vCu2),
+                oracle: address(adapter2),
+                baseAsset: address(weth),
+                quoteToken: address(usdc),
+                baseUnit: 1e18,
+                feeBps: 0,
+                feeRouter: address(feeRouter),
+                insuranceFund: address(insuranceFund)
+            })
+        );
+        vm.stopPrank();
+        assertEq(cu2.handoverPriceBound(), 1 hours, "listed 2h adapter caps handoverPriceBound at 1h");
+
+        cu2.transferOwnership(newOwner);
+        vm.prank(anchor);
+        cu2.suspendPublisher(pub);
+        vm.warp(vm.getBlockTimestamp() + 61 minutes);
+
+        uint256 tA2 = vm.getBlockTimestamp();
+        bytes32 nA2 = keccak256("a2");
+        vm.prank(anchor);
+        cu2.commitPrice(asset2, keccak256(abi.encodePacked(uint256(975), nA2)), tA2 + 20);
+        vm.warp(tA2 + 2);
+        bytes32 nP2 = keccak256("p2");
+        vm.prank(pub);
+        cu2.commitPrice(asset2, keccak256(abi.encodePacked(uint256(1025), nP2)), tA2 + 22);
+        vm.warp(tA2 + 4);
+        vm.prank(pub);
+        cu2.updatePrices(asset2, 1025, nP2);
+        assertEq(cu2.getLatestPrice(asset2).price, 1025);
+
+        // R5-L-8 fix rejects moving anchor -> emits anchorMoved=false, clears commit, updates suspension watermark
+        vm.expectEmit(true, true, false, true, address(cu2));
+        emit CuOracle.PriceRevealSuperseded(asset2, anchor, 975, tA2, false);
+        vm.prank(anchor);
+        cu2.updatePrices(asset2, 975, nA2);
+        assertEq(cu2.ownerAnchorPrices(asset2), 1000, "R5-L-8: disjoint superseded anchor step rejected");
+        (bytes32 remC2, uint256 remT2) = cu2.anchorCommitOf(asset2);
+        assertEq(remC2, bytes32(0), "R5-L-8: rejected superseded anchor commit cleared");
+        assertEq(remT2, 0, "R5-L-8: rejected superseded anchor commit time cleared");
+        assertTrue(cu2.publisherSuspended(pub, asset2), "R5-L-8: suspension watermark active right after superseded reveal");
+
+        // After anchor stays silent past handoverPriceBound (1h), lockout lifts and pub refreshes before maxAge (2h)
+        vm.warp(block.timestamp + 61 minutes);
+        assertFalse(cu2.publisherSuspended(pub, asset2), "R5-L-8: lockout expired after handoverPriceBound");
+        bytes32 nP3 = keccak256("p3");
+        vm.prank(pub);
+        cu2.commitPrice(asset2, keccak256(abi.encodePacked(uint256(1000), nP3)), block.timestamp + 20);
+        vm.warp(block.timestamp + 2);
+        vm.prank(pub);
+        cu2.updatePrices(asset2, 1000, nP3);
+        assertEq(adapter2.getPrice(), 1000, "R5-L-8: regular publisher refreshes index cleanly, never goes stale");
+    }
+
+    // =========================================================================
+    // R5-L-9: FundingKeeper.settleAll view-probes phase upgrades before settle
+    //         and stays broadcast-safe on mocks / unchanged phases / duplicates
+    // =========================================================================
+
+    function test_R5_L9_FundingKeeperAcknowledgesPhaseUpgradeBeforeSettling() public {
+        uint256 t0 = 40_000_000;
+        vm.warp(t0);
+        R4ArbitrumPhaseProxy qFeed = new R4ArbitrumPhaseProxy();
+        qFeed.addPhase(1, 1, 1e12);
+        qFeed.activatePhase(1);
+        qFeed.pushOn(1, 1e8, t0);
+
+        vm.startPrank(admin);
+        Oracle qOracle = new Oracle();
+        qOracle.setPriceFeed("USDC", address(qFeed));
+        qOracle.setPriceStalePeriodForToken("USDC", 30 minutes);
+        vault.setOracle(address(qOracle));
+        vm.stopPrank();
+
+        // Deploy a second market sharing the same USDC quote token to test quote deduplication
+        (, vAMM mvB) = _deployIsolatedMarket(MKT_B, insuranceFund, feeRouter);
+        fundAndDeposit(alice, 10_000 * USDC_UNIT);
+        fundAndDeposit(bob, 10_000 * USDC_UNIT);
+        vm.prank(alice);
+        clearingHouse.openPosition(ETH_PERP, true, 1e18, 0, block.timestamp);
+        vm.prank(bob);
+        clearingHouse.openPosition(ETH_PERP, false, 1e18, 0, block.timestamp);
+        vm.prank(alice);
+        clearingHouse.openPosition(MKT_B, true, 1e18, 0, block.timestamp);
+        vm.prank(bob);
+        clearingHouse.openPosition(MKT_B, false, 1e18, 0, block.timestamp);
+        clearingHouse.settleFunding(ETH_PERP, address(0));
+        clearingHouse.settleFunding(MKT_B, address(0));
+
+        // Across BOTH runs below (unchanged phase + phase upgrade across 2 duplicate USDC markets),
+        // recordPriceResume("USDC") MUST be invoked exactly once total (0 on run 1, 1 on run 2).
+        vm.expectCall(address(qOracle), abi.encodeCall(Oracle.recordPriceResume, ("USDC")), 1);
+
+        // 1. No phase change: settleAll settles both markets without calling recordPriceResume
+        FundingKeeper keeper = new FundingKeeper();
+        bytes32[] memory ids = new bytes32[](2);
+        ids[0] = ETH_PERP;
+        ids[1] = MKT_B;
+        vm.warp(t0 + 5 minutes);
+        keeper.settleAll(address(clearingHouse), ids);
+        assertEq(qOracle.feedPhase("USDC"), 1, "R5-L-9: feedPhase still 1 when phase unchanged");
+
+        // 2. Phase upgrade 1 -> 2 at t0 + 10m; settleAll at t0 + 20m MUST call recordPriceResume once BEFORE settleFunding!
+        qFeed.addPhase(2, 1, 1e12);
+        vm.warp(t0 + 10 minutes);
+        qFeed.pushOn(2, 1e8, t0 + 10 minutes);
+        qFeed.activatePhase(2);
+
+        vm.warp(t0 + 20 minutes);
+        vm.recordLogs();
+        keeper.settleAll(address(clearingHouse), ids);
+        Vm.Log[] memory upgradeLogs = vm.getRecordedLogs();
+        uint256 resumeLogIdx = type(uint256).max;
+        uint256 firstFundingLogIdx = type(uint256).max;
+        uint256 resumeCount;
+        for (uint256 i = 0; i < upgradeLogs.length; i++) {
+            if (upgradeLogs[i].emitter == address(qOracle) && upgradeLogs[i].topics[0] == Oracle.PriceRestoredAtRecorded.selector) {
+                resumeCount++;
+                if (resumeLogIdx == type(uint256).max) resumeLogIdx = i;
+            }
+            if (upgradeLogs[i].emitter == address(vamm) && upgradeLogs[i].topics[0] == vAMM.FundingPoked.selector) {
+                if (firstFundingLogIdx == type(uint256).max) firstFundingLogIdx = i;
+            }
+        }
+        assertEq(resumeCount, 1, "R5-L-9: recordPriceResume called exactly once across duplicate USDC markets");
+        assertTrue(resumeLogIdx != type(uint256).max, "R5-L-9: PriceRestoredAtRecorded emitted");
+        assertTrue(firstFundingLogIdx != type(uint256).max, "R5-L-9: FundingPoked emitted");
+        assertLt(resumeLogIdx, firstFundingLogIdx, "R5-L-9: recordPriceResume executed BEFORE settleFunding");
+        assertEq(qOracle.feedPhase("USDC"), 2, "R5-L-9: feedPhase updated to 2");
+
+        // Warp past phase 1 stale period (t0 + 30m) while phase 2 stays fresh -> funding still accrues!
+        vm.warp(t0 + 35 minutes);
+        qFeed.pushOn(2, 1e8, t0 + 35 minutes);
+        vm.warp(t0 + 50 minutes);
+        qFeed.pushOn(2, 1e8, t0 + 50 minutes);
+        assertEq(
+            qOracle.priceLiveSeconds("USDC", t0 + 20 minutes, t0 + 50 minutes, 1 hours),
+            30 minutes,
+            "R5-L-9: FundingKeeper acknowledged phase 2 so post-upgrade live seconds keep accruing"
+        );
+        assertTrue(address(mvB) != address(0));
+
+        // 3. MockOracle (lacks feedPhase / sequencerFeedPhase): settleAll skips probes cleanly with zero reverts
+        vm.prank(admin);
+        vault.setOracle(address(oracle));
+        vm.warp(t0 + 55 minutes);
+        keeper.settleAll(address(clearingHouse), ids);
+    }
+
+    // =========================================================================
+    // R5-L-7 & R5-S-1: Cutover CuOracle maxAge preflight & SeedAndUnpause guard
+    // =========================================================================
+
+    function test_R5_L7_And_S1_CutoverMaxAgeAndSeedAllowlistGuard() public {
+        // R5-L-7: MultisigKeyCutover._requireCuOracleMaxAge rejects 15m maxAge, accepts 12h & 0
+        R5CutoverMaxAgeHarness cutHarness = new R5CutoverMaxAgeHarness();
+        CuOracle cuShort = new CuOracle(address(this), 1);
+        cuShort.setMarketRegistry(address(marketRegistry));
+        bytes32 aShort = keccak256("R5-SHORT");
+        cuShort.registerAsset(aShort);
+        bytes32 nShort = keccak256("ns1");
+        cuShort.commitPrice(aShort, keccak256(abi.encodePacked(uint256(100e18), nShort)), block.timestamp + 10);
+        vm.warp(block.timestamp + 2);
+        cuShort.updatePrices(aShort, 100e18, nShort);
+
+        // Unbounded (no markets yet -> minActiveMaxAge == 0) passes
+        cutHarness.requireCuOracleMaxAgePublic(address(cuShort), address(marketRegistry));
+
+        // Mock minActiveMaxAge = 15 minutes (< 2 * (10 min + 1s)) -> reverts
+        vm.mockCall(
+            address(marketRegistry),
+            abi.encodeWithSignature("minActiveMaxAge(address)", address(cuShort)),
+            abi.encode(uint256(15 minutes))
+        );
+        vm.expectRevert(bytes("CuOracle adapter maxAge too short for handover lockout"));
+        cutHarness.requireCuOracleMaxAgePublic(address(cuShort), address(marketRegistry));
+
+        // Mock minActiveMaxAge = 12 hours -> passes
+        vm.mockCall(
+            address(marketRegistry),
+            abi.encodeWithSignature("minActiveMaxAge(address)", address(cuShort)),
+            abi.encode(uint256(12 hours))
+        );
+        cutHarness.requireCuOracleMaxAgePublic(address(cuShort), address(marketRegistry));
+        vm.clearMockedCalls();
+
+        // R5-S-1: SeedAndUnpauseH100 refuses to turn off a pre-existing enforced allowlist
+        R4SeedAndUnpauseHarness seedHarness = new R4SeedAndUnpauseHarness();
+        seedHarness.requireAllowlistGuardPublic(false, false);
+        seedHarness.requireAllowlistGuardPublic(false, true);
+        seedHarness.requireAllowlistGuardPublic(true, true);
+        vm.expectRevert(bytes("allowlist already enforced; set KEEP_ALLOWLIST_ENFORCED=true"));
+        seedHarness.requireAllowlistGuardPublic(true, false);
     }
 }

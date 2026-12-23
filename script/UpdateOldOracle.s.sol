@@ -12,6 +12,7 @@ interface IOracle {
 
 /// @title UpdateOldOracle
 /// @notice Update the old Oracle that vAMM is currently using
+/// @notice DEPRECATED — Targets a legacy Sepolia deployment; do not use for current deployments.
 contract UpdateOldOracle is Script {
     
     function run() external {

@@ -13,6 +13,7 @@ import {ChainGuard} from "./ChainGuard.sol";
  * @dev Uses InsuranceFund.donate so the amount is booked in the fund's tracked balance and can be
  *      paid out. A plain ERC20 transfer would sit in the fund unspendable until the owner calls sync().
  */
+/// @notice DEPRECATED — Targets a legacy Sepolia deployment; do not use for current deployments.
 contract FundInsuranceFund is Script {
     address constant INSURANCE_FUND = 0x3C1085dF918a38A95F84945E6705CC857b664074;
     address constant MOCK_USDC = 0x8C68933688f94BF115ad2F9C8c8e251AE5d4ade7;

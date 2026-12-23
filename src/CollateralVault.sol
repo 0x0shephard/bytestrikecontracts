@@ -561,7 +561,7 @@ contract CollateralVault is ICollateralVault, IBudgetedSender, AdminHandoverRule
             ) newIndex = 0;
         }
         if (newIndex == 0) {
-            // A wipe-out (nothing, less than one unit in 1e18, or dust behind open interest left):
+            // A wipe-out (nothing, `floor(lossIndex * left / total) == 0`, or dust behind open interest left):
             // every balance goes, and deposits pause, because the token's open positions now have
             // no collateral and a new deposit would bear their later losses. The admin reopens
             // deposits (setPause) once that book is closed or any wipeout hole is funded. The whole

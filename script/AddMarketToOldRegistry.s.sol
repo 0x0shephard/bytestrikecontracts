@@ -11,6 +11,7 @@ import {IndexWiring} from "./IndexWiring.sol";
  * @title AddMarketToOldRegistry
  * @notice Adds ETH-PERP-V2 market to the old MarketRegistry that ClearingHouse uses
  */
+/// @notice DEPRECATED — Targets a legacy Sepolia deployment; do not use for current deployments.
 contract AddMarketToOldRegistry is Script {
     address constant OLD_MARKET_REGISTRY = 0x01D2bdbed2cc4eC55B0eA92edA1aAb47d57627fD;
     address constant VAMM_V2 = 0x3f9b634b9f09e7F8e84348122c86d3C2324841b5;

@@ -40,10 +40,15 @@ abstract contract AdminHandoverRules is AccessControlDefaultAdminRules {
 
     /// @notice Starts a default admin transfer. While one is pending, naming the same admin again does
     ///         nothing and redirecting to another admin is refused (cancel first). Rejects zero address
-    ///         (renouncing default admin is disabled) and requires the outgoing admin to hold no
-    ///         operational role. After cancelling, another address may be nominated during cooldown, but
-    ///         default admin powers stay frozen until the cooldown ends (only the cancelled recipient's
-    ///         acceptance clears the cooldown early).
+    ///         (renouncing default admin is disabled), self-transfer (`newAdmin == msg.sender`), any
+    ///         pending delay change, an outgoing admin holding an operational role, or a missing
+    ///         emergency role holder (`_hasEmergencyRoleHolder()`: `MarketRegistry` requires at least
+    ///         one `PAUSE_GUARDIAN_ROLE` holder and at least one `MARKET_ADMIN_ROLE` holder;
+    ///         `CollateralVault` requires at least one `VAULT_ADMIN_ROLE` holder). All precondition
+    ///         failures revert uniformly with `HandoverNotCancellable` without distinguishing which
+    ///         condition failed. After cancelling, another address may be nominated during cooldown,
+    ///         but default admin powers stay frozen until the cooldown ends (only the cancelled
+    ///         recipient's acceptance clears the cooldown early).
     function beginDefaultAdminTransfer(address newAdmin) public virtual override {
         _requireDefaultAdminForHandover();
         (address pending, uint48 schedule) = pendingDefaultAdmin();
@@ -101,7 +106,9 @@ abstract contract AdminHandoverRules is AccessControlDefaultAdminRules {
     }
 
     /// @notice Renounces `role` for `account`. Refused while a default admin handover is frozen if
-    ///         doing so would leave no emergency role holder (`_hasEmergencyRoleHolder()`).
+    ///         doing so would leave `_hasEmergencyRoleHolder()` false (`MarketRegistry` requires both
+    ///         `PAUSE_GUARDIAN_ROLE` and `MARKET_ADMIN_ROLE` to retain at least one holder;
+    ///         `CollateralVault` requires `VAULT_ADMIN_ROLE` to retain at least one holder).
     function renounceRole(bytes32 role, address account) public virtual override {
         super.renounceRole(role, account);
         if (_adminHandoverFrozen() && !_hasEmergencyRoleHolder()) revert AdminHandoverPending();
@@ -126,7 +133,9 @@ abstract contract AdminHandoverRules is AccessControlDefaultAdminRules {
     /// @dev Whether `account` still holds any operational sub-role that would survive the handover freeze.
     function _holdsOperationalRole(address account) internal view virtual returns (bool);
 
-    /// @dev Whether at least one holder of an emergency pause/admin role exists to survive the handover freeze.
+    /// @dev Whether the required emergency role holders exist to survive the handover freeze
+    ///      (`MarketRegistry`: both a `PAUSE_GUARDIAN_ROLE` holder and a `MARKET_ADMIN_ROLE` holder;
+    ///      `CollateralVault`: a `VAULT_ADMIN_ROLE` holder).
     function _hasEmergencyRoleHolder() internal view virtual returns (bool);
 
     function _requireDefaultAdminForHandover() private view {

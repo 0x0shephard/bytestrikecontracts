@@ -5,9 +5,10 @@ import {BaseTest} from "./BaseTest.sol";
 import {CuOracle} from "../src/Oracle/CuOracle.sol";
 import {CuOracleAdapter} from "../src/Oracle/CuOracleAdapter.sol";
 
-/// @notice In a handover window a suspended publisher is locked out only while the asset's price is the anchor
-///         publisher's and younger than handoverPriceBound(), and the anchor publisher cannot land a price
-///         older than that bound, so no single key can keep the index stale.
+/// @notice In a handover window a suspended publisher is locked out while the anchor publisher has revealed
+///         in the open window (whether published or superseded) with a commit timestamp younger than
+///         handoverPriceBound(), and the anchor publisher cannot land a price older than that bound, so no
+///         single key can keep the index stale.
 contract AuditFixesPart2Round33_30gTest is BaseTest {
     bytes32 internal constant ASSET = keccak256("ETH_INDEX");
     uint256 internal constant MAX_AGE = 1 hours;

@@ -27,10 +27,11 @@ interface IVAMM {
         uint256 minQuoteOut
     ) external returns (int256 baseDelta, int256 quoteDelta, uint256 avgPriceX18);
 
-    /// @notice ClearingHouse-only close through the reserve floors: buys (`buy`) or sells `baseAmount` of
+    /// @notice ClearingHouse-only swap through the reserve floors: buys (`buy`) or sells `baseAmount` of
     ///         base without the floor clamp, for a liquidation or a position reduction whose size
-    ///         ClearingHouse has bounded by the index band. `amountLimit` is maxQuoteIn when buying,
-    ///         minQuoteOut when selling.
+    ///         ClearingHouse has bounded by the index band, or for a trade that adds exposure and moves
+    ///         the mark strictly toward the index near or at a reserve floor (`ClearingHouseViews._bandSwap`).
+    ///         `amountLimit` is maxQuoteIn when buying, minQuoteOut when selling.
     function liquidationSwap(
         bool buy,
         uint128 baseAmount,
@@ -138,7 +139,8 @@ interface IVAMM {
     function setOracle(address newOracle) external;
 
     /// @notice Registry-only: the index oracle is about to publish a new price; accrues funding up to now
-    ///         at the current one (MarketRegistry.onIndexPublish).
+    ///         at the current one (MarketRegistry.onIndexPublish), or defers accrual (emitting
+    ///         `FundingPublishDeferred`) if the quote-oracle read budget is exhausted.
     function onIndexPublish() external;
 
     /// @notice Index oracle read for funding.

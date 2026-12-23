@@ -10,6 +10,7 @@ import {ChainGuard} from "./ChainGuard.sol";
  * @title AuthorizeClearingHouseInIF
  * @notice Authorizes ClearingHouse to request payouts from InsuranceFund
  */
+/// @notice DEPRECATED — Targets a legacy Sepolia deployment; do not use for current deployments.
 contract AuthorizeClearingHouseInIF is Script {
     address constant INSURANCE_FUND = 0x3C1085dF918a38A95F84945E6705CC857b664074;
     address constant CLEARING_HOUSE = 0x0BE85ed0948779a01efFB6b017ae87A4E9EB7FD6;

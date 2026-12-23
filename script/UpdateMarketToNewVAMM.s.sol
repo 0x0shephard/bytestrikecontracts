@@ -10,6 +10,7 @@ import {IndexWiring} from "./IndexWiring.sol";
 
 /// @notice Add ETH-PERP-V2 market with new vAMM ($3.75 price)
 /// @dev MarketRegistry doesn't support updating vAMM address, so we create a new market ID
+/// @notice DEPRECATED — Targets a legacy Sepolia deployment; do not use for current deployments.
 contract UpdateMarketToNewVAMM is Script {
     
     // Deployed contracts on Sepolia

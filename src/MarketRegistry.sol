@@ -367,7 +367,9 @@ contract MarketRegistry is IMarketRegistry, IIndexPublishListener, AdminHandover
     /// @inheritdoc IIndexPublishListener
     /// @dev Pokes every vAMM listed under (msg.sender, `assetId`) with INDEX_POKE_GAS each, so each
     ///      accrues funding up to now at the current index before the publisher makes the new one
-    ///      visible. Any caller is only answered for its own publishes, and a caller that is not a
+    ///      visible (a vAMM whose quote-oracle read budget is exhausted defers accrual and emits
+    ///      `FundingPublishDeferred` so the next settlement catches up within its time/update caps).
+    ///      Any caller is only answered for its own publishes, and a caller that is not a
     ///      publisher of a listed market has no vAMM to poke. A failing poke (a revert, or a vAMM
     ///      using more than its gas) is skipped, its return data is never copied, and the list is
     ///      bounded, so no vAMM can block a publish or make it run out of gas. The publisher must

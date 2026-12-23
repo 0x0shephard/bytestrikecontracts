@@ -11,6 +11,7 @@ import {ChainGuard} from "./ChainGuard.sol";
  * @title EnableUSDCCollateral
  * @notice Enable USDC as collateral in the CollateralVault
  */
+/// @notice DEPRECATED — Targets a legacy Sepolia deployment; do not use for current deployments.
 contract EnableUSDCCollateral is Script {
     address constant COLLATERAL_VAULT = 0xfe2c9c2A1f0c700d88C78dCBc2E7bD1a8BB30DF0;
     address constant MOCK_USDC = 0x71075745A2A63dff3BD4819e9639D0E412c14AA9;

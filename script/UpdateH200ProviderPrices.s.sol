@@ -14,6 +14,7 @@ import {ChainGuard} from "./ChainGuard.sol";
  * Run with:
  * forge script script/UpdateH200ProviderPrices.s.sol:UpdateH200ProviderPrices --rpc-url $SEPOLIA_RPC_URL --broadcast -vvvv
  */
+/// @notice DEPRECATED — Targets a legacy Sepolia deployment; do not use for current deployments.
 contract UpdateH200ProviderPrices is Script {
     address constant MULTI_ASSET_ORACLE = 0xB44d652354d12Ac56b83112c6ece1fa2ccEfc683;
 

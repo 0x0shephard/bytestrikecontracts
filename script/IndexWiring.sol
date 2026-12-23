@@ -56,7 +56,7 @@ library IndexWiring {
         // a full redeployment and cutover rather than moving the market on the live ClearingHouse.
         require(
             ok && ret.length >= 64,
-            "IndexWiring: the registry predates onIndexPublish: move the market to a current registry first"
+            "IndexWiring: the registry predates onIndexPublish; full redeployment and cutover required"
         );
         address[] memory listeners = abi.decode(ret, (address[]));
         bool found;

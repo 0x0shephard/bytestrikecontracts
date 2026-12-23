@@ -19,6 +19,7 @@ interface ICuOracleAdapterView {
 /// @notice Replaces the per-market Sepolia CuOracleAdapters with 12h maxAge adapters.
 /// @dev Broadcast with `--account <keystore-name>` for an account that can call MarketRegistry.setOracle
 ///      for the active frontend markets; it also moves each market's vAMM funding oracle.
+/// @notice DEPRECATED — One-off Sepolia 12h adapter migration (already executed for the Sepolia H100 deployment; hardcoded addresses). Do not use for new deployments.
 contract MigrateSepoliaAdapters12h is Script {
     address constant CU_ORACLE = 0x97f557594bA32e51c0eA215B1886111F24E957af;
     address constant REGISTRY = 0x236b75D39203506ee3180Ef2E1c7460a188C43c6;

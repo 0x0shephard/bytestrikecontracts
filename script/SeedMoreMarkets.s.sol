@@ -77,13 +77,14 @@ contract SeedMoreMarkets is Script {
 
             bytes32 marketId = keccak256(bytes(s[i].name));
             if (MarketRegistry(REGISTRY).getMarket(marketId).vamm == address(0)) {
-                string memory p = string.concat("$['", vm.toString(i), "']");
-                address adapter = vm.parseJsonAddress(batchJson, string.concat(p, ".adapter"));
-                address vammProxy = vm.parseJsonAddress(batchJson, string.concat(p, ".vamm"));
-                uint256 imrBps = vm.parseJsonUint(batchJson, string.concat(p, ".imrBps"));
-                uint256 mmrBps = vm.parseJsonUint(batchJson, string.concat(p, ".mmrBps"));
-                uint256 liqPenaltyBps = vm.parseJsonUint(batchJson, string.concat(p, ".liqPenaltyBps"));
-                uint256 penaltyCap = vm.parseJsonUint(batchJson, string.concat(p, ".penaltyCap"));
+                (
+                    address adapter,
+                    address vammProxy,
+                    uint256 imrBps,
+                    uint256 mmrBps,
+                    uint256 liqPenaltyBps,
+                    uint256 penaltyCap
+                ) = _parseBatchMarket(batchJson, i);
 
                 IndexWiring.requireListable(adapter, REGISTRY);
                 MarketRegistry(REGISTRY).addMarket(IMarketRegistry.AddMarketConfig({
@@ -186,5 +187,26 @@ contract SeedMoreMarkets is Script {
         s[16] = SeedSpec("COREWEAVE-H200-PERPETUAL",   "COREWEAVE_H200_HOUR",   257e16);
         s[17] = SeedSpec("GCP-H200-PERPETUAL",         "GCP_H200_HOUR",         455e16);
         s[18] = SeedSpec("AZURE-H200-PERPETUAL",       "AZURE_H200_HOUR",       505e16);
+    }
+
+    function _parseBatchMarket(string memory batchJson, uint256 index)
+        internal
+        pure
+        returns (
+            address adapter,
+            address vammProxy,
+            uint256 imrBps,
+            uint256 mmrBps,
+            uint256 liqPenaltyBps,
+            uint256 penaltyCap
+        )
+    {
+        string memory p = string.concat("$['", vm.toString(index), "']");
+        adapter = vm.parseJsonAddress(batchJson, string.concat(p, ".adapter"));
+        vammProxy = vm.parseJsonAddress(batchJson, string.concat(p, ".vamm"));
+        imrBps = vm.parseJsonUint(batchJson, string.concat(p, ".imrBps"));
+        mmrBps = vm.parseJsonUint(batchJson, string.concat(p, ".mmrBps"));
+        liqPenaltyBps = vm.parseJsonUint(batchJson, string.concat(p, ".liqPenaltyBps"));
+        penaltyCap = vm.parseJsonUint(batchJson, string.concat(p, ".penaltyCap"));
     }
 }
