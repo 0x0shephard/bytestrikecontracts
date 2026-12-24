@@ -486,26 +486,18 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
             // its reduction instead may not lower that value / reserved margin once the fee is paid:
             // de-risking stays open exactly when it matters, it never strips the backing of the
             // account's other positions, and the fee never comes out of the owed units.
-            if (pureReduction && reduceValue < reduceReserved) {
+            // Both checks run on the balance the fee left, valued as margin, so a haircut or the
+            // vault's share rounding is counted exactly as it lowers that value.
+            bool fromBalance = pureReduction && reduceValue < reduceReserved;
+            _routeTradeFee(account, marketId, tradeFee, m, fromBalance);
+            if (fromBalance) {
                 (uint256 valueAfter, uint256 reservedAfter) = _reductionBacking(account, m.quoteToken, marketId);
-                if (valueAfter < tradeFee || (valueAfter - tradeFee) * reduceReserved < reduceValue * reservedAfter) {
-                    revert InsufficientQuoteCollateral();
-                }
+                if (valueAfter * reduceReserved < reduceValue * reservedAfter) revert InsufficientQuoteCollateral();
             } else if (
                 tradeFee > 0 || !pureReduction
                     || (m.feeBps == 0 && _owedUnits(account, m.quoteToken, marketId) != 0)
             ) {
-                _ensureAvailableCollateral(account, tradeFee, m.quoteToken, marketId);
-            }
-            if (tradeFee > 0) {
-                bool fromBalance = pureReduction && reduceValue < reduceReserved;
-                _routeTradeFee(account, marketId, tradeFee, m, fromBalance);
-                // Checked again on the balance the seize left, which share rounding can make a unit
-                // smaller than the fee alone.
-                if (fromBalance) {
-                    (uint256 valueAfter, uint256 reservedAfter) = _reductionBacking(account, m.quoteToken, marketId);
-                    if (valueAfter * reduceReserved < reduceValue * reservedAfter) revert InsufficientQuoteCollateral();
-                }
+                _ensureAvailableCollateral(account, 0, m.quoteToken, marketId);
             }
         }
 
@@ -775,8 +767,9 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
         if (!ok) assembly ("memory-safe") { revert(add(ret, 32), mload(ret)) }
     }
 
-    /// @dev With `fromBalance` (an underbacked account's reduction, whose backing ratio the caller has
-    ///      checked with the fee) the fee is taken from the balance itself, as no free collateral exists.
+    /// @dev With `fromBalance` (an underbacked account's reduction, whose backing ratio the caller
+    ///      checks on the balance the fee leaves) the fee is taken from the balance itself, as no free
+    ///      collateral exists.
     function _routeTradeFee(address account, bytes32 marketId, uint256 fee, IMarketRegistry.Market memory m, bool fromBalance)
         internal
     {
