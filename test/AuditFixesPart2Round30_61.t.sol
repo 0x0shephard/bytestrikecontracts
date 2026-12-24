@@ -117,6 +117,12 @@ contract Round30ValuationFloorKeepsSiblingBackedTest is BaseTest {
         clearingHouse.openPosition(marketId, xTarget < x, uint128(xTarget < x ? x - xTarget : xTarget - x), 0, block.timestamp);
     }
 
+    /// @dev Margin value of `units` of USDCH (18 decimals, base unit 1e18, 1% haircut): par less the
+    ///      haircut, as ClearingHouse values margin (finding 7), whatever the USD price of the token.
+    function _marginValue(uint256 units) internal pure returns (uint256) {
+        return units * 9_900 / 10_000;
+    }
+
     function test_ValuationFloorKeepsHealthySiblingBacked() public {
         // Victim opens a 1 ETH long on Market A and a 1 ETH long on Market B
         _depositH(victim, 5_000e18);
@@ -202,20 +208,21 @@ contract Round30ValuationFloorKeepsSiblingBackedTest is BaseTest {
         oracleB.setPrice(targetPB);
         assertEq(vault.lossIndex(address(usdcH)), 1e27, "lossIndex should stay at full RAY");
 
-        // Settle Market A's capped funding: the cap bounds what the balance keeps, measured as the vault
-        // values it, so the units left are still worth sibling B's reserved margin.
+        // Settle Market A's capped funding: the cap bounds what the balance keeps, measured as margin is
+        // valued (at par less the haircut, finding 7), so the units left are still worth sibling B's
+        // reserved margin.
         uint256 resBefore = clearingHouse._totalReservedMargin(victim);
         clearingHouse.settleFunding(MARKET_A, victim);
 
         uint256 balAfter = vault.balanceOf(victim, address(usdcH));
-        uint256 valAfter = vault.getTokenValueX18(address(usdcH), balAfter);
+        uint256 valAfter = _marginValue(balAfter);
         uint256 resAfter = clearingHouse._totalReservedMargin(victim);
         assertLe(resAfter, resBefore, "reserved grew");
         assertEq(clearingHouse.getPosition(victim, MARKET_B).margin, targetMargin, "sibling B margin moved");
         assertGe(valAfter, resAfter, "sibling B backing eroded");
         assertGt(clearingHouse.getPosition(victim, MARKET_A).fundingDebt, 0, "A debt not carried");
         // One unit fewer would leave B unbacked: the cap took everything else.
-        assertLt(vault.getTokenValueX18(address(usdcH), balAfter - 1), resAfter, "cap left payable units");
+        assertLt(_marginValue(balAfter - 1), resAfter, "cap left payable units");
 
         // A second settlement in the same block pays nothing more.
         uint256 debtA = clearingHouse.getPosition(victim, MARKET_A).fundingDebt;
