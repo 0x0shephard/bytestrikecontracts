@@ -165,15 +165,16 @@ abstract contract ClearingHouseLogicBase {
         }
     }
 
-    function _tryPrice(address indexOracle) internal view returns (uint256) {
+    function _tryPrice(address indexOracle) internal view returns (uint256 px) {
         if (indexOracle == address(0)) return 0;
         uint256 g = gasleft();
-        try IOracle(indexOracle).getPrice() returns (uint256 px) {
-            return px;
-        } catch {
-            _probeGas(g);
-            return 0;
+        bool ok;
+        assembly ("memory-safe") {
+            mstore(0x00, 0x98d5fdca00000000000000000000000000000000000000000000000000000000)
+            ok := staticcall(gas(), indexOracle, 0x00, 0x04, 0x00, 0x20)
+            if and(ok, iszero(lt(returndatasize(), 0x20))) { px := mload(0x00) }
         }
+        if (!ok) _probeGas(g);
     }
 
     /// @dev Rolls a market's funding epoch on wipeout pot drain / empty-pot reopen, snapshotting plain
@@ -847,14 +848,7 @@ abstract contract ClearingHouseLogicBase {
             if (markets[i] == skipMarket || mkt.quoteToken != quoteToken || mkt.oracle == address(0)) continue;
             IClearingHouse.PositionView storage p = positions[account][markets[i]];
             if (p.size == 0 || p.margin == 0) continue;
-            uint256 riskPrice;
-            uint256 g = gasleft();
-            try IOracle(mkt.oracle).getPrice() returns (uint256 price) {
-                riskPrice = price;
-            } catch {
-                _probeGas(g);
-                continue;
-            }
+            uint256 riskPrice = _tryPrice(mkt.oracle);
             if (riskPrice == 0) continue;
             IClearingHouse.MarketRiskParams storage rp = marketRiskParams[markets[i]];
             uint256 notional = Calculations.mulDivRoundingUp(uint256(p.size > 0 ? p.size : -p.size), riskPrice, 1e18);

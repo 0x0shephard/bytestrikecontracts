@@ -446,14 +446,7 @@ contract ClearingHouseFunding is ClearingHouseLogicBase {
 
     /// @dev True when the market's index oracle is set and returns a non-zero price.
     function _indexOracleLive(address oracle) internal view returns (bool) {
-        if (oracle == address(0)) return false;
-        uint256 g = gasleft();
-        try IOracle(oracle).getPrice() returns (uint256 priceX18) {
-            return priceX18 > 0;
-        } catch {
-            _probeGas(g);
-            return false;
-        }
+        return _tryPrice(oracle) > 0;
     }
 
     // =========================================================================

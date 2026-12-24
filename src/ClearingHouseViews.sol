@@ -135,7 +135,12 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
 
         if (oiCaps.maxGrossOI != 0 && longOIAfter + shortOIAfter > oiCaps.maxGrossOI) {
             IMarketRegistry.Market memory m = _readMarket(marketId);
-            if (!_towardIndex(markBefore, _markPrice(IVAMM(m.vamm)), _getRiskPrice(m))) {
+            uint256 side = longOIAfter > shortOIAfter ? longOIAfter : shortOIAfter;
+            if (
+                (oiCaps.maxNetOI != 0 && 2 * side > uint256(oiCaps.maxGrossOI) + oiCaps.maxNetOI
+                    && side > longOIBefore && side > shortOIBefore)
+                    || !_towardIndex(markBefore, _markPrice(IVAMM(m.vamm)), _getRiskPrice(m))
+            ) {
                 revert ExceedsMaxGrossOI();
             }
         }
@@ -719,6 +724,7 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
             // open or increase. Moving the mark can only raise this requirement.
             uint256 markPrice = _markPrice(IVAMM(m.vamm));
             uint256 imrPrice = markPrice > riskPrice ? markPrice : riskPrice;
+            if (position.size < 0 && position.entryPriceX18 > imrPrice) imrPrice = position.entryPriceX18;
             uint256 requiredMargin = Calculations.mulDiv(
                 Calculations.mulDiv(absSize, imrPrice, 1e18), rp.imrBps, BPS_DENOMINATOR
             );

@@ -278,9 +278,22 @@ contract CuOracle is HandoverOwnable {
     struct AnchorCommit {
         bytes32 commit;
         uint256 committedAt;
+        uint256 expiresAt;
     }
 
     mapping(bytes32 => AnchorCommit) internal _anchorCommits;
+    /// @notice Snapshotted expiry timestamps for the publisher slot's active commit and slot shield.
+    mapping(bytes32 => uint256) public commitExpiresAt;
+    mapping(bytes32 => uint256) public slotExpiresAt;
+    /// @dev Monotonic commit-timestamp cutoff updated on every `updateMaxCommitAge`, preventing
+    ///      decrease-expire-increase resurrection of already-expired commitments.
+    uint256 private _commitExpiredBefore;
+    /// @dev Incremented on `removeAsset` so per-publisher cadence clocks reset cleanly on re-registration.
+    mapping(bytes32 => uint256) private _assetGeneration;
+    mapping(bytes32 => mapping(uint256 => mapping(address => uint256))) private _lastCommitByPublisher;
+    mapping(bytes32 => mapping(uint256 => mapping(address => uint256))) private _lastRevealByPublisher;
+    /// @dev Address that published `latestPrices[_assetId]`; checked via `_boundsAnchorStep` in handover.
+    mapping(bytes32 => address) private _latestRevealer;
     /// @notice The handover window in which each publisher was suspended (0: never). A suspension only
     ///         counts while that window is still open, so it ends with the window, and a later window starts
     ///         with no publisher suspended.
@@ -391,39 +404,29 @@ contract CuOracle is HandoverOwnable {
     ///         The anchor publisher cannot land a price already older than that bound in a window
     ///         (updatePrices), so it cannot hold the lockout with pre-aged prices.
     function publisherSuspended(address account, bytes32 _assetId) public view returns (bool) {
+        if (!_suspendedInWindow(account) || _lastAnchorRevealWindow[_assetId] != handoverWindow) return false;
         uint256 stamp = _lastAnchorCommitTime[_assetId];
-        return _suspendedInWindow(account) && _lastAnchorRevealWindow[_assetId] == handoverWindow && stamp != 0
-            && block.timestamp < stamp + handoverPriceBound();
+        return stamp != 0 && block.timestamp < stamp + handoverPriceBound();
     }
 
-    /// @notice How old a price the anchor publisher reveals in a handover window may be when it lands, and
-    ///         how long such a price keeps a suspended publisher out: HANDOVER_PUBLISHER_PRICE_TTL, or half
-    ///         of the smallest maxAge among the registry's markets reading this oracle if that is shorter
-    ///         (rounded down, so a 1-second maxAge gives 0, never the hour). 2 * minCommitRevealDelay
-    ///         stays below it (_checkCadence on every delay change and registry change, MarketRegistry on
-    ///         every adapter listing), so an anchor publisher reveal always has a window longer than
-    ///         minCommitRevealDelay; and since the bound is at most half of every such maxAge, once a
-    ///         price is this old a suspended publisher can commit and, minCommitRevealDelay later, reveal
-    ///         before any market's index goes stale, provided the publishers' slot is free for it by then
-    ///         (at least minTimeInterval since the last commitment there, and no protected commitment of
-    ///         another publisher: non-suspended commits are protected for maxCommitAge, and re-admitted
-    ///         suspended commits for up to _suspendedCommitHold(), subject to maxCommitAge slot expiry
-    ///         and continued publisher authorization); with the defaults (one
-    ///         publisher, second-scale minTimeInterval and minCommitRevealDelay) it is. It is read live: a
-    ///         registry MARKET_ADMIN_ROLE holder pointing a market with a shorter maxAge at this oracle
-    ///         shortens it mid-window, but the registry only lists that adapter when 2 *
-    ///         minCommitRevealDelay stays below the shortened bound, so the anchor publisher's reveal
-    ///         window survives it, and it only lets a suspended publisher back in sooner (staleness stays
-    ///         covered) and does not slow the anchor publisher, which a suspended publisher's price never
-    ///         bounds.
-    function handoverPriceBound() public view returns (uint256 bound) {
+    function _publisherSuspendedWithBound(address account, bytes32 _assetId, uint256 bound) internal view returns (bool) {
+        uint256 stamp = _lastAnchorCommitTime[_assetId];
+        return _suspendedInWindow(account) && _lastAnchorRevealWindow[_assetId] == handoverWindow && stamp != 0
+            && block.timestamp < stamp + bound;
+    }
+
+    function _handoverPriceBoundAndMinAge() internal view returns (uint256 bound, uint256 minAge) {
         bound = HANDOVER_PUBLISHER_PRICE_TTL;
         address registry = marketRegistry;
         if (registry != address(0)) {
-            uint256 minAge = ICuOracleFreshness(registry).minActiveMaxAge(address(this));
+            minAge = ICuOracleFreshness(registry).minActiveMaxAge(address(this));
             // Zero means no market with a staleness bound reads this oracle
             if (minAge != 0 && minAge / 2 < bound) bound = minAge / 2;
         }
+    }
+
+    function handoverPriceBound() public view returns (uint256 bound) {
+        (bound,) = _handoverPriceBoundAndMinAge();
     }
 
     /// @notice The asset's anchor at the start of the current handover window (its current anchor when no
@@ -457,12 +460,15 @@ contract CuOracle is HandoverOwnable {
     /// @dev Short eviction-protection window for a re-admitted suspended publisher's commitment:
     ///      2 * minCommitRevealDelay + 60s, capped at handoverPriceBound() - minCommitRevealDelay
     ///      (always > minCommitRevealDelay because 2 * minCommitRevealDelay < handoverPriceBound()).
-    function _suspendedCommitHold() internal view returns (uint256) {
+    function _suspendedCommitHoldFrom(uint256 bound) internal view returns (uint256) {
         uint256 d = minCommitRevealDelay;
         uint256 want = 2 * d + 60;
-        uint256 bound = handoverPriceBound();
         uint256 cap = bound > d ? bound - d : 0;
         return want < cap ? want : cap;
+    }
+
+    function _suspendedCommitHold() internal view returns (uint256) {
+        return _suspendedCommitHoldFrom(handoverPriceBound());
     }
 
     // --- Modifiers ---
@@ -511,68 +517,89 @@ contract CuOracle is HandoverOwnable {
             AnchorCommit storage a = _anchorCommits[_assetId];
             a.commit = _commit;
             a.committedAt = block.timestamp;
+            a.expiresAt = block.timestamp + maxCommitAge;
             emit PriceCommitted(_assetId, block.timestamp);
             return;
         }
 
-        if (publisherSuspended(msg.sender, _assetId)) revert PublisherIsSuspended();
-        if (lastCommitTimestamp[_assetId] + minTimeInterval > block.timestamp) {
+        bool boundLoaded;
+        uint256 cachedBound;
+        uint256 cachedMinAge;
+        bool suspendedSender = _suspendedInWindow(msg.sender);
+        if (suspendedSender && _lastAnchorRevealWindow[_assetId] == handoverWindow) {
+            (cachedBound, cachedMinAge) = _handoverPriceBoundAndMinAge();
+            boundLoaded = true;
+            if (_publisherSuspendedWithBound(msg.sender, _assetId, cachedBound)) revert PublisherIsSuspended();
+        }
+
+        uint256 gen = _assetGeneration[_assetId];
+        uint256 pubLastCommit = _lastCommitByPublisher[_assetId][gen][msg.sender];
+        if (pubLastCommit != 0 && pubLastCommit + minTimeInterval > block.timestamp) {
             revert MinTimeIntervalNotMet();
         }
 
-        // A shielded live commit can only be replaced by its maker or an anchor setter, so one publisher cannot
-        // keep blocking another's (or an anchor setter's) reveal. A commit is not live — and is unprotected
-        // against replacement by anyone — if it expired past `slotTimestamps + maxCommitAge`, was superseded
-        // (`commitTimestamps < latestPrices.lastUpdatedAt`: unable to publish a new live price, though an
-        // otherwise eligible in-window cross-slot reveal can still clear the slot and emit `PriceRevealSuperseded`),
-        // or its maker is unauthorized (including locked-out suspended publishers). A re-admitted suspended
-        // publisher's live commit is only shielded for `_suspendedCommitHold()` from `slotTimestamps` (before `maxCommitAge`).
-        // In a handover window the only anchor setter (the anchor publisher) uses its own slot, so this
-        // slot is the publishers' alone: a commitment the anchor publisher left in it is not live, and
-        // no one has anchor-setter precedence over a shielded publisher commit.
         address maker = commitOwners[_assetId];
-        bool suspendedSender = _suspendedInWindow(msg.sender);
-        if (
-            msg.sender == maker && suspendedSender && priceCommits[_assetId] != 0
-                && commitTimestamps[_assetId] + minTimeInterval > block.timestamp
-        ) {
-            revert MinTimeIntervalNotMet();
-        }
         bool senderSetsAnchor = _setsAnchor(msg.sender);
         bool inWindow = _handoverFrozen();
+        bool makerSuspendedInWindow = _suspendedInWindow(maker);
+        bool makerLockedOut;
+        if (inWindow && makerSuspendedInWindow && _lastAnchorRevealWindow[_assetId] == handoverWindow) {
+            if (!boundLoaded) {
+                (cachedBound, cachedMinAge) = _handoverPriceBoundAndMinAge();
+                boundLoaded = true;
+            }
+            makerLockedOut = _publisherSuspendedWithBound(maker, _assetId, cachedBound);
+        }
         bool makerAuthorized = inWindow
-            ? allowedRoles[maker] && maker != anchorPublisher && !publisherSuspended(maker, _assetId)
+            ? allowedRoles[maker] && maker != anchorPublisher && !makerLockedOut
             : _setsAnchor(maker) || allowedRoles[maker];
-        bool live = priceCommits[_assetId] != 0 && block.timestamp <= slotTimestamps[_assetId] + maxCommitAge
+        uint256 slotTs = slotTimestamps[_assetId];
+        bool live = priceCommits[_assetId] != 0 && slotTs >= _commitExpiredBefore
+            && block.timestamp <= slotExpiresAt[_assetId] && block.timestamp <= slotTs + maxCommitAge
             && commitTimestamps[_assetId] >= latestPrices[_assetId].lastUpdatedAt && makerAuthorized;
-        bool shielded = live
-            && (!_suspendedInWindow(maker) || block.timestamp < slotTimestamps[_assetId] + _suspendedCommitHold());
+        bool shielded = live;
+        if (shielded && msg.sender != maker && !senderSetsAnchor) {
+            if (makerSuspendedInWindow) {
+                if (!boundLoaded) {
+                    (cachedBound, cachedMinAge) = _handoverPriceBoundAndMinAge();
+                    boundLoaded = true;
+                }
+                shielded = block.timestamp < slotTs + _suspendedCommitHoldFrom(cachedBound);
+            } else if (!_setsAnchor(maker)) {
+                if (!boundLoaded) {
+                    (cachedBound, cachedMinAge) = _handoverPriceBoundAndMinAge();
+                    boundLoaded = true;
+                }
+                if (cachedMinAge != 0) {
+                    shielded = block.timestamp < slotTs + _suspendedCommitHoldFrom(cachedBound);
+                }
+            }
+        }
         if (shielded && msg.sender != maker && !senderSetsAnchor) {
             revert CommitPendingFromAnotherPublisher();
         }
 
-        // A publisher renewing its own live commit keeps the slot's original start, so the slot still
-        // expires maxCommitAge after the first commit however often it renews; an anchor setter's
-        // renewals restart it as before. A suspended publisher self-renewing its live commit after an
-        // anchor reveal in the current handover window gets its `slotTimestamps` anchored once at
-        // `lockoutEnd = _lastAnchorCommitTime + handoverPriceBound()` (never `block.timestamp`, and only
-        // when `slotTimestamps < lockoutEnd`), granting one post-lockout `_suspendedCommitHold()` hold
-        // window; suspended self-renewals still enforce `minTimeInterval` against their own
-        // `commitTimestamps` and never advance the shared `lastCommitTimestamp`, so they cannot stall
-        // honest publishers past `maxAge`.
         bool selfRenew = live && msg.sender == maker && !senderSetsAnchor;
         if (!selfRenew) {
             slotTimestamps[_assetId] = block.timestamp;
+            slotExpiresAt[_assetId] = block.timestamp + maxCommitAge;
         } else if (suspendedSender && _lastAnchorRevealWindow[_assetId] == handoverWindow) {
-            uint256 lockoutEnd = _lastAnchorCommitTime[_assetId] + handoverPriceBound();
+            if (!boundLoaded) {
+                (cachedBound, cachedMinAge) = _handoverPriceBoundAndMinAge();
+                boundLoaded = true;
+            }
+            uint256 lockoutEnd = _lastAnchorCommitTime[_assetId] + cachedBound;
             if (slotTimestamps[_assetId] < lockoutEnd) {
                 slotTimestamps[_assetId] = lockoutEnd;
+                slotExpiresAt[_assetId] = lockoutEnd + maxCommitAge;
             }
         }
 
         priceCommits[_assetId] = _commit;
         commitOwners[_assetId] = msg.sender;
         commitTimestamps[_assetId] = block.timestamp;
+        commitExpiresAt[_assetId] = block.timestamp + maxCommitAge;
+        _lastCommitByPublisher[_assetId][gen][msg.sender] = block.timestamp;
         if (!(selfRenew && suspendedSender)) {
             lastCommitTimestamp[_assetId] = block.timestamp;
         }
@@ -596,12 +623,15 @@ contract CuOracle is HandoverOwnable {
         bool senderSetsAnchor = _setsAnchor(msg.sender);
         bytes32 commit;
         uint256 commitTime;
+        uint256 commitExp;
         if (anchorSlot) {
             commit = _anchorCommits[_assetId].commit;
             commitTime = _anchorCommits[_assetId].committedAt;
+            commitExp = _anchorCommits[_assetId].expiresAt;
         } else {
             commit = priceCommits[_assetId];
             commitTime = commitTimestamps[_assetId];
+            commitExp = commitExpiresAt[_assetId];
             // Only the commitment's maker or an anchor setter can reveal it, so a publisher that learns
             // another party's nonce (for example the owner's, from a pending multisig proposal) cannot
             // consume it. In a handover window no one but the maker can.
@@ -624,7 +654,10 @@ contract CuOracle is HandoverOwnable {
         if (inWindow && commitTime < _handoverWindowStartedAt && commitTime < prevTime) {
             revert CommitExpired();
         }
-        if (block.timestamp > commitTime + maxCommitAge || commitTime < minCommitTime) {
+        if (
+            commitTime < _commitExpiredBefore || block.timestamp > commitExp
+                || block.timestamp > commitTime + maxCommitAge || commitTime < minCommitTime
+        ) {
             revert CommitExpired();
         }
         // In a window the anchor publisher's price (and any cross-slot overlapping reveal with
@@ -651,8 +684,7 @@ contract CuOracle is HandoverOwnable {
         if (anchorSlot) {
             if (publish) _checkHandoverAnchorStep(_assetId, _price);
             else anchorMoved = _tryHandoverAnchorStep(_assetId, _price);
-            delete _anchorCommits[_assetId].commit;
-            delete _anchorCommits[_assetId].committedAt;
+            delete _anchorCommits[_assetId];
             _lastAnchorRevealWindow[_assetId] = handoverWindow;
             if (commitTime > _lastAnchorCommitTime[_assetId]) _lastAnchorCommitTime[_assetId] = commitTime;
         } else {
@@ -662,6 +694,14 @@ contract CuOracle is HandoverOwnable {
                     anchorMovedAt[_assetId] = block.timestamp;
                     delete _lastPublisherPrices[_assetId];
                 } else {
+                    if (_price != latestPrices[_assetId].price) {
+                        uint256 gen = _assetGeneration[_assetId];
+                        uint256 lastRev = _lastRevealByPublisher[_assetId][gen][msg.sender];
+                        if (lastRev != 0 && block.timestamp < lastRev + minTimeInterval) {
+                            revert MinTimeIntervalNotMet();
+                        }
+                        _lastRevealByPublisher[_assetId][gen][msg.sender] = block.timestamp;
+                    }
                     _checkPriceMove(latestPrices[_assetId].price, _price, maxPriceMoveBps);
                     _checkPriceMove(ownerAnchorPrices[_assetId], _price, maxPriceMoveBps);
                     // A suspended publisher's reveal (once its lockout lapsed) leaves the half-band reference alone
@@ -673,7 +713,9 @@ contract CuOracle is HandoverOwnable {
             delete priceCommits[_assetId];
             delete commitOwners[_assetId];
             delete commitTimestamps[_assetId];
+            delete commitExpiresAt[_assetId];
             delete slotTimestamps[_assetId];
+            delete slotExpiresAt[_assetId];
             if (commitTime > _lastPublisherCommitTime[_assetId]) _lastPublisherCommitTime[_assetId] = commitTime;
         }
 
@@ -687,6 +729,7 @@ contract CuOracle is HandoverOwnable {
         _notifyPublish(_assetId);
         _recordPriceUpdate(_assetId, _price, commitTime);
         if (!_suspendedInWindow(msg.sender)) _referencePrices[_assetId] = ReferencePrice(_price, msg.sender);
+        _latestRevealer[_assetId] = msg.sender;
 
         latestPrices[_assetId] = PriceData({
             price: _price,
@@ -878,6 +921,8 @@ contract CuOracle is HandoverOwnable {
         if (_newMaxAge == 0) revert InvalidInterval();
         if (_newMaxAge <= 2 * minCommitRevealDelay) revert InvalidInterval();
         if (_newMaxAge > MAX_COMMIT_AGE) revert InvalidInterval();
+        uint256 cutoff = block.timestamp > maxCommitAge ? block.timestamp - maxCommitAge : 0;
+        if (cutoff > _commitExpiredBefore) _commitExpiredBefore = cutoff;
         maxCommitAge = _newMaxAge;
         emit MaxCommitAgeUpdated(_newMaxAge);
     }
@@ -938,7 +983,9 @@ contract CuOracle is HandoverOwnable {
         delete priceCommits[_assetId];
         delete commitOwners[_assetId];
         delete commitTimestamps[_assetId];
+        delete commitExpiresAt[_assetId];
         delete slotTimestamps[_assetId];
+        delete slotExpiresAt[_assetId];
         delete lastCommitTimestamp[_assetId];
         delete latestPrices[_assetId];
         delete ownerAnchorPrices[_assetId];
@@ -948,6 +995,8 @@ contract CuOracle is HandoverOwnable {
         delete _lastAnchorCommitTime[_assetId];
         delete _lastPublisherCommitTime[_assetId];
         delete _referencePrices[_assetId];
+        delete _latestRevealer[_assetId];
+        _assetGeneration[_assetId] += 1;
         _priceUpdatesFrom[_assetId] = _priceUpdates[_assetId].length;
 
         emit AssetRemoved(_assetId);
@@ -1026,9 +1075,9 @@ contract CuOracle is HandoverOwnable {
         if (2 * _delay >= bound) revert RevealWindowTooShort(_delay, bound);
     }
 
-    /// @dev Whether `p` currently holds `allowedRoles` and is not suspended in the open handover window.
+    /// @dev Whether `p` currently holds `allowedRoles`, is not `anchorPublisher`, and is not suspended in the open handover window.
     function _boundsAnchorStep(address p) internal view returns (bool) {
-        return allowedRoles[p] && !_suspendedInWindow(p);
+        return p != anchorPublisher && allowedRoles[p] && !_suspendedInWindow(p);
     }
 
     /**
@@ -1065,6 +1114,7 @@ contract CuOracle is HandoverOwnable {
         uint256 anchor = ownerAnchorPrices[_assetId];
         ReferencePrice storage ref = _referencePrices[_assetId];
         if (_boundsAnchorStep(ref.revealer)) _checkPriceMove(ref.price, _price, band);
+        if (_boundsAnchorStep(_latestRevealer[_assetId])) _checkPriceMove(latestPrices[_assetId].price, _price, band);
         _checkPriceMove(anchor, _price, band);
         PublisherPrice storage pp = _lastPublisherPrices[_assetId];
         if (
@@ -1109,6 +1159,9 @@ contract CuOracle is HandoverOwnable {
         uint256 anchor = ownerAnchorPrices[_assetId];
         ReferencePrice storage ref = _referencePrices[_assetId];
         if (_boundsAnchorStep(ref.revealer) && !_withinPriceMove(ref.price, _price, band)) return false;
+        if (_boundsAnchorStep(_latestRevealer[_assetId]) && !_withinPriceMove(latestPrices[_assetId].price, _price, band)) {
+            return false;
+        }
         if (!_withinPriceMove(anchor, _price, band)) return false;
         // R5-L-8: A superseded reveal does not update `latestPrices[_assetId].price`. Reject moving the
         // anchor if the closed intervals [live ± floor(live*band/10000)] and [_price ± floor(_price*band/10000)]

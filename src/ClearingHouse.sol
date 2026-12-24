@@ -482,10 +482,16 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
         IMarketRegistry.Market memory m = IMarketRegistry(marketRegistry).getMarket(marketId);
         // The topped-up position counts as not liquidatable while its own index cannot be read: it
         // cannot be liquidated until the index is back, so its outage must not block its top-up.
-        bool ownLiquidatable;
-        try IOracle(m.oracle).getPrice() returns (uint256 indexPrice) {
-            ownLiquidatable = indexPrice > 0 && _isLiquidatable(msg.sender, marketId);
-        } catch {}
+        address oracle = m.oracle;
+        uint256 indexPrice;
+        if (oracle != address(0)) {
+            assembly ("memory-safe") {
+                mstore(0x00, 0x98d5fdca00000000000000000000000000000000000000000000000000000000)
+                let ok := staticcall(gas(), oracle, 0x00, 0x04, 0x00, 0x20)
+                if and(ok, iszero(lt(returndatasize(), 0x20))) { indexPrice := mload(0x00) }
+            }
+        }
+        bool ownLiquidatable = indexPrice > 0 && _isLiquidatable(msg.sender, marketId);
         if (!ownLiquidatable && _hasLiquidatable(msg.sender, m.quoteToken, marketId, 1) == 1) {
             revert HasLiquidatablePosition();
         }
@@ -870,7 +876,7 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
             (, int256 margin) = _settledMargin(msg.sender, marketId);
             (int256 eff, uint256 mm) = _marginAt(pos, marketId, margin, _getRiskPrice(m));
             if (
-                !wiped || pos.size == 0
+                pos.size == 0
                     || uint256(size) != uint256(pos.size > 0 ? pos.size : -pos.size) || eff < int256(mm)
             ) revert PositionLiquidatable();
             mustClose = true;
