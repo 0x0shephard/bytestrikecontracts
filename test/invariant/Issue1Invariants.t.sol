@@ -27,7 +27,7 @@ abstract contract Issue1InvariantBase is Issue1Deploy {
     InvariantHandler internal handler;
 
     uint256 internal constant VAC_EVERY = 32; // vacuity check every this many runs
-    uint256 internal constant Z_X100 = 233; // one-sided 1% normal quantile, times 100
+    uint256 internal constant Z_X100 = 309; // one-sided 0.1% normal quantile, times 100
     // Share of runs with each event, in bps: the lowest share two 64x100 campaigns (seeds 11 and 23)
     // of each mode reached at e48c162 with the handler's NOGAP trend steps, rounded down to 5%. The
     // counts are of 65 runs (INV_REPORT counts the replay of the reported run).
@@ -207,10 +207,11 @@ abstract contract Issue1InvariantBase is Issue1Deploy {
         vm.revertToStateAndDelete(snap);
     }
 
-    /// @dev One-sided binomial floor: fails when `hits` of `n` runs is below the lower 1% tail of a
-    ///      binomial at the measured rate `pBps` (normal approximation, z = 2.33), so each check fails
-    ///      by chance about 1% of the time at that rate, at any run count, and the floor tightens
-    ///      towards the rate as runs accumulate. A fixed floor at a fraction of the rate instead fails
+    /// @dev One-sided binomial floor: fails when `hits` of `n` runs is below the lower 0.1% tail of a
+    ///      binomial at the measured rate `pBps` (normal approximation, z = 3.09), so each check fails
+    ///      by chance about 0.1% of the time at that rate, at any run count, and the floor tightens
+    ///      towards the rate as runs accumulate. The 0.1% tail keeps the chance of a false failure low
+    ///      across the many checks of a default 256-run campaign (seven per mode every 32 runs). A fixed floor at a fraction of the rate instead fails
     ///      by chance at a rate that depends on the run count (15% of 32 runs at a 23% rate: about 10%).
     function _assertRate(uint256 hits, uint256 n, uint256 pBps, string memory what) internal pure {
         int256 lower = int256(n * pBps) - int256(Math.sqrt(n * pBps * (10_000 - pBps)) * Z_X100 / 100);
@@ -223,7 +224,7 @@ abstract contract Issue1InvariantBase is Issue1Deploy {
                 vm.toString(hits),
                 " of ",
                 vm.toString(n),
-                " runs, below the 1% tail at the measured ",
+                " runs, below the 0.1% tail at the measured ",
                 vm.toString(pBps / 100),
                 "%"
             )
