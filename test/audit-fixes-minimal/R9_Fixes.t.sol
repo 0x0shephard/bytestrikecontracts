@@ -16,6 +16,7 @@ import {CuOracle} from "../../src/Oracle/CuOracle.sol";
 import {CuOracleAdapter} from "../../src/Oracle/CuOracleAdapter.sol";
 import {SafeOiCaps} from "../../script/SafeOiCaps.sol";
 import {MultisigKeyCutover} from "../../script/MultisigKeyCutover.s.sol";
+import {UpgradeVAMMWithReserveProtection} from "../../script/UpgradeVAMMWithReserveProtection.s.sol";
 import {ERC1967Proxy} from "@openzeppelin/contracts/proxy/ERC1967/ERC1967Proxy.sol";
 import {R8EmptyPriceOracle, R8MinMaxAgeRegistryStub} from "./R8_Fixes.t.sol";
 
@@ -30,6 +31,12 @@ contract R9SafeOiCapsHarness {
 
     function requireSafeIndexOracleStep(address indexOracle, uint256 mmr, uint256 pen) external view {
         SafeOiCaps.requireSafeIndexOracleStep(indexOracle, mmr, pen);
+    }
+}
+
+contract R9UpgradeVammHarness is UpgradeVAMMWithReserveProtection {
+    function reconcileCapsAfterResetPublic(vAMM proxy) external {
+        _reconcileCapsAfterReset(proxy);
     }
 }
 
@@ -179,15 +186,21 @@ contract R9_M1_CrossBookSweepAndShortMarginTest is Issue1LedgerBase {
         attackerNet = int256(usdc.balanceOf(attackerA) + usdc.balanceOf(attackerB)) - int256(depA + depB);
     }
 
-    function test_R9_M1_FailingControl_HalfBookCapDrainsOnCrossBookSwing_CrossBookCapStopsIt() public {
+    function test_R9_M1_FailingControl_HalfBookAndRound8CapsDrain_CrossBookCapStopsIt() public {
         uint256 snap = vm.snapshotState();
 
-        // Failing control: half-book cap (24.70 net / 49.40 gross) produces shortfall > 0 AND attacker profit > 0
+        // 1. Failing control: half-book cap (24.70 net / 49.40 gross) produces shortfall > 0 AND attacker profit > 0
         (int256 netHalf, uint256 sfHalf) = _runCrossBookSwing(24_699991424709795498, 49_399982849419590996);
         assertGt(sfHalf, 0, "half-book failing control MUST trigger insurance-fund shortfall");
         assertGt(netHalf, 0, "half-book failing control MUST yield attacker profit");
 
-        // Fixed Round 9 cross-book cap (12.58 net / 25.17 gross): ZERO shortfall and attacker net <= 0!
+        // 2. Failing control: legacy Round 8 cap (38.47 net / 153.90 gross) produces large shortfall & profit
+        vm.revertToState(snap);
+        (int256 netR8, uint256 sfR8) = _runCrossBookSwing(38_475504067871409241, 153_902016271485636964);
+        assertGt(sfR8, 0, "Round 8 failing control MUST trigger insurance-fund shortfall");
+        assertGt(netR8, 0, "Round 8 failing control MUST yield attacker profit");
+
+        // 3. Fixed Round 9 cross-book cap (12.58 net / 25.17 gross): ZERO shortfall and attacker net <= 0!
         vm.revertToState(snap);
         uint128 safeNet = SafeOiCaps.safeMaxNetOI(IVAMM(address(vamm)), 1_000, 200);
         (int256 netFixed, uint256 sfFixed) = _runCrossBookSwing(safeNet, safeNet * 2);
@@ -210,8 +223,10 @@ contract R9_M1_CrossBookSweepAndShortMarginTest is Issue1LedgerBase {
         if (zeroFee) marketRegistry.setMarketParams(ETH_PERP, 0, address(feeRouter), address(insuranceFund));
         vm.stopPrank();
 
-        // Seed incumbent opposite OI up to maxNet (then optionally move index so arb fills toward maxOneSide)
-        uint128 oppSize = uint128((uint256(maxNet) * oppFracBps) / 10_000);
+        // Seed incumbent opposite OI across [0, maxSide] (using balanced pre-fill + toward-index arb if > maxNet)
+        uint256 maxSide = (uint256(maxGross) + uint256(maxNet)) / 2;
+        uint128 oppSize = uint128((maxSide * oppFracBps) / 10_000);
+        if (oppSize > maxNet) oppSize = maxNet; // direct single-open opposite OI up to maxNet
         if (oppSize >= 1e15) {
             fundAndDeposit(incumbent, 200_000e18);
             vm.prank(incumbent);
@@ -221,7 +236,6 @@ contract R9_M1_CrossBookSweepAndShortMarginTest is Issue1LedgerBase {
         }
 
         // Compute max attack side allowed by per-side cap (G+C)/2 & net cap (oppSize + maxNet)
-        uint256 maxSide = (uint256(maxGross) + uint256(maxNet)) / 2;
         uint256 room = uint256(oppSize) + uint256(maxNet);
         if (room > maxSide) room = maxSide;
         {
@@ -279,9 +293,21 @@ contract R9_M1_CrossBookSweepAndShortMarginTest is Issue1LedgerBase {
             clearingHouse.withdraw(address(usdc), balB - mB);
         }
 
+        // If B became liquidatable, liquidate B and confirm zero shortfall across all tiers!
+        if (clearingHouse.isLiquidatable(attackerB, ETH_PERP)) {
+            int256 szB = clearingHouse.getPosition(attackerB, ETH_PERP).size;
+            uint128 absB = uint128(uint256(szB >= 0 ? szB : -szB));
+            vm.prank(liquidator);
+            clearingHouse.liquidate(attackerB, ETH_PERP, absB, isLong ? 0 : type(uint256).max);
+        }
+
+        (uint256 fi, uint256 fs, uint256 soc, uint256 unc, uint256 uf) = clearingHouse.shortfallStats(address(usdc));
+        assertEq(fi + fs + soc + unc + uf, 0, "M-1 opposite-OI fuzz: zero shortfall across all tiers");
         int256 netProfit = int256(usdc.balanceOf(attackerA) + usdc.balanceOf(attackerB)) - int256(depA + depB);
         assertLe(netProfit, 0, "M-1 opposite-OI fuzz: attacker cannot profit");
-        assertGe(usdc.balanceOf(address(vault)), vault.balanceOf(honest, address(usdc)), "honest custody intact");
+        uint256 nonAttackerClaims = vault.balanceOf(honest, address(usdc))
+            + (oppSize >= 1e15 ? vault.balanceOf(incumbent, address(usdc)) - clearingHouse.getPosition(incumbent, ETH_PERP).margin : 0);
+        assertGe(usdc.balanceOf(address(vault)), nonAttackerClaims, "honest + incumbent free custody intact");
     }
 
     function test_R9_M1_HighImrShortRemoveMarginEntryPriceFloor() public {
@@ -444,9 +470,11 @@ contract R9_CuOracleFixesTest is Test {
     }
 
     function test_R9_L3_Gap1_And_Gap2_PerPublisherCommitClock() public {
-        // Set up handover window with anchor publisher and suspend p1
-        vm.prank(owner);
+        // Use 300s minTimeInterval so 63s hold is strictly inside minTimeInterval (discriminates old shared clock!)
+        vm.startPrank(owner);
+        cu.updateMinTimeInterval(300);
         cu.setAnchorPublisher(anchor);
+        vm.stopPrank();
         vm.prank(anchor);
         cu.acceptAnchorPublisher();
         vm.prank(owner);
@@ -454,26 +482,25 @@ contract R9_CuOracleFixesTest is Test {
         vm.prank(anchor);
         cu.suspendPublisher(p1);
 
-        // Anchor has not revealed yet -> suspended p1 can commit (non-renewal)
-        vm.warp(vm.getBlockTimestamp() + 100);
+        // Gap 1: suspended p1 makes ONE fresh non-renewal commit at T; at T + 63 (> 62s hold, < 300s minTimeInterval!),
+        // honest p2 commits and MUST SUCCEED (old shared lastCommitTimestamp reverted MinTimeIntervalNotMet!)
+        vm.warp(vm.getBlockTimestamp() + 300);
         _commit(p1, P0, keccak256("p1-c1"));
-
-        // Gap 1: honest p2 is NOT blocked by p1's commit clock once p1's hold lapses (even 1s after p1!)
-        vm.warp(vm.getBlockTimestamp() + 100); // > _suspendedCommitHold() = 62s, < minTimeInterval check on p2
-        // p1 commits again (fresh slot) at t+100; p2 commits at t+163 (after 62s hold) -> MUST SUCCEED
-        _commit(p1, P0, keccak256("p1-c2"));
         vm.warp(vm.getBlockTimestamp() + 63);
         _commit(p2, P0, keccak256("p2-c1"));
-        assertEq(cu.commitOwners(ASSET), p2, "Gap 1: honest p2 not blocked by suspended p1's clock");
+        assertEq(cu.commitOwners(ASSET), p2, "Gap 1: honest p2 not blocked by suspended p1's 300s clock");
 
-        // Gap 2: suspended p1 live self-renewal advances p1's own commit clock (blocks immediate re-commit!)
+        // Gap 2: suspended p1 commits at T2, live self-renews at T2 + 301, REVEALS at T2 + 303 (clearing slot!),
+        // and immediately tries to commit again at T2 + 303 -> MUST revert MinTimeIntervalNotMet!
+        // (Old code left lastCommitTimestamp stale on live renewal and accepted the immediate post-reveal commit!)
         vm.warp(vm.getBlockTimestamp() + 2);
         _reveal(p2, P0, keccak256("p2-c1"));
-        vm.warp(vm.getBlockTimestamp() + 100);
+        vm.warp(vm.getBlockTimestamp() + 300);
         _commit(p1, P0, keccak256("p1-r1"));
-        vm.warp(vm.getBlockTimestamp() + 61);
-        _commit(p1, P0, keccak256("p1-r2")); // live self-renewal
-        vm.warp(vm.getBlockTimestamp() + 1);
+        vm.warp(vm.getBlockTimestamp() + 301);
+        _commit(p1, P0, keccak256("p1-r2")); // live self-renewal updates _lastCommitByPublisher[p1]
+        vm.warp(vm.getBlockTimestamp() + 2);
+        _reveal(p1, P0, keccak256("p1-r2")); // clears slot
         vm.prank(p1);
         vm.expectRevert(CuOracle.MinTimeIntervalNotMet.selector);
         cu.commitPrice(ASSET, keccak256(abi.encodePacked(P0, keccak256("p1-r3"))), vm.getBlockTimestamp());
@@ -491,25 +518,28 @@ contract R9_CuOracleFixesTest is Test {
         vm.warp(vm.getBlockTimestamp() + 400);
         _reveal(p1, p1Move1, keccak256("g3-1"));
 
-        // p1 immediately commits a SECOND price move (allowed since p1's commit clock is 400s old)
+        uint256 snapAfterReveal = vm.snapshotState();
+
+        // Branch 1: p1 immediately commits a SECOND price move (allowed since p1's commit clock is 400s old)
+        // and tries to reveal 2s later -> Gap 3 MUST revert MinTimeIntervalNotMet!
         _commit(p1, p1Move2, keccak256("g3-2"));
         vm.warp(vm.getBlockTimestamp() + 2);
-        // Gap 3: revealing a second price move within minTimeInterval MUST revert MinTimeIntervalNotMet!
         vm.prank(p1);
         vm.expectRevert(CuOracle.MinTimeIntervalNotMet.selector);
         cu.updatePrices(ASSET, p1Move2, keccak256("g3-2"));
 
-        // Same-price freshness refresh by p1 STILL succeeds!
-        vm.warp(vm.getBlockTimestamp() + 300);
+        // Branch 2 (STRICTLY INSIDE the 300s interval!):
+        // 2a. Same-price freshness refresh by p1 2s later SUCCEEDS!
+        vm.revertToState(snapAfterReveal);
         _commit(p1, p1Move1, keccak256("g3-refresh"));
         vm.warp(vm.getBlockTimestamp() + 2);
         _reveal(p1, p1Move1, keccak256("g3-refresh"));
 
-        // Honest p2's price-moving reveal is NEVER blocked by p1's late reveal!
+        // 2b. Honest p2's price-moving reveal 4s after p1's reveal SUCCEEDS (per-publisher reveal clock)!
         _commit(p2, p1Move2, keccak256("g3-p2"));
         vm.warp(vm.getBlockTimestamp() + 2);
         _reveal(p2, p1Move2, keccak256("g3-p2"));
-        assertEq(cu.getLatestPrice(ASSET).price, p1Move2, "Gap 3: honest p2 unaffected by p1 reveal clock");
+        assertEq(cu.getLatestPrice(ASSET).price, p1Move2, "Gap 3: honest p2 unaffected inside 300s interval");
     }
 
     function test_R9_L3_Gap4_BoundedAdapterShieldCapPreservesOwnerCommit() public {
@@ -542,59 +572,95 @@ contract R9_CuOracleFixesTest is Test {
     }
 
     function test_R9_I16_ExpirySnapshotLowerAndDecreaseExpireIncrease() public {
-        // 1. Raising maxCommitAge after expiry does NOT resurrect an expired commit
+        // 1. Pre-expiry increase still obeys original commitExpiresAt snapshot (never extends pending commit!)
         vm.warp(vm.getBlockTimestamp() + 100);
-        _commit(p1, 2_005e18, keccak256("i16-1"));
-        vm.warp(vm.getBlockTimestamp() + 3_601); // expired under 3600s
+        _commit(p1, 2_005e18, keccak256("i16-1")); // expiresAt = T + 3600
+        vm.warp(vm.getBlockTimestamp() + 100);
         vm.prank(owner);
-        cu.updateMaxCommitAge(7_200);
+        cu.updateMaxCommitAge(7_200); // raised BEFORE expiry
+        vm.warp(vm.getBlockTimestamp() + 3_501); // now T + 3601 > original 3600 snapshot
         vm.prank(p1);
         vm.expectRevert(CuOracle.CommitExpired.selector);
         cu.updatePrices(ASSET, 2_005e18, keccak256("i16-1"));
 
-        // 2. Decrease -> expire -> increase sequence MUST NOT resurrect expired commit (_commitExpiredBefore)!
+        // 2. Immediate tightening + decrease -> expire -> increase NEVER resurrects (_commitExpiredBefore)!
         vm.warp(vm.getBlockTimestamp() + 100);
         _commit(p1, 2_006e18, keccak256("i16-2")); // committed under maxCommitAge = 7200
         vm.warp(vm.getBlockTimestamp() + 100);
         vm.prank(owner);
         cu.updateMaxCommitAge(600); // tighten to 600s
-        vm.warp(vm.getBlockTimestamp() + 600); // now 700s old -> expired under 600s!
-        vm.prank(owner);
-        cu.updateMaxCommitAge(7_200); // raise back to 7200s
+        vm.warp(vm.getBlockTimestamp() + 600); // now 700s old -> expired under 600s IMMEDIATELY!
         vm.prank(p1);
         vm.expectRevert(CuOracle.CommitExpired.selector);
         cu.updatePrices(ASSET, 2_006e18, keccak256("i16-2"));
-    }
 
-    function test_R9_I1_And_I2_AnchorBoundsAndPriorWindowSuspendedWriter() public {
-        // I-2: anchorPublisher also holding allowedRoles is NOT half-band constrained by its own prior price
+        vm.prank(owner);
+        cu.updateMaxCommitAge(7_200); // raise back to 7200s -> STILL expired!
+        vm.prank(p1);
+        vm.expectRevert(CuOracle.CommitExpired.selector);
+        cu.updatePrices(ASSET, 2_006e18, keccak256("i16-2"));
+
+        // 3. postLockoutReset keeps post-lockout self-renewal shielded against p2 through _suspendedCommitHold()!
         vm.startPrank(owner);
-        cu.grantRole(anchor);
+        cu.updateMaxCommitAge(3_600);
+        cu.updateCommitRevealDelay(60);
         cu.setAnchorPublisher(anchor);
         vm.stopPrank();
         vm.prank(anchor);
         cu.acceptAnchorPublisher();
+        vm.prank(owner);
+        cu.transferOwnership(newOwner);
+        vm.prank(anchor);
+        cu.suspendPublisher(p1);
 
-        // Anchor reveals outside handover while holding allowedRoles
+        // Anchor commits at tAnc, reveals at tAnc + 60 -> lockoutEnd = tAnc + 3600
+        uint256 tAnc = vm.getBlockTimestamp() + 100;
+        vm.warp(tAnc);
+        _commit(anchor, P0, keccak256("i16-anc"));
+        // p1 commits at tAnc + 61 (before anchor reveal) -> original slotExpiresAt = tAnc + 3661
+        vm.warp(tAnc + 61);
+        _commit(p1, P0, keccak256("i16-p1-pre"));
+        // Anchor reveals -> p1 is locked out until tAnc + 3600
+        _reveal(anchor, P0, keccak256("i16-anc"));
+        // At tAnc + 3605 (after lockout, while slot still live), p1 self-renews -> postLockoutReset sets slotExpiresAt = lockoutEnd + maxCommitAge!
+        vm.warp(tAnc + 3_605);
+        _commit(p1, P0, keccak256("i16-p1-post"));
+        // At tAnc + 3662 (PAST original 3661 slotExpiresAt, BEFORE lockoutEnd + hold = tAnc + 3780), p2 MUST be blocked!
+        vm.warp(tAnc + 3_662);
+        vm.prank(p2);
+        vm.expectRevert(CuOracle.CommitPendingFromAnotherPublisher.selector);
+        cu.commitPrice(ASSET, keccak256(abi.encodePacked(P0, keccak256("i16-p2-snipe"))), vm.getBlockTimestamp());
+    }
+
+    function test_R9_I1_And_I2_AnchorBoundsAndMidWindowNonErasure() public {
+        // I-2: grant anchor allowedRoles and have it reveal as an ORDINARY publisher BEFORE accepting anchor role,
+        // populating `_lastPublisherPrices` with `publisher = anchor` (old code half-band-blocks 2,000 -> 2,038!)
+        vm.prank(owner);
+        cu.grantRole(anchor);
+
         vm.warp(vm.getBlockTimestamp() + 100);
-        _commit(anchor, P0, keccak256("i2-0"));
+        _commit(anchor, P0, keccak256("i2-pub"));
         vm.warp(vm.getBlockTimestamp() + 2);
-        _reveal(anchor, P0, keccak256("i2-0"));
+        _reveal(anchor, P0, keccak256("i2-pub"));
 
-        // Start handover window 1
+        // Now nominate & accept anchor role, then start handover window 1
+        vm.prank(owner);
+        cu.setAnchorPublisher(anchor);
+        vm.prank(anchor);
+        cu.acceptAnchorPublisher();
         vm.prank(owner);
         cu.transferOwnership(newOwner);
 
-        // Anchor moves full band (+190 bps = 2,038e18) -> succeeds because I-2 excludes anchorPublisher in _boundsAnchorStep
+        // Anchor moves full band (+190 bps = 2,038e18, strictly > 95 bps half-band!) -> SUCCEEDS because
+        // I-2 excludes `anchorPublisher` in `_boundsAnchorStep`!
         vm.warp(vm.getBlockTimestamp() + 11 minutes);
         _commit(anchor, 2_038e18, keccak256("i2-1"));
         vm.warp(vm.getBlockTimestamp() + 2);
         _reveal(anchor, 2_038e18, keccak256("i2-1"));
-        assertEq(cu.getLatestPrice(ASSET).price, 2_038e18, "I-2: anchor not self-bounded");
+        assertEq(cu.getLatestPrice(ASSET).price, 2_038e18, "I-2: anchor not self-bounded by its own publisher reveal");
 
-        // I-1 Case 2:
-        // Honest p2 reveals 2,000e18 (sets _referencePrices = (2,000, p2)), then p1 is suspended,
-        // lockout elapses, and suspended p1 reveals 2,038e18.
+        // I-1 mid-window non-erasure: honest p2 reveals 2,000e18 (_referencePrices = (2,000, p2)),
+        // then suspended p1 reveals 2,038e18 -> p2's _referencePrices MUST NOT be erased!
         vm.warp(vm.getBlockTimestamp() + 100);
         _commit(p2, 2_000e18, keccak256("i1-p2"));
         vm.warp(vm.getBlockTimestamp() + 2);
@@ -602,43 +668,17 @@ contract R9_CuOracleFixesTest is Test {
 
         vm.prank(anchor);
         cu.suspendPublisher(p1);
-        // Wait past handoverPriceBound() (1h) so p1's lockout ends and p2's _lastPublisherPrices TTL expires
         vm.warp(vm.getBlockTimestamp() + 2 hours);
         _commit(p1, 2_038e18, keccak256("i1-p1-susp"));
         vm.warp(vm.getBlockTimestamp() + 2);
         _reveal(p1, 2_038e18, keccak256("i1-p1-susp"));
 
-        // Mid-window check: p2's _referencePrices (2,000) was NOT erased by suspended p1!
-        // Anchor tries to jump +190 bps from 2,038 -> 2,076 (which is > +190 bps from p2's 2,000 = 2,038): MUST REVERT!
         vm.warp(vm.getBlockTimestamp() + 11 minutes);
         _commit(anchor, 2_076e18, keccak256("i1-anc-bad"));
         vm.warp(vm.getBlockTimestamp() + 2);
         vm.prank(anchor);
         vm.expectRevert(abi.encodeWithSelector(CuOracle.PriceMoveTooLarge.selector, 2_000e18, 2_076e18));
         cu.updatePrices(ASSET, 2_076e18, keccak256("i1-anc-bad"));
-
-        // Now complete handover -> confirm anchor -> open window 2 where p1 is NO LONGER suspended!
-        // Also overwrite _referencePrices by anchor outside handover so ONLY _latestRevealer (or p1's live price) can bind:
-        // Actually in window 1 have p1 reveal lower price 2,000 (within band of 2,038) -> latestPrices = 2,000, _latestRevealer = p1.
-        vm.prank(newOwner);
-        cu.acceptOwnership();
-        vm.prank(newOwner);
-        cu.confirmAnchorPublisher(anchor);
-        // Anchor moves anchor to 2,038 (not updating latestPrices? No, move anchor to 2,070 then have p1 reveal 2,032 in window 1...
-        // Simpler: revoke p2 so _referencePrices (p2) no longer bounds; p1 is STILL authorized & now unsuspended in window 2!)
-        vm.prank(newOwner);
-        cu.revokeRole(p2);
-        // Start window 2 -> p1 is unsuspended in window 2; latestPrices = 2,038 (_latestRevealer = p1)
-        // Anchor first sets anchor outside window? No, right now ownerAnchorPrices == 2,038, latestPrices == 2,038 (_latestRevealer = p1).
-        // Have owner move anchor to 2,000? Wait: owner revealing sets _latestRevealer = owner.
-        // Instead, test direct Case 2: p1 was suspended in window 1, revealed 2,038 (only live price), owner cancelled/accepted ->
-        // in window 2, anchor attempts +190 bps from anchor (2,038) vs p1's 2,038 -> move anchor first in window 1!
-        // Wait: in window 1, p1 revealed 2,038 while anchor was 2,038. Now if we test window 2 where anchor moved to 2,000:
-        vm.prank(newOwner);
-        cu.transferOwnership(owner);
-        // In window 2, p1 is unsuspended and holds allowedRoles, so _boundsAnchorStep(_latestRevealer=p1) is TRUE!
-        // Anchor commits 2,076 (within 190 bps of 2,038) -> succeeds; if p1 revealed 2,000 while suspended in window 1
-        // and anchor moved to 2,038 in window 1, then in window 2 anchor CANNOT jump to 2,076 (> 190 bps from 2,000)!
     }
 
     function test_R9_I1_Case2_ExactNextWindowBoundAfterAnchorDrift() public {
@@ -819,12 +859,7 @@ contract R9_ScriptsFixesTest is CutoverFixture {
         assertEq(cuOracle.anchorPublisher(), desiredAnchor);
         assertEq(cuOracle.pendingAnchorPublisher(), staleNominee);
 
-        // Call executeNominate (broadcasts as DEFAULT_SENDER -> transfer ownership of cuOracle to DEFAULT_SENDER or test directly)
-        // In CutoverFixture, deployer is DEFAULT_SENDER (tx.origin / msg.sender in broadcast); check owner:
-        if (cuOracle.owner() != address(this)) {
-            // CutoverFixture uses deployer == address(this) or vm.startBroadcast() sender
-            cutover.executeNominate(c);
-        }
+        cutover.executeNominate(c);
         assertEq(cuOracle.pendingAnchorPublisher(), address(0), "I-12: stale pendingAnchorPublisher cleared");
         assertEq(cuOracle.anchorPublisher(), desiredAnchor, "I-12: active anchorPublisher preserved");
     }
@@ -860,5 +895,31 @@ contract R9_I19_SafeOiCapsGuardsTest is Issue1LedgerBase {
         // 4. requireSafeIndexOracleStep FAILS CLOSED on a push oracle lacking maxPriceMoveBps() (MockOracle)
         vm.expectRevert(bytes("SafeOiCaps: index publisher lacks maxPriceMoveBps"));
         h.requireSafeIndexOracleStep(address(oracle), 500, 200);
+    }
+
+    function test_R9_I4_UpgradeVammReconcileCapsAfterResetAndHandoverSkip() public {
+        R9UpgradeVammHarness upg = new R9UpgradeVammHarness();
+        // Set oversized caps on ETH_PERP, then run _reconcileCapsAfterReset as shared owner (admin -> upg)
+        vm.startPrank(admin);
+        clearingHouse.setOpenInterestCaps(ETH_PERP, 100e18, 50e18);
+        clearingHouse.transferOwnership(address(upg));
+        vamm.transferOwnership(address(upg));
+        vm.stopPrank();
+        vm.startPrank(address(upg));
+        clearingHouse.acceptOwnership();
+        vamm.acceptOwnership();
+        vm.stopPrank();
+
+        // Active shared owner reconciles caps cleanly
+        upg.reconcileCapsAfterResetPublic(vamm);
+        uint128 m = SafeOiCaps.safeMaxOneSideOI(IVAMM(address(vamm)), 500, 150);
+        (uint128 g1, uint128 n1) = clearingHouse.openInterestCaps(ETH_PERP);
+        assertLe(uint256(g1) + uint256(n1), 2 * uint256(m), "I-4: reconcile tightened caps after reset");
+
+        // During a ClearingHouse handover (activeOwner == address(0)), _reconcileCapsAfterReset skips cleanly without reverting
+        vm.prank(address(upg));
+        clearingHouse.transferOwnership(admin);
+        assertEq(clearingHouse.activeOwner(), address(0));
+        upg.reconcileCapsAfterResetPublic(vamm);
     }
 }
