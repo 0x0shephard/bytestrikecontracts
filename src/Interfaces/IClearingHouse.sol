@@ -19,8 +19,8 @@ interface IClearingHouse {
         // at its last settlement.
         uint256 lastFundingSurplusIndex;
         // Part of fundingDebt that is the position's funding surplus share (protocol income, not owed to any receiver),
-        // in quote value (1e18). Booked to fundingSurplus once the debt is paid;
-        // dropped, with no insurance draw for it, if the debt is written off.
+        // in quote value (1e18). Eligible for booking to fundingSurplus upon payment, subject to _bookPot
+        // capacity and carry rules; dropped, with no insurance draw for it, if the debt is written off.
         uint256 fundingDebtSurplus;
         // Market holding fee index (HoldingFee.cumulativeX18) at the position's last settlement.
         uint256 lastHoldingFeeIndexX18;
@@ -33,11 +33,11 @@ interface IClearingHouse {
         // written; the owed share is held in token units only (ClearingHouse.liquidationPenaltyOwedUnits).
         uint256 deprecatedLiquidationPenaltyOwed;
         // Absolute size (base, 1e18) the position had at its first liquidation since its owner last
-        // traded it, 0 if none. Each liquidation's penalty is capped at penaltyCap * filled /
-        // liquidationSizeRef, with the penaltyCap in force at that call, so while the cap is unchanged
-        // all the liquidations between two trades of the owner pay at most penaltyCap together, however
-        // they are split and whether or not the position recovered in between. setRiskParams does not
-        // re-base what earlier calls paid, so after a cap change the total can exceed the new cap.
+        // traded it, 0 if none. When penaltyCap > 0 (0 disables the absolute cap), each liquidation's
+        // penalty is additionally capped by the incremental cumulative-floor difference
+        // floor(penaltyCap * (ref - after) / ref) - floor(penaltyCap * (ref - before) / ref), so while
+        // unchanged all liquidations between two owner trades pay at most penaltyCap together however
+        // split. setRiskParams does not re-base prior calls, so a cap change can exceed the new cap.
         // Reset by the owner's next trade.
         uint256 liquidationSizeRef;
         // What the position's funding debits, rounded up to whole quote-token units, took beyond the
