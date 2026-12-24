@@ -573,9 +573,12 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
             // collateral. A trade that only shrinks the position on the same side, with a realized
             // loss its closed slice's margin covers, adds no exposure and leaves the remaining size's
             // margin untouched, so only the maintenance check applies. A reduction whose loss exceeds
-            // the slice's margin takes the excess from the remaining size and is checked in full.
+            // the slice's margin takes the excess from the remaining size and is checked in full. The
+            // fixed rounding charge on the realized PnL (2 * ceil(closed / 1e18) + 1 value-wei, above)
+            // is not counted against the slice: it would exceed the margin of a slice of a few wei
+            // and hold a tiny close of a position below its initial margin to the full check.
             bool onlyReduces = s0 != 0 && (s0 > 0) == (s1 > 0) && absS1 < absS0
-                && (realized >= 0 || lossMargin <= sliceMargin);
+                && (realized >= 0 || lossMargin <= sliceMargin + 2 * ((absS0 - absS1 + 1e18 - 1) / 1e18) + 1);
             int256 shortfall = int256(requiredMargin) - int256(marginValue)
                 - (unrealizedPnL < 0 ? unrealizedPnL : int256(0)) + int256(position.fundingDebt);
             if (shortfall > 0 && !onlyReduces) revert IMRBreach();

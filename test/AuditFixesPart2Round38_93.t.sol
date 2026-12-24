@@ -82,4 +82,18 @@ contract Round38Finding93Test is BaseTest {
         // The short's entry is its own swap's average (about 0.49505), not diluted by the closing leg.
         assertApproxEqRel(entry, 0.49505e18, 0.0001e18);
     }
+
+    /// A close of a few wei of a long whose equity is below its initial margin (here only from its own
+    /// open's price impact at the index) is not held to the initial margin check by the fixed
+    /// rounding charge on its realized PnL, which exceeds the slice's margin of 0 wei.
+    function test_TinyPartialCloseBelowInitialMarginPasses() public {
+        vm.startPrank(alice);
+        clearingHouse.openPosition(CHEAP, true, 10e18, 0, block.timestamp);
+        vm.roll(block.number + 1);
+        clearingHouse.closePosition(CHEAP, 3, 0, block.timestamp);
+        assertEq(clearingHouse.getPosition(alice, CHEAP).size, 10e18 - 3);
+        clearingHouse.closePosition(CHEAP, 1e18, 0, block.timestamp);
+        vm.stopPrank();
+        assertEq(clearingHouse.getPosition(alice, CHEAP).size, 9e18 - 3);
+    }
 }
