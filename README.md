@@ -108,8 +108,9 @@ struct MarketRiskParams {
   transfer is pending; the allowlist manager's is not): `setAllowedTraders`
 - Whitelisted liquidators (`whitelistedLiquidators`, set by the owner): Can call `liquidate`
 - Anyone: Can deposit, trade, withdraw. While the allowlist is enforced (`allowlistEnforced`),
-  opening a position needs an allowlisted wallet, and `deposit` refuses a wallet that is neither
-  allowlisted nor holding an open position (so a holder removed from the allowlist can still top up)
+  opening a position needs an allowlisted wallet, and `deposit` refuses a wallet that is not
+  allowlisted unless the token is the quote token of a market it holds an open position in (so a
+  holder removed from the allowlist can still top up, but cannot deposit any other token)
 
 ---
 

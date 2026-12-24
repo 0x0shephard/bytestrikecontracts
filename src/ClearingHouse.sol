@@ -347,11 +347,15 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
     /// @notice Deposits collateral into the vault for the caller.
     /// @param token The address of the ERC20 token to deposit.
     /// @param amount The amount of the token to deposit.
-    /// @dev While the allowlist is enforced, an unlisted wallet can deposit only if it has an open
-    ///      position, so a holder removed from the allowlist can still top up its margin.
+    /// @dev While the allowlist is enforced, an unlisted wallet can deposit only the quote token of a
+    ///      market it holds an open position in, so a holder removed from the allowlist can still top
+    ///      up its margin but cannot deposit any other token.
     function deposit(address token, uint256 amount) external override nonReentrant {
-        if (allowlistEnforced && !allowedTraders[msg.sender] && _userActiveMarkets[msg.sender].length == 0) {
-            revert TraderNotAllowed();
+        if (allowlistEnforced && !allowedTraders[msg.sender]) {
+            bytes32[] memory markets = _userActiveMarkets[msg.sender];
+            uint256 i;
+            while (i < markets.length && IMarketRegistry(marketRegistry).getMarket(markets[i]).quoteToken != token) i++;
+            if (i == markets.length) revert TraderNotAllowed();
         }
         if (!(amount > 0)) revert AmountZero();
         ICollateralVault(vault).deposit(token, amount, msg.sender);
