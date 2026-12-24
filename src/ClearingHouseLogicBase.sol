@@ -1093,13 +1093,30 @@ abstract contract ClearingHouseLogicBase {
     }
 
     /// @dev Drops the position's owed penalty share units when they were booked before a wipe-out of
-    ///      the quote token's book (CollateralVault.lossEpoch moved since): the balance they were
-    ///      held in is gone, and they may not claim the balance of the new epoch.
+    ///      the quote token's book: the balance they were held in is gone, and they may not claim the
+    ///      balance of the new epoch. An epoch the vault started without a wipe-out (a socialization
+    ///      that took the index below MIN_INDEX, whose balances carry over) is an ordinary loss cut,
+    ///      which leaves owed units as they are, as a cut within an epoch does: the units are kept and
+    ///      stamped with the current epoch (_owedLive).
     function _voidStaleOwed(address account, bytes32 marketId) internal {
-        if (
-            liquidationPenaltyOwedUnits[account][marketId] != 0
-                && liquidationPenaltyOwedEpoch[account][marketId] != ICollateralVault(vault).lossEpoch(_quoteOfCaching(marketId))
-        ) liquidationPenaltyOwedUnits[account][marketId] = 0;
+        if (liquidationPenaltyOwedUnits[account][marketId] == 0) return;
+        address quote = _quoteOfCaching(marketId);
+        uint256 current = ICollateralVault(vault).lossEpoch(quote);
+        if (liquidationPenaltyOwedEpoch[account][marketId] == current) return;
+        if (_owedLive(account, marketId, quote) == 0) liquidationPenaltyOwedUnits[account][marketId] = 0;
+        else liquidationPenaltyOwedEpoch[account][marketId] = current;
+    }
+
+    /// @dev The position's owed penalty share units as _voidStaleOwed leaves them: 0 if an epoch of
+    ///      the quote token that started at or after their booking ended in a wipe-out
+    ///      (CollateralVault.epochCarry 0), else the units booked.
+    function _owedLive(address account, bytes32 marketId, address quote) internal view returns (uint256 owed) {
+        owed = liquidationPenaltyOwedUnits[account][marketId];
+        if (owed == 0) return 0;
+        uint256 current = ICollateralVault(vault).lossEpoch(quote);
+        for (uint256 e = liquidationPenaltyOwedEpoch[account][marketId]; e < current; e++) {
+            if (ICollateralVault(vault).epochCarry(quote, e) == 0) return 0;
+        }
     }
 
     /// @dev The quote token's loss index and, below RAY, `router`'s vault shares, read before a

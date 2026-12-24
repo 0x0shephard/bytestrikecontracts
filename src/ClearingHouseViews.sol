@@ -225,7 +225,9 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
         r.sh = ICollateralVault(vault).sharesOf(account, r.quote);
         // Owed penalty share units are kept out of every debit, as in ClearingHouseLogicBase._chargeFunding
         // (_unowedBacking): they are not free collateral that can pay funding.
-        r.owed = _owedUnits(account, r.quote, marketId);
+        // As the settlement leaves them: units booked before a wipe-out are void (_voidStaleOwed).
+        // The other positions' units are added below.
+        r.owed = _owedLive(account, marketId, r.quote);
         // Debt each market carries after the first pass: its unpaid funding plus its unpaid holding fee.
         uint256[] memory debt = new uint256[](n);
         // The claim each market's position is left with after the first pass.
@@ -239,6 +241,7 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
         for (uint256 i = 0; i < n; i++) {
             IMarketRegistry.Market memory mk = IMarketRegistry(marketRegistry).getMarket(markets[i]);
             mks[i] = mk;
+            if (mk.quoteToken == r.quote && markets[i] != marketId) r.owed += _owedLive(account, markets[i], r.quote);
             // A market whose index cannot be read is skipped by the settlement (finding 61): its margin
             // stays in the reserved total, and neither its debt is paid nor its credit applied.
             if (mk.quoteToken != r.quote || !_indexReadable(mk.oracle)) continue;
