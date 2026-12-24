@@ -415,7 +415,12 @@ contract InvariantHandler is Test {
                     : (lOI + uint256(maxNet) > sOI ? lOI + uint256(maxNet) - sOI : 0);
                 uint256 room = netRoom;
                 if (maxGross != 0) {
-                    uint256 maxSide = (uint256(maxGross) + uint256(maxNet)) / 2;
+                    uint256 mark = vamms[m].getMarkPrice();
+                    uint256 idx = adapters[m].getPrice();
+                    bool toward = isLong ? mark < idx : mark > idx;
+                    uint256 maxSide = toward
+                        ? (uint256(maxGross) + uint256(maxNet)) / 2
+                        : (uint256(maxGross) / 2 > uint256(maxNet) ? uint256(maxGross) / 2 : uint256(maxNet));
                     uint256 sideRoom = opp
                         + (isLong ? (maxSide > lOI ? maxSide - lOI : 0) : (maxSide > sOI ? maxSide - sOI : 0));
                     if (sideRoom < room) room = sideRoom;
@@ -1862,6 +1867,22 @@ contract InvariantHandler is Test {
             }
             for (uint256 i = 0; i < actors.length; i++) {
                 if (ch.fundingClaims(actors[i], ids[m]) > s0.claim[m][i]) nClaimCreated++;
+            }
+            // I-9: unconditional per-side OI bound & CH/vAMM OI parity after every action on capped markets
+            // (all capped invariant markets start at zero OI and never lower caps).
+            if (capped) {
+                uint256 chL = ch.totalLongOI(ids[m]);
+                uint256 chS = ch.totalShortOI(ids[m]);
+                if (chL != vamms[m].totalLongOI() || chS != vamms[m].totalShortOI()) {
+                    _fail(string.concat("H1-PARITY: CH/vAMM OI mismatch on market ", vm.toString(m)));
+                }
+                (uint128 maxGross, uint128 maxNet) = ch.openInterestCaps(ids[m]);
+                if (maxGross != 0 && maxNet != 0) {
+                    uint256 larger = chL > chS ? chL : chS;
+                    if (2 * larger > uint256(maxGross) + uint256(maxNet)) {
+                        _fail(string.concat("H1-CAP: per-side OI exceeded (G+C)/2 on market ", vm.toString(m)));
+                    }
+                }
             }
         }
     }

@@ -61,7 +61,7 @@ contract R9_M1_CrossBookSweepAndShortMarginTest is Issue1LedgerBase {
         fundAndDeposit(honest, 100_000e18);
     }
 
-    function test_R9_M1_OneBlockGrossCapRatchetBlocked_AndFinding50Preserved() public {
+    function test_R9_M1_OneBlockGrossCapRatchetBlocked_AndBoundedArbPreserved() public {
         vm.startPrank(admin);
         (uint128 maxGross, uint128 maxNet) =
             SafeOiCaps.configureSafeOiCaps(clearingHouse, ETH_PERP, IVAMM(address(vamm)), 1_000, 200);
@@ -244,6 +244,9 @@ contract R9_M1_CrossBookSweepAndShortMarginTest is Issue1LedgerBase {
                     clearingHouse.openPosition(
                         ETH_PERP, isLong, preAttack, isLong ? type(uint256).max : 0, vm.getBlockTimestamp()
                     );
+                    // R10 M-1: growing the larger side above max(G/2, C) requires moving toward index,
+                    // so place the index beyond the post-leg-3 mark before opening incumbent's extra leg.
+                    setOraclePrice(!isLong ? 2_080e18 : 1_920e18);
                     vm.prank(incumbent);
                     clearingHouse.openPosition(
                         ETH_PERP, !isLong, preAttack, !isLong ? type(uint256).max : 0, vm.getBlockTimestamp()
