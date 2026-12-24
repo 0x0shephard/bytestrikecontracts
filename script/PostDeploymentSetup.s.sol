@@ -142,6 +142,9 @@ contract PostDeploymentSetup is Script, DeployConfig {
             if (addedMarket) {
                 console.log("ETH-PERP added");
             } else {
+                // Note: "verified existing" is also logged when ETH-PERP was already listed without
+                // risk parameters and `_setupMarket` just configured its risk params/caps; for an
+                // existing market, oracle, feeRouter, and insuranceFund are not re-compared against env inputs.
                 console.log("ETH-PERP verified existing");
             }
         } else {
@@ -161,6 +164,8 @@ contract PostDeploymentSetup is Script, DeployConfig {
                 if (addedMarket) {
                     console.log("ETH-PERP added");
                 } else {
+                    // See note above: also covers a pre-listed market whose risk params/caps were just
+                    // initialized, without re-checking oracle/feeRouter/insuranceFund against env inputs.
                     console.log("ETH-PERP verified existing");
                 }
             }

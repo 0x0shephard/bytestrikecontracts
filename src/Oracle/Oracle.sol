@@ -380,8 +380,11 @@ contract Oracle is HandoverOwnable {
     }
 
     /// @dev The feed's live aggregator answer bounds, when it exposes them (as _getLatestPrice reads them).
-    ///      `broken` tells that the feed names an aggregator whose bounds cannot be read, which makes
-    ///      getPrice revert.
+    ///      `broken` tells that the feed names an aggregator whose bounds cannot be read by
+    ///      `_readAggBounds` / `_readAggBoundWord` in history accounting. Note that `broken` does not
+    ///      always make `getPrice` revert: e.g., an aggregator returning >32 bytes for `minAnswer` /
+    ///      `maxAnswer` is rejected by `_readAggBoundWord` as `broken` in history, while `getPrice`
+    ///      accepts it via Solidity ABI decoding (`I-5`).
     function _answerBounds(AggregatorV3Interface priceFeed)
         internal
         view
@@ -400,8 +403,11 @@ contract Oracle is HandoverOwnable {
     ///      aggregator, failed bounds call where `_requireGas` passes, non-32-byte return, or
     ///      non-`int192` value) marks that phase broken (0 credit) rather than applying the live
     ///      aggregator's bounds; failed calls that leave less than half the pre-call gas revert
-    ///      with `Oracle_ProbeOutOfGas()` via `_requireGas`. Proxies that do not implement
-    ///      `phaseAggregators` fall back to `_answerBounds(priceFeed)`.
+    ///      with `Oracle_ProbeOutOfGas()` via `_requireGas`. Two nuances: (a) if the backward walk
+    ///      reaches a broken phase immediately preceding the current phase, traversal stops there so
+    ///      earlier healthy phases also receive 0 credit (whereas after a skipped phase number
+    ///      traversal continues); and (b) fallback to `_answerBounds(priceFeed)` happens only when the
+    ///      `phaseAggregators(phase)` call reverts (not if it returns empty/malformed data, `I-4`).
     function _answerBoundsForPhase(AggregatorV3Interface priceFeed, uint16 phase)
         internal
         view
@@ -607,9 +613,12 @@ contract Oracle is HandoverOwnable {
      *        the grace period.
      *      Rounds are walked back in a single descending pass under a shared read budget (at most
      *      RESUME_LOOKBACK_ROUNDS price and uptime reads); time the walk does not reach within that
-     *      limit counts as unreadable. If a feed has no earlier phase, time before its oldest round
-     *      counts as readable when that oldest round is readable (`W_ALLOW_TAIL | W_NO_EARLIER |
-     *      W_LAST_READABLE`). Across Chainlink phase upgrades (`phase == prev + 1`), the
+     *      limit counts as unreadable. If this `Oracle` contract has no earlier phase recorded and
+     *      reachable within its bounds/budget, time before the oldest round it could read counts as
+     *      readable when that oldest round is readable (`W_ALLOW_TAIL | W_NO_EARLIER |
+     *      W_LAST_READABLE`) — "no earlier phase" and "oldest round" refer to what this contract has
+     *      recorded and could read within its bounds/budget, not necessarily the full upstream
+     *      Chainlink feed history. Across Chainlink phase upgrades (`phase == prev + 1`), the
      *      pre-acknowledgement ambiguity window `(feedPhaseObservedAt[prev], solo]` credits only
      *      seconds readable on both phases (`w ∩ o`, with `w` vouching for pre-round-1 seconds only
      *      when round 1 itself was read); skipped intermediate phases (`phase > prev + 1`) credit 0

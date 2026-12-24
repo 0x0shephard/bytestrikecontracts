@@ -204,7 +204,9 @@ contract DeploySepoliaH100 is Script {
         d.vault = new CollateralVault();
         d.vault.setOracle(address(d.oracle));
 
-        // ClearingHouse logic + impl + UUPS proxy. Slots 0-10 of logic mirror impl.
+        // ClearingHouse logic + impl + UUPS proxy. Shared ClearingHouse storage layout extends through
+        // slot 35 (37 state variables / 52 struct members, verified by `script/check-storage-layout.sh`),
+        // and the entire layout must match across ClearingHouse and all delegatecall modules.
         d.chLogic = new ClearingHouseLogic();
         d.chFunding = new ClearingHouseFunding();
         d.chImpl  = new ClearingHouse(address(d.chLogic), address(d.chFunding));

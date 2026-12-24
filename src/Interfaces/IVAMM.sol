@@ -95,7 +95,7 @@ interface IVAMM {
     function minReserveQuote() external view returns (uint256);
 
     // ========= Admin / Keepers =========
-    /// @notice Set total virtual liquidity (used if LP shares are handled externally via cuERC20).
+    /// @notice Set the stored virtual liquidity metadata value (does not change vAMM reserve depth).
     function setLiquidity(uint128 newLiquidity) external;
 
     /// @notice Update protocol parameters for fees and funding.

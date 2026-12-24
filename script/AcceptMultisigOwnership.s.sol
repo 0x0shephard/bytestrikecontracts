@@ -98,11 +98,14 @@ interface IAcceptClearingHouse {
 ///   (from the roster, and OLD_ADMIN, OLD_LIQUIDATOR and OLD_LIQUIDATORS by mapping), and registry/vault
 ///   role holders other than the multisigs, and confirm allowlistManager still equals ALLOWLIST_MANAGER;
 ///   the run reverts if any mismatch or extra grant remains. Needs TREASURY_MULTISIG, NEW_LIQUIDATOR and
-///   PAUSE_GUARDIAN_MULTISIG (RISK_PARAM_MULTISIG defaults to MAIN_ADMIN_MULTISIG).
+///   PAUSE_GUARDIAN_MULTISIG (RISK_PARAM_MULTISIG defaults to MAIN_ADMIN_MULTISIG), and when the cutover
+///   includes a CuOracle, ACCEPT_MAIN=true also requires ORACLE_PUBLISHER (otherwise snapshot
+///   verification reports a CuOracle mismatch).
 /// - ACCEPT_ORACLES (default true): accept every CuOracle and index oracle and the collateral Oracle as
 ///   ORACLE_ADMIN_MULTISIG; on every CuOracle, repeat retiring-publisher revocation and checks as defense
 ///   in depth (`requireSnapshotUnchanged` aborts before broadcast on snapshot-covered changes) and
-///   require ORACLE_PUBLISHER to be the only publisher.
+///   require ORACLE_PUBLISHER to be the only publisher (exclusivity is enforced when `publisherCount()`
+///   succeeds).
 ///   When the two multisigs differ, run once per signer with the other flag set to false.
 ///
 /// - CUTOVER_SNAPSHOT (default deployments/cutover-snapshot-<chainid>.json): the snapshot MultisigKeyCutover

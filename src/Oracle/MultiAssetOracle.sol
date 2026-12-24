@@ -47,8 +47,11 @@ contract MultiAssetOracle is HandoverOwnable {
         uint256 price;
         uint64 at;
     }
-    /// @dev Every price of an asset, oldest first. Funding settlement reads the index history from it
-    ///      through the adapters (IOracleHistory).
+    /// @dev Retained price history of an asset, oldest first — retaining only the last price within
+    ///      each timestamp second (same-second updates overwrite the current-second entry), so vAMM's
+    ///      8-entry accrual cap counts distinct timestamp seconds with an update rather than raw update
+    ///      calls. Funding settlement reads the index history from it through the adapters
+    ///      (IOracleHistory).
     mapping(bytes32 => PriceUpdate[]) internal _priceUpdates;
     /// @dev Where the list of an asset's current registration starts: a removed asset's prices are skipped.
     mapping(bytes32 => uint256) internal _priceUpdatesFrom;
@@ -240,7 +243,9 @@ contract MultiAssetOracle is HandoverOwnable {
 
     // --- View Functions ---
 
-    /// @notice How many prices the asset's current registration has been set to.
+    /// @notice How many retained history entries (distinct timestamp seconds with an update; same-second
+    ///         updates overwrite the current-second entry, so vAMM's 8-entry accrual cap counts distinct
+    ///         timestamp seconds rather than raw update calls) the asset's current registration has.
     function priceUpdateCount(bytes32 assetId) external view returns (uint256) {
         return _priceUpdates[assetId].length - _priceUpdatesFrom[assetId];
     }

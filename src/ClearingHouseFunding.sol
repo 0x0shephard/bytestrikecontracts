@@ -483,8 +483,10 @@ contract ClearingHouseFunding is ClearingHouseLogicBase {
         if (!(imrBps > mmrBps)) revert IMRBelowMMR();
         if (!(mmrBps > 0)) revert MMRZero();
         if (imrBps > BPS_DENOMINATOR || mmrBps > BPS_DENOMINATOR / 2) revert InvalidRiskParams();
-        // The liquidation fill bound is index * (1 -/+ (mmr - penalty)): the gap must stay below 100%
-        // for the long-side floor price to be positive (liquidationFill divides by it).
+        // The liquidation fill bound in `_liquidationFill` is index * (1 -/+ (mmr - penalty)): the gap
+        // must stay below 100% for the long-side floor price to be positive (`_maxBandFillBase` divides
+        // by it). The check below is defensive (unreachable under the `mmrBps <= BPS_DENOMINATOR / 2`
+        // bound above).
         if (!(mmrBps < BPS_DENOMINATOR + liquidationPenaltyBps)) revert InvalidLiquidationPriceBand();
         if (minPositionSize > type(uint128).max) revert InvalidRiskParams();
         if (!(minPositionSize <= maxPositionSize || maxPositionSize == 0)) revert MinExceedsMax();

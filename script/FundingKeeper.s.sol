@@ -204,9 +204,9 @@ contract FundingKeeper is Script {
         }
     }
 
-    /// @notice Pre-broadcast trial for `run()` ONLY. Applies verified resume calls inside an outer
-    ///         snapshot before trialing each `settleFunding` in a nested snapshot so each trial sees
-    ///         the exact post-resume state that broadcast will execute.
+    /// @notice Pre-broadcast trial used by `run()`, `check()`, and `checkMarkets()`. Applies verified
+    ///         resume calls inside an outer snapshot before trialing each `settleFunding` in a nested
+    ///         snapshot so each trial sees the exact post-resume state that broadcast will execute.
     function planSettle(address clearingHouse, bytes32[] memory marketIds, address broadcaster)
         public
         returns (SettlePlan memory plan)

@@ -47,8 +47,11 @@ contract UpdatableETHOracle is IOracle, IOracleHistory, IIndexSource, HandoverOw
         uint64 at;
         uint64 readableUntil;
     }
-    /// @dev Every price the oracle was set to, oldest first, so funding settlement can price each
-    ///      stretch since its last accrual at the price that was current in it.
+    /// @dev Retained price history of the oracle, oldest first — retaining only the last price within
+    ///      each timestamp second (same-second updates overwrite the current-second entry), so vAMM's
+    ///      8-entry accrual cap counts distinct timestamp seconds with an update rather than raw update
+    ///      calls, enabling funding settlement to price each stretch since its last accrual at the price
+    ///      that was current in it.
     PriceUpdate[] internal _priceUpdates;
 
     event PriceUpdated(uint256 indexed newPrice, uint256 timestamp);
@@ -158,6 +161,9 @@ contract UpdatableETHOracle is IOracle, IOracleHistory, IIndexSource, HandoverOw
     }
 
     /// @inheritdoc IOracleHistory
+    /// @dev Counts retained history entries (distinct timestamp seconds with an update, since
+    ///      same-second updates overwrite the current-second entry), so vAMM's 8-entry accrual cap
+    ///      counts distinct timestamp seconds rather than raw update calls.
     function priceUpdateCount() external view override returns (uint256) {
         return _priceUpdates.length;
     }

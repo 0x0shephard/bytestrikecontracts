@@ -127,7 +127,10 @@ interface ICollateralVault {
     ///         raw unit more than `budget` because burned shares are rounded up. Used for the protocol's
     ///         own withdrawals, which hold exactly what they send.
     ///         With `user` 0 it sends tokens the vault holds for no account (a market's funding
-    ///         surplus, booked by the clearing house) and debits no balance. Under a supported quote
+    ///         surplus, booked by the clearing house) and debits no balance, capped to vault holdings
+    ///         not accounted to user accounts (`totalBalances` / credited liabilities), so less than
+    ///         `budget` (or 0) is also sent whenever vault tokens are accounted to user accounts, not
+    ///         only when a transfer surcharge does not fit. Under a supported quote
     ///         token (a plain token, or a sender-surcharge token that reports a shortage with
     ///         OpenZeppelin 5's ERC20InsufficientBalance naming the vault) a surcharge never makes it
     ///         revert: it sends less, or nothing (received and debited 0), and the caller keeps the

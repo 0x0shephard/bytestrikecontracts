@@ -72,9 +72,11 @@ interface ICuOracleFreshness {
  *   `_boundsAnchorStep(_latestRevealer[_assetId])` holds; and, while an active non-suspended
  *   non-anchor publisher (`_boundsAnchorStep(pp.publisher)`) published a non-superseded reveal within
  *   HANDOVER_PUBLISHER_PRICE_TTL (1 hour), within half of maxPriceMoveBps of that latest published
- *   publisher price, so against a publisher whose last non-superseded price is at most
- *   HANDOVER_PUBLISHER_PRICE_TTL (1 hour) old the anchor stays within half a band of it and the index
- *   within about one band of it (note: a single publisher cannot maintain this bound if
+ *   publisher price (this half-band rule limits ONLY reveals of `anchorPublisher`; a new ordinary
+ *   publisher price can still be a full band, `maxPriceMoveBps`, away from the anchor), so against a
+ *   publisher whose last non-superseded price is at most HANDOVER_PUBLISHER_PRICE_TTL (1 hour) old
+ *   the anchor stays within half a band of it and the index within about one band of it (note: a
+ *   single publisher cannot maintain this bound if
  *   `minTimeInterval > HANDOVER_PUBLISHER_PRICE_TTL`);
  * - the anchor moves at most once per HANDOVER_ANCHOR_STEP_INTERVAL (its slot is exempt from
  *   minTimeInterval, so that is its only cadence limit besides the commit-reveal delay); a reveal at
@@ -184,7 +186,7 @@ contract CuOracle is HandoverOwnable {
     mapping(address => bool) public allowedRoles;
     mapping(bytes32 => address) public commitOwners; // Who made each asset's pending commit
     mapping(bytes32 => uint256) public ownerAnchorPrices; // Asset's anchor price (last set by active owner or anchor publisher, incl. handover steps)
-    mapping(bytes32 => uint256) public slotTimestamps; // When each asset's pending commit slot was first taken by its maker (may be extended to the end of a handover lockout, `lockoutEnd`, on a suspended publisher's first post-lockout self-renewal)
+    mapping(bytes32 => uint256) public slotTimestamps; // When each asset's pending commit slot was first taken by its maker (also moves when the owner or confirmed anchor publisher commits again in the shared slot outside a handover, and may be extended to the end of a handover lockout, `lockoutEnd`, on a suspended publisher's first post-lockout self-renewal)
     /// @dev One revealed price: when it reached readers (its reveal) and the commit time it is stamped with.
     struct PriceUpdate {
         uint256 price;
@@ -725,7 +727,11 @@ contract CuOracle is HandoverOwnable {
             commitExp = commitExpiresAt[_assetId];
             // Only the commitment's maker or an anchor setter can reveal it, so a publisher that learns
             // another party's nonce (for example the owner's, from a pending multisig proposal) cannot
-            // consume it. In a handover window no one but the maker can.
+            // consume it. In a handover window no one but the maker can. Note: the commit deadline does
+            // NOT stop an ordinary publisher from re-committing an expired or replaced commitment hash as
+            // fresh (because the hash binds only `(price, nonce)` without maker, asset, or time), so
+            // outside a handover an unexecuted signed owner/anchor reveal can still be executed against a
+            // re-committed hash (`L-2`); operators must invalidate stale signed reveals.
             if (commit != 0 && msg.sender != commitOwners[_assetId] && !senderSetsAnchor) revert NotCommitOwner();
             if (publisherSuspended(msg.sender, _assetId)) revert PublisherIsSuspended();
         }
@@ -1208,11 +1214,13 @@ contract CuOracle is HandoverOwnable {
      *   Superseded publisher reveals do not refresh `_lastPublisherPrices`, so a publisher whose reveals are
      *   continuously superseded stops imposing the half-band constraint after HANDOVER_PUBLISHER_PRICE_TTL;
      *   `_referencePrices` and `_latestRevealer` continue imposing the full-band constraint while their
-     *   writers satisfy `_boundsAnchorStep`. A publisher reveals within
-     *   the anchor band, so the anchor publisher can follow the publishers' price in full maxPriceMoveBps
-     *   steps (one per publisher reveal); against a publisher publishing the real price R it cannot drift
-     *   away: with b = maxPriceMoveBps the anchor stays within b / 2 of R, which the publisher can reveal
-     *   again ((1 - b/2)(1 + b) >= 1), keeping the index within one band of R. Without the half-band rule
+     *   writers satisfy `_boundsAnchorStep`. The half-band rule limits ONLY reveals of `anchorPublisher`;
+     *   a new ordinary publisher price can be a full band (`maxPriceMoveBps`) away from the anchor. A
+     *   publisher reveals within the anchor band, so the anchor publisher can follow the publishers'
+     *   price in full maxPriceMoveBps steps (one per publisher reveal); against a publisher publishing
+     *   the real price R it cannot drift away: with b = maxPriceMoveBps the anchor stays within b / 2 of
+     *   R, which the publisher can reveal again ((1 - b/2)(1 + b) >= 1), keeping the index within one
+     *   band of R. Without the half-band rule
      *   each step could compound a (1 - b)(1 + b) = 1 - b^2 drift, and steps between two reveals would compound fully;
      * - at most once per HANDOVER_ANCHOR_STEP_INTERVAL. A reveal at exactly the current anchor (a refresh)
      *   does not move it, so it is not a step: it is exempt from the interval and does not restart it (only

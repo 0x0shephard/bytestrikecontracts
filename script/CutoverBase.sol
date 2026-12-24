@@ -542,8 +542,10 @@ abstract contract CutoverBase is Script {
     ///         the market to.
     /// @dev The index's adapter chain is walked from `index`: every contract in it that answers owner()
     ///      is collected, and a CuOracleAdapter (`cuOracle()`) or MultiAssetOracleAdapter (`oracle()`) is
-    ///      followed to the oracle it reads, whether or not it has an owner, so an owned wrapper does not
-    ///      hide what is behind it. Independently, the publisher is read from the index's
+    ///      followed to the oracle it reads, whether or not it has an owner, so an owned standard adapter
+    ///      does not hide what is behind it (note: a custom wrapper with an owner can still hide an
+    ///      underlying contract if it exposes its source under a non-standard getter). Independently, the
+    ///      publisher is read from the index's
     ///      `indexSource()` (what MarketRegistry binds funding pokes to), the registry must list `vamm`
     ///      under that (publisher, asset), and the publisher's own chain is walked the same way. An
     ///      index whose publisher cannot be resolved, or is not the one the registry binds, stops the
@@ -821,7 +823,9 @@ abstract contract CutoverBase is Script {
     }
 
     /// @dev Verifies that each selected non-zero multisig address holds deployed contract code so an
-    ///      EOA or mistyped address cannot silently receive multisig admin authority.
+    ///      empty EOA or mistyped address on the wrong chain cannot silently receive multisig admin
+    ///      authority. Note that `code.length > 0` still passes for an EIP-7702 delegated EOA or a
+    ///      non-Safe contract (`I-9`); operators must verify Safe owners and threshold out-of-band.
     function _requireMultisigCode(
         Config memory c,
         bool checkMain,
@@ -1232,19 +1236,22 @@ abstract contract CutoverBase is Script {
     ///      roster, and per market the risk parameters, open interest caps, holding fee rate and
     ///      liquidation price band. vAMMs: bindings, fee and funding parameters, minimum reserves,
     ///      liquidity and the time of the last owner reserve reset (resetReserves; the reserves
-    ///      themselves move with every trade). Registry: ClearingHouse and every market's config
-    ///      (pause excluded). Routers: bindings, treasury admin and splits. Funds: bindings, payout
-    ///      grantees, and which of the routers and of the accounts the scripts name (knownAccounts)
-    ///      may push fees. CuOracles: parameters, registry, publisher count, whether ORACLE_PUBLISHER
-    ///      is a publisher (the cutover leaves it the only one, so with a count of one this pins the
-    ///      publisher set), the anchor publisher and any pending nomination, and whether each asset a market's index or funding
-    ///      oracle reads is supported. Index oracles: registry, publisher and the registration of the same
-    ///      assets. Vault: oracle, ClearingHouse and every collateral config (pause flags excluded).
-    ///      Collateral Oracle: the feed, base unit and stale period of every collateral symbol, and the
-    ///      sequencer uptime feed.
-    ///      Not recorded: the allowlisted trader set (not enumerable; ALLOWLIST_MANAGER keeps managing
-    ///      it in the window, the owner's path is frozen), a router outside those named that a fund
-    ///      accepts, assets no market reads, and every value ordinary activity moves.
+    ///      themselves move with every trade). Registry: ClearingHouse, default admin delay,
+    ///      `PARAM_ADMIN_ROLE` / parameter admins, and every market's config (pause excluded). Routers:
+    ///      bindings, treasury admin and splits. Funds: bindings, payout grantees, and which of the
+    ///      routers and of the accounts the scripts name (knownAccounts) may push fees. CuOracles:
+    ///      parameters, registry, publisher count, whether ORACLE_PUBLISHER is a publisher (the cutover
+    ///      leaves it the only one, so with a count of one this pins the publisher set), the anchor
+    ///      publisher and any pending nomination, and whether each asset a market's index or funding
+    ///      oracle reads is supported. Index oracles: registry, publisher, `maxAge`s (when exposed), and
+    ///      the registration of the same assets. Vault: default admin delay, oracle, ClearingHouse and
+    ///      every collateral config (pause flags excluded). Collateral Oracle: the
+    ///      `transferCollateralOracle` flag (and target when enabled), the feed, base unit and stale
+    ///      period of every collateral symbol, and the sequencer uptime feed.
+    ///      Not recorded: non-enumerated / other role holders (e.g., `PAUSE_GUARDIAN_ROLE` and other
+    ///      non-snapshotted roles), the allowlisted trader set (not enumerable; ALLOWLIST_MANAGER keeps
+    ///      managing it in the window, the owner's path is frozen), a router outside those named that a
+    ///      fund accepts, assets no market reads, and every value ordinary activity moves.
     function stateSnapshot(Config memory c, Targets memory t) public view returns (Snapshot memory s) {
         address[] memory tokens = _vaultTokens(c.vault);
         uint256 cap = 22 + 8 * t.marketIds.length + t.routers.length + t.funds.length + t.cuOracles.length

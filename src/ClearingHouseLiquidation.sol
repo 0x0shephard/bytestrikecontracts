@@ -327,8 +327,10 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
     ///      pre-trade risk price with upward rounding; if `penaltyCap > 0` (`0` disables the cap), also
     ///      limits it to the incremental pro-rata cap over `PositionView.liquidationSizeRef` (size at
     ///      first liquidation since last trade), so split/repeated liquidations together pay no more
-    ///      than a single liquidation only while `penaltyCap` remains unchanged (`setRiskParams` does
-    ///      not re-base prior calls).
+    ///      than a single liquidation while `penaltyCap` remains unchanged (`setRiskParams` does not
+    ///      re-base prior calls), except that repeated partial liquidations separated by recoveries can
+    ///      exceed `penaltyCap` by up to 1 raw quote unit per recovery due to per-settlement upward
+    ///      rounding (`I-3`).
     ///      Returns the keeper's and protocol's shares in token units, adding the protocol's to owed
     ///      units while size stays open; during an active quote-token wipe-out, partial liquidations
     ///      waive the new protocol share (`routeUnits = 0`) after computing the keeper share (keeper

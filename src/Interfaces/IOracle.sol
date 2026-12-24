@@ -19,7 +19,9 @@ interface IOracleAvailability {
 ///         history of its own settings, when a price was readable in the past.
 interface IOracleLiveTime {
     /// @notice Seconds of (`from`, `to`] in which getPrice(symbol) could be read. The count may stop
-    ///         once it reaches `cap`.
+    ///         once it reaches `cap`. During an unacknowledged Chainlink phase upgrade, counts only
+    ///         seconds in which BOTH phases were readable — which can be strictly fewer seconds than
+    ///         `getPrice` was readable.
     function priceLiveSeconds(string memory symbol, uint256 from, uint256 to, uint256 cap)
         external
         view

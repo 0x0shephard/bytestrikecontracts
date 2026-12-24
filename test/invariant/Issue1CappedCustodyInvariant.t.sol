@@ -14,8 +14,10 @@ import {Issue1InvariantBase} from "./Issue1Invariants.t.sol";
 /// @notice H-1 / M-1 Capped Custody Invariant Suite (NOGAP + exact sqrt SafeOiCaps on all three markets).
 /// @dev Complements the deterministic M-1 fractional hand-over proof in `test/audit-fixes-minimal/R8_Fixes.t.sol`
 ///      by verifying across stateful fuzz campaigns that:
-///      - SafeOiCaps (`maxNetOI = floor(X0 * (sqrt((10_000 + IMR) / (10_000 + PEN)) - 1))`, `maxGrossOI = 4 * maxNetOI`)
-///        holds on every non-reduction open (checked in InvariantHandler._trade);
+///      - SafeOiCaps (`M = safeMaxOneSideOI = floor(X0 * (r - 1) / (r + 1))` where
+///        `r = sqrt((10_000 + IMR) / (10_000 + PEN))`, requiring `G + C <= 2 * M`, with default
+///        `C = maxNetOI = floor(2 * M / 3)` and `G = maxGrossOI = 2 * C`) enforced via growing-side
+///        `checkOpenInterestCaps` on every non-reduction open (checked in InvariantHandler._trade);
 ///      - Zero shortfall occurs (`NOGAP-1`, under L-4 short-side bounded steps);
 ///      - ALL withdrawable claims across every holder plus funding pots & surplus remain physically backed
 ///        by recognized vault custody (accounting only for exact IMR-to-MMR margin erosion slack and fill dust);
