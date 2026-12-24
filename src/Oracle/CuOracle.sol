@@ -520,13 +520,13 @@ contract CuOracle is HandoverOwnable {
             revert MinTimeIntervalNotMet();
         }
 
-        // A shielded live commit can only be replaced by its maker or an anchor setter, so one publisher
-        // cannot keep blocking another's (or an anchor setter's) reveal. A commit is not live — and can
-        // be replaced by anyone — if it expired past `slotTimestamps + maxCommitAge`, was already
-        // superseded (`commitTimestamps < latestPrices.lastUpdatedAt`, making it dead/unrevealable), or
-        // its maker is no longer authorized (including a currently locked-out suspended publisher). A
-        // re-admitted suspended publisher's live commit is only shielded for `_suspendedCommitHold()`
-        // from `slotTimestamps`, after which another publisher may replace it even before `maxCommitAge`.
+        // A shielded live commit can only be replaced by its maker or an anchor setter, so one publisher cannot
+        // keep blocking another's (or an anchor setter's) reveal. A commit is not live — and is unprotected
+        // against replacement by anyone — if it expired past `slotTimestamps + maxCommitAge`, was superseded
+        // (`commitTimestamps < latestPrices.lastUpdatedAt`: unable to publish a new live price, though an
+        // otherwise eligible in-window cross-slot reveal can still clear the slot and emit `PriceRevealSuperseded`),
+        // or its maker is unauthorized (including locked-out suspended publishers). A re-admitted suspended
+        // publisher's live commit is only shielded for `_suspendedCommitHold()` from `slotTimestamps` (before `maxCommitAge`).
         // In a handover window the only anchor setter (the anchor publisher) uses its own slot, so this
         // slot is the publishers' alone: a commitment the anchor publisher left in it is not live, and
         // no one has anchor-setter precedence over a shielded publisher commit.
@@ -1039,15 +1039,15 @@ contract CuOracle is HandoverOwnable {
      *   revealer (including the anchor publisher itself), so the last-price check is skipped whenever that
      *   writer lacks `allowedRoles` (as an anchor publisher normally does) or is suspended;
      * - while a publisher published (non-superseded) a reveal within HANDOVER_PUBLISHER_PRICE_TTL, within
-     *   half of maxPriceMoveBps of the latest publisher price. Note that superseded publisher reveals do
-     *   not refresh `_lastPublisherPrices`, so a publisher whose reveals are continuously superseded stops
-     *   bounding the anchor after HANDOVER_PUBLISHER_PRICE_TTL. A publisher reveals within the band of the
-     *   anchor, so the anchor publisher can still follow the publishers' price in full steps of
-     *   maxPriceMoveBps (one per publisher reveal); but against a publisher that keeps publishing the real
-     *   price R it cannot drift away: with b = maxPriceMoveBps the anchor stays within b / 2 of R, which
-     *   the publisher can then reveal again ((1 - b/2)(1 + b) >= 1), so the index stays within one band of
-     *   R. Without the half-band rule each step could compound a (1 - b)(1 + b) = 1 - b^2 drift, and steps
-     *   between two publisher reveals would compound fully;
+     *   half of maxPriceMoveBps of the latest publisher price. Superseded publisher reveals do not refresh
+     *   `_lastPublisherPrices`, so a publisher whose reveals are continuously superseded stops imposing the
+     *   half-band constraint after HANDOVER_PUBLISHER_PRICE_TTL; `_referencePrices` continues imposing the
+     *   full-band constraint while its writer remains authorized and unsuspended. A publisher reveals within
+     *   the anchor band, so the anchor publisher can follow the publishers' price in full maxPriceMoveBps
+     *   steps (one per publisher reveal); against a publisher publishing the real price R it cannot drift
+     *   away: with b = maxPriceMoveBps the anchor stays within b / 2 of R, which the publisher can reveal
+     *   again ((1 - b/2)(1 + b) >= 1), keeping the index within one band of R. Without the half-band rule
+     *   each step could compound a (1 - b)(1 + b) = 1 - b^2 drift, and steps between two reveals would compound fully;
      * - at most once per HANDOVER_ANCHOR_STEP_INTERVAL. A reveal at exactly the current anchor (a refresh)
      *   does not move it, so it is not a step: it is exempt from the interval and does not restart it (only
      *   reveals that change the anchor count), so it keeps the index fresh between steps whatever the
@@ -1154,8 +1154,8 @@ contract CuOracle is HandoverOwnable {
 
     /**
      * @dev Rejects a price when there is no reference price and any move above `_bps` of it.
-     * Applied against the asset's last price and against the owner's anchor, however old that is.
-     * @param _previousPrice The reference price (last price or owner anchor), or zero if there is none.
+     * Applied against the asset's last price and against the asset's anchor (`ownerAnchorPrices`), however old that is.
+     * @param _previousPrice The reference price (last price or asset anchor), or zero if there is none.
      * @param _newPrice The price being revealed.
      * @param _bps The largest move, in bps of the reference price.
      */

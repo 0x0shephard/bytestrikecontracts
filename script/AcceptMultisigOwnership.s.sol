@@ -85,17 +85,19 @@ interface IAcceptClearingHouse {
 /// - ORACLE_ANCHOR_PUBLISHER (required, distinct from ORACLE_ADMIN_MULTISIG and ORACLE_PUBLISHER): every
 ///   CuOracle's accepted anchor publisher
 /// - ACCEPT_MAIN (default true): accept ClearingHouse, every fee router, insurance fund and vAMM and the
-///   registry/vault default admin as MAIN_ADMIN_MULTISIG, revoke OLD_ADMIN's registry/vault roles, then
-///   undo whatever OLD_ADMIN could still change between the cutover and now: every router's
-///   treasuryAdmin is set back to TREASURY_MULTISIG, and what it granted to other addresses is revoked:
-///   payout authorizations on every insurance fund (the ClearingHouse keeps its own), whitelisted
-///   liquidators other than NEW_LIQUIDATOR (from the roster, and OLD_ADMIN, OLD_LIQUIDATOR and
-///   OLD_LIQUIDATORS by mapping), an allowlist manager other than ALLOWLIST_MANAGER and registry/vault
-///   role holders other than the multisigs; the run reverts if any remain. Needs TREASURY_MULTISIG,
-///   NEW_LIQUIDATOR and PAUSE_GUARDIAN_MULTISIG (RISK_PARAM_MULTISIG defaults to MAIN_ADMIN_MULTISIG).
+///   registry/vault default admin as MAIN_ADMIN_MULTISIG, revoke OLD_ADMIN's registry/vault roles, and
+///   run post-acceptance defense-in-depth checks/cleanup (`requireSnapshotUnchanged` already aborts
+///   acceptance before broadcast on snapshot-covered changes): ensure every router's treasuryAdmin is
+///   TREASURY_MULTISIG, and revoke any unexpected payout authorizations on every insurance fund (the
+///   ClearingHouse keeps its own), whitelisted liquidators other than NEW_LIQUIDATOR (from the roster,
+///   and OLD_ADMIN, OLD_LIQUIDATOR and OLD_LIQUIDATORS by mapping), allowlist manager other than
+///   ALLOWLIST_MANAGER, and registry/vault role holders other than the multisigs; the run reverts if any
+///   remain. Needs TREASURY_MULTISIG, NEW_LIQUIDATOR and PAUSE_GUARDIAN_MULTISIG (RISK_PARAM_MULTISIG
+///   defaults to MAIN_ADMIN_MULTISIG).
 /// - ACCEPT_ORACLES (default true): accept every CuOracle and index oracle and the collateral Oracle as
-///   ORACLE_ADMIN_MULTISIG; on every CuOracle, revoke the retiring publisher roster again (the old key
-///   could grant publishers until now) and require ORACLE_PUBLISHER to be the only publisher
+///   ORACLE_ADMIN_MULTISIG; on every CuOracle, repeat retiring-publisher revocation and checks as defense
+///   in depth (`requireSnapshotUnchanged` aborts before broadcast on snapshot-covered changes) and
+///   require ORACLE_PUBLISHER to be the only publisher.
 ///   When the two multisigs differ, run once per signer with the other flag set to false.
 ///
 /// - CUTOVER_SNAPSHOT (default deployments/cutover-snapshot-<chainid>.json): the snapshot MultisigKeyCutover
@@ -184,7 +186,7 @@ contract AcceptMultisigOwnership is CutoverBase {
             _requireNonZero(c.treasury, "TREASURY_MULTISIG");
             for (uint256 i = 0; i < t.routers.length; i++) {
                 _acceptIfPending(c, t.routers[i], c.mainAdmin, "FeeRouter");
-                // The old key owned the router until now and could have moved its treasury share
+                // Defense-in-depth treasury check/cleanup (requireSnapshotUnchanged aborts before broadcast on snapshot-covered changes)
                 if (IAcceptRouter(t.routers[i]).treasuryAdmin() != c.treasury) {
                     IAcceptRouter(t.routers[i]).setTreasuryAdmin(c.treasury);
                     console.log("FeeRouter treasuryAdmin reset:", t.routers[i]);
@@ -203,7 +205,7 @@ contract AcceptMultisigOwnership is CutoverBase {
             address[] memory retiring = retiringPublishers(c);
             for (uint256 i = 0; i < t.cuOracles.length; i++) {
                 _acceptIfPending(c, t.cuOracles[i], c.oracleAdmin, "CuOracle");
-                // The old key owned the oracle until now and could have granted publishers
+                // Defense-in-depth publisher cleanup/check (requireSnapshotUnchanged aborts before broadcast on snapshot-covered changes)
                 _revokePublishers(t.cuOracles[i], c.oraclePublisher, retiring);
                 _requirePublishers(t.cuOracles[i], c.oraclePublisher, retiring);
                 address expectedAnchor = anchorPublisherOf(c);

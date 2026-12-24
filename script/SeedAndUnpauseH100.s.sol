@@ -27,11 +27,11 @@ import {ChainGuard} from "./ChainGuard.sol";
 /// @dev MUST be run AT LEAST ONE BLOCK after DeploySepoliaH100 because
 ///      CuOracle::updatePrices requires `block.timestamp >= commitTime + 1s`.
 ///
-/// @dev The market is listed unpaused, so it is open from the price reveal. Step 0 enables the
-///      trader allowlist and adds the two seed wallets to it without clearing any previously
-///      allowlisted addresses (so only the seed wallets and any pre-existing allowlisted traders may
-///      trade during seeding), and each seed trade uses slippage limits 10 bps from the expected fill
-///      (SeedLimits). Set KEEP_ALLOWLIST_ENFORCED=true
+/// @dev The market is listed unpaused after price revelation, so allowlisted traders may open once
+///      risk params are configured. Step 0 enables allowlist enforcement and adds the two seed wallets
+///      without clearing any previously allowlisted addresses (existing position holders also retain
+///      the quote-token deposit exception), and each seed trade uses slippage limits 10 bps around the
+///      fee-adjusted expected fill (SeedLimits). Set KEEP_ALLOWLIST_ENFORCED=true
 ///      to keep the allowlist enforced after seeding (defaults to false, opening public trading).
 ///      If the ClearingHouse already has `allowlistEnforced() == true` before this run, the script
 ///      refuses to run unless `KEEP_ALLOWLIST_ENFORCED=true` (R5-S-1), preventing accidental disabling
@@ -118,7 +118,7 @@ contract SeedAndUnpauseH100 is Script {
         console.log("Seed short: ", seedShort);
         console.log("");
 
-        // ── Step 0: only the seed wallets may deposit or open until both seeds land ──
+        // ── Step 0: enable allowlist enforcement and add seed wallets without clearing existing entries (existing holders retain the quote-token deposit exception) ──
         ChainGuard.requireChain(ChainGuard.SEPOLIA);
         vm.startBroadcast();
         address[] memory seeds = new address[](2);

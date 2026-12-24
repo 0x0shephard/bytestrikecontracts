@@ -7,15 +7,16 @@ import {Calculations} from "../src/Libraries/Calculations.sol";
 import {Vm} from "forge-std/Vm.sol";
 
 /// @title SeedLimits
-/// @notice Slippage limits for a market's seed trades, a few bps from the fill expected at the vAMM's
-///         reserves when the script runs, with the market's trade fee included: ClearingHouse applies a
-///         trade's limit to the quote plus the fee (buying base) or the quote less the fee (selling base).
-/// @dev A new market is open to everyone as soon as its index price is revealed, and the seed wallets
-///      trade in separate transactions after it. A limit far from the expected fill lets anyone who
-///      trades ahead of a seed trade make it fill at that limit and take the difference. With these
-///      limits a trade ahead of the seed moves the fill past the limit and the seed trade reverts
-///      instead. Read the limit right before each seed trade (after the previous one), since every
-///      trade moves the reserves.
+/// @notice Slippage limits for a market's seed trades, 10 bps (`SEED_SLIPPAGE_BPS`) around the
+///         fee-adjusted fill expected at the vAMM's reserves when the script runs: ClearingHouse applies
+///         a trade's limit to the quote plus the fee (buying base) or the quote less the fee (selling base).
+/// @dev A new market is listed unpaused after price revelation and is open to allowlisted traders once
+///      risk params are configured (or to everyone when the allowlist is not enforced; existing holders
+///      retain the quote-token deposit exception), while the seed wallets trade in separate transactions.
+///      A limit far from the fee-adjusted expected fill lets anyone who trades ahead of a seed trade
+///      make it fill at that limit and take the difference. With these 10 bps limits a trade ahead of
+///      the seed moves the fill past the limit and the seed trade reverts instead. Read the limit right
+///      before each seed trade (after the previous one), since every trade moves the reserves.
 library SeedLimits {
     /// @notice Room left between the expected fill and the limit (0.1%).
     uint256 internal constant SEED_SLIPPAGE_BPS = 10;

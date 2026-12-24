@@ -461,12 +461,12 @@ contract vAMM is Initializable, UUPSUpgradeable, HandoverOwnableUpgradeable, IVA
 		return _cumulativeShortReceivePerUnitX18;
 	}
 
-	/// @notice Per long unit, the part of the long pay index owed to the insurance fund (1e18).
+	/// @notice Per long unit, the part of the long pay index not credited to receivers (1e18; see _cumulativeLongSurplusPerUnitX18).
 	function cumulativeLongSurplusPerUnitX18() external view returns (uint256) {
 		return _cumulativeLongSurplusPerUnitX18;
 	}
 
-	/// @notice Per short unit, the part of the short pay index owed to the insurance fund (1e18).
+	/// @notice Per short unit, the part of the short pay index not credited to receivers (1e18; see _cumulativeShortSurplusPerUnitX18).
 	function cumulativeShortSurplusPerUnitX18() external view returns (uint256) {
 		return _cumulativeShortSurplusPerUnitX18;
 	}
@@ -688,9 +688,9 @@ contract vAMM is Initializable, UUPSUpgradeable, HandoverOwnableUpgradeable, IVA
 
 	/// @dev The index oracle's price, 0 when it reverts or returns fewer than 32 bytes.
 	///      Uses a zero-allocation assembly staticcall (selector 0x98d5fdca = getPrice()) capped at 32
-	///      bytes of copied return data so empty/malformed returns never panic pause/setOracle paths
-	///      and oversized return payloads cannot OOG; on call failure, invokes `_probeGas` (reverting
-	///      `"probe out of gas"` if fewer than half the pre-call gas remains).
+	///      bytes of copied return data so empty/malformed returns do not cause ABI-decoding failures
+	///      in _indexPrice() and oversized return payloads cannot OOG; on call failure, invokes
+	///      `_probeGas` (reverting `"probe out of gas"` if fewer than half the pre-call gas remains).
 	function _indexPrice() internal view returns (uint256 price) {
 		address target = oracle;
 		uint256 g = gasleft();

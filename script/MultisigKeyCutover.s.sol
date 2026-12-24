@@ -216,13 +216,13 @@ interface IClearingHouseAdmin is IOwnableDirect {
 /// markets and MAIN_ADMIN_MULTISIG (vault admin, market admin) can pause collateral and unpause markets
 /// throughout, and the multisigs can accept at any time (the registry/vault default admin after its
 /// 1-day delay), which ends the freeze.
-/// The run records a snapshot of every owner/admin-settable value of the handed-over contracts
-/// (CutoverBase.stateSnapshot: proxy implementations and code hashes, ClearingHouse modules and market
-/// risk settings, vAMM parameters, registry market configs, router splits, fund grants, oracle
-/// publishers and parameters, vault collateral configs, collateral feeds and stale periods) and writes
-/// it to CUTOVER_SNAPSHOT (default deployments/cutover-snapshot-<chainid>.json). AcceptMultisigOwnership
-/// and VerifyProtocolKeyState require it and fail on any difference. The snapshot only proves nothing
-/// changed after the cutover. S-18: the EXPECT_* build pins ONLY cover the ClearingHouse UUPS
+/// The run records a snapshot of the configuration enumerated by CutoverBase.stateSnapshot, excluding
+/// pause flags and other explicitly omitted state (proxy implementations and code hashes, ClearingHouse
+/// modules and market risk settings, vAMM parameters, registry market configs, router splits, fund
+/// grants, oracle publishers and parameters, vault collateral configs, collateral feeds and stale
+/// periods), and writes it to CUTOVER_SNAPSHOT (default deployments/cutover-snapshot-<chainid>.json).
+/// AcceptMultisigOwnership and VerifyProtocolKeyState require it and fail on any difference. The
+/// snapshot only proves nothing changed after the cutover. S-18: the EXPECT_* build pins ONLY cover the ClearingHouse UUPS
 /// implementation, every listed market's vAMM UUPS implementation, and the four ClearingHouse
 /// delegatecall modules (logic, funding, liquidation, views); they do NOT cover ERC1967Proxy shells or
 /// non-proxy contracts (MarketRegistry, CollateralVault, FeeRouter, InsuranceFund, CuOracle, index

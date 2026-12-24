@@ -322,19 +322,19 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
     }
 
     /// @notice Makes a liquidation penalty of `penalty` (1e18 quote value) collectable from the account.
-    /// @dev Step of liquidate, after the trade. The penalty is charged on
-    ///      the filled size at the pre-trade risk price, and capped at penaltyCap times the filled
-    ///      share of the size the position had at its first liquidation since its owner last traded
-    ///      it (PositionView.liquidationSizeRef), so liquidations split over several calls, or
-    ///      repeated after an unobserved recovery, pay no more than one done at once. Returns the
-    ///      keeper's and the protocol's shares in token units, adding the protocol's to the position's
-    ///      owed units while size stays open. Free collateral (which holds the closed slice's released
-    ///      margin) pays first, except the penalty share units the account already owes, which stay
-    ///      in the balance until paid. What it cannot cover is drawn from surplus
-    ///      margin on the account's other positions, and the rest is cut from the margin of the
-    ///      liquidated position's remaining size only as far as the remainder keeps its
-    ///      pre-liquidation margin ratio (`_releasePartialPenaltyMargin`); any uncollectable keeper
-    ///      share is forgiven.
+    /// @dev Step of liquidate, after the trade. The penalty is charged on the filled size at the
+    ///      pre-trade risk price, capped at penaltyCap times the filled share of the size at its first
+    ///      liquidation since its owner last traded it (PositionView.liquidationSizeRef), so split or
+    ///      repeated liquidations after an unobserved recovery pay no more than one done at once.
+    ///      Returns the keeper's and protocol's shares in token units, adding the protocol's to owed
+    ///      units while size stays open; during an active quote-token wipe-out, partial liquidations
+    ///      waive the new protocol share (`routeUnits = 0`) after computing the keeper share (keeper
+    ///      remains subject to collection limits). Free collateral (including the closed slice's
+    ///      released margin) pays first, except penalty share units already owed, which stay in the
+    ///      balance until paid. What it cannot cover is drawn from surplus margin on the account's
+    ///      other positions, and the rest is cut from the remaining position's margin only as far as
+    ///      the remainder keeps its pre-liquidation margin ratio (`_releasePartialPenaltyMargin`);
+    ///      any uncollectable keeper share is forgiven.
     function _chargeLiquidationPenalty(
         address account,
         bytes32 marketId,
