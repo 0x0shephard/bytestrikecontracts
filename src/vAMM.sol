@@ -948,12 +948,13 @@ contract vAMM is Initializable, UUPSUpgradeable, HandoverOwnableUpgradeable, IVA
 	/// @dev Accrues the funding of the live seconds of (lastFundingTimestamp, `to`] (_fundingSegments)
 	///      and moves the clock to now. Uses two separate indices scaled by OI ratio; a receiver earns
 	///      at most the paying rate per unit, so total paid == total received + surplus. `price` is the
-	///      index read now (0 when getPrice() does not answer).
-	function _accrueTo(uint256 to, uint256 price) internal {
-		if (swapsPaused) return;
+	///      index read now (0 when getPrice() does not answer). Returns the signed funding delta booked:
+	///      what longs paid per unit (positive) less what shorts paid.
+	function _accrueTo(uint256 to, uint256 price) internal returns (int256 fundingDelta) {
+		if (swapsPaused) return 0;
 		uint64 nowTs = uint64(block.timestamp);
 		uint256 last = lastFundingTimestamp;
-		if (nowTs <= last) return;
+		if (nowTs <= last) return 0;
 		if (to > last) {
 			IndexSegment[] memory segs = _fundingSegments(to, price > 0);
 			(FundingDeltas memory d, uint256 live, uint192 runKey, uint64 runSeconds) = _fundingDeltas(segs);
@@ -977,6 +978,7 @@ contract vAMM is Initializable, UUPSUpgradeable, HandoverOwnableUpgradeable, IVA
 			_cumulativeShortReceivePerUnitX18 += d.shortReceive;
 			_cumulativeLongSurplusPerUnitX18 += d.longSurplus;
 			_cumulativeShortSurplusPerUnitX18 += d.shortSurplus;
+			fundingDelta = int256(d.longPay) - int256(d.shortPay);
 		}
 		lastFundingTimestamp = nowTs;
 	}
@@ -985,16 +987,11 @@ contract vAMM is Initializable, UUPSUpgradeable, HandoverOwnableUpgradeable, IVA
 	function _pokeFundingInternal() internal {
 		if (swapsPaused) return;
 
-		// Snapshot long pay before accrual to compute the delta for the event
-		uint256 longPayBefore = _cumulativeLongPayPerUnitX18;
-
 		// Read the index first: funding accrues only while the index oracle is live.
 		uint256 price = _indexPrice();
-		_accrueTo(block.timestamp, price);
+		// The signed funding delta for the event: what longs paid (positive) less what shorts paid
+		int256 fundingRateDelta = _accrueTo(block.timestamp, price);
 		if (price > 0) _cachedIndexPriceX18 = price;
-
-		// Derive the signed funding rate delta from the long pay index change
-		int256 fundingRateDelta = int256(_cumulativeLongPayPerUnitX18 - longPayBefore);
 
 		emit FundingPoked(
 			_cumulativeLongPayPerUnitX18,

@@ -360,8 +360,7 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
             if (i == markets.length) revert TraderNotAllowed();
         }
         if (!(amount > 0)) revert AmountZero();
-        ICollateralVault(vault).deposit(token, amount, msg.sender);
-        emit CollateralDeposited(msg.sender, token, amount);
+        emit CollateralDeposited(msg.sender, token, ICollateralVault(vault).deposit(token, amount, msg.sender));
     }
 
     /// @notice Deposits quote tokens and adds them to an open position's margin in one call.
@@ -390,7 +389,8 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
         if (positions[msg.sender][marketId].size == 0) revert NoPosition();
         IMarketRegistry.Market memory m = IMarketRegistry(marketRegistry).getMarket(marketId);
         uint256 balance = ICollateralVault(vault).balanceOf(msg.sender, m.quoteToken);
-        ICollateralVault(vault).depositForMargin(m.quoteToken, amount, msg.sender);
+        // What the vault credited (net of a transfer fee), for the event
+        amount = ICollateralVault(vault).depositForMargin(m.quoteToken, amount, msg.sender);
         // The deposit pays the position's funding debt first, after an underbacked account's margins
         // are scaled to their backing (ClearingHouseLogic.applyMarginDeposit).
         balance = abi.decode(
@@ -773,7 +773,7 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
             msg.sender,
             marketId,
             isLong,
-            size,
+            uint128(uint256(baseDelta >= 0 ? baseDelta : -baseDelta)),
             avgPrice,
             position.margin
         );
@@ -887,7 +887,7 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
         emit PositionClosed(
             msg.sender,
             marketId,
-            size,
+            uint128(uint256(baseDelta >= 0 ? baseDelta : -baseDelta)),
             avgPrice,
             position.realizedPnL - oldRealizedPnL
         );
