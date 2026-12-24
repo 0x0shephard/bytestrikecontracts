@@ -548,10 +548,12 @@ contract vAMM is Initializable, UUPSUpgradeable, HandoverOwnableUpgradeable, IVA
 		return _cumulativeShortSurplusPerUnitX18 + d.shortSurplus;
 	}
 
-	/// @notice The last index price known: the latest non-zero price the index oracle's history lists
-	///         (IOracleHistory), else the price cached for funding accrual. The cache can lag the
-	///         history (a publish caches the price it replaces, and a paused market caches nothing),
-	///         so the history is read first (finding 59).
+	/// @notice The last index price known: the price of the latest update the index oracle's history
+	///         lists (IOracleHistory), or the price cached for funding accrual when the history lists
+	///         none, cannot be read, or lists a zero price last (the listed publishers refuse a zero
+	///         price). Only the latest update is read. The cache can lag the history (a publish caches
+	///         the price it replaces, and a paused market caches nothing), so the history is read
+	///         first (finding 59).
 	function cachedIndexPrice() external view returns (uint256) {
 		uint256 n = _indexUpdateCount();
 		if (n != 0) {
