@@ -207,7 +207,7 @@ contract Round36Finding4bTest is Round36Finding4bBase {
     bytes4 internal constant NOT_COVERED = bytes4(keccak256("PenaltyShareNotCovered()"));
 
     function _cureAt(uint256 quotePrice) internal {
-        oracle.setSymbolPrice("USDC", quotePrice);
+        setQuoteMarginValue(quotePrice);
         _bEdge();
         _topUpA(2_000e18);
         assertFalse(clearingHouse.isLiquidatable(alice, ETH_PERP), "A not cured");

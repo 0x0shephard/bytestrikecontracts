@@ -416,7 +416,7 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
             if (shortX18 > net) {
                 shortX18 -= net;
                 // _drawSurplusMargin takes token units of the live balance and releases margin for
-                // them: their haircut, par-capped value (value / balance per unit) while the balance
+                // them: their haircut par value (value / balance per unit) while the balance
                 // covers the reserved margin, and reserved / balance of nominal margin per unit while
                 // it does not. The units are sized at that rate, not at the quote price, so the draw
                 // is not short under a haircut or with the quote token above par.
@@ -775,9 +775,9 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
     function _freeUnitsAbove(uint256 balance, address quoteToken, uint256 reserved) internal view returns (uint256) {
         if (balance == 0) return 0;
         if (reserved == 0) return balance;
-        (uint256 bu, uint256 h, uint256 px) = _quoteParams(quoteToken);
+        (uint256 bu, uint256 h,) = _quoteParams(quoteToken);
         uint256 keep = Calculations.mulDivRoundingUp(
-            Calculations.mulDivRoundingUp(reserved, BPS_DENOMINATOR, BPS_DENOMINATOR - h), bu, px < 1e18 ? px : 1e18
+            Calculations.mulDivRoundingUp(reserved, BPS_DENOMINATOR, BPS_DENOMINATOR - h), bu, 1e18
         );
         return balance > keep ? balance - keep : 0;
     }

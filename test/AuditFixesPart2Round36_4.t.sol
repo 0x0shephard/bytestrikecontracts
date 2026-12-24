@@ -207,7 +207,7 @@ contract Round36Finding4Test is BaseTest {
     // The inverted PoC: with B holding a large surplus, the curing top-up keeps all its margin, the
     // owed shares stay owed (no free collateral pays them), and A stays healthy through a 1% fall.
     function test_CuringTopUpKeepsMargin_SiblingSurplus() public {
-        oracle.setSymbolPrice("USDC", 0.95e18);
+        setQuoteMarginValue(0.95e18);
         uint256 marginB = _backed(MARKET_B);
         _topUpA(2_000e18);
         assertGt(addedValue, 0, "nothing added");
@@ -224,7 +224,7 @@ contract Round36Finding4Test is BaseTest {
 
     // The inverted PoC with B at the edge of health: nothing is collected and nothing is released.
     function test_CuringTopUpKeepsMargin_SiblingAtEdge() public {
-        oracle.setSymbolPrice("USDC", 0.95e18);
+        setQuoteMarginValue(0.95e18);
         _bEdge();
         uint256 marginB = _backed(MARKET_B);
         _topUpA(2_000e18);
@@ -242,7 +242,7 @@ contract Round36Finding4Test is BaseTest {
     // With free collateral, the curing top-up collects A's share from it, never more than the free
     // collateral above B's owed units, and still releases no margin.
     function test_CuringTopUpCollectsFromFreeCollateralOnly() public {
-        oracle.setSymbolPrice("USDC", 0.95e18);
+        setQuoteMarginValue(0.95e18);
         vm.prank(alice);
         clearingHouse.deposit(address(usdc), 1_000e18);
         uint256 marginB = _margin(MARKET_B);
@@ -262,7 +262,7 @@ contract Round36Finding4Test is BaseTest {
     // addMargin from free collateral cures A: its margin grows by exactly the amount, and A's share
     // is paid only from the free collateral left after it.
     function test_CuringAddMarginKeepsMargin() public {
-        oracle.setSymbolPrice("USDC", 1e18);
+        setQuoteMarginValue(1e18);
         vm.prank(alice);
         clearingHouse.deposit(address(usdc), 2_000e18);
         uint256 marginB = _margin(MARKET_B);
@@ -282,7 +282,7 @@ contract Round36Finding4Test is BaseTest {
     // An owner's withdrawal (settlement mode 0) ends the episodes of healthy A and B: the shares are
     // paid from free collateral only and no margin moves.
     function test_WithdrawEndsEpisodeFromFreeCollateralOnly() public {
-        oracle.setSymbolPrice("USDC", 0.95e18);
+        setQuoteMarginValue(0.95e18);
         _topUpA(2_000e18);
         assertEq(clearingHouse.liquidationPenaltyOwedUnits(alice, ETH_PERP), owedA, "share of A changed");
         vm.prank(alice);
@@ -303,10 +303,10 @@ contract Round36Finding4Test is BaseTest {
 
     // A share the top-up left owed is still collected in full when a liquidation closes A.
     function test_ClosingLiquidationStillCollectsShare() public {
-        oracle.setSymbolPrice("USDC", 0.95e18);
+        setQuoteMarginValue(0.95e18);
         _topUpA(2_000e18);
         assertEq(clearingHouse.liquidationPenaltyOwedUnits(alice, ETH_PERP), owedA, "share of A changed");
-        oracle.setSymbolPrice("USDC", 1e18);
+        setQuoteMarginValue(1e18);
         uint256 p = indexA;
         while (!clearingHouse.isLiquidatable(alice, ETH_PERP)) {
             p -= 10e18;
@@ -326,10 +326,10 @@ contract Round36Finding4Test is BaseTest {
 
     // A share the top-up left owed is collected in full when the owner closes A beside open B.
     function test_FullCloseStillCollectsShare() public {
-        oracle.setSymbolPrice("USDC", 0.95e18);
+        setQuoteMarginValue(0.95e18);
         _topUpA(2_000e18);
         assertEq(clearingHouse.liquidationPenaltyOwedUnits(alice, ETH_PERP), owedA, "share of A changed");
-        oracle.setSymbolPrice("USDC", 1e18);
+        setQuoteMarginValue(1e18);
         uint128 size = uint128(uint256(getPosition(alice).size));
         vm.recordLogs();
         vm.prank(alice);
@@ -368,7 +368,7 @@ contract Round36Finding4Test is BaseTest {
             for (uint256 j = 0; j < sizes.length; j++) {
                 for (uint256 k = 0; k < extras.length; k++) {
                     vm.revertToState(snap);
-                    oracle.setSymbolPrice("USDC", prices[i]);
+                    setQuoteMarginValue(prices[i]);
                     if (bState == 0) {
                         _bEdge();
                     } else if (bState == 1) {

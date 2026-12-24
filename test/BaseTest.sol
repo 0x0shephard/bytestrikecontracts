@@ -197,6 +197,23 @@ abstract contract BaseTest is Test {
 
     // ============ Helper Functions ============
 
+    /// @notice Sets what one USDC backs as margin to `priceX18`. Margin is valued at par less the
+    ///         collateral haircut, whatever the quote price (audit finding 7), so a value below par
+    ///         is set as the equivalent haircut, 1 - priceX18, with the price at par; a value at or
+    ///         above par sets that price and clears the haircut. 0 sets the price to 0 (an outage)
+    ///         and leaves the haircut.
+    function setQuoteMarginValue(uint256 priceX18) public {
+        if (priceX18 == 0) {
+            oracle.setSymbolPrice("USDC", 0);
+            return;
+        }
+        oracle.setSymbolPrice("USDC", priceX18 < 1e18 ? 1e18 : priceX18);
+        ICollateralVault.CollateralConfig memory cfg = vault.getConfig(address(usdc));
+        cfg.haircutBps = priceX18 < 1e18 ? uint16((1e18 - priceX18) * 10_000 / 1e18) : 0;
+        vm.prank(admin);
+        vault.setCollateralParams(address(usdc), cfg);
+    }
+
     /// @notice Fund a user with USDC
     function fundUser(address user, uint256 usdcAmount) public {
         usdc.mint(user, usdcAmount);

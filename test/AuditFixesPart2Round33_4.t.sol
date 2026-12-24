@@ -83,7 +83,7 @@ contract Round33Finding4Test is BaseTest {
     ///      liquidated, and the episode end collects exactly the owed units.
     function test_CuringTopUpAllowedAfterQuoteFall() public {
         (uint256 owed, uint256 p) = _partlyLiquidated();
-        oracle.setSymbolPrice("USDC", DEPEGGED_QUOTE_PRICE);
+        setQuoteMarginValue(DEPEGGED_QUOTE_PRICE);
 
         uint256 balance = vault.balanceOf(alice, address(usdc));
         uint256 reserved = clearingHouse.getPosition(alice, ETH_PERP).margin; // her only position
@@ -137,7 +137,7 @@ contract Round33Finding4Test is BaseTest {
     ///      balance without the owed units can pay is paid, not turned into funding debt.
     function test_FundingDebitSpendsAllButTheOwedUnits() public {
         (uint256 owed,) = _partlyLiquidated();
-        oracle.setSymbolPrice("USDC", DEPEGGED_QUOTE_PRICE);
+        setQuoteMarginValue(DEPEGGED_QUOTE_PRICE);
         uint256 balance = vault.balanceOf(alice, address(usdc));
         uint256 reserved = clearingHouse._totalReservedMargin(alice);
         // the balance without the owed units covers the reserved margin with room to spare
@@ -163,7 +163,7 @@ contract Round33Finding4Test is BaseTest {
         cfg.haircutBps = uint16(haircut);
         vault.setCollateralParams(address(usdc), cfg);
         vm.stopPrank();
-        oracle.setSymbolPrice("USDC", quotePx);
+        setQuoteMarginValue(quotePx);
 
         uint256 balance = vault.balanceOf(alice, address(usdc));
         uint256 reserved = clearingHouse._totalReservedMargin(alice);

@@ -85,7 +85,7 @@ Deployed: 2026-05-06 (UTC) via `script/DeploySepoliaH100.s.sol` and `script/Seed
 
 | Caveat | Action required |
 |---|---|
-| **M-16** USD/USDC unit mixing | Keeper must submit prices in USDC-denominated terms during any USDC depeg. |
+| **M-16** USD/USDC unit mixing | Keeper must submit prices in USDC-denominated terms at all times (the index is in the market's quote token; margin is valued at par). |
 | **L-10** stale `isLiquidatable` view | Liquidator bot must use `eth_call` simulation: settleFunding → isLiquidatable → liquidate. |
 | **L-25** instant risk param activation | Announce `setRiskParams` changes ≥ 24h in advance. Move admin behind multi-sig + timelock for mainnet. |
 | **I-12** predictable nonce | Always generate `H100_NONCE` via CSPRNG. Already enforced in deployment script via env var. |

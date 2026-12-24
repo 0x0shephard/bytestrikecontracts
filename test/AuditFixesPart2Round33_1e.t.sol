@@ -136,7 +136,7 @@ abstract contract Round33Finding1eBase is Round33Finding1bBase {
     ///      2,000 and closed. Returns alice's whole balance.
     function _finish() internal returns (uint256) {
         vm.clearMockedCalls();
-        oracle.setSymbolPrice("USDC", 1e18);
+        setQuoteMarginValue(1e18);
         _setHaircut(0);
         if (marketRegistry.isPaused(MARKET_B)) _pauseB(false);
         oracleB.setPrice(INITIAL_ETH_PRICE);
@@ -196,7 +196,7 @@ contract Round33Finding1eCloseTest is Round33Finding1eBase {
     }
 
     function _dip() internal {
-        oracle.setSymbolPrice("USDC", 0.97e18);
+        setQuoteMarginValue(0.97e18);
     }
 
     function _haircut() internal {
@@ -307,7 +307,7 @@ contract Round33Finding1eOutageTest is Round33Finding1eBase {
         vm.prank(alice);
         clearingHouse.closePosition(MARKET_B, sizeB, 0, block.timestamp);
         _staleB();
-        oracle.setSymbolPrice("USDC", 0.9e18);
+        setQuoteMarginValue(0.9e18);
         uint256 r0 = _heldA();
         _closeA();
         assertEq(_heldA() - r0, owed, "last close did not pay the share");
@@ -326,7 +326,7 @@ contract Round33Finding1eOrderFuzzTest is Round33Finding1eBase {
     }
 
     function _condition(uint256 px, uint256 haircut, bool bDeep, bool outage) internal {
-        oracle.setSymbolPrice("USDC", px);
+        setQuoteMarginValue(px);
         _setHaircut(haircut);
         if (bDeep) {
             uint256 pB = _bEdge() - 15e18;
@@ -361,7 +361,7 @@ contract Round33Finding1eOrderFuzzTest is Round33Finding1eBase {
         _condition(px, haircut, bDeep, outage);
         uint256 r0 = _heldA();
         vm.clearMockedCalls();
-        oracle.setSymbolPrice("USDC", 1e18);
+        setQuoteMarginValue(1e18);
         _setHaircut(0);
         if (bDeep) {
             _pauseB(false);
@@ -391,7 +391,7 @@ contract Round33Finding1eOrderFuzzTest is Round33Finding1eBase {
             assertEq(_heldA(), r0, "reverted close collected");
         }
         vm.clearMockedCalls();
-        oracle.setSymbolPrice("USDC", 1e18);
+        setQuoteMarginValue(1e18);
         _setHaircut(0);
         if (bDeep) {
             _pauseB(false);

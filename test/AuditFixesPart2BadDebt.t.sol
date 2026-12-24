@@ -93,7 +93,7 @@ contract AuditFixesPart2BadDebtTest is BaseTest {
         clearingHouse.openPosition(ZERO_FEE_PERP, true, 100e18, 0, block.timestamp); // reserves ~42 of 1,000
 
         vm.prank(admin);
-        oracle.setSymbolPrice("USDC", 0.03e18); // vault value 30 < reserved margin
+        setQuoteMarginValue(0.03e18); // vault value 30 < reserved margin
 
         vm.prank(alice);
         vm.expectRevert(ClearingHouse.InsufficientQuoteCollateral.selector);
@@ -109,7 +109,7 @@ contract AuditFixesPart2BadDebtTest is BaseTest {
 
         // Quote token valuation drops: vault value (1,000 * 0.03 = 30) is below reserved margin.
         vm.prank(admin);
-        oracle.setSymbolPrice("USDC", 0.03e18);
+        setQuoteMarginValue(0.03e18);
 
         vm.prank(alice);
         clearingHouse.closePosition(ZERO_FEE_PERP, 100e18, 0, block.timestamp);

@@ -290,12 +290,12 @@ contract SettlementFinalityFuzzTest is BaseTest {
         vm.stopPrank();
     }
 
-    /// Value of `units` of Q as margin (ClearingHouse._quoteValueX18: the vault value capped at par).
+    /// Value of `units` of Q as margin (ClearingHouse._quoteValueX18: par less the haircut; a balance
+    /// the vault values at 0 is dust and is valued at 0).
     function _marginValue(uint256 units) internal view returns (uint256) {
         if (units == 0) return 0;
-        uint256 v = vault.getTokenValueX18(address(q), units);
-        uint256 par = Calculations.mulDiv(Calculations.mulDiv(1e18, units, unit), 10_000 - hcBps, 10_000);
-        return v < par ? v : par;
+        if (vault.getTokenValueX18(address(q), units) == 0) return 0;
+        return Calculations.mulDiv(Calculations.mulDiv(1e18, units, unit), 10_000 - hcBps, 10_000);
     }
 
     function _sm(bytes32 mid) internal returns (uint256 d, int256 m) {

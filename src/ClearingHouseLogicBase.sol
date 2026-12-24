@@ -446,16 +446,17 @@ abstract contract ClearingHouseLogicBase {
         if (gasleft() < gasBefore / 2) revert OracleProbeOutOfGas();
     }
 
-    /// @dev Value of a quote-token amount as margin: the vault's haircut oracle value, with the token
-    ///      price capped at par (1e18 per whole token, before the haircut). Realized PnL and funding
-    ///      are debited at par, so a token must not back more margin than it pays at that rate.
-    ///      A balance the vault values at 0 while a whole token still has a value is dust and is
-    ///      valued at 0; only a token that cannot be priced reverts.
+    /// @dev Value of a quote-token amount as margin: par (1e18 per whole token) less the haircut. The
+    ///      quote token is the unit of account: each market's index is published in its quote token,
+    ///      and notional, PnL, funding, fees, penalties and margin are all in quote-token units, so
+    ///      the token's USD price does not enter its value as margin. The quote price is still read:
+    ///      a balance the vault values at 0 while a whole token still has a value is dust and is
+    ///      valued at 0, and a token that cannot be priced reverts.
     function _quoteValueX18(address quoteToken, uint256 amount) internal view returns (uint256) {
         return _parValueX18(quoteToken, amount, true);
     }
 
-    /// @dev Value of credited tokens (realized profit or funding credit) as margin: the same par-capped
+    /// @dev Value of credited tokens (realized profit or funding credit) as margin: the same par
     ///      value, but a credit the vault values at zero (dust after the haircut) backs no margin
     ///      instead of reverting, so a dust credit cannot block the settlement that carries it.
     function _creditValueX18(address quoteToken, uint256 amount) internal view returns (uint256) {
@@ -487,8 +488,7 @@ abstract contract ClearingHouseLogicBase {
             }
             return 0;
         }
-        uint256 par = Calculations.mulDiv(Calculations.mulDiv(1e18, amount, bu), BPS_DENOMINATOR - h, BPS_DENOMINATOR);
-        return v < par ? v : par;
+        return Calculations.mulDiv(Calculations.mulDiv(1e18, amount, bu), BPS_DENOMINATOR - h, BPS_DENOMINATOR);
     }
 
     /// @dev CollateralVault.getTokenValueX18's arithmetic: price times amount over the base unit, less
@@ -499,15 +499,14 @@ abstract contract ClearingHouseLogicBase {
     }
 
     /// @dev Fewest token units _quoteValueX18 values at `valueX18` or more. It inverts the valuation's
-    ///      floored steps exactly: with the price capped at par p and the haircut h, the value of u
-    ///      units is at least V iff floor(p * u / baseUnit) >= ceil(V / (1 - h)), iff
-    ///      u >= ceil(ceil(V / (1 - h)) * baseUnit / p). The valuation's floors make it superadditive,
+    ///      floored steps exactly: with the haircut h, the value of u units is at least V iff
+    ///      floor(1e18 * u / baseUnit) >= ceil(V / (1 - h)), iff u >= ceil(ceil(V / (1 - h)) * baseUnit / 1e18). The valuation's floors make it superadditive,
     ///      so a balance's average rate cannot size what may leave it; this can.
     function _unitsWorth(address quoteToken, uint256 valueX18) internal view returns (uint256) {
         if (valueX18 == 0) return 0;
-        (uint256 bu, uint256 h, uint256 px) = _quoteParams(quoteToken);
+        (uint256 bu, uint256 h,) = _quoteParams(quoteToken);
         return Calculations.mulDivRoundingUp(
-            Calculations.mulDivRoundingUp(valueX18, BPS_DENOMINATOR, BPS_DENOMINATOR - h), bu, px < 1e18 ? px : 1e18
+            Calculations.mulDivRoundingUp(valueX18, BPS_DENOMINATOR, BPS_DENOMINATOR - h), bu, 1e18
         );
     }
 
@@ -559,7 +558,7 @@ abstract contract ClearingHouseLogicBase {
     ///      (ClearingHouseLiquidation._endPenaltyEpisode). They stay in the
     ///      balance until then, and every check that keeps them out of free collateral values the
     ///      balance without these units (_netOfOwed), so it reserves exactly what they take from the
-    ///      balance's value when they leave, at the quote price, haircut and par cap of the moment.
+    ///      balance's value when they leave, at par less the haircut of the moment.
     ///      `marketId`'s share is counted even when the position has just left the active markets.
     function _owedUnits(address account, address quoteToken, bytes32 marketId) internal view returns (uint256 owed) {
         owed = liquidationPenaltyOwedUnits[account][marketId];
@@ -655,11 +654,10 @@ abstract contract ClearingHouseLogicBase {
         return Calculations.fitDebit(ICollateralVault(vault).sharesOf(account, token), idx, units, room);
     }
 
+    /// @dev Trade fees and liquidation penalties in token units: at par, like PnL and funding
+    ///      (_pnlToQuoteUnits), rounded up, since notional is in quote-token units.
     function _notionalToQuoteUnits(uint256 notionalX18, address quoteToken) internal view returns (uint256) {
-        if (notionalX18 == 0) return 0;
-        (uint256 bu,, uint256 priceX18) = _quoteParams(quoteToken);
-        if (!(priceX18 > 0)) revert QuoteOracleUnavailable();
-        return Calculations.mulDivRoundingUp(notionalX18, bu, priceX18);
+        return _pnlToQuoteUnits(notionalX18, quoteToken, true);
     }
 
     function _computeUnrealizedPnL(IClearingHouse.PositionView storage position, uint256 priceX18) internal view returns (int256) {
@@ -981,7 +979,8 @@ abstract contract ClearingHouseLogicBase {
     /// @dev Converts realized PnL or funding (1e18 quote value) to quote-token units at a fixed
     /// rate of one whole token (`baseUnit`, i.e. 10**decimals) per 1e18 of quote value, independent
     /// of the live quote-token oracle. Profits round down, losses round up.
-    /// Fees and penalties keep using the live oracle price; margin valuation uses it capped at par.
+    /// Fees and penalties are converted at the same rate (_notionalToQuoteUnits), and margin is
+    /// valued at it less the haircut (_quoteValueX18).
     function _pnlToQuoteUnits(uint256 amountX18, address quoteToken, bool roundUp) internal view returns (uint256) {
         if (amountX18 == 0) return 0;
         uint256 baseUnit = _baseUnitOf(quoteToken);

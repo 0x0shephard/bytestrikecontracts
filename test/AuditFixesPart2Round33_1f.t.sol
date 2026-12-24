@@ -61,7 +61,7 @@ contract Round33Finding1fBase is Round33Finding1Base {
     }
 
     function _quote(uint256 quotePx) internal {
-        oracle.setSymbolPrice("USDC", quotePx);
+        setQuoteMarginValue(quotePx);
         px = quotePx;
     }
 
@@ -97,7 +97,8 @@ contract Round33Finding1fBase is Round33Finding1Base {
             if (logs[i].topics[0] == tradeSig && logs[i].topics[1] == bytes32(uint256(uint160(alice)))) {
                 (,,,,,, uint256 fee) =
                     abi.decode(logs[i].data, (int256, int256, uint256, int256, uint256, int256, uint256));
-                if (fee != 0) fees += Calculations.mulDivRoundingUp(fee, 1e18, px);
+                // Trade fees are converted at par (audit finding 7)
+                if (fee != 0) fees += fee;
             }
         }
         seized -= fees;
@@ -244,8 +245,9 @@ contract Round33Finding1fFuzzTest is Round33Finding1fBase {
             clearingHouse.openPosition(MARKET_B, true, 1e18, 0, block.timestamp);
             _moveMarkTo(vammB, MARKET_B, INITIAL_ETH_PRICE);
         }
-        _quote(quotePx);
-        _setHaircut(haircut);
+        // The quote value below par and the haircut combine into one haircut: margin is valued at
+        // par less the haircut (audit finding 7)
+        _setHaircut(10_000 - (10_000 - haircut) * quotePx / 1e18);
         if (edge) _toEdge();
         if (clearingHouse.isLiquidatable(alice, ETH_PERP)) return;
 

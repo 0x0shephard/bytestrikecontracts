@@ -98,9 +98,9 @@ contract AuditFixesPart2Round27_61Test is BaseTest {
         clearingHouse.openPosition(ETH_PERP, false, 10e18, 0, block.timestamp);
         settleFunding(carol);
 
-        if (discount == 0) oracle.setSymbolPrice("USDC", 0.5e18);
+        if (discount == 0) setQuoteMarginValue(0.5e18);
         else if (discount == 1) _setHaircut(5_000);
-        else oracle.setSymbolPrice("USDC", 1.5e18);
+        else setQuoteMarginValue(1.5e18);
 
         uint256 t = vm.getBlockTimestamp();
         for (uint256 h; h < 8; ++h) {
@@ -185,7 +185,7 @@ contract AuditFixesPart2Round27_61Test is BaseTest {
         settleFunding(carol);
 
         if (haircut) _setHaircut(3_500);
-        else oracle.setSymbolPrice("USDC", 0.65e18);
+        else setQuoteMarginValue(0.65e18);
 
         uint256 balBefore = getCollateralBalance(alice);
         uint256 valBefore = _marginValue(balBefore);
@@ -272,7 +272,7 @@ contract AuditFixesPart2Round27_61Test is BaseTest {
 
     function test_VoluntaryCloseBelowParPaysLossFromBalance() public {
         _closeSetup();
-        oracle.setSymbolPrice("USDC", 0.5e18);
+        setQuoteMarginValue(0.5e18);
         _closeHealthy();
     }
 
@@ -284,7 +284,7 @@ contract AuditFixesPart2Round27_61Test is BaseTest {
 
     function test_VoluntaryCloseAboveParPaysLossFromBalance() public {
         _closeSetup();
-        oracle.setSymbolPrice("USDC", 1.5e18);
+        setQuoteMarginValue(1.5e18);
         _closeHealthy();
     }
     /// @dev A partial close below par: the realized loss uses the value of the tokens it takes, so the
@@ -294,7 +294,7 @@ contract AuditFixesPart2Round27_61Test is BaseTest {
         fundAndDeposit(bob, 200_000e18);
         vm.prank(alice);
         clearingHouse.openPosition(ETH_PERP, true, 10e18, 0, block.timestamp);
-        oracle.setSymbolPrice("USDC", 0.5e18);
+        setQuoteMarginValue(0.5e18);
         vm.prank(bob);
         clearingHouse.openPosition(ETH_PERP, false, 60e18, 0, block.timestamp);
 
