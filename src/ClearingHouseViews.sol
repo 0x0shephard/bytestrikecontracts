@@ -135,12 +135,20 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
         uint256 longOIAfter = totalLongOI[marketId];
         uint256 shortOIAfter = totalShortOI[marketId];
 
-        if (oiCaps.maxGrossOI != 0 && longOIAfter + shortOIAfter > oiCaps.maxGrossOI) {
+        uint256 gross = longOIAfter + shortOIAfter;
+        bool longIsMax =
+            longOIAfter > shortOIAfter || (longOIAfter == shortOIAfter && longOIAfter > longOIBefore);
+        (uint256 side, uint256 sideBefore) =
+            longIsMax ? (longOIAfter, longOIBefore) : (shortOIAfter, shortOIBefore);
+        bool grows = oiCaps.maxNetOI != 0 && side > sideBefore;
+
+        if (
+            oiCaps.maxGrossOI != 0
+                && (gross > oiCaps.maxGrossOI || (grows && side > oiCaps.maxNetOI && 2 * side > oiCaps.maxGrossOI))
+        ) {
             IMarketRegistry.Market memory m = _readMarket(marketId);
-            uint256 side = longOIAfter > shortOIAfter ? longOIAfter : shortOIAfter;
             if (
-                (oiCaps.maxNetOI != 0 && 2 * side > uint256(oiCaps.maxGrossOI) + oiCaps.maxNetOI
-                    && side > longOIBefore && side > shortOIBefore)
+                (grows && 2 * side > uint256(oiCaps.maxGrossOI) + oiCaps.maxNetOI)
                     || !_towardIndex(markBefore, _markPrice(IVAMM(m.vamm)), _getRiskPrice(m))
             ) {
                 revert ExceedsMaxGrossOI();
@@ -148,7 +156,7 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
         }
 
         if (oiCaps.maxNetOI != 0) {
-            uint256 netAfter = longOIAfter > shortOIAfter ? longOIAfter - shortOIAfter : shortOIAfter - longOIAfter;
+            uint256 netAfter = 2 * side - gross;
             uint256 netBefore =
                 longOIBefore > shortOIBefore ? longOIBefore - shortOIBefore : shortOIBefore - longOIBefore;
             bool sideChanged = (longOIAfter > shortOIAfter) != (longOIBefore > shortOIBefore);

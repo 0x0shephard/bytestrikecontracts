@@ -599,19 +599,23 @@ contract CuOracle is HandoverOwnable {
         // - owner/anchor maker (`_setsAnchor(maker)` and not suspended): keeps the full live shield.
         bool shielded = live;
         if (shielded && msg.sender != maker && !senderSetsAnchor) {
-            if (makerSuspendedInWindow) {
+            if (makerSuspendedInWindow || !_setsAnchor(maker)) {
                 if (!boundLoaded) {
                     (cachedBound, cachedMinAge) = _handoverPriceBoundAndMinAge();
                     boundLoaded = true;
                 }
-                shielded = block.timestamp < slotTs + _suspendedCommitHoldFrom(cachedBound);
-            } else if (!_setsAnchor(maker)) {
-                if (!boundLoaded) {
-                    (cachedBound, cachedMinAge) = _handoverPriceBoundAndMinAge();
-                    boundLoaded = true;
-                }
-                if (cachedMinAge != 0) {
-                    shielded = block.timestamp < slotTs + _suspendedCommitHoldFrom(cachedBound);
+                if (makerSuspendedInWindow || cachedMinAge != 0) {
+                    uint256 hold = _suspendedCommitHoldFrom(cachedBound);
+                    shielded = block.timestamp < slotTs + hold;
+                    if (shielded && cachedMinAge != 0 && maker == _latestRevealer[_assetId]) {
+                        uint256 n = _priceUpdates[_assetId].length;
+                        if (
+                            n > _priceUpdatesFrom[_assetId]
+                                && slotTs < uint256(_priceUpdates[_assetId][n - 1].revealedAt) + hold
+                        ) {
+                            shielded = false;
+                        }
+                    }
                 }
             }
         }
