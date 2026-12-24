@@ -16,8 +16,10 @@ interface ICuOracle {
 
 /**
  * @title SetupCuOracleETH
- * @notice DEPRECATED (legacy testnet maintenance script — incompatible with current protocol ABI; do not run on live deployments).
- *         Sets up ETH price in CuOracle
+ * @notice DEPRECATED (legacy testnet maintenance script targeting a retired Sepolia `CuOracle`
+ *         address with a placeholder `$3.79` ETH price and referencing a non-existent
+ *         `RevealCuOracleETH` follow-up script; do not run on live deployments).
+ *         Commits an ETH price in CuOracle.
  */
 contract SetupCuOracleETH is Script {
     address constant CU_ORACLE = 0x7d1cc77Cb9C0a30a9aBB3d052A5542aB5E254c9c;

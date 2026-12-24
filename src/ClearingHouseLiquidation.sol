@@ -652,7 +652,9 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
 
     /// @notice Ends a position's liquidation penalty episode if it is no longer liquidatable.
     /// @dev Delegatecall target of ClearingHouse.endPenaltyEpisode (self-call only, checked there) and
-    ///      of ClearingHouse's own episode ends (addMargin, depositMargin); see _endPenaltyEpisode.
+    ///      of ClearingHouse's own episode end (`addMargin`; `depositMargin` does not call
+    ///      `endPenaltyEpisode` directly and instead ends episodes via `_settleAccountFunding` ->
+    ///      `ClearingHouseFunding._endPenaltyEpisodeIfOpen`); see _endPenaltyEpisode.
     function endPenaltyEpisode(address account, bytes32 marketId, uint256 kind) external {
         IMarketRegistry.Market memory m;
         LossRoom memory room;

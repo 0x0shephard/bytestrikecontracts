@@ -204,8 +204,11 @@ interface IClearingHouseAdmin is IOwnableDirect {
 /// ago (min(1 hour, half the smallest adapter maxAge); the anchor publisher cannot reveal a commitment older than
 /// that in the window), so the anchor publisher follows the move in the same steps (one full band per 10 minutes
 /// whatever minTimeInterval is: its slot ignores it in the window, and a suspended publisher's price never bounds
-/// it, even when the publisher re-enters between steps) and the publisher can refresh the index before it goes
-/// stale (its slot free by then: minTimeInterval since the last commitment there, which holds with the defaults).
+/// it, even when the publisher re-enters between steps). Publishers cannot be revoked during a handover;
+/// `CuOracle` enforces per-publisher commit/reveal clocks (`_lastCommitByPublisher` / `_lastRevealByPublisher`)
+/// and a bounded-adapter eviction-hold cap on the shared publisher slot (which limits one abandoned commit,
+/// though two publishers taking turns can each start a new hold), rather than a single shared `minTimeInterval`
+/// clock.
 /// Preflight requires every bounded adapter on a CuOracle to have `maxAge >= 2 * (HANDOVER_ANCHOR_STEP_INTERVAL +
 /// minCommitRevealDelay)` so the suspended-publisher lockout spans consecutive anchor steps without requiring
 /// extra refreshes (R5-L-7). An anchor publisher reveal at exactly the current anchor (a refresh) is not a step: it
@@ -218,7 +221,9 @@ interface IClearingHouseAdmin is IOwnableDirect {
 /// owner as a publisher, so the retiring key keeps no price right. Emergencies stay covered: PAUSE_GUARDIAN_MULTISIG can pause
 /// markets and MAIN_ADMIN_MULTISIG (vault admin, market admin) can pause collateral and unpause markets
 /// throughout, and the multisigs can accept at any time (the registry/vault default admin after its
-/// 1-day delay), which ends the freeze.
+/// current admin delay — initially 1 day, though the outgoing admin can raise it up to 30 days beforehand;
+/// the cutover/verification scripts reject a pending delay change and verify delay invariance rather than
+/// requiring specifically 1 day), which ends the freeze.
 /// The run records a snapshot of the enumerated configuration in CutoverBase.stateSnapshot (proxy
 /// implementations and code hashes, ClearingHouse modules and market risk settings, vAMM parameters,
 /// registry market configs, router splits, fund grants, oracle publishers and parameters, vault

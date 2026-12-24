@@ -325,9 +325,12 @@ contract MarketRegistry is IMarketRegistry, IIndexPublishListener, AdminHandover
     ///      sequentially, its next commit can only be made once its current one is revealed
     ///      (`minCommitRevealDelay` after it) and `minTimeInterval` has passed, and is revealed
     ///      `minCommitRevealDelay` after that. An adapter with a staleness bound is therefore only
-    ///      accepted when max(minTimeInterval, minCommitRevealDelay) + minCommitRevealDelay <= maxAge,
-    ///      so a single publisher's earliest next reveal can still land before the current price goes
-    ///      stale; its CuOracle's cadence setters keep that bound afterwards (minActiveMaxAge). Listing it also caps the
+    ///      accepted when the uncontended single-publisher floor
+    ///      max(minTimeInterval, minCommitRevealDelay) + minCommitRevealDelay <= maxAge; its CuOracle's
+    ///      cadence setters keep that floor afterwards (minActiveMaxAge). Note that this on-chain floor
+    ///      is not the worst case across handover lockouts, bounded-adapter eviction holds, or
+    ///      multi-publisher dynamics and does not alone guarantee a timely refresh (operators must also
+    ///      budget additional margin, e.g. via `SafeOiCaps.requireSafeOracleCadence`). Listing it also caps the
     ///      CuOracle's handoverPriceBound() at maxAge / 2, and an anchor publisher reveal in a handover
     ///      window must land within that bound of its commit, so 2 * minCommitRevealDelay must stay
     ///      below the bound as it will be once listed (the CuOracle's setters keep it there afterwards):

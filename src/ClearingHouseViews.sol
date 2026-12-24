@@ -116,17 +116,21 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
     }
 
     /// @notice Reverts if an openPosition trade (not a pure reduction) breaks the market's OI caps.
-    /// @dev Delegatecall target of ClearingHouse.openPosition, after the trade. A trade that leaves gross
-    ///      OI above `maxGrossOI` is accepted only if it moved the vAMM mark strictly toward the index
-    ///      without crossing it AND, whenever `maxNetOI != 0` and the trade grows the larger side
-    ///      (`side > longOIBefore && side > shortOIBefore`), satisfies the per-side bound
-    ///      `2 * max(L, S) <= maxGrossOI + maxNetOI` (bounding both per-side OI and gross OI to at
-    ///      most `maxGrossOI + maxNetOI`; when `maxNetOI == 0`, toward-index opens above `maxGrossOI`
-    ///      remain unrestricted). This preserves toward-index arbitrage across a full gross cap while
-    ///      keeping both sides within `(maxGrossOI + maxNetOI) / 2` (matching `SafeOiCaps`'s global
-    ///      cross-book bound). For net OI, a trade may increase or flip net OI as long as the post-trade
-    ///      net OI ends within `maxNetOI` (`netAfter <= maxNetOI`); only when `netAfter > maxNetOI`
-    ///      must net OI strictly not rise and stay on the same side (`netAfter <= netBefore && !sideChanged`).
+    /// @dev Delegatecall target of ClearingHouse.openPosition, after the trade. When `maxGrossOI != 0`,
+    ///      a trade enters the toward-index check whenever `gross > maxGrossOI` OR
+    ///      `(grows && side > maxNetOI && 2 * side > maxGrossOI)` (where `side = max(longOIAfter, shortOIAfter)`
+    ///      and `grows = (maxNetOI != 0 && side > sideBefore)`), capping non-toward opens at
+    ///      `T = max(floor(maxGrossOI / 2), maxNetOI)` per side. In that branch, the trade is accepted
+    ///      only if it moved the vAMM mark strictly toward the index without crossing it AND, whenever
+    ///      `grows`, satisfies the per-side bound `2 * side <= maxGrossOI + maxNetOI` (i.e.
+    ///      `side <= B = floor((maxGrossOI + maxNetOI) / 2)`, matching `SafeOiCaps`'s global cross-book
+    ///      bound; when `maxNetOI == 0`, toward-index opens above `maxGrossOI` remain unrestricted).
+    ///      This preserves a centered `B - maxNetOI` reserve for toward-index arbitrage up to `B`,
+    ///      though off-center or oscillating index paths can still bring one or both sides to `B`
+    ///      until positions close or liquidate (after which no further open on a side at `B` passes).
+    ///      For net OI, a trade may increase or flip net OI as long as the post-trade net OI ends within
+    ///      `maxNetOI` (`netAfter <= maxNetOI`); only when `netAfter > maxNetOI` must net OI strictly
+    ///      not rise and stay on the same side (`netAfter <= netBefore && !sideChanged`).
     function checkOpenInterestCaps(bytes32 marketId, uint256 longOIBefore, uint256 shortOIBefore, uint256 markBefore)
         external
         view
@@ -704,11 +708,15 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
         IClearingHouse.MarketRiskParams storage rp = marketRiskParams[marketId];
         uint256 maintenanceMargin = Calculations.mulDivRoundingUp(riskNotional, rp.mmrBps, BPS_DENOMINATOR);
         // Use real-time collateral value for the margin component. `marginLocks` stores the nominal
-        // top-up amount and does not scale down permanently on a socialized loss cut: while underbacked
-        // (`vaultValX18 < reserved`), `locked` is pro-rated by `vaultValX18 / reserved` (rounded up),
-        // but once later fresh deposits restore backing (`vaultValX18 >= reserved`), the full nominal
-        // lock applies again and can hold back later fresh collateral until the position is reduced or
-        // closed.
+        // top-up amount and is not immediately lowered when a socialized loss cut occurs: while
+        // underbacked (`vaultValX18 < reserved`), `locked` is pro-rated by `vaultValX18 / reserved`
+        // (rounded up), and if ordinary `deposit()` restores backing (`vaultValX18 >= reserved`), the
+        // full nominal lock applies again and can hold back later fresh collateral until the position
+        // is reduced or closed. However, if an underbacked account (whose pre-deposit balance valued
+        // at par after haircut is below its reserved margin) calls `depositMargin`,
+        // `ClearingHouseLiquidation._rebaseMargins` permanently scales down existing margins and
+        // `marginLocks` of all of that account's positions in the quote token before adding the new
+        // margin.
         uint256 nominalAfter = position.margin - amount;
         uint256 marginValueAfter = nominalAfter;
         uint256 locked = marginLocks[msg.sender][marketId].amount;

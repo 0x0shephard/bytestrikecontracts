@@ -18,11 +18,15 @@ import {Calculations} from "../src/Libraries/Calculations.sol";
 ///           satisfying `(X0 + M)^2 * (10_000 + liqPenaltyBps) <= (X0 - M)^2 * (10_000 + imrBps)`;
 ///           paired with `maxNetOI = floor(2 * M / 3)` and `maxGrossOI = 2 * maxNetOI` so
 ///           `maxGrossOI + maxNetOI <= 2 * M` and `ClearingHouseViews.checkOpenInterestCaps`
-///           enforces `max(L, S) <= M` globally across both books (bounding the ideal curve price
-///           ratio across `[X0 - M, X0 + M]` to `(1 + IMR) / (1 + PEN)`). Operators who also require
-///           zero custody gap after multi-hour funding erosion down to MMR (e.g., high-IMR/low-MMR
+///           enforces `max(L, S) <= M` on new opens going forward (bounding the ideal curve price
+///           ratio across `[X0 - M, X0 + M]` to `(1 + IMR) / (1 + PEN)`; note this is NOT
+///           retroactively enforced on pre-existing open interest from before the caps were set,
+///           which must be audited via `requireSafeOiCaps` and reduced to `<= M`). Operators seeking
+///           a tighter buffer against multi-hour funding erosion down to MMR (e.g., high-IMR/low-MMR
 ///           markets) may pass `mmrBps` in place of `imrBps` at the cost of a narrower mark-tracking
-///           price band.
+///           price band; note that using `mmrBps` still does not guarantee zero residual gap because
+///           holding fees or an owed liquidation penalty share drawn from a sibling's margin can
+///           reduce a profitable position's margin further.
 ///         - L-4 exact short-side zero-shortfall single-step bound:
 ///           `CuOracle.maxPriceMoveBps * (10_000 + mmrBps - liqPenaltyBps) <= liqPenaltyBps * 10_000`
 ///           (and fail-closed `requireSafeIndexOracleStep` rejecting push oracles without
@@ -79,7 +83,9 @@ library SafeOiCaps {
 
     /// @notice Exact penalty-covered `maxNetOI = floor(2 * safeMaxOneSideOI / 3)` paired with
     ///         `maxGrossOI = 2 * maxNetOI` so `maxGrossOI + maxNetOI <= 2 * safeMaxOneSideOI` and
-    ///         `ClearingHouseViews.checkOpenInterestCaps` enforces `max(L, S) <= safeMaxOneSideOI`.
+    ///         `ClearingHouseViews.checkOpenInterestCaps` enforces `max(L, S) <= safeMaxOneSideOI`
+    ///         on subsequent opens (pre-existing open interest from before the caps is not
+    ///         retroactively reduced and must be audited via `requireSafeOiCaps`).
     function safeMaxNetOI(IVAMM vamm, uint256 imrBps, uint256 liqPenaltyBps) internal view returns (uint128) {
         uint256 cap = (2 * uint256(safeMaxOneSideOI(vamm, imrBps, liqPenaltyBps))) / 3;
         require(cap > 0 && cap <= type(uint128).max / 2, "SafeOiCaps: cap out of range");

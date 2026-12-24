@@ -15,7 +15,10 @@ import {Ownable2Step} from "@openzeppelin/contracts/access/Ownable2Step.sol";
 ///      (the cooldown binds the outgoing owner, not the owner it was handing over to). The outgoing
 ///      owner therefore cannot use a cancel, or a cancel and a new transfer to another address it
 ///      controls, to change anything in the window, while a transfer taken back and restarted to the
-///      same new owner leaves that owner nothing frozen once it accepts.
+///      same new owner leaves that owner nothing frozen once it accepts — unless transfers to two
+///      different addresses were cancelled during the same cooldown (which sets `handoverCancelledTo`
+///      to `HANDOVER_CANCELLED_MIXED`, leaving setters frozen until `handoverCooldownUntil` even if
+///      a transfer is restarted to a previously cancelled address).
 ///      Redirecting a pending transfer straight to another address is always refused (cancel first).
 ///      Contracts with a price or publishing role keep it outside these levers, so a handover never
 ///      stops prices.

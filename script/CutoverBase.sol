@@ -398,7 +398,8 @@ abstract contract CutoverBase is Script {
         address[] cuOracles;
     }
 
-    /// @dev How many adapters an index oracle may be wrapped in before the chain is refused
+    /// @dev Maximum total contracts in an index oracle chain (adapters plus the terminal underlying
+    ///      oracle), so at most 3 adapters (4 contracts total) are accepted before the chain is refused.
     uint256 internal constant MAX_ORACLE_DEPTH = 4;
 
     /// @notice Reads every variable the scripts use. Each script then checks the ones it requires.

@@ -56,8 +56,10 @@ contract ClearingHouseFunding is ClearingHouseLogicBase {
     /// @notice Sets a market's holding fee rate, in bps of notional per year.
     /// @dev Delegatecall target of ClearingHouse.setHoldingFeeRate (owner only). The market's funding
     ///      clock is first brought up to now as a settlement does (accrued while funding can be settled,
-    ///      skipped while the market is paused or an oracle is down) and the old rate accrued over it,
-    ///      so a change applies from this moment on and charges no paused or outage time.
+    ///      skipped while the market is paused or while oracle history reflects an outage—note that
+    ///      outage time can still be charged when the feed call reverted or stopped answering while
+    ///      history still reported live, matching vAMM) and the old rate accrued over it, so a change
+    ///      applies from this moment on and charges no paused time (and no history-reflected outage time).
     function setHoldingFeeRate(bytes32 marketId, uint256 rateBpsPerYear) external {
         if (rateBpsPerYear > MAX_HOLDING_FEE_BPS_PER_YEAR) revert InvalidHoldingFeeRate();
         _settleFundingInternal(marketId, address(0));
@@ -248,10 +250,13 @@ contract ClearingHouseFunding is ClearingHouseLogicBase {
     /// @dev Brings the market's holding fee index up to the vAMM's funding clock: the current rate is
     ///      accrued over the index-weighted seconds funding has accrued since the last call
     ///      (vAMM.liveIndexSeconds: each live second times the index current in it, as funding
-    ///      prices it), so the fee per unit of base is the rate times the index integrated over time
-    ///      and a position's fee does not depend on when it is settled. Time funding skips (market
-    ///      paused, quote or index oracle down, gaps past the 1 hour cap) is never charged, and the
-    ///      live time a pause or other vAMM flush accrued before it is. Call after the vAMM's clock
+    ///      prices it), so the underlying WAD fee per unit of base is the rate times the index
+    ///      integrated over time and does not depend on settlement frequency (after a socialized loss
+    ///      cut, however, vault share-burn rounding can still make what the account pays vary by up to
+    ///      1 raw unit per settlement). Time funding skips (market paused, gaps past the 1 hour cap,
+    ///      and oracle outages reflected in oracle history—note that outage time can still be charged
+    ///      when the feed call reverted or stopped answering while history still reported live) is not
+    ///      charged, and the live time a pause or other vAMM flush accrued before it is. Call after the vAMM's clock
     ///      was moved. Returns the index.
     ///      A vAMM that does not implement liveIndexSeconds yet (not upgraded) grows the index by
     ///      nothing and leaves the clock where it is, so funding and trading go on, and the fee
@@ -279,7 +284,10 @@ contract ClearingHouseFunding is ClearingHouseLogicBase {
     ///      The position's holding fee rounding credit (what earlier fee debits' rounding up to whole
     ///      token units took beyond the fee, already at the destination) is taken off the fee first,
     ///      and what this debit's rounding takes beyond it becomes the credit, so repeated settlements
-    ///      take the round-up once in total.
+    ///      take the whole-token round-up once in total; after a socialized loss cut (`_vaultIndex <
+    ///      1e27`), however, vault share-burn rounding in `_chargeFunding` (`_fitDebit`) can still
+    ///      cost up to 1 extra raw unit of balance drop per settlement (the underlying WAD fee itself
+    ///      does not change).
     function _chargeHoldingFee(
         address account,
         bytes32 marketId,
@@ -324,13 +332,14 @@ contract ClearingHouseFunding is ClearingHouseLogicBase {
             _accrueHoldingFee(marketId, m.vamm);
         }
 
-        // Funding only accrues over time in which it could be settled: the quote token's price
+        // Funding accrues over time that oracle history reports as live: both the quote token's price
         // (stale round, sequencer down or in its grace period) and the market's index (the risk
-        // price, without which positions can be neither closed nor liquidated) were both readable.
-        // The vAMM counts those seconds since its last accrual from the oracles' own history, accrues
-        // them and moves its clock past the rest, wherever the outage lay in the interval and whether
-        // or not it is over; it reads the market's quote token for that. The holding fee index
-        // follows the same clock.
+        // price, without which positions can be neither closed nor liquidated) were readable. Note
+        // that outage time can still be charged when the feed call reverted or stopped answering
+        // while oracle history still reported live (matching vAMM). The vAMM counts those seconds
+        // since its last accrual from the oracles' own history, accrues them and moves its clock past
+        // the rest, wherever the outage lay in the interval and whether or not it is over; it reads
+        // the market's quote token for that. The holding fee index follows the same clock.
         if (vamm.quoteToken() == address(0)) vamm.bindQuoteToken(m.quoteToken);
         // While a price is down nothing can be settled
         bool down = !_indexOracleLive(m.oracle) || !_quoteOracleLive(m.quoteToken);
@@ -589,9 +598,12 @@ contract ClearingHouseFunding is ClearingHouseLogicBase {
     ///      balance is shared pro rata by the ledgers it cut (_livePending, _bookPending). With a quote
     ///      token that takes a surcharge from the sender, the part of the booked amount the surcharge
     ///      did not leave room to send stays booked (_sendFee).
-    ///      Each ledger is pushed in its own self-call (ClearingHouse.pushFee), so the failure of one
-    ///      (e.g. a dust ledger whose fund share the router cannot prove too small to send) cannot
-    ///      hold back the other. A ledger whose push fails stays booked in full and is reported with
+    ///      Normally, each ledger is pushed in its own self-call (ClearingHouse.pushFee), so the
+    ///      failure of one (e.g. a dust ledger whose fund share the router cannot prove too small to
+    ///      send) cannot hold back the other. Exception: after a socialized loss cut, when each ledger
+    ///      holds 1 raw unit, the router's balance is 2 raw units, and 1 unit cannot be withdrawn
+    ///      alone (`_fitDebit(..., 1, 1) == 0`), the combined 2-unit dust escape withdraws both units
+    ///      and invokes both callbacks directly without isolating the two ledgers. A ledger whose push fails stays booked in full and is reported with
     ///      FeeSweepFailed and the push's revert data. When no ledger moved anything and a push failed,
     ///      the sweep reverts with the first failure, keeping both booked: a pause, a deny list or a
     ///      refusing fund fails both pushes when both ledgers send the fund a share, so it still

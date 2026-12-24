@@ -10,9 +10,15 @@ import {Vm} from "forge-std/Vm.sol";
 /// @notice Slippage limits for a market's seed trades, 10 bps (`SEED_SLIPPAGE_BPS`) around the
 ///         fee-adjusted fill expected at the vAMM's reserves when the script runs: ClearingHouse applies
 ///         a trade's limit to the quote plus the fee (buying base) or the quote less the fee (selling base).
-/// @dev A new market is listed unpaused after price revelation and is open to allowlisted traders once
-///      risk params are configured (or to everyone when the allowlist is not enforced; existing holders
-///      retain the quote-token deposit exception), while the seed wallets trade in separate transactions.
+/// @dev Batch seed scripts (`SeedMoreMarkets`, `CompleteSepoliaMarketsSeed`, `SeedB200ProviderMarkets`)
+///      pause newly listed (or existing) markets before seed trades and unpause each market right before
+///      its seed wallets trade; once unpaused (or on single-market listings left unpaused after price
+///      revelation), the market is open to allowlisted traders once risk params are configured (or to
+///      everyone when the allowlist is not enforced; existing holders retain the quote-token deposit
+///      exception) while the seed wallets trade in separate transactions. Note that
+///      `SeedB200ProviderMarkets` and `SeedSepoliaMarketFreshByIndex` derive seed wallet private keys
+///      from `SEED_WALLET_SALT`, falling back to `NONCE_BASE` if `SEED_WALLET_SALT` is unset — so both
+///      `SEED_WALLET_SALT` and `NONCE_BASE` must be kept secret.
 ///      A limit far from the fee-adjusted expected fill lets anyone who trades ahead of a seed trade
 ///      make it fill at that limit and take the difference. A preceding trade that moves the fee-adjusted
 ///      fill beyond the 10-bps tolerance causes the seed trade to revert; fills within tolerance remain

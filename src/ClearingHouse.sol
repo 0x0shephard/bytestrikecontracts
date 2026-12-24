@@ -519,9 +519,12 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
     ///      the margin left must stay above maintenance (PnL at the index) and cover the liquidation
     ///      penalty, and `fundingDebt` must be zero after settlement. Unrealized profit never counts,
     ///      and neither does margin locked through `depositMargin` (`marginLocks`, whose nominal lock
-    ///      is not permanently cut on socialization and can hold back later fresh collateral). Also
-    ///      settles same-quote funding in mode 1, ending `marketId`'s penalty episode if healthy and
-    ///      collecting any owed penalty share from free collateral.
+    ///      is not immediately cut on socialization and can hold back later fresh collateral added via
+    ///      ordinary `deposit()`, though a `depositMargin` by an underbacked account—pre-deposit
+    ///      balance valued at par after haircut below reserved margin—permanently scales down existing
+    ///      margins and `marginLocks` across all of that account's positions in the quote token before
+    ///      adding the new margin). Also settles same-quote funding in mode 1, ending `marketId`'s
+    ///      penalty episode if healthy and collecting any owed penalty share from free collateral.
     /// @param marketId The ID of the market for the position.
     /// @param amount The amount of margin to remove (in quote currency value, 1e18).
     function removeMargin(bytes32 marketId, uint256 amount) external override nonReentrant {
@@ -850,11 +853,12 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
     ///      closing-position penalty collection (though their preceding funding settlement may still
     ///      collect from free collateral), and owed penalty units are reserved ahead of realized
     ///      losses and fees: outside an active quote-token wipe-out, when `balance <= owed`, any
-    ///      reduction or close that realizes a loss — or incurs a trade fee not covered by realized
-    ///      profit — reverts `InsufficientQuoteCollateral` or `InsufficientQuoteForFee` until the
-    ///      trader deposits at least `owed - balance + loss + fee` (plus any sub-RAY share-index
-    ///      rounding slack or extra collateral needed under a shared multi-position debit cap, via
-    ///      `deposit` while deposits are open) or exits with profit exceeding `owed - balance + fee`. On an underbacked account
+    ///      reduction or close that realizes a loss — or incurs a trade fee or unpaid `fundingDebt` not
+    ///      covered by realized profit — reverts `InsufficientQuoteCollateral` or `InsufficientQuoteForFee`
+    ///      until the trader deposits at least `owed - balance + loss + fee + unpaid fundingDebt` (plus
+    ///      any sub-RAY share-index rounding slack or extra collateral needed under a shared
+    ///      multi-position debit cap, via `deposit` while deposits are open) or exits with profit
+    ///      exceeding `owed - balance + fee + unpaid fundingDebt`. On an underbacked account
     ///      the released margin backs the other positions first, so such a full close can revert
     ///      although the balance holds the share's units, until the account deposits or closes the
     ///      other positions.
@@ -1172,8 +1176,9 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
     /// @dev Callable by anyone on lossless quote tokens (reverts `SweepBurnsRevenue()` for non-activeOwner
     ///      callers whenever transit burn occurs, i.e., `debited > received`; during an ownership handover
     ///      `activeOwner()` is zero, so nobody can sweep burning/surcharge tokens until the handover ends).
-    ///      The amount can only go to the insurance fund, and only surplus payers already paid into the
-    ///      vault is booked. When a booked surplus exists but recognized custody does not exceed total
+    ///      The amount can only go to the insurance fund; it holds surplus payers already paid into the
+    ///      vault (and holding fees when no fee router is set) as well as ownerless recognized custody
+    ///      excess booked at a zero-OI reopen (`pokeQuoteMarkets`) or via `reclaimVaultExcess`. When a booked surplus exists but recognized custody does not exceed total
     ///      vault balances plus funding pots, or while the quote token is wiped out (`wipedOut`), it
     ///      succeeds as a no-op (moves nothing, emitting `FundingSurplusSwept(..., 0)`), whether
     ///      withdrawals are paused or not; it reverts with `"CV: withdrawals paused"` only when it

@@ -48,6 +48,8 @@ interface ICollateralVault {
         string oracleSymbol
     );
 
+    /// @notice Emitted on vault deposits. Note: the first indexed field (`user`) is always the caller
+    ///         (`msg.sender`, i.e., the `ClearingHouse`), not the end user; `onBehalfOf` is the credited trader.
     event Deposit(
         address indexed user,
         address indexed token,

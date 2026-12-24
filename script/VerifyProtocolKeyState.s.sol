@@ -134,11 +134,14 @@ contract VerifyProtocolKeyState is CutoverBase {
         console.log("Cutover end state verified.");
     }
 
-    /// @dev Nothing the retiring key could have granted or redirected remains: every registry/vault
-    ///      role has exactly its multisig as holder, every router pays its treasury share to
-    ///      TREASURY_MULTISIG, only the ClearingHouse may request payouts from each insurance fund,
-    ///      NEW_LIQUIDATOR is the only whitelisted liquidator (roster, and the retired ones by mapping),
-    ///      the allowlist manager is ALLOWLIST_MANAGER, and every vAMM names this registry and ClearingHouse.
+    /// @dev Nothing the retiring key could have granted or redirected remains among the enumerated
+    ///      protocol roles and bindings: every registry/vault role has exactly its multisig as holder,
+    ///      every router pays its treasury share to TREASURY_MULTISIG, only the ClearingHouse may
+    ///      request payouts from each insurance fund, NEW_LIQUIDATOR is the only whitelisted liquidator
+    ///      (roster, and the retired ones by mapping), the allowlist manager is ALLOWLIST_MANAGER, and
+    ///      every vAMM names this registry and ClearingHouse. Note: traders allowlisted by the old key
+    ///      and other routers accepted by a known insurance fund are NOT checked here (nor in the
+    ///      cutover snapshot) and must be audited separately if applicable.
     function _requireNoForeignGrants(Config memory c, Targets memory t) internal view {
         _requireNonZero(c.newLiquidator, "NEW_LIQUIDATOR");
         _requireNonZero(c.pauseGuardian, "PAUSE_GUARDIAN_MULTISIG");

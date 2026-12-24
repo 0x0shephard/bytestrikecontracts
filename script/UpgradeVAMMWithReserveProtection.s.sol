@@ -14,10 +14,14 @@ import {IndexWiring} from "./IndexWiring.sol";
 import {SafeOiCaps} from "./SafeOiCaps.sol";
 
 /// @title Upgrade vAMM with Reserve Protection
-/// @notice Upgrades the vAMM implementation to add minimum reserve protection
+/// @notice Upgrades a configured Sepolia vAMM proxy implementation to add minimum reserve protection.
+/// @dev Targets the single configured `VAMM_PROXY` address below (a legacy Sepolia proxy not listed in
+///      current `deployments/*`). Reserve reset, post-reset OI cap reconciliation/logging, and minimum
+///      reserve floors run only when open interest is zero and the listed market is paused; with
+///      non-zero OI or an unpaused market, those steps are skipped with a warning.
 contract UpgradeVAMMWithReserveProtection is Script {
 
-    // Existing proxy address
+    // Configured legacy Sepolia proxy address (not listed in current deployments/*)
     address constant VAMM_PROXY = 0x3f9b634b9f09e7F8e84348122c86d3C2324841b5;
 
     // Minimum reserves to prevent depletion (1% of the 1B-base target reset)
@@ -88,7 +92,9 @@ contract UpgradeVAMMWithReserveProtection is Script {
                 console.log("WARNING: Post-reset mark is still >1 bps from index (clamped by 10% step limit); keep market paused and re-run after 1h cooldown.");
             }
 
-            // Reconcile ClearingHouse OI caps for the new reserve depth when listed and controllable.
+            // Reconcile ClearingHouse OI caps (and log the update or operator warning) for the new
+            // reserve depth when listed and controllable; runs only inside this zero-OI + paused branch
+            // (skipped with a warning above when OI is non-zero or the listed market is not paused).
             _reconcileCapsAfterReset(proxy, oldDefaultGross, oldDefaultNet);
 
             (uint256 baseNow, uint256 quoteNow) = proxy.getReserves();

@@ -16,9 +16,11 @@ interface IMarketRegistryOracle {
 
 /**
  * @title FixVAMMOracle
- * @notice Sets the ETH-PERP-V2 market oracle (risk and vAMM funding) back to Chainlink Oracle which has ETH at $3.79
+ * @notice DEPRECATED — Legacy Sepolia helper targeting retired deployment addresses (`ETH-PERP-V2`
+ *         and an old test oracle address that held a `$3.79` test price; current `MarketRegistry`
+ *         and `IndexWiring.requireListable` require an index oracle implementing `IIndexSource`
+ *         and `IOracleHistory`, not a collateral `Oracle`). Do not use for current deployments.
  */
-/// @notice DEPRECATED — Targets a legacy Sepolia deployment; do not use for current deployments.
 contract FixVAMMOracle is Script {
     address constant VAMM = 0x3f9b634b9f09e7F8e84348122c86d3C2324841b5;
     address constant CHAINLINK_ORACLE = 0x3cA2Da03e4b6dB8fe5a24c22Cf5EB2A34B59cbad;

@@ -783,11 +783,15 @@ abstract contract ClearingHouseLogicBase {
     ///      funding-debt debit, a liquidation penalty cut, a surplus draw for a sibling, or a realized
     ///      loss beyond the closed slice's margin. For these explicit margin cuts, the top-up is treated
     ///      as spent first, so the lock does not keep margin that later added collateral replaced
-    ///      (removeMargin subtracts it whole). Socialized loss cuts (`_vaultIndex < 1e27`) are an
-    ///      exception: they do not lower nominal `position.margin` or `marginLocks`, so while
-    ///      underbacked `removeMargin` pro-rates `locked`, and once later fresh deposits restore backing
-    ///      the full nominal lock applies again and can retain replacement collateral until the position
-    ///      is reduced or closed (see ClearingHouseViews.removeMargin).
+    ///      (removeMargin subtracts it whole). Socialized loss cuts (`_vaultIndex < 1e27`) do not
+    ///      immediately lower nominal `position.margin` or `marginLocks`: while underbacked
+    ///      `removeMargin` pro-rates `locked`, and if ordinary `deposit()` restores backing the full
+    ///      nominal lock applies again and can retain replacement collateral until the position is
+    ///      reduced or closed (see ClearingHouseViews.removeMargin). However, if an underbacked
+    ///      account (whose pre-deposit balance valued at par after haircut is below its reserved
+    ///      margin) calls `depositMargin`, `ClearingHouseLiquidation._rebaseMargins` permanently
+    ///      scales down existing margins and `marginLocks` of all of that account's positions in the
+    ///      quote token before adding the new margin.
     ///      Size reductions scale the lock instead (ClearingHouseLogic._applyTrade).
     function _spendMarginLock(address account, bytes32 marketId, uint256 spent) internal {
         if (spent == 0) return;
@@ -1253,10 +1257,13 @@ abstract contract ClearingHouseLogicBase {
     ///      both are scaled by live / (tradeFees + liqPenalties), so the cut falls on each ledger pro
     ///      rata and the two results sum to the live balance. `cut` is true when they were scaled.
     ///      The router's vault balance holds exactly its two ledgers, and between two bookings only a
-    ///      cut moves it, in proportion. Every booking brings the ledgers up to date first
-    ///      (_bookPending), so a cut is charged only to the ledgers present when it happened, never to
-    ///      a fee booked after it, and the router's different splits move no value between the
-    ///      insurance fund and the treasury.
+    ///      cut moves it, in proportion. `_bookPending` (including holding-fee booking in
+    ///      `ClearingHouseFunding._chargeHoldingFee`) scales the ledgers first (`_syncPending`) only
+    ///      when the other ledger is non-empty, so a single-ledger `pendingTradeFees` (or
+    ///      `pendingLiqPenalties`) can remain overstated above the live balance after a cut until
+    ///      `_livePending` clamps it on sweep/reroute (no extra value moves, and when both ledgers
+    ///      are present a cut stays with the ledgers it cut so the router's different splits move no
+    ///      value between the insurance fund and the treasury).
     function _livePending(address feeRouter, address token, uint256 excluded)
         internal
         view

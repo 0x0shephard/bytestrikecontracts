@@ -63,9 +63,11 @@ interface ICuOracleFreshness {
  *   !_suspendedInWindow(p)`), and independently of `latestPrices[_assetId].price` when
  *   `_boundsAnchorStep(_latestRevealer[_assetId])` holds; and, while an active non-suspended
  *   non-anchor publisher (`_boundsAnchorStep(pp.publisher)`) published a non-superseded reveal within
- *   HANDOVER_PUBLISHER_PRICE_TTL, within half of maxPriceMoveBps of that latest published publisher
- *   price, so against a publisher that keeps landing non-superseded publications of the real price
- *   the anchor stays within half a band of it and the index within one band of it;
+ *   HANDOVER_PUBLISHER_PRICE_TTL (1 hour), within half of maxPriceMoveBps of that latest published
+ *   publisher price, so against a publisher whose last non-superseded price is at most
+ *   HANDOVER_PUBLISHER_PRICE_TTL (1 hour) old the anchor stays within half a band of it and the index
+ *   within about one band of it (note: a single publisher cannot maintain this bound if
+ *   `minTimeInterval > HANDOVER_PUBLISHER_PRICE_TTL`);
  * - the anchor moves at most once per HANDOVER_ANCHOR_STEP_INTERVAL (its slot is exempt from
  *   minTimeInterval, so that is its only cadence limit besides the commit-reveal delay); a reveal at
  *   exactly the current anchor (a refresh) does not move it and is not limited by the interval, so the
@@ -445,9 +447,12 @@ contract CuOracle is HandoverOwnable {
     }
 
     /// @notice Maximum commit age accepted for anchor-slot reveals and superseded cross-slot reveals
-    ///         during a handover window, and duration of the suspended-publisher lockout after an anchor
-    ///         reveal: `min(HANDOVER_PUBLISHER_PRICE_TTL, minActiveMaxAge / 2)` (or
-    ///         `HANDOVER_PUBLISHER_PRICE_TTL` when no bounded adapter reads this oracle).
+    ///         during a handover window, and upper bound on the suspended-publisher lockout:
+    ///         `min(HANDOVER_PUBLISHER_PRICE_TTL, minActiveMaxAge / 2)` (or
+    ///         `HANDOVER_PUBLISHER_PRICE_TTL` when no bounded adapter reads this oracle). Although the
+    ///         anchor publisher's reveal starts the lockout, its expiry is measured from the anchor's
+    ///         commit timestamp (`_lastAnchorCommitTime[assetId] + bound`), so after a late reveal the
+    ///         remaining lockout duration is shorter than `handoverPriceBound()`.
     function handoverPriceBound() public view returns (uint256 bound) {
         (bound,) = _handoverPriceBoundAndMinAge();
     }
@@ -945,9 +950,11 @@ contract CuOracle is HandoverOwnable {
      * @dev Names the MarketRegistry whose markets read this oracle; every non-superseded reveal calls
      * its publish hook first (superseded cross-slot reveals do not). MarketRegistry only lists a
      * CuOracleAdapter whose CuOracle names it, and from then on
-     * updateMinTimeInterval and updateCommitRevealDelay keep
-     * max(minTimeInterval, minCommitRevealDelay) + minCommitRevealDelay <= the smallest staleness bound,
-     * so the earliest next reveal can always land before the current price goes stale. The registry
+     * updateMinTimeInterval and updateCommitRevealDelay keep the uncontended single-publisher floor
+     * max(minTimeInterval, minCommitRevealDelay) + minCommitRevealDelay <= the smallest staleness bound.
+     * Note that this on-chain floor is not the worst case across handover lockouts, bounded-adapter
+     * eviction holds, or multi-publisher contention and does not alone guarantee a timely refresh
+     * (operators must budget additional margin, e.g. via `SafeOiCaps.requireSafeOracleCadence`). The registry
      * cannot be replaced while one of its markets still reads this oracle through any adapter, and
      * removeAsset refuses an asset one of its markets reads.
      * @param _marketRegistry The registry; its current freshness limit must already hold.
@@ -1107,10 +1114,13 @@ contract CuOracle is HandoverOwnable {
      * `_lastRevealByPublisher` with same-price refreshes exempt) on the shared publisher slot (which
      * permits self-overwrite and replacement once the prior maker's shield expires or by an anchor setter
      * outside handover), alongside a separate handover anchor slot (`_anchorCommits`, exempt from
-     * `minTimeInterval`). For a single publisher refreshing sequentially, its next commit follows its
-     * current one by at least `max(interval, delay)` (so it does not overwrite its unrevealed commit) and
-     * its reveal follows by `delay`: the worst-case single-publisher cadence is `max(interval, delay) +
-     * delay` from the commit that stamps the current price. Adapters without a bound do not count.
+     * `minTimeInterval`). For a single uncontended publisher refreshing sequentially, its next commit
+     * follows its current one by at least `max(interval, delay)` (so it does not overwrite its
+     * unrevealed commit) and its reveal follows by `delay`, giving an uncontended single-publisher floor
+     * of `max(interval, delay) + delay` from the commit that stamps the current price. Note that this
+     * floor is not the worst case across handover lockouts, bounded-adapter eviction holds, or
+     * multi-publisher contention and does not alone guarantee a timely refresh (operators must budget
+     * additional margin, e.g. via `SafeOiCaps.requireSafeOracleCadence`). Adapters without a bound do not count.
      * In a handover window an anchor publisher reveal must also land at most handoverPriceBound() after
      * its commit (updatePrices), so twice the delay must stay below that bound, with or without a
      * registry: the reveal window is then longer than the delay. MarketRegistry checks the same when it

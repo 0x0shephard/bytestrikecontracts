@@ -43,10 +43,15 @@ interface IClearingHouse {
         // What the position's funding debits, rounded up to whole quote-token units, took beyond the
         // debits (under one unit, in quote value 1e18). The units are in the market's pot, and the
         // position's next funding debit is reduced by this credit first, so settling a position
-        // repeatedly charges the round-up once in total, not once per settlement.
+        // repeatedly charges the whole-token round-up once in total; after a socialized loss cut
+        // (`_vaultIndex < 1e27`), however, vault share-burn rounding can still cause what the account
+        // pays to vary by up to 1 extra raw unit per settlement (the underlying WAD debit itself does
+        // not change).
         uint256 fundingRoundCreditX18;
         // The same for the position's holding fee debits, whose units went to the fee's destination:
-        // the position's next holding fee is reduced by it first.
+        // the position's next holding fee is reduced by it first (with the same post-loss-cut caveat
+        // of up to 1 extra raw unit per settlement from vault share rounding, while the underlying
+        // WAD fee itself does not change).
         uint256 holdingFeeRoundCreditX18;
     }
 

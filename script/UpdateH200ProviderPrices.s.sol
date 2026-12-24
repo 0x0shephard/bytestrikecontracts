@@ -80,7 +80,7 @@ contract UpdateH200ProviderPrices is Script {
     }
 
     // Helper function to calculate price in 1e18 format
-    // Example: priceInWAD(6.47) = 6_470_000_000_000_000_000
+    // Example: priceInWAD(6, 47) = 6_470_000_000_000_000_000
     function priceInWAD(uint256 dollars, uint256 cents) public pure returns (uint256) {
         return (dollars * 1e18) + (cents * 1e16);
     }

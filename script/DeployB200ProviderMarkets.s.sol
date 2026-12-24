@@ -48,7 +48,9 @@ abstract contract B200ProviderBase is Script {
     // (CuOracle.setMarketRegistry, oracle owner) and
     // max(minTimeInterval, minCommitRevealDelay) + minCommitRevealDelay <= maxAge, and
     // 2 * minCommitRevealDelay < min(handoverPriceBound(), maxAge / 2) (the anchor publisher's reveal window).
-    // Run that wiring before this script; the registry call below reverts otherwise.
+    // Run that wiring before Phase B (`SeedB200ProviderMarkets`); Phase A does not call
+    // `MarketRegistry.addMarket` and will not revert without it, whereas Phase B's
+    // `IndexWiring.requireListable` / `addMarket` reverts otherwise.
     uint256 constant CU_ORACLE_MAX_AGE = 12 hours;
 
     uint128 constant SEED_SIZE = 100e18;

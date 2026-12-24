@@ -536,13 +536,15 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
     /// @dev Settles funding debt carried by a position that a trade reduces. A partial reduction
     /// pays what the balance allows (_chargeToPot) and keeps the rest as debt. A close or flip
     /// settles all of it: a voluntary trade pays it from the position's margin plus the free
-    /// collateral net of the owed penalty shares, and reverts beyond that (except a full close during
-    /// a quote-token wipe-out, which pulls any remainder from the trader's wallet via
-    /// _payFromWallet); a liquidation pays it from the account's whole balance in the quote token,
-    /// and the part the balance cannot pay, less the surplus share (dropped), goes through the
-    /// shortfall waterfall into the market's pot (_coverShortfall with toPot). What is paid goes into
-    /// the pot, the surplus share last.
-    /// The voluntary cap bounds what the balance keeps (_debitCapUnits), as in _chargeFunding, and never
+    /// collateral net of the owed penalty shares, and can also spend realized profit from the trade
+    /// (`creditedUnits`, net of owed penalty share units) beyond that debit cap; it reverts beyond
+    /// that (except a full close during a quote-token wipe-out, which pulls any remainder from the
+    /// trader's wallet via _payFromWallet). A liquidation pays it from the account's whole balance in
+    /// the quote token, and the part the balance cannot pay, less the surplus share (dropped), goes
+    /// through the shortfall waterfall into the market's pot (_coverShortfall with toPot). What is
+    /// paid goes into the pot, the surplus share last.
+    /// The voluntary cap bounds what the balance keeps (`max(_debitCapUnits, min(creditedUnits,
+    /// available - owedUnits))`), as in _chargeFunding except for the realized-profit room, and never
     /// lets the owed penalty share units leave; only a liquidation's settlement may spend them.
     /// As in _chargeToPot, the position's funding rounding credit is taken off the debt first (the
     /// surplus share it covers is booked out of the pot, which holds the credit's units), what the

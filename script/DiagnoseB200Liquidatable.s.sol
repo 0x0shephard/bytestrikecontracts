@@ -14,7 +14,9 @@ interface IPriceOracleView {
     function getPrice() external view returns (uint256);
 }
 
-/// @notice DEPRECATED (legacy Sepolia diagnostic targeting retired deployment addresses; read-only).
+/// @notice DEPRECATED (legacy Sepolia diagnostic targeting hardcoded addresses from
+///         `deployments/sepolia.json` and old B200 markets; local simulation only — executes
+///         `vm.prank` + `openPosition`, so never run with `--broadcast`).
 /// @dev Run without --broadcast:
 ///      forge script script/DiagnoseB200Liquidatable.s.sol:DiagnoseB200Liquidatable --rpc-url "$SEPOLIA_RPC_URL"
 contract DiagnoseB200Liquidatable is Script {
