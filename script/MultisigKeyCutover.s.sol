@@ -170,8 +170,9 @@ interface IClearingHouseAdmin is IOwnableDirect {
 /// the MarketRegistry / CollateralVault roles (the multisigs stay). It also requires every vAMM to name
 /// MARKET_REGISTRY and CLEARING_HOUSE. Every sweep, the old admin's own registry/vault roles included,
 /// runs before the transfer that freezes the contract it touches, so the end-state check requires each
-/// role to be held by its multisig alone. AcceptMultisigOwnership repeats the sweep and
-/// VerifyProtocolKeyState fails on any grantee left.
+/// role to be held by its multisig alone. AcceptMultisigOwnership repeats the sweep (except
+/// `allowlistManager`, which acceptance only verifies against `ALLOWLIST_MANAGER` and never
+/// overwrites) and VerifyProtocolKeyState fails on any grantee left.
 /// - TRANSFER_COLLATERAL_ORACLE defaults to true (Oracle.sol is Ownable2Step); set false only for a legacy
 ///   deployment whose collateral Oracle cannot transfer ownership
 ///

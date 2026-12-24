@@ -99,7 +99,8 @@ contract InsuranceFund is IInsuranceFund, IBudgetedSender, HandoverOwnable, Reen
     ///      costs the fund more than it pays out, so the payout is sized for the payout and its
     ///      surcharge together to fit what the fund may spend, its tracked balance capped at the
     ///      tokens it holds (BudgetedTransfer.sendWithin). Reverts if amount exceeds the tracked
-    ///      balance; otherwise a token that takes nothing beyond the amount pays amount whole in one
+    ///      balance or if the spendable balance (tracked balance capped at actual token holdings) is
+    ///      zero; otherwise a token that takes nothing beyond the amount pays amount whole in one
     ///      transfer when the initial whole transfer succeeds (if the initial whole transfer fails,
     ///      BudgetedTransfer probes and may pay in parts or revert; live balance below tracked caps
     ///      the budget). Less, possibly

@@ -78,7 +78,7 @@ contract DeployConfig is Script {
                 btcStalePeriod: vm.envUint("BTC_STALE_PERIOD")
             }),
             usdc: 0xaf88d065e77c8cC2239327C5EDb3A432268e5831, // Native Arbitrum One USDC
-            deployer: address(0), // Unused (never read)
+            deployer: address(0), // Legacy field, defaulted locally in DeployBytestrike and unused afterwards.
             treasuryAdmin: address(0),
             pauseGuardian: address(0),
             marketAdmin: address(0),
@@ -103,7 +103,7 @@ contract DeployConfig is Script {
                 btcStalePeriod: 90_000
             }),
             usdc: address(0), // No canonical USDC on Sepolia
-            deployer: address(0), // Unused (defaulted locally in DeployBytestrike, never read)
+            deployer: address(0), // Legacy field, defaulted locally in DeployBytestrike and unused afterwards.
             treasuryAdmin: address(0), // Defaulted to deployer in DeployBytestrike
             pauseGuardian: address(0), // Defaulted to deployer in DeployBytestrike
             marketAdmin: address(0), // Defaulted to deployer in DeployBytestrike

@@ -47,8 +47,10 @@ interface ICuOracleFreshness {
  *   immediately against other publishers on bounded adapters when the same maker recommits within
  *   `hold` of its latest recorded reveal (`maker == _latestRevealer[_assetId] && n >
  *   _priceUpdatesFrom[_assetId] && slotTs < revealedAt + hold`, across both `makerSuspendedInWindow`
- *   and `!_setsAnchor(maker)` branches)—and outside a handover window an anchor setter may replace
- *   any publisher slot). If the other slot publishes a newer commit first, a cross-slot reveal with
+ *   and `!_setsAnchor(maker)` branches), provided `recovery = max(block.timestamp + hold,
+ *   _lastCommitByPublisher[_assetId][gen][maker] + minTimeInterval) + minCommitRevealDelay`
+ *   satisfies `recovery >= updatedAt && recovery - updatedAt <= cachedMinAge`—and outside a handover
+ *   window an anchor setter may replace any publisher slot). If the other slot publishes a newer commit first, a cross-slot reveal with
  *   `commitTime < prevTime` is superseded (`PriceRevealSuperseded`): it clears its commitment and
  *   advances its slot watermark without mutating the live price or calling the publish hook—except
  *   in three cases where it reverts `CommitExpired` instead: (1) a pre-window commit superseded
@@ -431,7 +433,9 @@ contract CuOracle is HandoverOwnable {
     ///         bounded eviction shield lasts at most `_suspendedCommitHold()`, and is cleared
     ///         immediately against other publishers on bounded adapters (`minActiveMaxAge != 0`) when
     ///         `maker == _latestRevealer[_assetId]`, `n > _priceUpdatesFrom[_assetId]`, and
-    ///         `slotTs < revealedAt + hold`).
+    ///         `slotTs < revealedAt + hold`, provided `recovery = max(block.timestamp + hold,
+    ///         _lastCommitByPublisher[_assetId][gen][maker] + minTimeInterval) + minCommitRevealDelay`
+    ///         satisfies `recovery >= updatedAt && recovery - updatedAt <= cachedMinAge`).
     ///         The anchor publisher cannot land a price already older than that bound in a window
     ///         (updatePrices), so it cannot hold the lockout with pre-aged prices.
     function publisherSuspended(address account, bytes32 _assetId) public view returns (bool) {
