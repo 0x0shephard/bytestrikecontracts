@@ -880,7 +880,8 @@ abstract contract ClearingHouseLogicBase {
     /// one settlement is final. A debit bound instead by the owed units (they leave the rest worth
     /// less than the reserved margin) uses only the margin of the value it removed, pays once, and
     /// leaves the rest as funding debt: the margin and its depositMargin lock are not wiped for a
-    /// debit that took a few units. The drop is what the vault's share rounding takes, which after
+    /// debit that took a few units. It pays once per timestamp (position.sharedDebitAt): no retry
+    /// or later settlement in the block pays more of it, only a trade reducing the position does. The drop is what the vault's share rounding takes, which after
     /// a socialization can be one unit more than the debit; the cap bounds the drop (_fitDebit).
     /// Returns the token units debited and the value left unpaid, which the caller carries as
     /// funding debt.
@@ -907,6 +908,13 @@ abstract contract ClearingHouseLogicBase {
             if (p == 0) break;
             bool capped = p < units;
             bool shared = owed != 0 && value < reserved;
+            // A debit the owed units bind pays once per settlement: once one has paid at this
+            // timestamp, a later charge of the rest (a retry, or another settlement in the block)
+            // pays nothing more, so the settlement is final and its retry stops (finding 61).
+            if (shared && capped) {
+                if (position.sharedDebitAt == block.timestamp) break;
+                position.sharedDebitAt = block.timestamp;
+            }
             uint256 pX18 = capped ? Calculations.mulDiv(p, 1e18, _baseUnitOf(quoteToken)) : unpaidX18;
             ICollateralVault(vault).settlePnL(account, quoteToken, -int256(p));
             _reduceMargin(

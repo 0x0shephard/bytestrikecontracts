@@ -180,9 +180,9 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
         // stands (backed as the balance backs it). A liquidation reads this right after its own
         // settlement, so it does not replay every sibling again.
         r.quote = _quoteOf(marketId);
+        r.bal = ICollateralVault(vault).balanceOf(account, r.quote);
+        r.reserved = _reservedMarginForToken(account, r.quote);
         if (_isMarketActive[account][marketId] && _nothingToReplay(account, r.quote)) {
-            r.bal = ICollateralVault(vault).balanceOf(account, r.quote);
-            r.reserved = _reservedMarginForToken(account, r.quote);
             return (0, int256(_backedMargin(r, positions[account][marketId].margin)));
         }
         {
@@ -194,8 +194,6 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
                 (targetFunding, targetFee) = _pendingFundingAndFee(account, marketId, own);
                 alone = _userActiveMarkets[account].length <= 1 && _pendingSurplus(account, marketId, own.vamm) == 0;
             }
-            r.bal = ICollateralVault(vault).balanceOf(account, r.quote);
-            r.reserved = _reservedMarginForToken(account, r.quote);
             IClearingHouse.PositionView storage pos = positions[account][marketId];
             // The account's only position, with nothing to settle: the stored margin stands.
             if (
@@ -247,6 +245,7 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
         for (uint256 i = 0; i < n; i++) {
             if (!sameQuote[i]) continue;
             IClearingHouse.PositionView storage p = positions[account][markets[i]];
+            if (p.sharedDebitAt == block.timestamp) r.once |= 1 << i;
             (int256 funding, uint256 fee) = _pendingFundingAndFee(account, markets[i], mks[i]);
             uint256 newSurplus = _pendingSurplus(account, markets[i], mks[i].vamm);
             uint256 surplus = newSurplus + p.fundingDebtSurplus;
@@ -407,6 +406,9 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
         uint256 owed;
         // What the last uncapped replayed debit paid beyond the debit (_replayDebit)
         uint256 excess;
+        // Markets (bit i) whose debit the owed units bound has paid at this timestamp
+        // (PositionView.sharedDebitAt): they pay nothing more of it.
+        uint256 once;
         uint256[] margin;
     }
 
@@ -453,8 +455,12 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
             r.sh, r.idx, units, _capUnits(r.quote, _capX18(r.margin[i], value, r.reserved), r.bal, value, r.owed)
         );
         if (paid == 0) return debit;
-        _replayVaultMove(r, paid, false);
         bool shared = r.owed != 0 && value < r.reserved;
+        if (shared && paid < units) {
+            if (r.once >> i & 1 != 0) return debit;
+            r.once |= 1 << i;
+        }
+        _replayVaultMove(r, paid, false);
         uint256 cut = paid < units && !shared
             ? r.margin[i]
             : _marginUsed(balanceValue, r.bal == 0 ? 0 : _quoteValueX18(r.quote, r.bal), r.reserved);

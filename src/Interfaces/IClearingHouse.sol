@@ -28,9 +28,11 @@ interface IClearingHouse {
         // liquidatable (after a liquidation, a top-up, at a settlement or before a trade). The cap
         // on penalties is set by liquidationSizeRef, not by this total.
         uint256 liquidationPenaltyCharged;
-        // Deprecated: the protocol's owed penalty share when it was booked at a value. Never read or
-        // written; the owed share is held in token units only (ClearingHouse.liquidationPenaltyOwedUnits).
-        uint256 deprecatedLiquidationPenaltyOwed;
+        // Timestamp of the position's last funding debit bound by the owed penalty share units
+        // (ClearingHouseLogicBase._chargeFunding): such a debit pays once per settlement, and any
+        // further settlement at that timestamp pays nothing more of it. (Formerly the deprecated
+        // owed penalty share in value, never written since; the slot is reused.)
+        uint256 sharedDebitAt;
         // Absolute size (base, 1e18) the position had at its first liquidation since its owner last
         // traded it, 0 if none. Each liquidation's penalty is capped at penaltyCap * filled /
         // liquidationSizeRef, with the penaltyCap in force at that call, so while the cap is unchanged

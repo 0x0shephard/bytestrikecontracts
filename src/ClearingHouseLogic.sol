@@ -627,6 +627,8 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
         position.fundingDebt = 0;
         position.fundingDebtSurplus = 0;
         if (!closesSide) {
+            // The trade changed the backing, so a debit the owed units bound may pay again.
+            position.sharedDebitAt = 0;
             _chargeToPot(account, marketId, position, quoteToken, debt, surplusX18);
             return 0;
         }
