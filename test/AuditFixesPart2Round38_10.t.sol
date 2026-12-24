@@ -16,6 +16,7 @@ import {InsuranceFund} from "../src/InsuranceFund.sol";
 import {IMarketRegistry} from "../src/Interfaces/IMarketRegistry.sol";
 import {ICollateralVault} from "../src/Interfaces/ICollateralVault.sol";
 import {Calculations} from "../src/Libraries/Calculations.sol";
+import {Round38Finding61Test} from "./AuditFixesPart2Round38_61.t.sol";
 
 // Finding 10, round 38. (1) A profitable partial liquidation of a position carrying funding debt
 // pays the debt before it releases the closed slice's proportional margin, so the closed slice and
@@ -255,5 +256,82 @@ contract Round38Finding10Test is Test {
         vm.prank(alice);
         vm.expectRevert(ClearingHouse.WouldBeLiquidatable.selector);
         ch.removeMargin(MARKET, 1e18);
+    }
+}
+
+/// @dev (3) A partial liquidation at a loss of a position carrying funding debt pays the debt before
+///      it releases the closed slice's share, so the slice bears its share of the debt too. The
+///      account owes penalty share units and its balance net of them backs half its reserved margin,
+///      so the settlement pays the holding fee once, capped, and leaves debt; the liquidation's trade
+///      pays part of it. The keeper asks for the whole position and the fill bound caps the fill at
+///      a slice sold just below the entry (a small realized loss), which also exempts the remainder
+///      from the margin ratio check.
+contract Round38Finding10LossTest is Round38Finding61Test {
+    uint256 internal constant HOURS = 105;
+
+    function test_LossPartialLiquidationSharesFundingDebt() public {
+        fundAndDeposit(alice, 1_300 * U);
+        uint256 t = vm.getBlockTimestamp();
+        vm.startPrank(alice);
+        clearingHouse.openPosition(M0, true, 5e18, 0, t);
+        clearingHouse.openPosition(M1, true, 5e18, 0, t);
+        vm.stopPrank();
+        idx[1].setPrice(_vamm(1).getMarkPrice());
+        {
+            uint256 free = vault.balanceOf(alice, address(usdc)) * 1e12 - clearingHouse._totalReservedMargin(alice);
+            vm.prank(alice);
+            clearingHouse.addMargin(M1, free);
+        }
+        // No funding (index at the mark); M0 charges a 100%/year holding fee.
+        idx[0].setPrice(_vamm(0).getMarkPrice());
+        vm.prank(admin);
+        clearingHouse.setHoldingFeeRate(M0, 10_000);
+        uint256 bal = vault.balanceOf(alice, address(usdc));
+        uint256 reserved = clearingHouse._totalReservedMargin(alice);
+        bytes32 slot = keccak256(abi.encode(M1, keccak256(abi.encode(alice, uint256(27)))));
+        vm.store(address(clearingHouse), slot, bytes32(bal - reserved / 2 / 1e12));
+
+        for (uint256 h = 0; h < HOURS; h++) {
+            t += 1 hours;
+            vm.warp(t);
+            clearingHouse.settleFunding(M0, address(0));
+        }
+
+        // The fill bound (index less the 1% band) sits 0.2% below alice's entry, and bob's short
+        // brings the mark to 0.09% above it: the fill stops at the bound, on average below the entry.
+        {
+            uint256 entry = clearingHouse.getPosition(alice, M0).entryPriceX18;
+            idx[0].setPrice(entry * 9_980 / 9_900);
+            (uint256 x, uint256 y) = _vamm(0).getReserves();
+            uint256 xT = Calculations.sqrt(x * y / (entry * 10_009 / 10_000) * 1e18);
+            fundAndDeposit(bob, 100_000 * U);
+            vm.prank(bob);
+            clearingHouse.openPosition(M0, false, uint128(xT - x), 0, t);
+        }
+
+        clearingHouse.settleFunding(M0, alice);
+        uint256 debt = _debt(0);
+        uint256 before = clearingHouse.getPosition(alice, M0).margin;
+        assertGt(debt, 0, "debt left by the settlement");
+        assertTrue(clearingHouse.isLiquidatable(alice, M0), "liquidatable");
+
+        vm.prank(liquidator);
+        clearingHouse.liquidate(alice, M0, 5e18, 0);
+        uint256 left = uint256(clearingHouse.getPosition(alice, M0).size);
+        assertTrue(left > 0 && left < 5e18, "partial fill");
+        assertLt(clearingHouse.getPosition(alice, M0).realizedPnL, 0, "loss");
+        uint256 paid = debt - _debt(0);
+        assertGt(paid, 0, "debt paid by the trade");
+        uint256 kept = clearingHouse.getPosition(alice, M0).margin;
+        uint256 share = before * (5e18 - left) / 5e18;
+        console2.log("margin before", before);
+        console2.log("slice share  ", share);
+        console2.log("debt paid    ", paid);
+        console2.log("margin kept  ", kept);
+        // The size that stays open keeps its share of what the debt payment left (within 2%: the
+        // realized loss leaves the balance below the reserved margin, so the payment uses slightly
+        // more margin than its value); before, it kept its share of the margin less the whole payment.
+        assertApproxEqRel(kept, (before - share) * (before - paid) / before, 2e16, "slice did not share the debt");
+        assertGt(kept + paid, before - share + paid * share / before / 2, "surviving size absorbed the whole payment");
     }
 }

@@ -396,7 +396,8 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
             _totalReservedMargin[account] += marginRequired;
         } else {
             // After a loss, release the slice's pre-loss margin share (its loss was netted against
-            // it above). After a gain outside a liquidation, release the slice's pre-trade share plus
+            // it above); in a liquidation, that share of the margin the funding debt payment below
+            // leaves. After a gain outside a liquidation, release the slice's pre-trade share plus
             // the whole credited profit, which is already in the vault balance, so the size that stays
             // open keeps only its own share. A liquidation in profit or a break-even releases a
             // proportional share of the margin the funding debt payment below leaves, so the closed
@@ -404,10 +405,16 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
             // nothing: the new position keeps the margin.
             uint256 marginRelease;
             bool proportional;
+            // A liquidation at a loss: the slice's share, released after the funding debt payment
+            uint256 lossShare;
             if (flip) {
                 // kept for the new position
             } else if (realized < 0) {
                 marginRelease = sliceMargin <= position.margin ? sliceMargin : position.margin;
+                if (isLiquidation) {
+                    lossShare = marginRelease;
+                    marginRelease = 0;
+                }
             } else if (realized > 0 && !isLiquidation) {
                 marginRelease = sliceMargin + creditValue;
             } else {
@@ -420,6 +427,7 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
 
             // Funding debt carried on the side being reduced is paid from the balance, which now
             // includes any profit this trade realized.
+            uint256 marginBefore = position.margin;
             if (position.fundingDebt != 0) {
                 uint256 used =
                     _settleFundingDebt(account, marketId, position, m.quoteToken, absBaseDelta >= absS0, isLiquidation);
@@ -429,6 +437,12 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
             }
             if (proportional) {
                 marginRelease = (position.margin * (absBaseDelta <= absS0 ? absBaseDelta : absS0)) / absS0;
+                position.margin -= marginRelease;
+                _totalReservedMargin[account] -= marginRelease;
+            } else if (lossShare != 0) {
+                // The slice keeps its share of what the debt payment left, so it bears its share of
+                // the debt as in a liquidation in profit (finding 10).
+                marginRelease = Calculations.mulDiv(lossShare, position.margin, marginBefore);
                 position.margin -= marginRelease;
                 _totalReservedMargin[account] -= marginRelease;
             }
