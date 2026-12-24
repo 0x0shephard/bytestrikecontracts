@@ -4,10 +4,14 @@ pragma solidity 0.8.28;
 import {Script} from "forge-std/Script.sol";
 import {console} from "forge-std/console.sol";
 import {vAMM} from "../src/vAMM.sol";
+import {ClearingHouse} from "../src/ClearingHouse.sol";
+import {MarketRegistry} from "../src/MarketRegistry.sol";
 import {IOracle} from "../src/Interfaces/IOracle.sol";
+import {IVAMM} from "../src/Interfaces/IVAMM.sol";
 import {ERC1967Proxy} from "@openzeppelin/contracts/proxy/ERC1967/ERC1967Proxy.sol";
 import {ChainGuard} from "./ChainGuard.sol";
 import {IndexWiring} from "./IndexWiring.sol";
+import {SafeOiCaps} from "./SafeOiCaps.sol";
 
 /// @title Upgrade vAMM with Reserve Protection
 /// @notice Upgrades the vAMM implementation to add minimum reserve protection
@@ -74,6 +78,9 @@ contract UpgradeVAMMWithReserveProtection is Script {
             proxy.resetReserves(indexPriceX18, NEW_BASE_RESERVE);
             console.log("Reserves reset successfully!");
 
+            // Reconcile ClearingHouse OI caps for the new reserve depth when listed and controllable.
+            _reconcileCapsAfterReset(proxy);
+
             (uint256 baseNow, uint256 quoteNow) = proxy.getReserves();
             uint256 maxBaseFloor = (baseNow * proxy.MAX_FLOOR_BPS()) / 10_000;
             uint256 maxQuoteFloor = (quoteNow * proxy.MAX_FLOOR_BPS()) / 10_000;
@@ -113,6 +120,46 @@ contract UpgradeVAMMWithReserveProtection is Script {
             console.log("Positions can now be closed properly");
         } else {
             console.log("vAMM implementation upgraded (minimum reserve floors deferred; see warning above)");
+        }
+    }
+
+    function _reconcileCapsAfterReset(vAMM proxy) internal {
+        address regAddr = proxy.registry();
+        address chAddr = proxy.clearinghouse();
+        if (regAddr == address(0) || chAddr == address(0)) {
+            console.log("WARNING: vAMM registry/clearinghouse unset; skipping OI cap reconciliation.");
+            return;
+        }
+        MarketRegistry reg = MarketRegistry(regAddr);
+        uint256 count = reg.marketCount();
+        bytes32 marketId;
+        bool found;
+        for (uint256 i = 0; i < count; i++) {
+            bytes32 id = reg.marketIds(i);
+            if (reg.getMarket(id).vamm == address(proxy)) {
+                marketId = id;
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            console.log("WARNING: vAMM not listed in MarketRegistry; skipping OI cap reconciliation.");
+            return;
+        }
+        ClearingHouse ch = ClearingHouse(payable(chAddr));
+        (uint256 imrBps, , uint256 liqPenaltyBps, , , ) = ch.marketRiskParams(marketId);
+        if (!(imrBps > liqPenaltyBps && imrBps <= 10_000)) {
+            console.log("WARNING: ClearingHouse marketRiskParams invalid/unset; skipping OI cap reconciliation.");
+            return;
+        }
+        uint128 safeNet = SafeOiCaps.safeMaxNetOI(IVAMM(address(proxy)), imrBps, liqPenaltyBps);
+        if (ch.activeOwner() == proxy.owner()) {
+            bool updated = SafeOiCaps.reconcileSafeOiCaps(ch, marketId, IVAMM(address(proxy)), imrBps, liqPenaltyBps);
+            if (updated) console.log("Reconciled ClearingHouse OI caps to post-reset reserve depth.");
+        } else {
+            console.log("WARNING: ClearingHouse activeOwner != vAMM owner; operator must set safe OI caps:");
+            console.log("  Target maxGrossOI:", uint256(safeNet) * 2);
+            console.log("  Target maxNetOI:", uint256(safeNet));
         }
     }
 }

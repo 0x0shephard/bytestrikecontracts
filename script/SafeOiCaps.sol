@@ -28,11 +28,13 @@ library SafeOiCaps {
     /// @dev Mirrors private `ClearingHouseLogic.MAX_ACTIVE_MARKETS`.
     uint256 internal constant MAX_ACTIVE_MARKETS = 12;
 
-    /// @notice Exact penalty-covered `maxNetOI` in 1e18 base units across all fractional hand-over shares:
-    ///         `floor(X0 * (sqrt((10_000 + imrBps) / (10_000 + liqPenaltyBps)) - 1))`.
-    ///         Enforcing `imrBps <= 10_000` and `x0 <= type(uint128).max / 2` guarantees `Calculations.sqrtRatio`
-    ///         stays in its exact 256-bit quotient branch (`floor(sqrt(floor(y))) == floor(sqrt(y))`).
-    function safeMaxNetOI(IVAMM vamm, uint256 imrBps, uint256 liqPenaltyBps) internal view returns (uint128) {
+    /// @notice Exact cross-book one-side OI bound `M = floor(X0 * (r - 1) / (r + 1))` where
+    ///         `r = sqrt((10_000 + imrBps) / (10_000 + liqPenaltyBps))` and
+    ///         `X0 = reserveBase + totalLongOI - totalShortOI`.
+    ///         Satisfies `(X0 + M)^2 * (10_000 + liqPenaltyBps) <= (X0 - M)^2 * (10_000 + imrBps)`
+    ///         so the ideal curve price ratio across `[X0 - M, X0 + M]` stays within
+    ///         `(1 + IMR) / (1 + PEN)`.
+    function safeMaxOneSideOI(IVAMM vamm, uint256 imrBps, uint256 liqPenaltyBps) internal view returns (uint128) {
         require(imrBps > liqPenaltyBps && imrBps <= BPS, "SafeOiCaps: invalid risk bps");
         (uint256 reserveBase,) = vamm.getReserves();
         uint256 longOI = vamm.totalLongOI();
@@ -41,13 +43,30 @@ library SafeOiCaps {
         require(basePlusLong > shortOI, "SafeOiCaps: invalid X0");
         uint256 x0 = basePlusLong - shortOI;
         require(x0 > 0 && x0 <= type(uint128).max / 2, "SafeOiCaps: x0 out of range");
-        uint256 target = Calculations.sqrtRatio(x0, x0 * (BPS + imrBps), BPS + liqPenaltyBps, false);
-        uint256 cap = target > x0 ? target - x0 : 0;
-        require(cap > 0 && cap <= type(uint128).max / 4, "SafeOiCaps: cap out of range");
+        uint256 a = BPS + imrBps;
+        uint256 b = BPS + liqPenaltyBps;
+        uint256 y = Calculations.sqrtRatio(x0, x0 * b, a, true);
+        uint256 m = Calculations.mulDiv(x0, x0 > y ? x0 - y : 0, x0 + y);
+        while (
+            m + 1 < x0
+                && Calculations.sqrtRatio(x0 + m + 1, (x0 + m + 1) * b, a, true) <= x0 - m - 1
+        ) {
+            m += 1;
+        }
+        require(m > 0 && m <= type(uint128).max, "SafeOiCaps: cap out of range");
+        return uint128(m);
+    }
+
+    /// @notice Exact penalty-covered `maxNetOI = floor(2 * safeMaxOneSideOI / 3)` paired with
+    ///         `maxGrossOI = 2 * maxNetOI` so `maxGrossOI + maxNetOI <= 2 * safeMaxOneSideOI` and
+    ///         `ClearingHouseViews.checkOpenInterestCaps` enforces `max(L, S) <= safeMaxOneSideOI`.
+    function safeMaxNetOI(IVAMM vamm, uint256 imrBps, uint256 liqPenaltyBps) internal view returns (uint128) {
+        uint256 cap = (2 * uint256(safeMaxOneSideOI(vamm, imrBps, liqPenaltyBps))) / 3;
+        require(cap > 0 && cap <= type(uint128).max / 2, "SafeOiCaps: cap out of range");
         return uint128(cap);
     }
 
-    /// @notice Configures `maxNetOI = safeMaxNetOI(...)` and `maxGrossOI = 4 * maxNetOI`.
+    /// @notice Configures `maxNetOI = safeMaxNetOI(...)` and `maxGrossOI = 2 * maxNetOI`.
     function configureSafeOiCaps(
         ClearingHouse ch,
         bytes32 marketId,
@@ -56,12 +75,13 @@ library SafeOiCaps {
         uint256 liqPenaltyBps
     ) internal returns (uint128 maxGross, uint128 maxNet) {
         maxNet = safeMaxNetOI(vamm, imrBps, liqPenaltyBps);
-        maxGross = maxNet * 4;
+        maxGross = maxNet * 2;
         ch.setOpenInterestCaps(marketId, maxGross, maxNet);
     }
 
-    /// @notice Reconciles OI caps on an existing market whenever `netCap == 0`, `netCap > safeMaxNetOI`,
-    ///         or `grossCap < netCap`. Preserves stricter operator-configured gross and net caps.
+    /// @notice Reconciles OI caps on an existing market whenever `netCap == 0`, `netCap > safeMaxOneSideOI`,
+    ///         `grossCap < netCap`, or `grossCap + netCap > 2 * safeMaxOneSideOI`. Preserves stricter
+    ///         operator-configured gross and net caps.
     function reconcileSafeOiCaps(
         ClearingHouse ch,
         bytes32 marketId,
@@ -70,17 +90,26 @@ library SafeOiCaps {
         uint256 liqPenaltyBps
     ) internal returns (bool updated) {
         (uint128 curGross, uint128 curNet) = ch.openInterestCaps(marketId);
-        uint128 safeNet = safeMaxNetOI(vamm, imrBps, liqPenaltyBps);
-        if (curNet > 0 && curNet <= safeNet && curGross >= curNet) return false;
-        uint128 safeGross = safeNet * 4;
+        uint128 maxOneSide = safeMaxOneSideOI(vamm, imrBps, liqPenaltyBps);
+        if (
+            curNet > 0 && curNet <= maxOneSide && curGross >= curNet
+                && uint256(curGross) + uint256(curNet) <= 2 * uint256(maxOneSide)
+        ) {
+            return false;
+        }
+        uint128 safeNet = uint128((2 * uint256(maxOneSide)) / 3);
+        require(safeNet > 0 && safeNet <= type(uint128).max / 2, "SafeOiCaps: cap out of range");
         uint128 targetNet = (curNet != 0 && curNet < safeNet) ? curNet : safeNet;
-        uint128 targetGross = (curGross != 0 && curGross < safeGross) ? curGross : safeGross;
+        uint256 maxAllowedGross = 2 * uint256(maxOneSide) - uint256(targetNet);
+        uint256 defaultGross = curGross != 0 ? uint256(curGross) : uint256(safeNet) * 2;
+        uint128 targetGross = uint128(defaultGross < maxAllowedGross ? defaultGross : maxAllowedGross);
         if (targetGross < targetNet) targetNet = targetGross;
         ch.setOpenInterestCaps(marketId, targetGross, targetNet);
         return true;
     }
 
-    /// @notice Reverts unless non-zero OI caps are configured within the H-1 custody bound.
+    /// @notice Reverts unless non-zero OI caps satisfy the global cross-book sweep bound
+    ///         `grossCap + netCap <= 2 * safeMaxOneSideOI`.
     function requireSafeOiCaps(
         ClearingHouse ch,
         bytes32 marketId,
@@ -89,9 +118,13 @@ library SafeOiCaps {
         uint256 liqPenaltyBps
     ) internal view {
         (uint128 grossCap, uint128 netCap) = ch.openInterestCaps(marketId);
-        uint128 maxSafe = safeMaxNetOI(vamm, imrBps, liqPenaltyBps);
-        require(netCap > 0 && netCap <= maxSafe, "SafeOiCaps: netCap unsafe or unset");
+        uint128 maxOneSide = safeMaxOneSideOI(vamm, imrBps, liqPenaltyBps);
+        require(netCap > 0 && netCap <= maxOneSide, "SafeOiCaps: netCap unsafe or unset");
         require(grossCap >= netCap, "SafeOiCaps: grossCap < netCap");
+        require(
+            uint256(grossCap) + uint256(netCap) <= 2 * uint256(maxOneSide),
+            "SafeOiCaps: caps exceed sweep bound"
+        );
     }
 
     /// @notice Enforces the exact L-4 short-side zero-shortfall single-step bound:
@@ -105,17 +138,16 @@ library SafeOiCaps {
         );
     }
 
-    /// @notice Resolves the live publisher of `indexOracle` via `IIndexSource.indexSource()` and, if it
-    ///         exposes `maxPriceMoveBps()`, validates the L-4 short-side step bound.
+    /// @notice Resolves the live publisher of `indexOracle` via `IIndexSource.indexSource()` and
+    ///         fails closed unless it exposes `maxPriceMoveBps()` within the L-4 short-side step bound.
     function requireSafeIndexOracleStep(address indexOracle, uint256 mmrBps, uint256 liqPenaltyBps) internal view {
         (bool okSrc, bytes memory retSrc) = indexOracle.staticcall(abi.encodeCall(IIndexSource.indexSource, ()));
         require(okSrc && retSrc.length == 64, "SafeOiCaps: indexSource failed");
         (address pub,) = abi.decode(retSrc, (address, bytes32));
         require(pub != address(0), "SafeOiCaps: publisher=0");
         (bool okStep, bytes memory retStep) = pub.staticcall(abi.encodeWithSignature("maxPriceMoveBps()"));
-        if (okStep && retStep.length == 32) {
-            requireSafePriceStep(CuOracle(pub), mmrBps, liqPenaltyBps);
-        }
+        require(okStep && retStep.length == 32, "SafeOiCaps: index publisher lacks maxPriceMoveBps");
+        requireSafePriceStep(CuOracle(pub), mmrBps, liqPenaltyBps);
     }
 
     /// @notice Verifies public-launch readiness before releasing a market to public trading:

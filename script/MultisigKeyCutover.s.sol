@@ -255,6 +255,7 @@ contract MultisigKeyCutover is CutoverBase {
 
     /// @notice nominate() from an explicit configuration.
     function executeNominate(Config memory c) public {
+        _requireNonZero(c.oracleAdmin, "ORACLE_ADMIN_MULTISIG");
         address anchor = anchorPublisherOf(c);
         requireFreshKeys(c);
         Targets memory t = cutoverTargets(c);
@@ -268,6 +269,10 @@ contract MultisigKeyCutover is CutoverBase {
             }
             ICuOracleAdmin oracle = ICuOracleAdmin(t.cuOracles[i]);
             if (oracle.anchorPublisher() == anchor) {
+                if (oracle.pendingAnchorPublisher() != address(0)) {
+                    oracle.setAnchorPublisher(address(0));
+                    console.log("CuOracle stale pending anchor publisher cleared:", t.cuOracles[i]);
+                }
                 if (_isAnchorInherited(t.cuOracles[i])) {
                     oracle.confirmAnchorPublisher(anchor);
                     console.log("CuOracle inherited anchor publisher confirmed:", t.cuOracles[i], anchor);
