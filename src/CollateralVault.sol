@@ -179,7 +179,7 @@ contract CollateralVault is ICollateralVault, IBudgetedSender, AdminHandoverRule
     }
 
     /// @notice Set the global Oracle contract used for valuation.
-    /// @dev The oracle cannot be zero, and it must return a non-zero price now for the symbol of every
+    /// @dev The oracle must be a contract, and it must return a non-zero price now for the symbol of every
     ///      registered token the vault owes to a holder (a positive liability, totalBalances) or that
     ///      quotes a market with open interest (ClearingHouse.hasOpenInterest): valuing a credited
     ///      balance, or a position quoted in the token, through an oracle that cannot price it
@@ -191,7 +191,7 @@ contract CollateralVault is ICollateralVault, IBudgetedSender, AdminHandoverRule
     ///      their own; clearDust removes them, so a retired token needs no price.
     /// @param _oracle Oracle address implementing getPrice(symbol) returning 1e18 price.
     function setOracle(address _oracle) external onlyAllowed override {
-        require(_oracle != address(0), "CV: oracle=0");
+        require(_oracle.code.length != 0, "CV: oracle=0");
         address[] memory tokens = registeredTokens;
         for (uint256 i = 0; i < tokens.length; i++) {
             if (_liability(tokens[i]) == 0 && !_openInterest(tokens[i])) continue;
@@ -293,6 +293,8 @@ contract CollateralVault is ICollateralVault, IBudgetedSender, AdminHandoverRule
     ///      left it insolvent stays closed to new deposits, which would otherwise pay out the old
     ///      book's claims, until the gap is made good.
     function setPause(address token, bool depositsPaused, bool withdrawalsPaused) external onlyAllowed override {
+        // A mistyped token would otherwise report a pause while the live token stays open
+        require(collateralConfigs[token].token != address(0), "CV: not registered");
         if (!depositsPaused && wipedOut[token]) {
             (bool ok,) = _chView(abi.encodeWithSignature("checkReopen(address)", token));
             require(ok, "CV: insolvent");
@@ -714,6 +716,17 @@ contract CollateralVault is ICollateralVault, IBudgetedSender, AdminHandoverRule
         } else {
             require(cfg.baseUnit == registeredUnit, "CV: baseUnit change");
         }
+        // Every balance is valued through the symbol's price. The symbol must be priced when it is
+        // first set or changed; an update that keeps it is not refused while its feed is down, so a
+        // token can still be disabled or its caps lowered during an outage.
+        require(bytes(cfg.oracleSymbol).length != 0, "CV: no oracle symbol");
+        if (
+            oracle != address(0)
+                && (registeredUnit == 0
+                    || keccak256(bytes(cfg.oracleSymbol)) != keccak256(bytes(collateralConfigs[cfg.token].oracleSymbol)))
+        ) {
+            require(Oracle(oracle).getPrice(cfg.oracleSymbol) != 0, "CV: oracle price 0");
+        }
         // A 100% haircut would value every balance at 0 and freeze positions quoted in the token
         require(cfg.haircutBps < BPS_DENOMINATOR, "CV: haircutBps exceeds max");
         require(cfg.liqIncentiveBps <= BPS_DENOMINATOR, "CV: liqIncentiveBps exceeds max");
@@ -775,12 +788,12 @@ contract CollateralVault is ICollateralVault, IBudgetedSender, AdminHandoverRule
             uint256 bal = _balanceOf(user, tokens[i]);
             if (bal == 0) continue;
 
-            uint256 pxX18;
-            try Oracle(oracle).getPrice(cfg.oracleSymbol) returns (uint256 px) {
-                pxX18 = px;
-            } catch {
-                continue;
-            }
+            // A low-level call, so an unset or codeless oracle, or one returning short data, is skipped
+            // as a failed feed instead of reverting the view.
+            (bool ok, bytes memory ret) =
+                oracle.staticcall(abi.encodeCall(Oracle.getPrice, (cfg.oracleSymbol)));
+            if (!ok || ret.length < 32) continue;
+            uint256 pxX18 = abi.decode(ret, (uint256));
             if (pxX18 == 0) continue;
 
             uint256 v = Calculations.mulDiv(pxX18, bal, cfg.baseUnit);

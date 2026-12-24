@@ -396,10 +396,10 @@ contract CuOracle is HandoverOwnable {
     /**
      * @dev Sets the owner of the contract upon deployment.
      * @param _owner The address of the owner.
-     * @param _minTimeInterval Minimum time between commits for same asset.
+     * @param _minTimeInterval Minimum time between commits for same asset (at most MAX_COMMIT_AGE).
      */
     constructor(address _owner, uint256 _minTimeInterval) Ownable(_owner) {
-        if (_minTimeInterval == 0) revert InvalidInterval();
+        if (_minTimeInterval == 0 || _minTimeInterval > MAX_COMMIT_AGE) revert InvalidInterval();
 
         maxPriceMoveBps = DEFAULT_MAX_PRICE_MOVE_BPS;
         maxHandoverDriftBps = DEFAULT_MAX_HANDOVER_DRIFT_BPS;
@@ -665,10 +665,10 @@ contract CuOracle is HandoverOwnable {
 
     /**
      * @dev Allows owner to update the minimum time interval between commits.
-     * @param _newMinTimeInterval The new minimum time interval in seconds.
+     * @param _newMinTimeInterval The new minimum time interval in seconds (at most MAX_COMMIT_AGE).
      */
     function updateMinTimeInterval(uint256 _newMinTimeInterval) external onlyActiveOwner {
-        if (_newMinTimeInterval == 0) revert InvalidInterval();
+        if (_newMinTimeInterval == 0 || _newMinTimeInterval > MAX_COMMIT_AGE) revert InvalidInterval();
         if (_newMinTimeInterval == minTimeInterval) revert InvalidInterval();
         _checkCadence(_newMinTimeInterval, minCommitRevealDelay);
 
@@ -678,9 +678,11 @@ contract CuOracle is HandoverOwnable {
 
     /**
      * @dev Allows owner to update the minimum delay between commit and reveal.
-     * @param _newDelay The new minimum delay in seconds.
+     * @param _newDelay The new minimum delay in seconds (at least 1).
      */
     function updateCommitRevealDelay(uint256 _newDelay) external onlyActiveOwner {
+        // A zero delay would let a commit be revealed in its own block
+        if (_newDelay == 0) revert InvalidInterval();
         _checkCadence(minTimeInterval, _newDelay);
         // A commit is revealable from the delay until maxCommitAge: that window must be longer than the
         // delay itself, as it must below handoverPriceBound() (_checkCadence)

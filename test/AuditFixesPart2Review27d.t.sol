@@ -6,6 +6,7 @@ import {MockOracle} from "./mocks/MockOracle.sol";
 import {MockERC20} from "../script/MockERC20.sol";
 import {vAMM} from "../src/vAMM.sol";
 import {FeeRouter} from "../src/FeeRouter.sol";
+import {InsuranceFund} from "../src/InsuranceFund.sol";
 import {IMarketRegistry} from "../src/Interfaces/IMarketRegistry.sol";
 import {ERC1967Proxy} from "@openzeppelin/contracts/proxy/ERC1967/ERC1967Proxy.sol";
 
@@ -23,9 +24,10 @@ contract AuditFixesPart2Review27dTest is BaseTest {
         vm.startPrank(admin);
         // A fee router built for a 6-decimal stablecoin
         usdc6 = new MockERC20("USD Coin 6", "USDC6", 6);
+        // Its fund holds the same token (FeeRouter requires it)
         otherRouter = new FeeRouter(
             address(usdc6),
-            address(insuranceFund),
+            address(new InsuranceFund(address(usdc6), address(clearingHouse))),
             treasury,
             address(clearingHouse),
             FEE_TO_INSURANCE_BPS,

@@ -2,6 +2,7 @@
 pragma solidity 0.8.28;
 
 import {IInsuranceFund} from "./Interfaces/IInsuranceFund.sol";
+import {IFeeRouter} from "./Interfaces/IFeeRouter.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
 import {Ownable} from "@openzeppelin/contracts/access/Ownable2Step.sol";
@@ -185,9 +186,12 @@ contract InsuranceFund is IInsuranceFund, IBudgetedSender, HandoverOwnable, Reen
     /// @dev A router cannot be disabled while a registered market pairs it with this fund and it
     ///      sends a share of fees here, nor while the ClearingHouse still holds fees booked for it
     ///      (sweep them first with ClearingHouse.sweepFees): its pushes would be refused and the fees
-    ///      left pending. Move the markets to another router and fund, sweep, then disable.
+    ///      left pending. Move the markets to another router and fund, sweep, then disable. An enabled
+    ///      router must route this fund's quote token.
     function setFeeRouter(address router_, bool allowed) external override onlyActiveOwner {
         require(router_ != address(0), "IF: router=0");
+        // Only a router of this fund's token can push fees here
+        if (allowed) require(IFeeRouter(router_).quoteToken() == _quoteToken, "IF: router token mismatch");
         if (!allowed && _routers[router_]) require(!_routerInUse(router_), "IF: router in use");
         _routers[router_] = allowed;
         emit RouterUpdated(router_, allowed);

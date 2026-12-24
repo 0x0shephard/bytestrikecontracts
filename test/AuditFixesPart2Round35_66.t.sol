@@ -368,6 +368,8 @@ contract AuditFixesPart2Round35_66Test is Test {
         R35RestrictedToken t = new R35RestrictedToken(0);
         InsuranceFund f = new InsuranceFund(address(t), ch);
         address router = makeAddr("router");
+        // The router stand-in reports the fund's token, as InsuranceFund.setFeeRouter requires
+        vm.mockCall(router, abi.encodeWithSignature("quoteToken()"), abi.encode(address(t)));
         f.setFeeRouter(router, true);
         t.mint(donor, 1_000);
         t.mint(router, 1_000);

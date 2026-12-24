@@ -47,6 +47,8 @@ contract AuditFixesPart2Round33_30bTest is CutoverFixture {
 
     /// @dev A fund accepting a named key as a fee router is caught.
     function test_Finding30_fundAcceptingANamedRouterIsCaught() public {
+        // The named address reports the fund's token, as InsuranceFund.setFeeRouter requires
+        vm.mockCall(treasuryMs, abi.encodeWithSignature("quoteToken()"), abi.encode(insuranceFund2.quoteToken()));
         vm.prank(mainMs);
         insuranceFund2.setFeeRouter(treasuryMs, true);
         _expectChanged(string.concat("InsuranceFund ", vm.toString(address(insuranceFund2))));

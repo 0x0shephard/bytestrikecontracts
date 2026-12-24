@@ -4,6 +4,7 @@ pragma solidity 0.8.28;
 import {BaseTest} from "./BaseTest.sol";
 import {ICollateralVault} from "../src/Interfaces/ICollateralVault.sol";
 import {MockERC20} from "../script/MockERC20.sol";
+import {MockOracle} from "./mocks/MockOracle.sol";
 
 /// @title CollateralVaultTest
 /// @notice Comprehensive tests for CollateralVault
@@ -25,7 +26,8 @@ contract CollateralVaultTest is BaseTest {
     // ============ Admin Functions ============
 
     function test_SetOracle() public {
-        address newOracle = makeAddr("newOracle");
+        // A contract: setOracle refuses an address without code
+        address newOracle = address(new MockOracle(1e18, 18));
 
         vm.prank(admin);
         vault.setOracle(newOracle);

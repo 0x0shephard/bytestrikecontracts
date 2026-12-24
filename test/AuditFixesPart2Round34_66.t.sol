@@ -334,6 +334,8 @@ contract AuditFixesPart2Round34_66Test is Test {
     function test_SmallFeeInflowIntoEmptyFundReverts() public {
         R34FlatOwnMessageToken token = new R34FlatOwnMessageToken();
         InsuranceFund fund = new InsuranceFund(address(token), ch);
+        // The router stand-in reports the fund's token, as InsuranceFund.setFeeRouter requires
+        vm.mockCall(router, abi.encodeWithSignature("quoteToken()"), abi.encode(address(token)));
         fund.setFeeRouter(router, true);
         token.mint(address(this), 1_000);
         token.approve(address(fund), type(uint256).max);
@@ -583,6 +585,7 @@ contract AuditFixesPart2Round34_66Test is Test {
         token.setBlocked(vaultAddr, false);
 
         InsuranceFund feeFund = new InsuranceFund(address(token), ch);
+        vm.mockCall(router, abi.encodeWithSignature("quoteToken()"), abi.encode(address(token)));
         feeFund.setFeeRouter(router, true);
         token.mint(router, 10);
         vm.startPrank(router);

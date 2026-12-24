@@ -71,6 +71,7 @@ contract FeeRouter is IFeeRouter, IBudgetedSender, HandoverOwnable {
 		require(_treasuryAdmin != address(0), "FR: treasury admin=0");
 		require(_clearinghouse != address(0), "FR: CH=0");
 		require(_tradeToFundBps <= BPS_DENOMINATOR && _liqToFundBps <= BPS_DENOMINATOR, "FR: bps>1e4");
+		require(IInsuranceFund(_insuranceFund).quoteToken() == _quoteToken, "FR: fund token mismatch");
 		quoteToken = _quoteToken;
 		insuranceFund = _insuranceFund;
 		treasuryAdmin = _treasuryAdmin;
@@ -198,14 +199,16 @@ contract FeeRouter is IFeeRouter, IBudgetedSender, HandoverOwnable {
 	// ===== Admin =====
 
 	/// @inheritdoc IFeeRouter
-	/// @dev While a share of fees goes to the fund, the new fund must already accept this router
-	///      (InsuranceFund.setFeeRouter), or every push would be refused and the fees left pending.
+	/// @dev The fund must hold this router's quote token. While a share of fees goes to the fund, the
+	///      new fund must already accept this router (InsuranceFund.setFeeRouter), or every push would
+	///      be refused and the fees left pending.
 	/// @dev Refused while a registered market routes through this router (the count kept by the
 	///      registry of this router's ClearingHouse): retargeting would send the market's fees to a
 	///      fund other than the one its losses are drawn from. To rotate a live destination, deploy a
 	///      new router for the new fund and switch the market's pair with MarketRegistry.setMarketParams.
 	function setInsuranceFund(address fund) external override onlyActiveOwner {
 		require(fund != address(0), "FR: fund=0");
+		require(IInsuranceFund(fund).quoteToken() == quoteToken, "FR: fund token mismatch");
 		require(liveMarketCount() == 0, "FR: router in use");
 		_requireFundAcceptsRouter(fund, tradeToFundBps, liqToFundBps);
 		insuranceFund = fund;

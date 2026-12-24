@@ -3,6 +3,7 @@ pragma solidity 0.8.28;
 
 import {BaseTest} from "./BaseTest.sol";
 import {MockERC20} from "../script/MockERC20.sol";
+import {FeeRouter} from "../src/FeeRouter.sol";
 
 /// @title InsuranceFundTest
 /// @notice Comprehensive tests for InsuranceFund
@@ -213,7 +214,9 @@ contract InsuranceFundTest is BaseTest {
     }
 
     function test_SetFeeRouter() public {
-        address newFeeRouter = makeAddr("newFeeRouter");
+        // A router of the fund's token: setFeeRouter refuses any other
+        address newFeeRouter =
+            address(new FeeRouter(address(usdc), address(insuranceFund), treasury, address(clearingHouse), 0, 0));
 
         vm.prank(admin);
         insuranceFund.setFeeRouter(newFeeRouter, true);
@@ -223,7 +226,8 @@ contract InsuranceFundTest is BaseTest {
 
     function test_RemoveFeeRouter() public {
         // The market's own router cannot be removed while it routes a fund share (audit finding 68)
-        address spareRouter = makeAddr("spareRouter");
+        address spareRouter =
+            address(new FeeRouter(address(usdc), address(insuranceFund), treasury, address(clearingHouse), 0, 0));
         vm.startPrank(admin);
         insuranceFund.setFeeRouter(spareRouter, true);
         insuranceFund.setFeeRouter(spareRouter, false);
