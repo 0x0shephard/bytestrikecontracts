@@ -408,7 +408,7 @@ contract ClearingHouseFunding is ClearingHouseLogicBase {
 
         // The holding fee accrued since the last settlement, charged after funding (finding 26).
         {
-            uint256 feeX18 = _holdingFeeGross(position, m.oracle, feeIndex);
+            uint256 feeX18 = _holdingFeeAccrued(position, feeIndex);
             position.lastHoldingFeeIndexX18 = feeIndex;
             if (feeX18 != 0) _chargeHoldingFee(account, marketId, position, m, feeX18);
         }

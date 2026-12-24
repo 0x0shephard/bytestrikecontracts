@@ -647,7 +647,7 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
             // A position settled at this timestamp in this transaction (as every sibling is by a
             // liquidation's own settlement) has nothing pending.
             if (!_settledNow(account, id)) {
-                int256 pending = _pendingFundingOf(p, id, mk, true);
+                int256 pending = _pendingFundingOf(p, id, mk);
                 if (pending < 0) lossX18 += uint256(-pending);
             }
             IClearingHouse.MarketRiskParams storage rp = marketRiskParams[id];

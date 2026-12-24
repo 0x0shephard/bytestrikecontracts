@@ -41,11 +41,14 @@ interface IMarketCount {
  *  4. Deploys fresh ClearingHouseLogic and ClearingHouseFunding modules with the implementation (an
  *     implementation only works with modules built from the same source; ClearingHouse deploys
  *     ClearingHouseLiquidation itself) and upgrades the proxy.
- *  5. Checkpoints every market's holding fee clock (settleFunding(marketId, address(0)), which
- *     settles no account), so the new index starts from the vAMM's clock at the upgrade.
+ *  5. Settles every market once (settleFunding(marketId, address(0)), which settles no account),
+ *     accruing its funding at the upgrade. It does not move the holding fee clock: step 1 admits
+ *     only markets without a rate, and a market without a rate reads and writes no clock
+ *     (ClearingHouseFunding._accrueHoldingFee). setHoldingFeeRate brings the clock to the vAMM's
+ *     when a rate is first set, so the fee is never charged for time before it.
  *  If the broadcaster does not own a proxy, nothing is upgraded past that point: the script prints
  *  the calldata for the owner multisig to execute in the same order (vAMMs, then the ClearingHouse,
- *  then the checkpoints).
+ *  then the market settlements).
  *
  *  Sign with --account <keystore-name> --sender <address> (or --ledger).
  *  Env: CLEARING_HOUSE_PROXY (required; no default address), MARKET_IDS (comma-separated bytes32,
@@ -111,11 +114,11 @@ contract UpgradeClearingHouse is Script {
         if (chDone) {
             proxy.upgradeToAndCall(address(newImpl), "");
             console.log("ClearingHouse upgraded.");
-            // 5. Checkpoint each market's holding fee clock.
+            // 5. Settle each market once.
             for (uint256 i = 0; i < marketIds.length; i++) {
                 proxy.settleFunding(marketIds[i], address(0));
             }
-            console.log("Holding fee clocks checkpointed.");
+            console.log("Markets settled.");
         }
         vm.stopBroadcast();
 

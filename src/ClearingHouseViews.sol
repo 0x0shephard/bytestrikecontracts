@@ -421,7 +421,7 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
         IClearingHouse.PositionView storage p = positions[account][marketId];
         if (p.size == 0) return (0, 0);
         funding = _pendingFundingRaw(p, m.vamm);
-        fee = _holdingFeeDue(p, m.oracle, _holdingFeeIndex(marketId, m.vamm));
+        fee = _holdingFeeDue(p, _holdingFeeIndex(marketId, m.vamm));
     }
 
     /// @dev Replays ClearingHouseLogicBase._chargeToPot of `debit` against market `i`: the market's

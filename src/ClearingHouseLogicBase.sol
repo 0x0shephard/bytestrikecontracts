@@ -300,15 +300,15 @@ abstract contract ClearingHouseLogicBase {
             : h.cumulativeX18;
     }
 
-    /// @dev Holding fee a settlement charges a position up to index `feeIndex`: _holdingFeeGross less
+    /// @dev Holding fee a settlement charges a position up to index `feeIndex`: _holdingFeeAccrued less
     ///      the position's holding fee rounding credit (holdingFeeRoundCreditX18), which the settlement
     ///      takes off the fee first (ClearingHouseFunding._chargeHoldingFee).
-    function _holdingFeeDue(IClearingHouse.PositionView storage position, address oracle, uint256 feeIndex)
+    function _holdingFeeDue(IClearingHouse.PositionView storage position, uint256 feeIndex)
         internal
         view
         returns (uint256)
     {
-        return _netOfFeeCredit(position, _holdingFeeGross(position, oracle, feeIndex));
+        return _netOfFeeCredit(position, _holdingFeeAccrued(position, feeIndex));
     }
 
     /// @dev `gross` less the position's holding fee rounding credit, floored at zero.
@@ -323,26 +323,9 @@ abstract contract ClearingHouseLogicBase {
     }
 
     /// @dev Holding fee a position owes up to index `feeIndex`: its absolute size times the index's
-    ///      growth since the position's snapshot (the index already integrates the index price over
-    ///      time), rounded up. 0 if the index price cannot be read (funding settlement is then
-    ///      skipped as well).
-    function _holdingFeeGross(IClearingHouse.PositionView storage position, address oracle, uint256 feeIndex)
-        internal
-        view
-        returns (uint256)
-    {
-        if (feeIndex == position.lastHoldingFeeIndexX18 || position.size == 0) return 0;
-        uint256 g = gasleft();
-        try IOracle(oracle).getPrice() returns (uint256 p) {
-            if (p == 0) return 0;
-        } catch {
-            _probeGas(g);
-            return 0;
-        }
-        return _holdingFeeAccrued(position, feeIndex);
-    }
-
-    /// @dev _holdingFeeGross for a position whose index price is known to be readable.
+    ///      growth since the position's snapshot, rounded up. It reads no price: the index already
+    ///      integrates the index price over the live funding time (vAMM.liveIndexSeconds), so a fee
+    ///      accrued before an index outage still counts during it (finding 26).
     function _holdingFeeAccrued(IClearingHouse.PositionView storage position, uint256 feeIndex)
         internal
         view
@@ -359,23 +342,17 @@ abstract contract ClearingHouseLogicBase {
     function _pendingFunding(address account, bytes32 marketId) internal view returns (int256) {
         IClearingHouse.PositionView storage position = positions[account][marketId];
         if (position.size == 0 || _settledNow(account, marketId)) return 0;
-        return _pendingFundingOf(position, marketId, IMarketRegistry(marketRegistry).getMarket(marketId), false);
+        return _pendingFundingOf(position, marketId, IMarketRegistry(marketRegistry).getMarket(marketId));
     }
 
     /// @dev _pendingFunding of an open position not settled at this timestamp, for market `m` as the
-    ///      caller has read it. With `indexLive` (the caller has just read a non-zero index price) the
-    ///      holding fee does not probe the index again.
+    ///      caller has read it.
     function _pendingFundingOf(
         IClearingHouse.PositionView storage position,
         bytes32 marketId,
-        IMarketRegistry.Market memory m,
-        bool indexLive
+        IMarketRegistry.Market memory m
     ) internal view returns (int256) {
-        uint256 feeIndex = _holdingFeeIndex(marketId, m.vamm);
-        uint256 fee = indexLive
-            ? _netOfFeeCredit(position, _holdingFeeAccrued(position, feeIndex))
-            : _holdingFeeDue(position, m.oracle, feeIndex);
-        return _pendingFundingRaw(position, m.vamm) - int256(fee);
+        return _pendingFundingRaw(position, m.vamm) - int256(_holdingFeeDue(position, _holdingFeeIndex(marketId, m.vamm)));
     }
 
     /// @dev Funding not yet settled for an open position on `vamm`, from its current (accrued)
