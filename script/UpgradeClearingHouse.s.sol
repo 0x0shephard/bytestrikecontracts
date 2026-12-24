@@ -68,15 +68,16 @@ interface IMarketCount {
  *     the vAMM's clock at the upgrade (markets whose holding-fee rate is 0 skip the clock write in
  *     `_accrueHoldingFee` and have their clock initialized whenever `setHoldingFeeRate` is next
  *     called while `rateBpsPerYear == 0`, regardless of whether the new rate is zero or non-zero).
- *  6. Reconciles OI caps and runs post-upgrade readiness checks (`_reconcileAndCheckCaps`): when
+ *  6. Reconciles OI caps and runs post-upgrade readiness checks (`_reconcileAndCheckCaps`): if
+ *     `tryComputeSafeCaps` fails (invalid/unreadable risk or vAMM params, overflow, or
+ *     `safeNet == 0`), it logs a readiness warning and skips that market entirely (no cap
+ *     reconciliation, no `setOpenInterestCaps` calldata, and no OI checks). Otherwise: when
  *     `chDone`, reconciles unsafe/unset OI caps via `SafeOiCaps.reconcileSafeOiCaps` (or logs a
  *     non-reverting warning and skips reconciliation if `openInterestCaps` is unreadable); when
- *     `!chDone`, prints `ClearingHouse.setOpenInterestCaps` calldata whenever `openInterestCaps` is
- *     unreadable or fails the sweep bound. In both cases, if `tryComputeSafeCaps` fails (invalid/
- *     unreadable risk or vAMM params, overflow, or `safeNet == 0`), it logs a readiness warning and
- *     continues without running that market's OI checks; otherwise it also emits non-reverting
- *     readiness warnings when live OI exceeds the custody bound `M`, ClearingHouse and vAMM OI
- *     counters disagree, or ClearingHouse OI getters are unreadable.
+ *     `!chDone`, prints `ClearingHouse.setOpenInterestCaps` calldata if `openInterestCaps` is
+ *     unreadable or fails the sweep bound; and in both cases emits non-reverting readiness warnings
+ *     when live OI exceeds the custody bound `M`, ClearingHouse and vAMM OI counters disagree, or
+ *     ClearingHouse OI getters are unreadable.
  *  If the broadcaster does not own a vAMM proxy, that vAMM is skipped and its upgrade calldata is
  *  printed, while later vAMMs still owned by the broadcaster are still upgraded in the same loop.
  *  The ClearingHouse proxy upgrade and holding-fee checkpoints are withheld unless every vAMM was

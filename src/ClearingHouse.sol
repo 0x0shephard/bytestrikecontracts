@@ -671,8 +671,9 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
     /// @dev Lowering a cap below current OI never traps positions: closes, pure reductions and
     ///      liquidations are never capped. When `maxGrossOI != 0`, the toward-index check applies both
     ///      above `maxGrossOI` (`gross > maxGrossOI`) and at or below `maxGrossOI` (`gross <= maxGrossOI`)
-    ///      whenever `grows && side > maxNetOI && 2 * side > maxGrossOI` — where `grows` is true iff
-    ///      `maxNetOI != 0` and the post-trade larger side strictly exceeds its pre-trade OI (when
+    ///      whenever `grows && side > maxNetOI && 2 * side > maxGrossOI` — where `side` is the post-trade
+    ///      larger side (selecting the long side on an exact tie if long grew, else short) and `grows`
+    ///      is true iff `maxNetOI != 0` and that selected side strictly exceeds its pre-trade OI (when
     ///      `maxNetOI == 0`, `grows` is always false, so only `gross > maxGrossOI` triggers the check;
     ///      when `maxNetOI != 0`, non-toward opens are capped at `T = max(floor(maxGrossOI / 2), maxNetOI)`
     ///      per side): in that branch,

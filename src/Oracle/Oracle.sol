@@ -59,10 +59,11 @@ contract Oracle is HandoverOwnable {
     ///         by recordPriceResume or before an owner change, or the time of an owner change (new
     ///         feed, longer stale period) that itself made the price readable. When
     ///         `priceStalePeriods[_tokenSymbol] != 0`, on an unacknowledged aggregator phase mismatch,
-    ///         `priceResumedAt` (and `recordPriceResume`) reports `block.timestamp` even if the price
-    ///         is currently unreadable — including when a nonzero `feedPhase` was recorded and
-    ///         `latestRoundData()` reverts (so `_latestPhase` returns 0, reporting a recovery "now").
-    ///         When `priceStalePeriods[_tokenSymbol] == 0`, `_resumeTime` / `_scanResume` return 0.
+    ///         `priceResumedAt` (when called with `_within != 0`; `_within == 0` returns 0) and
+    ///         `recordPriceResume` report `block.timestamp` even if the price is currently unreadable —
+    ///         including when a nonzero `feedPhase` was recorded and `latestRoundData()` reverts (so
+    ///         `_latestPhase` returns 0, reporting a recovery "now"). When
+    ///         `priceStalePeriods[_tokenSymbol] == 0`, `_resumeTime` / `_scanResume` return 0.
     mapping(string => uint256) public priceRestoredAt;
     /// @notice Latest recorded end of a sequencer grace period: the grace end a replaced uptime feed
     ///         reported, the time of an uptime feed change that itself made prices readable, or a grace
