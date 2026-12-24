@@ -138,7 +138,10 @@ contract DeployBytestrike is Script, DeployConfig {
         console.log("vAMM implementation deployed at:", address(vammImplementation));
 
         // Prepare initialization data (S-6 / R4-S-5: vAMM uses a listable IOracle/IOracleHistory index
-        // adapter initialized at the adapter's live index price so addMarket sees <= 5% mark/index gap)
+        // adapter initialized at the adapter's live index price so addMarket sees <= 5% mark/index gap).
+        // I-7: allow overriding initial base reserve via optional BASE_RESERVE env var (defaults to config).
+        uint256 baseReserve = vm.envOr("BASE_RESERVE", vammParams.initialBaseReserve);
+        require(baseReserve > 0, "BASE_RESERVE=0");
         uint256 initialPriceX18 = IOracle(indexOracle).getPrice();
         require(initialPriceX18 > 0, "INDEX_ORACLE price=0");
         bytes memory initData = abi.encodeWithSelector(
@@ -146,7 +149,7 @@ contract DeployBytestrike is Script, DeployConfig {
             address(clearingHouse),
             indexOracle,
             initialPriceX18,
-            vammParams.initialBaseReserve,
+            baseReserve,
             vammParams.liquidity,
             0, // vAMM fee is fixed at 0; the trading fee is the market fee
             tradingParams.frMaxBpsPerHour,
@@ -165,7 +168,7 @@ contract DeployBytestrike is Script, DeployConfig {
         vammProxied.setRegistry(address(marketRegistry));
         console.log("vAMM initialized with:");
         console.log("  - Initial price (1e18):", initialPriceX18);
-        console.log("  - Base reserve: 1000 ETH");
+        console.log("  - Base reserve (1e18):", baseReserve);
         console.log("  - vAMM fee: 0 (trading fee is the market fee)");
 
         vm.stopBroadcast();

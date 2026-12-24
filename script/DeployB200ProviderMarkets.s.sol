@@ -127,6 +127,7 @@ contract DeployB200ProviderMarkets is B200ProviderBase {
         IMarketRegistry.Market memory existing = MarketRegistry(REGISTRY).getMarket(marketId);
         if (existing.vamm == address(0)) {
             SafeOiCaps.requireSafePriceStep(CuOracle(CU_ORACLE), spec.mmrBps, spec.liqPenaltyBps);
+            SafeOiCaps.requireSafeOracleCadence(CU_ORACLE, CU_ORACLE_MAX_AGE);
             if (!CuOracle(CU_ORACLE).supportedAssets(assetId)) {
                 CuOracle(CU_ORACLE).registerAsset(assetId);
             }
@@ -202,8 +203,13 @@ contract SeedB200ProviderMarkets is B200ProviderBase {
         require(nonceBase != bytes32(0), "NONCE_BASE=0");
 
         Spec[] memory specs = _buildSpecs();
-        uint256 seedLongPk = _freshPk(nonceBase, true);
-        uint256 seedShortPk = _freshPk(nonceBase, false);
+        bytes32 walletSalt = vm.envOr("SEED_WALLET_SALT", bytes32(0));
+        if (walletSalt == bytes32(0)) {
+            console.log("WARNING: SEED_WALLET_SALT unset; falling back to NONCE_BASE for seed wallet derivation");
+            walletSalt = nonceBase;
+        }
+        uint256 seedLongPk = _freshPk(walletSalt, true);
+        uint256 seedShortPk = _freshPk(walletSalt, false);
         address seedLong = vm.addr(seedLongPk);
         address seedShort = vm.addr(seedShortPk);
 
@@ -221,6 +227,7 @@ contract SeedB200ProviderMarkets is B200ProviderBase {
             if (existing.vamm == address(0)) {
                 (address adapter, address vammProxy) = _parseB200Market(b200Json, i);
                 SafeOiCaps.requireSafePriceStep(CuOracle(CU_ORACLE), specs[i].mmrBps, specs[i].liqPenaltyBps);
+                SafeOiCaps.requireSafeAdapterCadence(CU_ORACLE, adapter);
                 if (SafeOiCaps.shouldReveal(CuOracle(CU_ORACLE), adapter, assetId, specs[i].priceX18, nonce)) {
                     CuOracle(CU_ORACLE).updatePrices(assetId, specs[i].priceX18, nonce);
                     console.log("Revealed:", specs[i].name);
@@ -291,9 +298,27 @@ contract SeedB200ProviderMarkets is B200ProviderBase {
         address seedShort = vm.addr(seedShortPk);
         ClearingHouse ch = ClearingHouse(payable(CH));
         (uint256 liveImr,,,,,) = ch.marketRiskParams(marketId);
+        IClearingHouse.PositionView memory lPos = ch.getPosition(seedLong, marketId);
+        IClearingHouse.PositionView memory sPos = ch.getPosition(seedShort, marketId);
+        uint128 longSize;
+        uint128 shortSize;
+        if (lPos.size == 0 && sPos.size == 0) {
+            uint128 paired = SafeOiCaps.pairedSeedSize(ch, marketId, SEED_SIZE);
+            SafeOiCaps.requireSeedSizeBounds(ch, marketId, paired);
+            longSize = paired;
+            shortSize = paired;
+        } else if (lPos.size == 0) {
+            uint128 matchS = uint128(uint256(sPos.size > 0 ? sPos.size : -sPos.size));
+            longSize = SafeOiCaps.singleLegSeedSize(ch, marketId, true, matchS);
+            SafeOiCaps.requireSeedSizeBounds(ch, marketId, longSize);
+        } else if (sPos.size == 0) {
+            uint128 matchL = uint128(uint256(lPos.size > 0 ? lPos.size : -lPos.size));
+            shortSize = SafeOiCaps.singleLegSeedSize(ch, marketId, false, matchL);
+            SafeOiCaps.requireSeedSizeBounds(ch, marketId, shortSize);
+        }
 
-        _seedSide(ch, marketId, market, spec.priceX18, liveImr, seedLongPk, seedLong, true);
-        _seedSide(ch, marketId, market, spec.priceX18, liveImr, seedShortPk, seedShort, false);
+        _seedSide(ch, marketId, market, spec.priceX18, liveImr, seedLongPk, seedLong, true, longSize);
+        _seedSide(ch, marketId, market, spec.priceX18, liveImr, seedShortPk, seedShort, false, shortSize);
 
         console.log("Seeded/skipped:", spec.name);
     }
@@ -306,7 +331,8 @@ contract SeedB200ProviderMarkets is B200ProviderBase {
         uint256 liveImr,
         uint256 seedPk,
         address seedAddr,
-        bool isLong
+        bool isLong,
+        uint128 openSize
     ) internal {
         IClearingHouse.PositionView memory pos = ch.getPosition(seedAddr, marketId);
         uint256 target = SafeOiCaps.seedMarginTarget(pos, isLong, refPriceX18, liveImr, SEED_MARGIN_X18);
@@ -319,9 +345,9 @@ contract SeedB200ProviderMarkets is B200ProviderBase {
         _ensureSeedDeposit(seedAddr);
         if (needOpen) {
             uint256 limit = isLong
-                ? SeedLimits.longMaxQuoteIn(market.vamm, SEED_SIZE, market.feeBps)
-                : SeedLimits.shortMinQuoteOut(market.vamm, SEED_SIZE, market.feeBps);
-            ch.openPosition(marketId, isLong, SEED_SIZE, limit, SeedLimits.deadline());
+                ? SeedLimits.longMaxQuoteIn(market.vamm, openSize, market.feeBps)
+                : SeedLimits.shortMinQuoteOut(market.vamm, openSize, market.feeBps);
+            ch.openPosition(marketId, isLong, openSize, limit, SeedLimits.deadline());
         }
         IClearingHouse.PositionView memory afterOpen = ch.getPosition(seedAddr, marketId);
         uint256 want = needOpen ? afterOpen.margin + SEED_MARGIN_X18 : target;
@@ -361,8 +387,14 @@ contract SeedB200ProviderMarkets is B200ProviderBase {
         vammProxy = vm.parseJsonAddress(b200Json, string.concat(p, ".vamm"));
     }
 
-    function _freshPk(bytes32 nonceBase, bool isLong) internal pure returns (uint256) {
-        uint256 raw = uint256(keccak256(abi.encode(nonceBase, isLong, "bytestrike-sepolia-b200-provider-seed-v1")));
+    function _freshPk(bytes32 walletSalt, bool isLong) internal pure returns (uint256) {
+        uint256 raw = uint256(keccak256(abi.encode(walletSalt, isLong, "bytestrike-sepolia-b200-provider-seed-v1")));
         return (raw % (SECP256K1_N - 1)) + 1;
+    }
+
+    /// @notice Exposed deterministic seed-wallet key derivation (using `SEED_WALLET_SALT` when set,
+    ///         falling back to `NONCE_BASE`) for regression verification.
+    function deriveSeedPk(bytes32 walletSalt, bytes32 nonceBase, bool isLong) external pure returns (uint256) {
+        return _freshPk(walletSalt != bytes32(0) ? walletSalt : nonceBase, isLong);
     }
 }

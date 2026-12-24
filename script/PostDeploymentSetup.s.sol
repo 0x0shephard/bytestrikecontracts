@@ -50,6 +50,8 @@ contract PostDeploymentSetup is Script, DeployConfig {
 
         CollateralVault vault = CollateralVault(COLLATERAL_VAULT);
         MarketRegistry registry = MarketRegistry(MARKET_REGISTRY);
+        // I-7: verify configured ORACLE matches CollateralVault's bound oracle
+        require(ORACLE == vault.oracle(), "PostDeploymentSetup: ORACLE != vault.oracle()");
 
         // ===== 1. Register Collateral Tokens =====
         console.log("\n=== Registering Collateral Tokens ===");
@@ -195,31 +197,43 @@ contract PostDeploymentSetup is Script, DeployConfig {
         }
         TradingParams memory tradingParams = getDefaultTradingParams();
         bytes32 marketId = keccak256("ETH-PERP");
-        IndexWiring.requireListable(indexOracle, address(registry));
-        SafeOiCaps.requireSafeIndexOracleStep(indexOracle, 500, 200);
-        registry.addMarket(IMarketRegistry.AddMarketConfig({
-            marketId: marketId,
-            vamm: vammProxy,
-            feeBps: tradingParams.feeBps,
-            oracle: indexOracle,
-            feeRouter: feeRouter,
-            insuranceFund: insuranceFund,
-            baseAsset: weth,
-            quoteToken: usdc,
-            baseUnit: 1e18
-        }));
-        if (
-            pauseIfNotReady
-                && (
-                    ch.whitelistedLiquidatorCount() == 0 || vAMM(vammProxy).minReserveBase() == 0
-                        || vAMM(vammProxy).minReserveQuote() == 0
-                )
-        ) {
-            registry.pauseMarket(marketId, true);
-            console.log("  NOTE: ETH-PERP paused until liquidator and vAMM reserve floors are configured");
+        IMarketRegistry.Market memory existing = registry.getMarket(marketId);
+        if (existing.vamm == address(0)) {
+            IndexWiring.requireListable(indexOracle, address(registry));
+            SafeOiCaps.requireSafeIndexOracleStep(indexOracle, 500, 200);
+            registry.addMarket(IMarketRegistry.AddMarketConfig({
+                marketId: marketId,
+                vamm: vammProxy,
+                feeBps: tradingParams.feeBps,
+                oracle: indexOracle,
+                feeRouter: feeRouter,
+                insuranceFund: insuranceFund,
+                baseAsset: weth,
+                quoteToken: usdc,
+                baseUnit: 1e18
+            }));
+        } else {
+            require(existing.vamm == vammProxy, "PostDeploymentSetup: existing market vAMM mismatch");
         }
-        SafeOiCaps.configureSafeOiCaps(ch, marketId, IVAMM(vammProxy), 1000, 200);
-        ch.setRiskParams(marketId, 1000, 500, 200, 1000e18, 0, 1e15);
-        ch.setLiquidationPriceBand(marketId, 300);
+        // I-7: handle interrupted reruns cleanly; only pause and install default risk params/caps while
+        // `imrBps == 0` so rerunning on a live configured market never re-pauses or overwrites tuned params.
+        (uint256 liveImr,,,,,) = ch.marketRiskParams(marketId);
+        if (liveImr == 0) {
+            if (
+                pauseIfNotReady
+                    && (
+                        ch.whitelistedLiquidatorCount() == 0 || vAMM(vammProxy).minReserveBase() == 0
+                            || vAMM(vammProxy).minReserveQuote() == 0
+                    )
+            ) {
+                if (!registry.isPaused(marketId)) {
+                    registry.pauseMarket(marketId, true);
+                    console.log("  NOTE: ETH-PERP paused until liquidator and vAMM reserve floors are configured");
+                }
+            }
+            SafeOiCaps.configureSafeOiCaps(ch, marketId, IVAMM(vammProxy), 1000, 200);
+            ch.setRiskParams(marketId, 1000, 500, 200, 1000e18, 0, 1e15);
+            ch.setLiquidationPriceBand(marketId, 300);
+        }
     }
 }

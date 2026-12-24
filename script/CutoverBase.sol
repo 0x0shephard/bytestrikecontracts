@@ -1226,7 +1226,7 @@ abstract contract CutoverBase is Script {
     ///      accepts, assets no market reads, and every value ordinary activity moves.
     function stateSnapshot(Config memory c, Targets memory t) public view returns (Snapshot memory s) {
         address[] memory tokens = _vaultTokens(c.vault);
-        uint256 cap = 20 + 8 * t.marketIds.length + t.routers.length + t.funds.length + t.cuOracles.length
+        uint256 cap = 22 + 8 * t.marketIds.length + t.routers.length + t.funds.length + t.cuOracles.length
             + t.oracles.length + 2 * tokens.length;
         s.labels = new string[](cap);
         s.values = new bytes32[](cap);
@@ -1255,6 +1255,15 @@ abstract contract CutoverBase is Script {
         address[] memory accounts = knownAccounts(c);
         n = _putRoutersAndFunds(s, n, t, accounts);
         n = _putOracles(s, n, t, c.oraclePublisher, marketAssets(c.registry, t));
+        n = _put(
+            s,
+            n,
+            "Collateral Oracle transfer expected",
+            bytes32(uint256(c.transferCollateralOracle ? 1 : 0))
+        );
+        if (c.transferCollateralOracle) {
+            n = _put(s, n, "Collateral Oracle transfer target", bytes32(uint256(uint160(c.collateralOracle))));
+        }
         n = _putCollateral(s, n, c.vault, c.collateralOracle, tokens);
         string[] memory labels = s.labels;
         bytes32[] memory values = s.values;

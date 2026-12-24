@@ -179,6 +179,7 @@ contract DeploySepoliaH100 is Script {
         // Commit-reveal oracle for the H100 index price.
         d.cuOracle = new CuOracle(d.deployer, CU_ORACLE_MIN_INTERVAL);
         SafeOiCaps.requireSafePriceStep(d.cuOracle, MMR_BPS, LIQ_PENALTY_BPS);
+        SafeOiCaps.requireSafeOracleCadence(address(d.cuOracle), CU_ORACLE_MAX_AGE);
         d.cuOracle.registerAsset(H100_ASSET_ID);
 
         // Adapter implements IOracle for vAMM consumption. L-01 fix: maxAge is

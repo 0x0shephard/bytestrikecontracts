@@ -102,8 +102,9 @@ contract DeployMoreMarkets is Script {
         d.assetId  = keccak256(bytes(s.assetSymbol));
         d.nonce    = keccak256(abi.encode(nonceBase, d.assetId));
 
-        // 1. CuOracle: enforce L-4 short-side price-step bound, then register asset.
+        // 1. CuOracle: enforce L-4 short-side price-step bound and L-2 Row 4 hold cadence, then register asset.
         SafeOiCaps.requireSafePriceStep(CuOracle(CU_ORACLE), s.mmrBps, s.liqPenaltyBps);
+        SafeOiCaps.requireSafeOracleCadence(CU_ORACLE, CU_ORACLE_MAX_AGE);
         CuOracle(CU_ORACLE).registerAsset(d.assetId);
 
         // 2. Per-market CuOracleAdapter.

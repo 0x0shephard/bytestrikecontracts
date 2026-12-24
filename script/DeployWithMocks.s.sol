@@ -55,8 +55,9 @@ contract DeployWithMocks is Script {
     function run() external {
         // Prices collateral with a MockOracle anyone can set: test networks only
         ChainGuard.requireTestnet();
-        admin = vm.envOr("ADMIN_ADDRESS", tx.origin);
-        treasury = vm.envOr("TREASURY_ADDRESS", tx.origin);
+        admin = vm.envOr("ADMIN_ADDRESS", msg.sender);
+        treasury = vm.envOr("TREASURY_ADDRESS", msg.sender);
+        require(admin == msg.sender, "DeployWithMocks: ADMIN_ADDRESS must match broadcaster");
         initialOraclePriceX18 = vm.envOr("INITIAL_ORACLE_PRICE_X18", uint256(2000 * 1e18)); // $2000
         initialBaseReserve = vm.envOr("INITIAL_BASE_RESERVE", uint256(1000 * 1e18)); // 1000 ETH
         liquidityIndex = uint128(vm.envOr("INITIAL_LIQUIDITY_INDEX", uint256(1e24)));

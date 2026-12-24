@@ -108,6 +108,7 @@ contract SeedMoreMarkets is Script {
                     uint256 penaltyCap
                 ) = _parseBatchMarket(batchJson, i);
                 SafeOiCaps.requireSafePriceStep(CuOracle(CU_ORACLE), mmrBps, liqPenaltyBps);
+                SafeOiCaps.requireSafeAdapterCadence(CU_ORACLE, adapter);
                 if (SafeOiCaps.shouldReveal(CuOracle(CU_ORACLE), adapter, assetId, s[i].priceX18, nonce)) {
                     CuOracle(CU_ORACLE).updatePrices(assetId, s[i].priceX18, nonce);
                 }
@@ -215,10 +216,28 @@ contract SeedMoreMarkets is Script {
             vm.stopBroadcast();
         }
 
-        // 2. Seed long & short (idempotent per side; reconciles open and margin independently).
+        // 2. Seed long & short (direction-aware, rerun-safe per side).
         (uint256 liveImr,,,,,) = ch.marketRiskParams(marketId);
-        _seedSide(ch, marketId, vamm, spec.priceX18, liveImr, seedLongPk, seedLong, true);
-        _seedSide(ch, marketId, vamm, spec.priceX18, liveImr, seedShortPk, seedShort, false);
+        IClearingHouse.PositionView memory lPos = ch.getPosition(seedLong, marketId);
+        IClearingHouse.PositionView memory sPos = ch.getPosition(seedShort, marketId);
+        uint128 longSize;
+        uint128 shortSize;
+        if (lPos.size == 0 && sPos.size == 0) {
+            uint128 paired = SafeOiCaps.pairedSeedSize(ch, marketId, SEED_SIZE);
+            SafeOiCaps.requireSeedSizeBounds(ch, marketId, paired);
+            longSize = paired;
+            shortSize = paired;
+        } else if (lPos.size == 0) {
+            uint128 matchS = uint128(uint256(sPos.size > 0 ? sPos.size : -sPos.size));
+            longSize = SafeOiCaps.singleLegSeedSize(ch, marketId, true, matchS);
+            SafeOiCaps.requireSeedSizeBounds(ch, marketId, longSize);
+        } else if (sPos.size == 0) {
+            uint128 matchL = uint128(uint256(lPos.size > 0 ? lPos.size : -lPos.size));
+            shortSize = SafeOiCaps.singleLegSeedSize(ch, marketId, false, matchL);
+            SafeOiCaps.requireSeedSizeBounds(ch, marketId, shortSize);
+        }
+        _seedSide(ch, marketId, vamm, spec.priceX18, liveImr, seedLongPk, seedLong, true, longSize);
+        _seedSide(ch, marketId, vamm, spec.priceX18, liveImr, seedShortPk, seedShort, false, shortSize);
 
         console.log(spec.name);
     }
@@ -231,7 +250,8 @@ contract SeedMoreMarkets is Script {
         uint256 liveImr,
         uint256 seedPk,
         address seedAddr,
-        bool isLong
+        bool isLong,
+        uint128 openSize
     ) internal {
         IClearingHouse.PositionView memory pos = ch.getPosition(seedAddr, marketId);
         uint256 target = SafeOiCaps.seedMarginTarget(pos, isLong, refPriceX18, liveImr, SEED_MARGIN_X18);
@@ -244,9 +264,9 @@ contract SeedMoreMarkets is Script {
         if (needOpen) {
             uint256 feeBps = SeedLimits.feeBpsOf(REGISTRY, marketId);
             uint256 limit = isLong
-                ? SeedLimits.longMaxQuoteIn(vamm, SEED_SIZE, feeBps)
-                : SeedLimits.shortMinQuoteOut(vamm, SEED_SIZE, feeBps);
-            ch.openPosition(marketId, isLong, SEED_SIZE, limit, SeedLimits.deadline());
+                ? SeedLimits.longMaxQuoteIn(vamm, openSize, feeBps)
+                : SeedLimits.shortMinQuoteOut(vamm, openSize, feeBps);
+            ch.openPosition(marketId, isLong, openSize, limit, SeedLimits.deadline());
         }
         IClearingHouse.PositionView memory afterOpen = ch.getPosition(seedAddr, marketId);
         uint256 want = needOpen ? afterOpen.margin + SEED_MARGIN_X18 : target;

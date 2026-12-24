@@ -116,7 +116,8 @@ library SafeOiCaps {
     }
 
     /// @notice Reverts unless non-zero OI caps satisfy the global cross-book sweep bound
-    ///         `grossCap + netCap <= 2 * safeMaxOneSideOI`.
+    ///         `grossCap + netCap <= 2 * safeMaxOneSideOI`, ClearingHouse and vAMM OI counters agree,
+    ///         and live OI on both sides is within `safeMaxOneSideOI` (L-1).
     function requireSafeOiCaps(
         ClearingHouse ch,
         bytes32 marketId,
@@ -132,6 +133,12 @@ library SafeOiCaps {
             uint256(grossCap) + uint256(netCap) <= 2 * uint256(maxOneSide),
             "SafeOiCaps: caps exceed sweep bound"
         );
+        uint256 chLong = ch.totalLongOI(marketId);
+        uint256 chShort = ch.totalShortOI(marketId);
+        uint256 vLong = vamm.totalLongOI();
+        uint256 vShort = vamm.totalShortOI();
+        require(chLong == vLong && chShort == vShort, "SafeOiCaps: CH/vAMM OI mismatch");
+        require(vLong <= maxOneSide && vShort <= maxOneSide, "SafeOiCaps: live OI exceeds custody bound");
     }
 
     /// @notice Enforces the exact L-4 short-side zero-shortfall single-step bound:
@@ -145,8 +152,54 @@ library SafeOiCaps {
         );
     }
 
-    /// @notice Resolves the live publisher of `indexOracle` via `IIndexSource.indexSource()` and
-    ///         fails closed unless it exposes `maxPriceMoveBps()` within the L-4 short-side step bound.
+    /// @notice Enforces the L-2 Row 4 operational cadence + eviction-hold headroom on bounded CuOracle
+    ///         adapters: `2 * max(minTimeInterval, minCommitRevealDelay) + hold + minCommitRevealDelay <= minAge`,
+    ///         where `minAge` is the positive minimum of `candidateMaxAge` and the registry's
+    ///         `minActiveMaxAge(pub)`. Skips unbounded adapters (`minAge == 0`) and mock publishers
+    ///         lacking CuOracle cadence getters (e.g., `R4BoundedStepOracle`).
+    function requireSafeOracleCadence(address pub, uint256 candidateMaxAge) internal view {
+        if (pub.code.length == 0) return;
+        uint256 minAge = candidateMaxAge;
+        (bool okReg, bytes memory retReg) = pub.staticcall(abi.encodeWithSignature("marketRegistry()"));
+        if (okReg && retReg.length == 32) {
+            address reg = abi.decode(retReg, (address));
+            if (reg.code.length != 0) {
+                (bool okAge, bytes memory retAge) =
+                    reg.staticcall(abi.encodeWithSignature("minActiveMaxAge(address)", pub));
+                if (okAge && retAge.length == 32) {
+                    uint256 activeMin = abi.decode(retAge, (uint256));
+                    if (activeMin != 0 && (minAge == 0 || activeMin < minAge)) minAge = activeMin;
+                }
+            }
+        }
+        if (minAge == 0) return;
+        (bool okI, bytes memory retI) = pub.staticcall(abi.encodeWithSignature("minTimeInterval()"));
+        (bool okD, bytes memory retD) = pub.staticcall(abi.encodeWithSignature("minCommitRevealDelay()"));
+        if (!okI || retI.length != 32 || !okD || retD.length != 32) return;
+        uint256 i = abi.decode(retI, (uint256));
+        uint256 d = abi.decode(retD, (uint256));
+        uint256 bound = minAge / 2 < 3600 ? minAge / 2 : 3600;
+        uint256 maxHold = bound > d ? bound - d : 0;
+        uint256 hold = 2 * d + 60 < maxHold ? 2 * d + 60 : maxHold;
+        uint256 cadenceStep = i > d ? i : d;
+        require(2 * cadenceStep + hold + d <= minAge, "SafeOiCaps: CuOracle cadence lacks hold margin");
+    }
+
+    /// @notice Convenience wrapper probing `adapter.maxAge()` via safe staticcall before checking cadence.
+    function requireSafeAdapterCadence(address pub, address adapter) internal view {
+        uint256 candidateMaxAge;
+        if (adapter.code.length != 0) {
+            (bool okMaxAge, bytes memory retMaxAge) = adapter.staticcall(abi.encodeWithSignature("maxAge()"));
+            if (okMaxAge && retMaxAge.length == 32) {
+                candidateMaxAge = abi.decode(retMaxAge, (uint256));
+            }
+        }
+        requireSafeOracleCadence(pub, candidateMaxAge);
+    }
+
+    /// @notice Resolves the live publisher of `indexOracle` via `IIndexSource.indexSource()`, fails
+    ///         closed unless it exposes `maxPriceMoveBps()` within the L-4 short-side step bound,
+    ///         and enforces the L-2 Row 4 operational hold/cadence margin for bounded CuOracle adapters.
     function requireSafeIndexOracleStep(address indexOracle, uint256 mmrBps, uint256 liqPenaltyBps) internal view {
         (bool okSrc, bytes memory retSrc) = indexOracle.staticcall(abi.encodeCall(IIndexSource.indexSource, ()));
         require(okSrc && retSrc.length == 64, "SafeOiCaps: indexSource failed");
@@ -155,6 +208,12 @@ library SafeOiCaps {
         (bool okStep, bytes memory retStep) = pub.staticcall(abi.encodeWithSignature("maxPriceMoveBps()"));
         require(okStep && retStep.length == 32, "SafeOiCaps: index publisher lacks maxPriceMoveBps");
         requireSafePriceStep(CuOracle(pub), mmrBps, liqPenaltyBps);
+        uint256 candidateMaxAge;
+        (bool okMaxAge, bytes memory retMaxAge) = indexOracle.staticcall(abi.encodeWithSignature("maxAge()"));
+        if (okMaxAge && retMaxAge.length == 32) {
+            candidateMaxAge = abi.decode(retMaxAge, (uint256));
+        }
+        requireSafeOracleCadence(pub, candidateMaxAge);
     }
 
     /// @notice Verifies public-launch readiness before releasing a market to public trading:
@@ -298,5 +357,71 @@ library SafeOiCaps {
             countActiveMarkets(ch, reg, wallet) + newOpens <= MAX_ACTIVE_MARKETS,
             "SafeOiCaps: seed wallet would exceed MAX_ACTIVE_MARKETS (12)"
         );
+    }
+
+    /// @notice Computes the safe paired seed size (computed once before opening both fresh legs)
+    ///         under live OI caps and the normal-open per-side bound `T = max(G / 2, C)`.
+    ///         Saturates at 0 on any exhausted cap; guards `G == 0` / `C == 0` uncapped configs.
+    function pairedSeedSize(ClearingHouse ch, bytes32 marketId, uint128 requested) internal view returns (uint128) {
+        (uint128 g, uint128 c) = ch.openInterestCaps(marketId);
+        uint256 l = ch.totalLongOI(marketId);
+        uint256 s = ch.totalShortOI(marketId);
+        uint256 size = requested;
+        if (g != 0) {
+            uint256 grossRoom = uint256(g) > l + s ? (uint256(g) - l - s) / 2 : 0;
+            if (grossRoom < size) size = grossRoom;
+        }
+        if (c != 0) {
+            // Opening long first requires (L + q) - S <= C and S - (L + q) <= C; since L + q >= L,
+            // net stays within C iff S <= L + C (otherwise existing net short exceeds C) and q <= C + S - L.
+            if (s > l + uint256(c)) return 0;
+            uint256 netRoom = uint256(c) + s > l ? uint256(c) + s - l : 0;
+            if (netRoom < size) size = netRoom;
+            if (g != 0) {
+                uint256 t = uint256(g) / 2 > uint256(c) ? uint256(g) / 2 : uint256(c);
+                uint256 lRoom = t > l ? t - l : 0;
+                uint256 sRoom = t > s ? t - s : 0;
+                if (lRoom < size) size = lRoom;
+                if (sRoom < size) size = sRoom;
+            }
+        }
+        return uint128(size);
+    }
+
+    /// @notice Computes the safe single-leg seed size (used for opening the second leg or recovering
+    ///         a missing leg on an interrupted rerun) under live OI caps and `T = max(G / 2, C)`.
+    function singleLegSeedSize(ClearingHouse ch, bytes32 marketId, bool isLong, uint128 target)
+        internal
+        view
+        returns (uint128)
+    {
+        (uint128 g, uint128 c) = ch.openInterestCaps(marketId);
+        uint256 l = ch.totalLongOI(marketId);
+        uint256 s = ch.totalShortOI(marketId);
+        uint256 size = target;
+        if (g != 0) {
+            uint256 grossRoom = uint256(g) > l + s ? uint256(g) - l - s : 0;
+            if (grossRoom < size) size = grossRoom;
+        }
+        if (c != 0) {
+            uint256 netRoom = isLong
+                ? (uint256(c) + s > l ? uint256(c) + s - l : 0)
+                : (uint256(c) + l > s ? uint256(c) + l - s : 0);
+            if (netRoom < size) size = netRoom;
+            if (g != 0) {
+                uint256 t = uint256(g) / 2 > uint256(c) ? uint256(g) / 2 : uint256(c);
+                uint256 side = isLong ? l : s;
+                uint256 sideRoom = t > side ? t - side : 0;
+                if (sideRoom < size) size = sideRoom;
+            }
+        }
+        return uint128(size);
+    }
+
+    /// @notice Validates that a computed seed size satisfies live `[minPositionSize, maxPositionSize]` bounds.
+    function requireSeedSizeBounds(ClearingHouse ch, bytes32 marketId, uint128 size) internal view {
+        (,,,, uint256 maxPos, uint256 minPos) = ch.marketRiskParams(marketId);
+        require(size > 0 && size >= minPos, "SafeOiCaps: seed size below minPositionSize or cap headroom");
+        if (maxPos != 0) require(size <= maxPos, "SafeOiCaps: seed size exceeds maxPositionSize");
     }
 }

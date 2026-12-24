@@ -61,13 +61,15 @@ contract UpgradeVAMMWithReserveProtection is Script {
             console.log("Cleared legacy nonzero vAMM feeBps to 0");
         }
 
-        // Reset reserves to rescue from depleted state only when open interest is zero (S-19: changing
-        // depth while equal non-zero OI exists transfers PnL between counterparties). Minimum reserves
-        // are also applied only when live post-reset reserves satisfy vAMM.MAX_FLOOR_BPS (at most half
-        // of each live reserve, audit finding 27).
+        // Reset reserves to rescue from depleted state only when open interest is zero AND the listed
+        // market is paused (S-19 / I-3). Minimum reserves are also applied only when live post-reset
+        // reserves satisfy vAMM.MAX_FLOOR_BPS (at most half of each live reserve, audit finding 27).
         console.log("");
         bool floorsSet;
-        if (proxy.totalLongOI() == 0 && proxy.totalShortOI() == 0) {
+        bool markClamped;
+        (bool listed, bytes32 listedMarketId, bool pausedOk) = _checkPausedIfListed(proxy);
+        if (proxy.totalLongOI() == 0 && proxy.totalShortOI() == 0 && pausedOk) {
+            (uint128 oldDefaultGross, uint128 oldDefaultNet) = _captureDefaultCaps(proxy, listed, listedMarketId);
             console.log("Resetting reserves to rescue vAMM...");
             uint256 indexPriceX18 = IOracle(proxy.oracle()).getPrice();
             console.log("  New Price (index):", indexPriceX18);
@@ -78,8 +80,16 @@ contract UpgradeVAMMWithReserveProtection is Script {
             proxy.resetReserves(indexPriceX18, NEW_BASE_RESERVE);
             console.log("Reserves reset successfully!");
 
+            // Check 1 bps completion tolerance against index (vAMM clamps each resetReserves to <= 10% step).
+            uint256 postMark = proxy.getMarkPrice();
+            uint256 diff = postMark > indexPriceX18 ? postMark - indexPriceX18 : indexPriceX18 - postMark;
+            if (diff * 10_000 > indexPriceX18) {
+                markClamped = true;
+                console.log("WARNING: Post-reset mark is still >1 bps from index (clamped by 10% step limit); keep market paused and re-run after 1h cooldown.");
+            }
+
             // Reconcile ClearingHouse OI caps for the new reserve depth when listed and controllable.
-            _reconcileCapsAfterReset(proxy);
+            _reconcileCapsAfterReset(proxy, oldDefaultGross, oldDefaultNet);
 
             (uint256 baseNow, uint256 quoteNow) = proxy.getReserves();
             uint256 maxBaseFloor = (baseNow * proxy.MAX_FLOOR_BPS()) / 10_000;
@@ -95,6 +105,8 @@ contract UpgradeVAMMWithReserveProtection is Script {
             } else {
                 console.log("WARNING: Post-reset reserves cannot support target floors under MAX_FLOOR_BPS; deferring setMinReserves.");
             }
+        } else if (!pausedOk) {
+            console.log("WARNING: Listed market is NOT paused; skipping resetReserves and setMinReserves (pause market first, then re-run).");
         } else {
             console.log("WARNING: Open interest is non-zero; skipping resetReserves and setMinReserves (close OI first, then re-run).");
         }
@@ -113,17 +125,54 @@ contract UpgradeVAMMWithReserveProtection is Script {
 
         console.log("");
         console.log("=================================");
-        console.log("Upgrade Complete!");
+        if (markClamped) {
+            console.log("Upgrade Partially Complete (additional reset step required after 1h cooldown; keep market paused)!");
+        } else {
+            console.log("Upgrade Complete!");
+        }
         console.log("=================================");
-        if (floorsSet) {
+        if (floorsSet && !markClamped) {
             console.log("vAMM is now protected against reserve depletion");
             console.log("Positions can now be closed properly");
         } else {
-            console.log("vAMM implementation upgraded (minimum reserve floors deferred; see warning above)");
+            console.log("vAMM implementation upgraded (reserve reset/floors incomplete; see warning above)");
         }
     }
 
+    function _checkPausedIfListed(vAMM proxy) internal view returns (bool listed, bytes32 marketId, bool pausedOk) {
+        address regAddr = proxy.registry();
+        if (regAddr == address(0)) return (false, bytes32(0), true);
+        MarketRegistry reg = MarketRegistry(regAddr);
+        uint256 count = reg.marketCount();
+        for (uint256 i = 0; i < count; i++) {
+            bytes32 id = reg.marketIds(i);
+            if (reg.getMarket(id).vamm == address(proxy)) {
+                return (true, id, reg.isPaused(id));
+            }
+        }
+        return (false, bytes32(0), true);
+    }
+
+    function _captureDefaultCaps(vAMM proxy, bool listed, bytes32 marketId)
+        internal
+        view
+        returns (uint128 oldDefaultGross, uint128 oldDefaultNet)
+    {
+        if (!listed) return (0, 0);
+        address chAddr = proxy.clearinghouse();
+        if (chAddr == address(0)) return (0, 0);
+        (uint256 imrBps,, uint256 liqPenaltyBps,,,) = ClearingHouse(payable(chAddr)).marketRiskParams(marketId);
+        if (!(imrBps > liqPenaltyBps && imrBps <= 10_000)) return (0, 0);
+        oldDefaultNet = SafeOiCaps.safeMaxNetOI(IVAMM(address(proxy)), imrBps, liqPenaltyBps);
+        oldDefaultGross = oldDefaultNet * 2;
+    }
+
+    /// @dev 1-argument wrapper preserved for R9UpgradeVammHarness compatibility (treats existing caps as non-default).
     function _reconcileCapsAfterReset(vAMM proxy) internal {
+        _reconcileCapsAfterReset(proxy, 0, 0);
+    }
+
+    function _reconcileCapsAfterReset(vAMM proxy, uint128 oldDefaultGross, uint128 oldDefaultNet) internal {
         address regAddr = proxy.registry();
         address chAddr = proxy.clearinghouse();
         if (regAddr == address(0) || chAddr == address(0)) {
@@ -152,14 +201,23 @@ contract UpgradeVAMMWithReserveProtection is Script {
             console.log("WARNING: ClearingHouse marketRiskParams invalid/unset; skipping OI cap reconciliation.");
             return;
         }
+        (uint128 curGross, uint128 curNet) = ch.openInterestCaps(marketId);
         uint128 safeNet = SafeOiCaps.safeMaxNetOI(IVAMM(address(proxy)), imrBps, liqPenaltyBps);
+        uint128 safeGross = safeNet * 2;
         if (ch.activeOwner() == proxy.owner()) {
-            bool updated = SafeOiCaps.reconcileSafeOiCaps(ch, marketId, IVAMM(address(proxy)), imrBps, liqPenaltyBps);
-            if (updated) console.log("Reconciled ClearingHouse OI caps to post-reset reserve depth.");
+            if ((curGross == 0 && curNet == 0) || (oldDefaultNet != 0 && curGross == oldDefaultGross && curNet == oldDefaultNet)) {
+                SafeOiCaps.configureSafeOiCaps(ch, marketId, IVAMM(address(proxy)), imrBps, liqPenaltyBps);
+                console.log("Configured post-reset default ClearingHouse OI caps.");
+            } else {
+                bool updated = SafeOiCaps.reconcileSafeOiCaps(ch, marketId, IVAMM(address(proxy)), imrBps, liqPenaltyBps);
+                if (updated) console.log("Reconciled ClearingHouse OI caps to post-reset reserve depth.");
+            }
         } else {
-            console.log("WARNING: ClearingHouse activeOwner != vAMM owner; operator must set safe OI caps:");
-            console.log("  Target maxGrossOI:", uint256(safeNet) * 2);
-            console.log("  Target maxNetOI:", uint256(safeNet));
+            console.log("WARNING: ClearingHouse activeOwner != vAMM owner; operator must review/set safe OI caps (do not loosen stricter custom caps unintentionally):");
+            console.log("  Live maxGrossOI:  ", uint256(curGross));
+            console.log("  Live maxNetOI:    ", uint256(curNet));
+            console.log("  Target maxGrossOI:", uint256(safeGross));
+            console.log("  Target maxNetOI:  ", uint256(safeNet));
         }
     }
 }

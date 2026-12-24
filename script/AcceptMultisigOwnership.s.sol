@@ -173,15 +173,28 @@ contract AcceptMultisigOwnership is CutoverBase {
         // aborts acceptance before broadcast.
         requireSnapshotUnchanged(c, t);
         if (c.acceptMain) {
+            // I-6: validate OLD_ADMIN against pre-acceptance ClearingHouse owner (after _requireFrozenHandover)
+            address chOwner = IOwnable2StepAccept(c.clearingHouse).owner();
+            if (chOwner != c.mainAdmin) {
+                require(c.oldAdmin == chOwner, "ClearingHouse: OLD_ADMIN != current owner");
+            }
             // S-17: verify no pending default admin delay change before broadcasting acceptance
             _requireNoPendingAdminDelay(c.registry, "MarketRegistry");
             _requireNoPendingAdminDelay(c.vault, "CollateralVault");
-            // S-5: verify PARAM_ADMIN_ROLE holder before broadcasting acceptance / revoking extras
+            // S-5 / I-4: verify PARAM_ADMIN_ROLE, PAUSE_GUARDIAN_ROLE, and FeeRouter treasuryAdmin
+            // BEFORE broadcasting acceptance so a mistyped env var aborts instead of revoking or overwriting.
+            _requireNonZero(c.pauseGuardian, "PAUSE_GUARDIAN_MULTISIG");
+            _requireNonZero(c.treasury, "TREASURY_MULTISIG");
             IAcceptRegistryRoles regPre = IAcceptRegistryRoles(c.registry);
             require(
                 regPre.hasRole(regPre.PARAM_ADMIN_ROLE(), c.riskParamAdmin),
                 "MarketRegistry: RISK_PARAM_MULTISIG missing PARAM_ADMIN_ROLE"
             );
+            require(
+                regPre.hasRole(regPre.PAUSE_GUARDIAN_ROLE(), c.pauseGuardian),
+                "MarketRegistry: PAUSE_GUARDIAN_MULTISIG missing PAUSE_GUARDIAN_ROLE"
+            );
+            _requireRouterTreasuries(t, c.treasury);
         }
 
         vm.startBroadcast();
@@ -191,11 +204,6 @@ contract AcceptMultisigOwnership is CutoverBase {
             _requireNonZero(c.treasury, "TREASURY_MULTISIG");
             for (uint256 i = 0; i < t.routers.length; i++) {
                 _acceptIfPending(c, t.routers[i], c.mainAdmin, "FeeRouter");
-                // Defense-in-depth treasury check/cleanup (requireSnapshotUnchanged aborts before broadcast on snapshot-covered changes)
-                if (IAcceptRouter(t.routers[i]).treasuryAdmin() != c.treasury) {
-                    IAcceptRouter(t.routers[i]).setTreasuryAdmin(c.treasury);
-                    console.log("FeeRouter treasuryAdmin reset:", t.routers[i]);
-                }
             }
             _requireRouterTreasuries(t, c.treasury);
             for (uint256 i = 0; i < t.funds.length; i++) _acceptIfPending(c, t.funds[i], c.mainAdmin, "InsuranceFund");

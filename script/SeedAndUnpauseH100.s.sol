@@ -82,6 +82,7 @@ contract SeedAndUnpauseH100 is Script {
         uint256 effMmrBps;
         uint256 effPenBps;
         bool alreadyListed;
+        bool needRiskParams;
         bool keepAllowlist;
     }
 
@@ -159,6 +160,18 @@ contract SeedAndUnpauseH100 is Script {
                 ctx.minPosSize
             );
             ch.setLiquidationPriceBand(H100_PERP, LIQ_PRICE_BAND_BPS);
+        } else if (ctx.needRiskParams) {
+            SafeOiCaps.configureSafeOiCaps(ch, H100_PERP, IVAMM(ctx.targetVamm), IMR_BPS, LIQ_PENALTY_BPS);
+            ch.setRiskParams(
+                H100_PERP,
+                IMR_BPS,
+                MMR_BPS,
+                LIQ_PENALTY_BPS,
+                LIQ_PENALTY_CAP,
+                0,
+                ctx.minPosSize
+            );
+            ch.setLiquidationPriceBand(H100_PERP, LIQ_PRICE_BAND_BPS);
         } else {
             SafeOiCaps.reconcileSafeOiCaps(ch, H100_PERP, IVAMM(ctx.targetVamm), ctx.effImrBps, ctx.effPenBps);
         }
@@ -177,11 +190,8 @@ contract SeedAndUnpauseH100 is Script {
         vm.stopBroadcast();
         console.log("Step 1: oracle price ready, H100-PERP listed with safe OI caps & reserve floors");
 
-        // ── Step 2: idempotent seed long (reconciles deposit, open, and margin independently) ──
-        _seedSide(ctx, seedLongPk, seedLong, true);
-
-        // ── Step 3: idempotent seed short (reconciles deposit, open, and margin independently) ──
-        _seedSide(ctx, seedShortPk, seedShort, false);
+        // ── Steps 2-3: direction-aware, rerun-safe paired seed (long then short) ──
+        _seedPair(ctx, seedLongPk, seedLong, seedShortPk, seedShort);
 
         // ── Step 4: verify launch readiness and release public access unless KEEP_ALLOWLIST_ENFORCED ──
         ChainGuard.requireChain(ChainGuard.SEPOLIA);
@@ -190,6 +200,7 @@ contract SeedAndUnpauseH100 is Script {
                 ch, H100_PERP, IVAMM(ctx.targetVamm), ctx.effImrBps, ctx.effMmrBps, ctx.effPenBps
             );
             SafeOiCaps.requireSafePriceStep(CuOracle(ctx.liveCu), ctx.effMmrBps, ctx.effPenBps);
+            SafeOiCaps.requireSafeAdapterCadence(ctx.liveCu, ctx.liveAdapter);
         }
         vm.startBroadcast();
         if (MarketRegistry(ctx.registryAddr).isPaused(H100_PERP)) {
@@ -249,8 +260,13 @@ contract SeedAndUnpauseH100 is Script {
             require(livePub != address(0) && liveAsset == H100_ASSET_ID, "H100 live oracle mismatch");
             ctx.liveCu = livePub;
             (ctx.effImrBps, ctx.effMmrBps, ctx.effPenBps,,,) = ch.marketRiskParams(H100_PERP);
-            require(ctx.effMmrBps > 0, "H100 live risk params unset");
-            if (!ctx.keepAllowlist) {
+            if (ctx.effMmrBps == 0) {
+                // I-7: recover interrupted listing between addMarket and setRiskParams
+                ctx.needRiskParams = true;
+                ctx.effImrBps = IMR_BPS;
+                ctx.effMmrBps = MMR_BPS;
+                ctx.effPenBps = LIQ_PENALTY_BPS;
+            } else if (!ctx.keepAllowlist) {
                 require(
                     ctx.effImrBps == IMR_BPS && ctx.effMmrBps == MMR_BPS && ctx.effPenBps == LIQ_PENALTY_BPS,
                     "SafeOiCaps: risk params mismatch"
@@ -263,8 +279,9 @@ contract SeedAndUnpauseH100 is Script {
             ctx.effPenBps = LIQ_PENALTY_BPS;
         }
 
-        // L-4: fail fast before Step 0 if live publisher price step exceeds short-side zero-shortfall bound.
+        // L-4 & L-2 Row 4: fail fast before Step 0 if live publisher price step or hold cadence is unsafe.
         SafeOiCaps.requireSafePriceStep(CuOracle(ctx.liveCu), ctx.effMmrBps, ctx.effPenBps);
+        SafeOiCaps.requireSafeAdapterCadence(ctx.liveCu, ctx.liveAdapter);
 
         // I-7: fail fast before Step 0 when opening to public trading if liquidator or floor-setting rights are missing.
         if (!ctx.keepAllowlist) {
@@ -281,9 +298,42 @@ contract SeedAndUnpauseH100 is Script {
         }
     }
 
+    /// @dev Direction-aware, rerun-safe paired seed sizing (I-5): computes paired size once before
+    ///      opening both fresh legs, matches existing leg on single-leg recovery (preserving R7 100e18),
+    ///      and skips headroom checks on completed pairs.
+    function _seedPair(
+        RunCtx memory ctx,
+        uint256 seedLongPk,
+        address seedLong,
+        uint256 seedShortPk,
+        address seedShort
+    ) internal {
+        ClearingHouse ch = ClearingHouse(payable(ctx.chAddr));
+        IClearingHouse.PositionView memory lPos = ch.getPosition(seedLong, H100_PERP);
+        IClearingHouse.PositionView memory sPos = ch.getPosition(seedShort, H100_PERP);
+        uint128 longSize;
+        uint128 shortSize;
+        if (lPos.size == 0 && sPos.size == 0) {
+            uint128 paired = SafeOiCaps.pairedSeedSize(ch, H100_PERP, SEED_SIZE);
+            SafeOiCaps.requireSeedSizeBounds(ch, H100_PERP, paired);
+            longSize = paired;
+            shortSize = paired;
+        } else if (lPos.size == 0) {
+            uint128 matchS = uint128(uint256(sPos.size > 0 ? sPos.size : -sPos.size));
+            longSize = SafeOiCaps.singleLegSeedSize(ch, H100_PERP, true, matchS);
+            SafeOiCaps.requireSeedSizeBounds(ch, H100_PERP, longSize);
+        } else if (sPos.size == 0) {
+            uint128 matchL = uint128(uint256(lPos.size > 0 ? lPos.size : -lPos.size));
+            shortSize = SafeOiCaps.singleLegSeedSize(ch, H100_PERP, false, matchL);
+            SafeOiCaps.requireSeedSizeBounds(ch, H100_PERP, shortSize);
+        }
+        _seedSide(ctx, seedLongPk, seedLong, true, longSize);
+        _seedSide(ctx, seedShortPk, seedShort, false, shortSize);
+    }
+
     /// @dev Reconciles collateral deposit, position open, and margin top-up independently so reruns
     ///      after an interruption between any two transactions never duplicate deposits or opens.
-    function _seedSide(RunCtx memory ctx, uint256 seedPk, address seedAddr, bool isLong) internal {
+    function _seedSide(RunCtx memory ctx, uint256 seedPk, address seedAddr, bool isLong, uint128 openSize) internal {
         ClearingHouse ch = ClearingHouse(payable(ctx.chAddr));
         IClearingHouse.PositionView memory pos = ch.getPosition(seedAddr, H100_PERP);
         uint256 targetMargin = SafeOiCaps.seedMarginTarget(pos, isLong, INITIAL_PRICE_X18, ctx.effImrBps, SEED_MARGIN_X18);
@@ -308,9 +358,9 @@ contract SeedAndUnpauseH100 is Script {
         if (needOpen) {
             uint256 feeBps = SeedLimits.feeBpsOf(ctx.registryAddr, H100_PERP);
             uint256 limit = isLong
-                ? SeedLimits.longMaxQuoteIn(ctx.targetVamm, SEED_SIZE, feeBps)
-                : SeedLimits.shortMinQuoteOut(ctx.targetVamm, SEED_SIZE, feeBps);
-            ch.openPosition(H100_PERP, isLong, SEED_SIZE, limit, SeedLimits.deadline());
+                ? SeedLimits.longMaxQuoteIn(ctx.targetVamm, openSize, feeBps)
+                : SeedLimits.shortMinQuoteOut(ctx.targetVamm, openSize, feeBps);
+            ch.openPosition(H100_PERP, isLong, openSize, limit, SeedLimits.deadline());
         }
         if (needMargin) {
             IClearingHouse.PositionView memory afterOpen = ch.getPosition(seedAddr, H100_PERP);

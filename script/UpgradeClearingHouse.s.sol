@@ -8,8 +8,11 @@ import {ClearingHouseFunding} from "../src/ClearingHouseFunding.sol";
 import {ClearingHouseLogic} from "../src/ClearingHouseLogic.sol";
 import {vAMM} from "../src/vAMM.sol";
 import {IMarketRegistry} from "../src/Interfaces/IMarketRegistry.sol";
+import {IVAMM} from "../src/Interfaces/IVAMM.sol";
 import {UUPSUpgradeable} from "@openzeppelin/contracts/proxy/utils/UUPSUpgradeable.sol";
 import {IndexWiring} from "./IndexWiring.sol";
+import {SafeOiCaps} from "./SafeOiCaps.sol";
+import {Calculations} from "../src/Libraries/Calculations.sol";
 
 interface IMarketCount {
     function marketCount() external view returns (uint256);
@@ -203,6 +206,8 @@ contract UpgradeClearingHouse is Script {
                 proxy.settleFunding(marketIds[i], address(0));
             }
             console.log("Holding fee clocks checkpointed.");
+            // 6. Reconcile OI caps and audit legacy OI against custody bound M while broadcasting (L-1).
+            _reconcileAndCheckCaps(proxy, marketIds, vamms, true);
         }
         vm.stopBroadcast();
 
@@ -211,6 +216,140 @@ contract UpgradeClearingHouse is Script {
             console.log("  to:", proxyAddr);
             console.logBytes(abi.encodeCall(UUPSUpgradeable.upgradeToAndCall, (address(newImpl), "")));
             console.log("Then call settleFunding(marketId, address(0)) on the proxy for every market.");
+            _reconcileAndCheckCaps(proxy, marketIds, vamms, false);
+        }
+    }
+
+    /// @notice Non-reverting safe OI cap calculator guarding all legacy-getter, risk-param, overflow,
+    ///         and `x0 <= type(uint128).max / 2` preconditions so urgent upgrades never abort.
+    function tryComputeSafeCaps(address proxyAddr, bytes32 marketId, address vammAddr)
+        public
+        view
+        returns (
+            bool ok,
+            uint128 maxOneSide,
+            uint128 targetGross,
+            uint128 targetNet,
+            uint256 vLong,
+            uint256 vShort,
+            uint256 imrBps,
+            uint256 liqPenaltyBps
+        )
+    {
+        if (proxyAddr.code.length == 0 || vammAddr.code.length == 0) return (false, 0, 0, 0, 0, 0, 0, 0);
+        (bool okRisk, bytes memory retRisk) =
+            proxyAddr.staticcall(abi.encodeWithSignature("marketRiskParams(bytes32)", marketId));
+        if (!okRisk || retRisk.length != 32 * 6) return (false, 0, 0, 0, 0, 0, 0, 0);
+        (imrBps,, liqPenaltyBps,,,) = abi.decode(retRisk, (uint256, uint256, uint256, uint256, uint256, uint256));
+        if (!(imrBps > liqPenaltyBps && imrBps <= 10_000)) return (false, 0, 0, 0, 0, 0, imrBps, liqPenaltyBps);
+
+        (bool okRes, bytes memory retRes) = vammAddr.staticcall(abi.encodeWithSignature("getReserves()"));
+        (bool okVL, bytes memory retVL) = vammAddr.staticcall(abi.encodeWithSignature("totalLongOI()"));
+        (bool okVS, bytes memory retVS) = vammAddr.staticcall(abi.encodeWithSignature("totalShortOI()"));
+        if (!okRes || retRes.length != 64 || !okVL || retVL.length != 32 || !okVS || retVS.length != 32) {
+            return (false, 0, 0, 0, 0, 0, imrBps, liqPenaltyBps);
+        }
+        (uint256 reserveBase,) = abi.decode(retRes, (uint256, uint256));
+        vLong = abi.decode(retVL, (uint256));
+        vShort = abi.decode(retVS, (uint256));
+        if (reserveBase > type(uint256).max - vLong) return (false, 0, 0, 0, vLong, vShort, imrBps, liqPenaltyBps);
+        uint256 basePlusLong = reserveBase + vLong;
+        if (basePlusLong <= vShort) return (false, 0, 0, 0, vLong, vShort, imrBps, liqPenaltyBps);
+        uint256 x0 = basePlusLong - vShort;
+        if (x0 == 0 || x0 > type(uint128).max / 2) return (false, 0, 0, 0, vLong, vShort, imrBps, liqPenaltyBps);
+
+        uint256 a = 10_000 + imrBps;
+        uint256 b = 10_000 + liqPenaltyBps;
+        uint256 y = Calculations.sqrtRatio(x0, x0 * b, a, true);
+        if (x0 <= y) return (false, 0, 0, 0, vLong, vShort, imrBps, liqPenaltyBps);
+        uint256 m = (x0 * (x0 - y)) / (x0 + y);
+        while (m > 0 && (x0 + m) * (x0 + m) * b > (x0 - m) * (x0 - m) * a) m--;
+        if (m == 0) return (false, 0, 0, 0, vLong, vShort, imrBps, liqPenaltyBps);
+
+        uint256 safeNet = (2 * m) / 3;
+        if (safeNet == 0) return (false, uint128(m), 0, 0, vLong, vShort, imrBps, liqPenaltyBps);
+        maxOneSide = uint128(m);
+
+        uint128 curGross;
+        uint128 curNet;
+        (bool okCaps, bytes memory retCaps) =
+            proxyAddr.staticcall(abi.encodeWithSignature("openInterestCaps(bytes32)", marketId));
+        if (okCaps && retCaps.length == 64) {
+            (curGross, curNet) = abi.decode(retCaps, (uint128, uint128));
+        }
+        uint256 tNet = curNet != 0 && curNet < safeNet ? curNet : safeNet;
+        uint256 maxAllowedGross = 2 * m - tNet;
+        uint256 defaultGross = curGross != 0 ? uint256(curGross) : safeNet * 2;
+        uint256 tGross = defaultGross < maxAllowedGross ? defaultGross : maxAllowedGross;
+        if (tGross < tNet) tNet = tGross;
+        return (true, maxOneSide, uint128(tGross), uint128(tNet), vLong, vShort, imrBps, liqPenaltyBps);
+    }
+
+    /// @notice Reconciles safe OI caps (when `execute` is true) or prints exact target calldata
+    ///         (when `execute` is false), and emits non-reverting readiness warnings for any market
+    ///         with legacy OI exceeding `M`, CH/vAMM OI mismatch, or unreadable/invalid cap params.
+    function _reconcileAndCheckCaps(
+        ClearingHouse proxy,
+        bytes32[] memory marketIds,
+        address[] memory vamms,
+        bool execute
+    ) internal {
+        address proxyAddr = address(proxy);
+        for (uint256 i = 0; i < marketIds.length; i++) {
+            bytes32 mid = marketIds[i];
+            (
+                bool ok,
+                uint128 maxOneSide,
+                uint128 targetGross,
+                uint128 targetNet,
+                uint256 vLong,
+                uint256 vShort,
+                uint256 imrBps,
+                uint256 liqPenaltyBps
+            ) = tryComputeSafeCaps(proxyAddr, mid, vamms[i]);
+            if (!ok) {
+                console.log("WARNING: unable to compute safe OI caps for market (not launch-ready):", vm.toString(mid));
+                continue;
+            }
+            if (execute) {
+                bool updated = SafeOiCaps.reconcileSafeOiCaps(proxy, mid, IVAMM(vamms[i]), imrBps, liqPenaltyBps);
+                if (updated) {
+                    console.log("Reconciled OI caps for market:", vm.toString(mid));
+                }
+            } else {
+                bool capsSafe;
+                (bool okCaps, bytes memory retCaps) =
+                    proxyAddr.staticcall(abi.encodeWithSignature("openInterestCaps(bytes32)", mid));
+                if (okCaps && retCaps.length == 64) {
+                    (uint128 curGross, uint128 curNet) = abi.decode(retCaps, (uint128, uint128));
+                    capsSafe = curNet > 0 && curNet <= maxOneSide && curGross >= curNet
+                        && uint256(curGross) + uint256(curNet) <= 2 * uint256(maxOneSide);
+                }
+                if (!capsSafe) {
+                    console.log("Owner must reconcile OI caps for market:", vm.toString(mid));
+                    console.logBytes(abi.encodeCall(ClearingHouse.setOpenInterestCaps, (mid, targetGross, targetNet)));
+                }
+            }
+            // Non-reverting readiness warnings: distinguish completed upgrade from public-trading readiness.
+            (bool okCL, bytes memory retCL) =
+                proxyAddr.staticcall(abi.encodeWithSignature("totalLongOI(bytes32)", mid));
+            (bool okCS, bytes memory retCS) =
+                proxyAddr.staticcall(abi.encodeWithSignature("totalShortOI(bytes32)", mid));
+            if (!okCL || retCL.length != 32 || !okCS || retCS.length != 32) {
+                console.log("WARNING: ClearingHouse OI getters unreadable; verify SafeOiCaps.requireSafeOiCaps after upgrade:", vm.toString(mid));
+            } else {
+                uint256 chLong = abi.decode(retCL, (uint256));
+                uint256 chShort = abi.decode(retCS, (uint256));
+                if (chLong != vLong || chShort != vShort) {
+                    console.log("WARNING: CH/vAMM OI mismatch on market (NOT ready for public trading):", vm.toString(mid));
+                }
+            }
+            if (vLong > maxOneSide || vShort > maxOneSide) {
+                console.log(
+                    "WARNING: live OI exceeds custody bound M (upgrade succeeded, but keep market restricted until OI <= M and SafeOiCaps.requireSafeOiCaps passes):",
+                    vm.toString(mid)
+                );
+            }
         }
     }
 

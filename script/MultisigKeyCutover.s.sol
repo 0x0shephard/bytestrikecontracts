@@ -270,9 +270,24 @@ contract MultisigKeyCutover is CutoverBase {
         requireFreshKeys(c);
         Targets memory t = cutoverTargets(c);
         requireConsistent(c, t);
+        // Fail fast before broadcasting if any target CuOracle grants ordinary publisher rights to the anchor.
+        for (uint256 i = 0; i < t.cuOracles.length; i++) {
+            if (_ownedOrPending(t.cuOracles[i], c.oracleAdmin)) continue;
+            if (ICutoverPendingOwner(t.cuOracles[i]).pendingOwner() != address(0)) continue;
+            if (_inHandoverCooldown(t.cuOracles[i])) continue;
+            require(
+                !ICuOracleAdmin(t.cuOracles[i]).allowedRoles(anchor),
+                "CuOracle: anchor publisher must not hold ordinary publisher role"
+            );
+        }
         vm.startBroadcast();
         for (uint256 i = 0; i < t.cuOracles.length; i++) {
             if (_ownedOrPending(t.cuOracles[i], c.oracleAdmin)) continue;
+            address curPending = ICutoverPendingOwner(t.cuOracles[i]).pendingOwner();
+            if (curPending != address(0)) {
+                console.log("CuOracle has pending ownership transfer (skipped in nominate):", t.cuOracles[i], curPending);
+                continue;
+            }
             if (_inHandoverCooldown(t.cuOracles[i])) {
                 console.log("CuOracle in handover cooldown (skipped in nominate):", t.cuOracles[i]);
                 continue;
@@ -333,6 +348,11 @@ contract MultisigKeyCutover is CutoverBase {
 
         Targets memory t = cutoverTargets(c);
         requireConsistent(c, t);
+        // I-6: validate OLD_ADMIN against live ClearingHouse owner at cutover initiation
+        address chOwner = IOwnableDirect(c.clearingHouse).owner();
+        if (chOwner != c.mainAdmin) {
+            require(c.oldAdmin == chOwner, "ClearingHouse: OLD_ADMIN != current owner");
+        }
         if (ICutoverLiquidators(c.clearingHouse).allowlistEnforced()) {
             require(c.allowlistManager != address(0), "ALLOWLIST_MANAGER required while allowlistEnforced");
         }
@@ -346,10 +366,21 @@ contract MultisigKeyCutover is CutoverBase {
         // Every CuOracle's anchor publisher must already have accepted the role (nominate(), then
         // acceptAnchorPublisher by the nominee): a CuOracle refuses to start a transfer without an
         // accepted one, and checking here stops a mistyped address before anything is sent.
-        // Also enforce R5-L-7: any bounded CuOracleAdapter must have maxAge >= 2 * (stepInterval + revealDelay)
-        // so suspended-publisher lockout spans consecutive anchor steps.
+        // Also reject conflicting pending owners (while preserving already-owned or correctly-pending
+        // reruns), ensure the anchor does not hold ordinary publisher rights, and enforce R5-L-7 /
+        // L-2 Row 4 / I-6 maxAge margins.
         for (uint256 i = 0; i < t.cuOracles.length; i++) {
-            _requireAnchorPublisher(t.cuOracles[i], anchorPublisherOf(c));
+            address expectedAnchor = anchorPublisherOf(c);
+            address curPending = ICutoverPendingOwner(t.cuOracles[i]).pendingOwner();
+            require(
+                curPending == address(0) || curPending == c.oracleAdmin,
+                "CuOracle: conflicting pending owner"
+            );
+            require(
+                !ICuOracleAdmin(t.cuOracles[i]).allowedRoles(expectedAnchor),
+                "CuOracle: anchor publisher must not hold ordinary publisher role"
+            );
+            _requireAnchorPublisher(t.cuOracles[i], expectedAnchor);
             if (!_ownedOrPending(t.cuOracles[i], c.oracleAdmin) && !_inHandoverCooldown(t.cuOracles[i])) {
                 _requireAnchorConfirmed(t.cuOracles[i]);
             }
@@ -761,6 +792,16 @@ contract MultisigKeyCutover is CutoverBase {
         uint256 step = ICuOracleAdmin(cuOracle).HANDOVER_ANCHOR_STEP_INTERVAL();
         uint256 delay = ICuOracleAdmin(cuOracle).minCommitRevealDelay();
         require(minAge >= 2 * (step + delay), "CuOracle adapter maxAge too short for handover lockout");
+        uint256 bound = minAge / 2 < 3600 ? minAge / 2 : 3600;
+        uint256 maxHold = bound > delay ? bound - delay : 0;
+        uint256 hold = 2 * delay + 60 < maxHold ? 2 * delay + 60 : maxHold;
+        require(minAge >= 2 * (step + hold), "CuOracle adapter maxAge lacks late-reveal handover margin");
+        (bool okI, bytes memory retI) = cuOracle.staticcall(abi.encodeWithSignature("minTimeInterval()"));
+        if (okI && retI.length == 32) {
+            uint256 interval = abi.decode(retI, (uint256));
+            uint256 cadenceStep = interval > delay ? interval : delay;
+            require(2 * cadenceStep + hold + delay <= minAge, "CuOracle cadence lacks eviction-hold margin");
+        }
     }
 
 }

@@ -12,6 +12,13 @@ interface IFundingKeeperOracle {
     function recordPriceResume(string calldata symbol) external;
 }
 
+interface IFundingKeeperClearingHouse {
+    function settleFunding(bytes32 marketId, address account) external;
+    function sweepFees(address router, address token) external;
+    function pendingTradeFees(address router, address token) external view returns (uint256);
+    function pendingLiqPenalties(address router, address token) external view returns (uint256);
+}
+
 /**
  * @title FundingKeeper
  * @notice Accrues funding on every listed market through ClearingHouse.settleFunding and
@@ -50,21 +57,283 @@ contract FundingKeeper is Script {
 
     uint256 internal constant SEQUENCER_GRACE_PERIOD = 3600;
 
+    struct SettlePlan {
+        address oracleAddr;
+        bool doSequencerResume;
+        string[] priceResumeSymbols;
+        bytes32[] marketsToSettle;
+        uint256 skippedMarkets;
+    }
+
+    struct SweepPair {
+        address router;
+        address token;
+    }
+
+    struct SweepPlan {
+        SweepPair[] pairsToSweep;
+        uint256 skippedReverting;
+    }
+
     function run() external {
         address clearingHouse = vm.envAddress("CLEARING_HOUSE");
         bytes32[] memory marketIds = vm.envBytes32("MARKET_IDS", ",");
         require(marketIds.length != 0, "MARKET_IDS empty");
 
+        // Pre-broadcast trial: isolates reverting markets/resumes BEFORE vm.startBroadcast()
+        // so one failing market never aborts Foundry --broadcast simulation for healthy markets.
+        SettlePlan memory plan = planSettle(clearingHouse, marketIds, msg.sender);
+
         vm.startBroadcast();
-        settleAll(clearingHouse, marketIds);
+        if (plan.doSequencerResume) {
+            IFundingKeeperOracle(plan.oracleAddr).recordSequencerResume();
+        }
+        for (uint256 i = 0; i < plan.priceResumeSymbols.length; i++) {
+            IFundingKeeperOracle(plan.oracleAddr).recordPriceResume(plan.priceResumeSymbols[i]);
+        }
+        for (uint256 i = 0; i < plan.marketsToSettle.length; i++) {
+            IFundingKeeperClearingHouse(clearingHouse).settleFunding(plan.marketsToSettle[i], address(0));
+        }
         vm.stopBroadcast();
 
-        console.log("Funding settled on markets:", marketIds.length);
+        console.log("Funding settled on markets:", plan.marketsToSettle.length);
+        if (plan.skippedMarkets != 0) {
+            console.log("WARNING: skipped failing/unknown markets:", plan.skippedMarkets);
+        }
     }
 
-    /// @notice Acknowledges any quote-oracle or sequencer phase upgrade (only when view probes detect
-    ///         an unacknowledged phase mismatch on a readable feed) and settles funding on each market.
+    /// @notice Separate entry point for sweeping pending fees (including holding fees) to each
+    ///         market's FeeRouter -> InsuranceFund / treasury without risking funding settlement.
+    ///         Run after `run()` and before bankrupt liquidations (L-3).
+    function sweep() external {
+        address clearingHouse = vm.envAddress("CLEARING_HOUSE");
+        bytes32[] memory marketIds = vm.envBytes32("MARKET_IDS", ",");
+        require(marketIds.length != 0, "MARKET_IDS empty");
+
+        SweepPlan memory plan = planSweep(clearingHouse, marketIds, msg.sender);
+
+        vm.startBroadcast();
+        for (uint256 i = 0; i < plan.pairsToSweep.length; i++) {
+            IFundingKeeperClearingHouse(clearingHouse).sweepFees(
+                plan.pairsToSweep[i].router, plan.pairsToSweep[i].token
+            );
+        }
+        vm.stopBroadcast();
+
+        uint256 partialCount;
+        for (uint256 i = 0; i < plan.pairsToSweep.length; i++) {
+            (uint256 remTrade, uint256 remLiq) =
+                _staticPendingFees(clearingHouse, plan.pairsToSweep[i].router, plan.pairsToSweep[i].token);
+            if (remTrade != 0 || remLiq != 0) {
+                partialCount++;
+                console.log("WARNING: partial sweep left pending fees (owner escalation may be needed):");
+                console.log("  router:", plan.pairsToSweep[i].router);
+                console.log("  token: ", plan.pairsToSweep[i].token);
+                console.log("  pendingTradeFees:", remTrade);
+                console.log("  pendingLiqPenalties:", remLiq);
+            }
+        }
+        console.log("Fee router pairs swept:", plan.pairsToSweep.length);
+        if (plan.skippedReverting != 0) {
+            console.log("WARNING: skipped reverting fee sweeps (escalate to owner):", plan.skippedReverting);
+        }
+        if (partialCount != 0) {
+            console.log("WARNING: partial fee sweeps with remaining balance:", partialCount);
+        }
+    }
+
+    /// @notice Pre-broadcast trial for `run()` ONLY. Applies verified resume calls inside an outer
+    ///         snapshot before trialing each `settleFunding` in a nested snapshot so each trial sees
+    ///         the exact post-resume state that broadcast will execute.
+    function planSettle(address clearingHouse, bytes32[] memory marketIds, address broadcaster)
+        public
+        returns (SettlePlan memory plan)
+    {
+        require(clearingHouse.code.length != 0, "FundingKeeper: clearingHouse has no code");
+        address vaultAddr = _staticAddress(clearingHouse, abi.encodeWithSignature("vault()"));
+        address registryAddr = _staticAddress(clearingHouse, abi.encodeWithSignature("marketRegistry()"));
+        address oracleAddr =
+            vaultAddr != address(0) ? _staticAddress(vaultAddr, abi.encodeWithSignature("oracle()")) : address(0);
+        plan.oracleAddr = oracleAddr;
+
+        uint256 outerSnap = vm.snapshotState();
+        (plan.doSequencerResume, plan.priceResumeSymbols) =
+            _trialResumes(vaultAddr, registryAddr, oracleAddr, marketIds, broadcaster);
+        (plan.marketsToSettle, plan.skippedMarkets) =
+            _trialSettles(clearingHouse, registryAddr, marketIds, broadcaster);
+        vm.revertToState(outerSnap);
+    }
+
+    function _trialResumes(
+        address vaultAddr,
+        address registryAddr,
+        address oracleAddr,
+        bytes32[] memory marketIds,
+        address broadcaster
+    ) internal returns (bool doSeq, string[] memory syms) {
+        if (oracleAddr == address(0)) return (false, new string[](0));
+        if (_needsSequencerResume(oracleAddr)) {
+            uint256 sSnap = vm.snapshotState();
+            vm.prank(broadcaster);
+            (bool okSeq, bytes memory retSeq) =
+                oracleAddr.call(abi.encodeCall(IFundingKeeperOracle.recordSequencerResume, ()));
+            if (okSeq) {
+                doSeq = true;
+            } else {
+                vm.revertToState(sSnap);
+                console.log("WARNING: recordSequencerResume trial reverted:");
+                console.logBytes(retSeq);
+            }
+        }
+        if (registryAddr == address(0)) return (doSeq, new string[](0));
+
+        string[] memory symBuf = new string[](marketIds.length);
+        uint256 symCount;
+        address[] memory seenQuotes = new address[](marketIds.length);
+        uint256 seenCount;
+        for (uint256 i = 0; i < marketIds.length; i++) {
+            (bool okMkt, address vammAddr,, address quoteToken) = _staticMarketInfo(registryAddr, marketIds[i]);
+            if (!okMkt || vammAddr == address(0) || quoteToken == address(0) || _seen(seenQuotes, seenCount, quoteToken))
+            {
+                continue;
+            }
+            seenQuotes[seenCount++] = quoteToken;
+            (bool okSym, string memory symbol) = _staticOracleSymbol(vaultAddr, quoteToken);
+            if (!okSym || bytes(symbol).length == 0 || !_needsPriceResume(oracleAddr, symbol)) continue;
+            uint256 pSnap = vm.snapshotState();
+            vm.prank(broadcaster);
+            (bool okPr, bytes memory retPr) =
+                oracleAddr.call(abi.encodeCall(IFundingKeeperOracle.recordPriceResume, (symbol)));
+            if (okPr) {
+                symBuf[symCount++] = symbol;
+            } else {
+                vm.revertToState(pSnap);
+                console.log("WARNING: recordPriceResume trial reverted for:", symbol);
+                console.logBytes(retPr);
+            }
+        }
+        syms = new string[](symCount);
+        for (uint256 i = 0; i < symCount; i++) syms[i] = symBuf[i];
+    }
+
+    function _trialSettles(
+        address clearingHouse,
+        address registryAddr,
+        bytes32[] memory marketIds,
+        address broadcaster
+    ) internal returns (bytes32[] memory okMarkets, uint256 skipped) {
+        bytes32[] memory mktBuf = new bytes32[](marketIds.length);
+        uint256 mktCount;
+        for (uint256 i = 0; i < marketIds.length; i++) {
+            if (registryAddr != address(0)) {
+                (bool okMkt, address vammAddr,,) = _staticMarketInfo(registryAddr, marketIds[i]);
+                if (okMkt && vammAddr == address(0)) {
+                    skipped++;
+                    console.log("WARNING: unknown market skipped:", vm.toString(marketIds[i]));
+                    continue;
+                }
+            }
+            uint256 mSnap = vm.snapshotState();
+            vm.prank(broadcaster);
+            (bool okSettle, bytes memory retSettle) = clearingHouse.call(
+                abi.encodeCall(IFundingKeeperClearingHouse.settleFunding, (marketIds[i], address(0)))
+            );
+            vm.revertToState(mSnap);
+            if (okSettle) {
+                mktBuf[mktCount++] = marketIds[i];
+            } else {
+                skipped++;
+                console.log("WARNING: settleFunding trial reverted for market:", vm.toString(marketIds[i]));
+                console.logBytes(retSettle);
+            }
+        }
+        okMarkets = new bytes32[](mktCount);
+        for (uint256 i = 0; i < mktCount; i++) okMarkets[i] = mktBuf[i];
+    }
+
+    /// @notice Pre-broadcast trial for `sweep()` / `sweepFeesAll()`. Deduplicates `(feeRouter, quoteToken)`
+    ///         pairs across `marketIds`, checks `pendingTradeFees` and `pendingLiqPenalties` independently,
+    ///         trials `sweepFees` as `broadcaster` inside a snapshot, and returns only succeeding pairs.
+    function planSweep(address clearingHouse, bytes32[] memory marketIds, address broadcaster)
+        public
+        returns (SweepPlan memory plan)
+    {
+        require(clearingHouse.code.length != 0, "FundingKeeper: clearingHouse has no code");
+        address registryAddr = _staticAddress(clearingHouse, abi.encodeWithSignature("marketRegistry()"));
+        if (registryAddr == address(0)) return plan;
+
+        SweepPair[] memory uniquePairs = new SweepPair[](marketIds.length);
+        uint256 uniqueCount;
+        for (uint256 i = 0; i < marketIds.length; i++) {
+            (bool okMkt, address vammAddr, address feeRouter, address quoteToken) =
+                _staticMarketInfo(registryAddr, marketIds[i]);
+            if (!okMkt || vammAddr == address(0) || feeRouter == address(0) || quoteToken == address(0)) continue;
+            bool dup;
+            for (uint256 j = 0; j < uniqueCount; j++) {
+                if (uniquePairs[j].router == feeRouter && uniquePairs[j].token == quoteToken) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (!dup) uniquePairs[uniqueCount++] = SweepPair(feeRouter, quoteToken);
+        }
+
+        SweepPair[] memory okBuf = new SweepPair[](uniqueCount);
+        uint256 okCount;
+        for (uint256 i = 0; i < uniqueCount; i++) {
+            (uint256 tf, uint256 lp) =
+                _staticPendingFees(clearingHouse, uniquePairs[i].router, uniquePairs[i].token);
+            if (tf == 0 && lp == 0) continue;
+
+            uint256 snap = vm.snapshotState();
+            vm.prank(broadcaster);
+            (bool okSweep, bytes memory retSweep) = clearingHouse.call(
+                abi.encodeCall(IFundingKeeperClearingHouse.sweepFees, (uniquePairs[i].router, uniquePairs[i].token))
+            );
+            vm.revertToState(snap);
+            if (okSweep) {
+                okBuf[okCount++] = uniquePairs[i];
+            } else {
+                plan.skippedReverting++;
+                console.log("WARNING: sweepFees trial reverted (escalate to activeOwner for surcharge/paused token):");
+                console.log("  router:", uniquePairs[i].router);
+                console.log("  token: ", uniquePairs[i].token);
+                console.logBytes(retSweep);
+            }
+        }
+
+        plan.pairsToSweep = new SweepPair[](okCount);
+        for (uint256 i = 0; i < okCount; i++) plan.pairsToSweep[i] = okBuf[i];
+    }
+
+    /// @notice Direct helper to sweep all non-reverting pending `(feeRouter, quoteToken)` pairs for
+    ///         `marketIds` (trials as `msg.sender` before executing), returning counts of swept,
+    ///         skipped-reverting, and partial-sweep pairs.
+    function sweepFeesAll(address clearingHouse, bytes32[] memory marketIds)
+        public
+        returns (uint256 sweptCount, uint256 skippedRevertingCount, uint256 partialCount)
+    {
+        SweepPlan memory plan = planSweep(clearingHouse, marketIds, msg.sender);
+        skippedRevertingCount = plan.skippedReverting;
+        for (uint256 i = 0; i < plan.pairsToSweep.length; i++) {
+            IFundingKeeperClearingHouse(clearingHouse).sweepFees(
+                plan.pairsToSweep[i].router, plan.pairsToSweep[i].token
+            );
+            sweptCount++;
+            (uint256 remTrade, uint256 remLiq) =
+                _staticPendingFees(clearingHouse, plan.pairsToSweep[i].router, plan.pairsToSweep[i].token);
+            if (remTrade != 0 || remLiq != 0) {
+                partialCount++;
+                console.log("WARNING: partial sweep left pending fees:", plan.pairsToSweep[i].router, plan.pairsToSweep[i].token);
+            }
+        }
+    }
+
+    /// @notice Acknowledges any quote-oracle or sequencer phase upgrade directly (preserving exact
+    ///         call count and event ordering for direct callers) and settles funding on each market,
+    ///         isolating per-market failures without halting subsequent markets.
     function settleAll(address clearingHouse, bytes32[] memory marketIds) public {
+        require(clearingHouse.code.length != 0, "FundingKeeper: clearingHouse has no code");
         address vaultAddr = _staticAddress(clearingHouse, abi.encodeWithSignature("vault()"));
         address registryAddr = _staticAddress(clearingHouse, abi.encodeWithSignature("marketRegistry()"));
         address oracleAddr =
@@ -78,9 +347,13 @@ contract FundingKeeper is Script {
         address[] memory seenQuotes = new address[](marketIds.length);
         uint256 seenCount;
         for (uint256 i = 0; i < marketIds.length; i++) {
-            if (oracleAddr != address(0) && registryAddr != address(0)) {
-                address quoteToken = _staticMarketQuoteToken(registryAddr, marketIds[i]);
-                if (quoteToken != address(0) && !_seen(seenQuotes, seenCount, quoteToken)) {
+            if (registryAddr != address(0)) {
+                (bool okMkt, address vammAddr,, address quoteToken) = _staticMarketInfo(registryAddr, marketIds[i]);
+                if (okMkt && vammAddr == address(0)) {
+                    console.log("WARNING: unknown market skipped:", vm.toString(marketIds[i]));
+                    continue;
+                }
+                if (oracleAddr != address(0) && quoteToken != address(0) && !_seen(seenQuotes, seenCount, quoteToken)) {
                     seenQuotes[seenCount++] = quoteToken;
                     (bool okSym, string memory symbol) = _staticOracleSymbol(vaultAddr, quoteToken);
                     if (okSym && bytes(symbol).length != 0 && _needsPriceResume(oracleAddr, symbol)) {
@@ -88,7 +361,13 @@ contract FundingKeeper is Script {
                     }
                 }
             }
-            IClearingHouse(clearingHouse).settleFunding(marketIds[i], address(0));
+            (bool okSettle, bytes memory retSettle) = clearingHouse.call(
+                abi.encodeCall(IFundingKeeperClearingHouse.settleFunding, (marketIds[i], address(0)))
+            );
+            if (!okSettle) {
+                console.log("WARNING: settleFunding reverted for market:", vm.toString(marketIds[i]));
+                console.logBytes(retSettle);
+            }
         }
     }
 
@@ -160,19 +439,45 @@ contract FundingKeeper is Script {
         return abi.decode(ret, (uint256)) > 0;
     }
 
-    function _staticMarketQuoteToken(address registryAddr, bytes32 marketId) internal view returns (address) {
-        if (registryAddr.code.length == 0) return address(0);
-        (bool ok, bytes memory ret) =
-            registryAddr.staticcall(abi.encodeWithSelector(IMarketRegistry.getMarket.selector, marketId));
-        // IMarketRegistry.Market has 9 static ABI words (288 bytes); word 7 is `quoteToken`:
+    function _staticMarketInfo(address registryAddr, bytes32 marketId)
+        internal
+        view
+        returns (bool ok, address vammAddr, address feeRouter, address quoteToken)
+    {
+        if (registryAddr.code.length == 0) return (false, address(0), address(0), address(0));
+        bytes memory ret;
+        (ok, ret) = registryAddr.staticcall(abi.encodeWithSelector(IMarketRegistry.getMarket.selector, marketId));
+        // IMarketRegistry.Market has 9 static ABI words (288 bytes):
         // [0:vamm, 1:feeBps, 2:paused, 3:oracle, 4:feeRouter, 5:insuranceFund, 6:baseAsset, 7:quoteToken, 8:baseUnit]
-        if (!ok || ret.length != 32 * 9) return address(0);
-        uint256 word;
+        if (!ok || ret.length != 32 * 9) return (false, address(0), address(0), address(0));
+        uint256 w0;
+        uint256 w4;
+        uint256 w7;
         assembly {
-            word := mload(add(ret, 256))
+            w0 := mload(add(ret, 32))
+            w4 := mload(add(ret, 160))
+            w7 := mload(add(ret, 256))
         }
-        if (word >> 160 != 0) return address(0);
-        return address(uint160(word));
+        if (w0 >> 160 != 0 || w4 >> 160 != 0 || w7 >> 160 != 0) {
+            return (false, address(0), address(0), address(0));
+        }
+        return (true, address(uint160(w0)), address(uint160(w4)), address(uint160(w7)));
+    }
+
+    function _staticPendingFees(address clearingHouse, address router, address token)
+        internal
+        view
+        returns (uint256 tradeFees, uint256 liqPenalties)
+    {
+        if (clearingHouse.code.length == 0) return (0, 0);
+        (bool okT, bytes memory retT) = clearingHouse.staticcall(
+            abi.encodeCall(IFundingKeeperClearingHouse.pendingTradeFees, (router, token))
+        );
+        if (okT && retT.length == 32) tradeFees = abi.decode(retT, (uint256));
+        (bool okL, bytes memory retL) = clearingHouse.staticcall(
+            abi.encodeCall(IFundingKeeperClearingHouse.pendingLiqPenalties, (router, token))
+        );
+        if (okL && retL.length == 32) liqPenalties = abi.decode(retL, (uint256));
     }
 
     function _staticOracleSymbol(address vaultAddr, address quoteToken) internal view returns (bool, string memory) {

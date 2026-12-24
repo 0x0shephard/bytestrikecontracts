@@ -6,21 +6,17 @@ import {console} from "forge-std/console.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {ICollateralVault} from "../src/Interfaces/ICollateralVault.sol";
 import {IClearingHouse} from "../src/Interfaces/IClearingHouse.sol";
+import {IVAMM} from "../src/Interfaces/IVAMM.sol";
+import {IOracle} from "../src/Interfaces/IOracle.sol";
 import {ClearingHouse} from "../src/ClearingHouse.sol";
+import {Calculations} from "../src/Libraries/Calculations.sol";
+import {SafeOiCaps} from "./SafeOiCaps.sol";
 import {SeedLimits} from "./SeedLimits.sol";
 
 /// @title SeedMarket
-/// @notice Seeds a newly registered market with a minimal paired long+short position.
-///
-/// @dev Bootstrapping rationale:
-///      The vAMM funding mechanism only accrues receiving funding when opposite OI is non-zero
-///      (both totalLongOI > 0 and totalShortOI > 0). Without seed positions, a lone first trader on
-///      either side earns no funding and faces no counterparty-funded rebalancing pressure until
-///      opposite OI opens. Seeding both sides ensures non-zero long and short OI from the start.
-///
-///      Two separate wallets are required because ClearingHouse tracks position size as a single
-///      signed integer per (address, marketId) — the same address cannot hold both a long and a
-///      short in the same market simultaneously.
+/// @notice Seeds a newly registered market with a minimal paired long+short position and extra margin
+///         on both legs, sizing dynamically against `[minPositionSize, maxPositionSize]` and live OI
+///         cap headroom and computing conservative post-fill collateral per leg.
 ///
 /// @dev Required environment variables:
 ///      SEED_LONG_PK     — Seed long wallet private key
@@ -34,8 +30,6 @@ import {SeedLimits} from "./SeedLimits.sol";
 ///
 /// Usage:
 ///      forge script script/SeedMarket.s.sol --rpc-url $RPC_URL --account <admin-keystore> --sender <admin> --broadcast
-///      (the admin wallet transfers USDC to both seed wallets, and each seed wallet approves the vault
-///       and deposits via ClearingHouse.deposit before opening its paired position)
 contract SeedMarket is Script {
 
     // =========== Configure before running ===========
@@ -45,99 +39,197 @@ contract SeedMarket is Script {
     address constant USDC             = address(0); // TODO: set USDC address
     bytes32 constant MARKET_ID        = keccak256("ETH-PERP"); // TODO: set target market
 
-    // Seed position parameters.
-    // 0.001 ETH — small enough to have negligible price impact on the vAMM, large enough
-    // that both long and short OI are non-zero from the first block after deployment.
+    // Default requested seed position size (automatically lifted to live `minPositionSize` and
+    // bounded by live OI cap headroom).
     uint128 constant SEED_SIZE = 0.001 ether; // 1e15 base units
 
-    // 50 USDC per side — well above the initial margin requirement for a 0.001 ETH position
-    // at ~$3000 with a 10x leverage cap (notional ≈ $3, IMR ≈ $0.30).
-    uint256 constant SEED_COLLATERAL = 50e6; // 50 USDC (6 decimals)
+    // Minimum extra margin buffer added on top of opening IMR (20% of conservative notional).
+    uint256 constant EXTRA_MARGIN_BPS = 2_000;
 
     // ================================================
+
+    struct SeedParams {
+        address chAddr;
+        address vaultAddr;
+        address quoteToken;
+        bytes32 marketId;
+        uint128 requestedSize;
+        uint256 seedLongPk;
+        uint256 seedShortPk;
+        bool broadcast;
+    }
 
     function run() external {
         uint256 seedLongPk  = vm.envUint("SEED_LONG_PK");
         uint256 seedShortPk = vm.envUint("SEED_SHORT_PK");
 
-        address admin     = msg.sender;
-        address seedLong  = vm.addr(seedLongPk);
-        address seedShort = vm.addr(seedShortPk);
-
         require(CLEARING_HOUSE   != address(0), "SeedMarket: CLEARING_HOUSE not set");
         require(COLLATERAL_VAULT != address(0), "SeedMarket: COLLATERAL_VAULT not set");
         require(USDC             != address(0), "SeedMarket: USDC not set");
-        require(seedLong != seedShort,          "SeedMarket: seed wallets must differ");
 
-        console.log("=========================================");
-        console.log("  SEED MARKET");
-        console.log("=========================================");
-        console.log("Admin:      ", admin);
-        console.log("Seed long:  ", seedLong);
-        console.log("Seed short: ", seedShort);
-        console.log("Seed size:  ", SEED_SIZE, "base units (0.001 ETH)");
-        console.log("Collateral: ", SEED_COLLATERAL, "per side (50 USDC)");
-        console.log("");
+        execute(
+            SeedParams({
+                chAddr: CLEARING_HOUSE,
+                vaultAddr: COLLATERAL_VAULT,
+                quoteToken: USDC,
+                marketId: MARKET_ID,
+                requestedSize: SEED_SIZE,
+                seedLongPk: seedLongPk,
+                seedShortPk: seedShortPk,
+                broadcast: true
+            })
+        );
+    }
 
-        // ── Step 1: Admin transfers USDC to both seed wallets (S-6: deposits route through ClearingHouse.deposit) ──
-        console.log("Step 1: Admin transfers USDC to seed wallets...");
-        vm.startBroadcast();
-        IERC20(USDC).transfer(seedLong, SEED_COLLATERAL);
-        IERC20(USDC).transfer(seedShort, SEED_COLLATERAL);
-        vm.stopBroadcast();
+    /// @notice Computes the conservative per-leg collateral deposit (in quote token raw units) and
+    ///         extra WAD margin top-up (`addMargin`) required so BOTH the long and short legs succeed
+    ///         at `seedSize`, including post-fill `markAfterLong`, directional constant-product slice
+    ///         loss, separate upward rounding of `tradeFeeWad`, and a 2 quote-unit rounding cushion.
+    function computeSeedCollateral(
+        ClearingHouse ch,
+        address vaultAddr,
+        address quoteToken,
+        bytes32 marketId,
+        uint128 seedSize
+    ) public view returns (uint256 depositQuoteUnits, uint256 extraMarginWad) {
+        address registry = ch.marketRegistry();
+        address vammAddr = SeedLimits.vammOf(registry, marketId);
+        (uint256 imrBps,,,,,) = ch.marketRiskParams(marketId);
+        uint256 feeBps = SeedLimits.feeBpsOf(registry, marketId);
+        (uint256 baseRes, uint256 quoteRes) = IVAMM(vammAddr).getReserves();
+        require(baseRes > seedSize, "SeedMarket: seedSize >= baseReserve");
+        uint256 indexPriceX18 = IOracle(IVAMM(vammAddr).oracle()).getPrice();
 
-        console.log("  Transferred", SEED_COLLATERAL, "USDC to seed long wallet");
-        console.log("  Transferred", SEED_COLLATERAL, "USDC to seed short wallet");
-        console.log("");
+        // Exact constant-product directional fills (zero vAMM fee)
+        uint256 k = baseRes * quoteRes;
+        uint256 quoteAfterLong = Calculations.mulDivRoundingUp(k, 1, baseRes - seedSize);
+        uint256 quotePaidLong = quoteAfterLong - quoteRes;
+        uint256 quoteAfterShort = Calculations.mulDivRoundingUp(k, 1, baseRes + seedSize);
+        uint256 quoteRecShort = quoteRes - quoteAfterShort;
 
-        // ── Step 2: Seed long wallet deposits via ClearingHouse and opens long ────────
-        console.log("Step 2: Seed long wallet deposits via ClearingHouse and opens long position...");
-        vm.startBroadcast(seedLongPk);
+        // Post-fill long mark strictly bounds `_imrPrice` (ClearingHouseLogic.sol:316,841-851) for both legs.
+        uint256 markAfterLong = Calculations.mulDivRoundingUp(quoteAfterLong, 1e18, baseRes - seedSize);
+        uint256 refPrice = markAfterLong > indexPriceX18 ? markAfterLong : indexPriceX18;
 
-        IERC20(USDC).approve(COLLATERAL_VAULT, SEED_COLLATERAL);
-        ClearingHouse(payable(CLEARING_HOUSE)).deposit(USDC, SEED_COLLATERAL);
-        // 10-bps slippage limit around the expected fee-adjusted fill (SeedLimits): a preceding trade
-        // that moves the fee-adjusted fill beyond the 10-bps tolerance causes the seed trade to revert;
-        // fills within tolerance remain executable.
-        address vamm = SeedLimits.vammOf(ClearingHouse(payable(CLEARING_HOUSE)).marketRegistry(), MARKET_ID);
-        IClearingHouse(CLEARING_HOUSE).openPosition(MARKET_ID, true, SEED_SIZE, SeedLimits.longMaxQuoteIn(vamm, SEED_SIZE, SeedLimits.feeBpsOf(ClearingHouse(payable(CLEARING_HOUSE)).marketRegistry(), MARKET_ID)), SeedLimits.deadline());
+        // Exact directional immediate slice loss against `indexNotional`
+        uint256 indexNotional = Calculations.mulDivRoundingUp(seedSize, indexPriceX18, 1e18);
+        uint256 longSliceLoss = quotePaidLong > indexNotional ? quotePaidLong - indexNotional : 0;
+        uint256 shortSliceLoss = indexNotional > quoteRecShort ? indexNotional - quoteRecShort : 0;
+        uint256 sliceLoss = longSliceLoss > shortSliceLoss ? longSliceLoss : shortSliceLoss;
 
-        vm.stopBroadcast();
+        uint256 notional = Calculations.mulDivRoundingUp(seedSize, refPrice, 1e18);
+        uint256 imrMargin = Calculations.mulDivRoundingUp(notional, imrBps, 10_000);
+        uint256 tradeFeeWad = Calculations.mulDivRoundingUp(notional, feeBps, 10_000);
 
-        IClearingHouse.PositionView memory longPos =
-            IClearingHouse(CLEARING_HOUSE).getPosition(seedLong, MARKET_ID);
-        console.log("  Long position size:  ", longPos.size);
-        console.log("  Long entry price:    ", longPos.entryPriceX18);
-        console.log("  Long margin:         ", longPos.margin);
-        console.log("");
+        IClearingHouse.PositionView memory emptyPos;
+        uint256 minExtra = Calculations.mulDivRoundingUp(notional, EXTRA_MARGIN_BPS, 10_000);
+        uint256 targetExtra = SafeOiCaps.seedMarginTarget(emptyPos, true, refPrice, imrBps, minExtra);
+        extraMarginWad = targetExtra > imrMargin ? targetExtra - imrMargin : 0;
+        if (minExtra > extraMarginWad) extraMarginWad = minExtra;
 
-        // ── Step 3: Seed short wallet deposits via ClearingHouse and opens short ──────
-        console.log("Step 3: Seed short wallet deposits via ClearingHouse and opens short position...");
-        vm.startBroadcast(seedShortPk);
+        // Convert WAD amounts to quote-token raw units using the vault's configured baseUnit and live
+        // collateral oracle price (upward rounding; fee rounded separately matching ClearingHouse).
+        ICollateralVault.CollateralConfig memory cfg = ICollateralVault(vaultAddr).getConfig(quoteToken);
+        uint256 quotePriceX18 = IOracle(ICollateralVault(vaultAddr).oracle()).getPrice(cfg.oracleSymbol);
+        require(quotePriceX18 > 0 && cfg.baseUnit > 0, "SeedMarket: invalid quote collateral config");
+        uint256 feeUnits = Calculations.mulDivRoundingUp(tradeFeeWad, cfg.baseUnit, quotePriceX18);
+        uint256 marginUnits = Calculations.mulDivRoundingUp(
+            imrMargin + sliceLoss + extraMarginWad, cfg.baseUnit, quotePriceX18
+        );
+        // 2 quote-unit cushion per leg absorbs discrete rounding across open + addMargin.
+        depositQuoteUnits = feeUnits + marginUnits + 2;
+    }
 
-        IERC20(USDC).approve(COLLATERAL_VAULT, SEED_COLLATERAL);
-        ClearingHouse(payable(CLEARING_HOUSE)).deposit(USDC, SEED_COLLATERAL);
-        IClearingHouse(CLEARING_HOUSE).openPosition(MARKET_ID, false, SEED_SIZE, SeedLimits.shortMinQuoteOut(vamm, SEED_SIZE, SeedLimits.feeBpsOf(ClearingHouse(payable(CLEARING_HOUSE)).marketRegistry(), MARKET_ID)), SeedLimits.deadline());
+    /// @notice Executes the full seed flow (exposed for regression testing without hardcoded addresses).
+    function execute(SeedParams memory p)
+        public
+        returns (uint128 seedSize, uint256 depositQuoteUnits, uint256 extraMarginWad)
+    {
+        ClearingHouse ch = ClearingHouse(payable(p.chAddr));
+        address seedLong = vm.addr(p.seedLongPk);
+        address seedShort = vm.addr(p.seedShortPk);
+        require(seedLong != seedShort, "SeedMarket: seed wallets must differ");
 
-        vm.stopBroadcast();
+        IClearingHouse.PositionView memory longBefore = ch.getPosition(seedLong, p.marketId);
+        IClearingHouse.PositionView memory shortBefore = ch.getPosition(seedShort, p.marketId);
+        bool needLong = longBefore.size == 0;
+        bool needShort = shortBefore.size == 0;
+        if (!needLong && !needShort) return (0, 0, 0);
 
-        IClearingHouse.PositionView memory shortPos =
-            IClearingHouse(CLEARING_HOUSE).getPosition(seedShort, MARKET_ID);
-        console.log("  Short position size: ", shortPos.size);
-        console.log("  Short entry price:   ", shortPos.entryPriceX18);
-        console.log("  Short margin:        ", shortPos.margin);
-        console.log("");
+        seedSize = _resolveSeedSize(ch, p.marketId, p.requestedSize, longBefore.size, shortBefore.size);
+        (depositQuoteUnits, extraMarginWad) =
+            computeSeedCollateral(ch, p.vaultAddr, p.quoteToken, p.marketId, seedSize);
 
-        // ── Verification ─────────────────────────────────────────────────────────────
-        console.log("=========================================");
-        console.log("  VERIFICATION");
-        console.log("=========================================");
-        console.log("Long  OI seeded: both-sided OI now non-zero");
-        console.log("  longPos.size  > 0:", longPos.size > 0);
-        console.log("  shortPos.size < 0:", shortPos.size < 0);
-        console.log("");
-        console.log("Funding will accrue from the next ClearingHouse funding settlement.");
-        console.log("Market is ready for trading.");
-        console.log("=========================================");
+        if (p.broadcast) vm.startBroadcast();
+        if (needLong) IERC20(p.quoteToken).transfer(seedLong, depositQuoteUnits);
+        if (needShort) IERC20(p.quoteToken).transfer(seedShort, depositQuoteUnits);
+        if (p.broadcast) vm.stopBroadcast();
+
+        if (needLong) {
+            _openSeedLeg(p, seedLong, p.seedLongPk, true, seedSize, depositQuoteUnits, extraMarginWad);
+        }
+        if (needShort) {
+            _openSeedLeg(p, seedShort, p.seedShortPk, false, seedSize, depositQuoteUnits, extraMarginWad);
+        }
+
+        console.log("SeedMarket complete; seedSize:", uint256(seedSize));
+        console.log("  depositQuoteUnits per leg:", depositQuoteUnits);
+        console.log("  extraMarginWad per leg:   ", extraMarginWad);
+    }
+
+    function _resolveSeedSize(
+        ClearingHouse ch,
+        bytes32 marketId,
+        uint128 requestedSize,
+        int256 longSizeBefore,
+        int256 shortSizeBefore
+    ) internal view returns (uint128 seedSize) {
+        (,,,, uint256 maxPos, uint256 minPos) = ch.marketRiskParams(marketId);
+        uint128 desired = requestedSize;
+        if (minPos > desired) {
+            require(minPos <= type(uint128).max, "SeedMarket: minPositionSize overflow");
+            desired = uint128(minPos);
+        }
+        if (maxPos != 0 && desired > maxPos) {
+            desired = uint128(maxPos);
+        }
+
+        if (longSizeBefore == 0 && shortSizeBefore == 0) {
+            seedSize = SafeOiCaps.pairedSeedSize(ch, marketId, desired);
+        } else if (longSizeBefore == 0) {
+            uint128 matchShort = uint128(uint256(shortSizeBefore > 0 ? shortSizeBefore : -shortSizeBefore));
+            seedSize = SafeOiCaps.singleLegSeedSize(ch, marketId, true, matchShort > desired ? matchShort : desired);
+        } else {
+            uint128 matchLong = uint128(uint256(longSizeBefore > 0 ? longSizeBefore : -longSizeBefore));
+            seedSize = SafeOiCaps.singleLegSeedSize(ch, marketId, false, matchLong > desired ? matchLong : desired);
+        }
+        SafeOiCaps.requireSeedSizeBounds(ch, marketId, seedSize);
+    }
+
+    function _openSeedLeg(
+        SeedParams memory p,
+        address seedWallet,
+        uint256 seedPk,
+        bool isLong,
+        uint128 seedSize,
+        uint256 depositQuoteUnits,
+        uint256 extraMarginWad
+    ) internal {
+        ClearingHouse ch = ClearingHouse(payable(p.chAddr));
+        address registry = ch.marketRegistry();
+        address vamm = SeedLimits.vammOf(registry, p.marketId);
+        uint256 feeBps = SeedLimits.feeBpsOf(registry, p.marketId);
+
+        if (p.broadcast) vm.startBroadcast(seedPk);
+        else vm.startPrank(seedWallet);
+        IERC20(p.quoteToken).approve(p.vaultAddr, depositQuoteUnits);
+        ch.deposit(p.quoteToken, depositQuoteUnits);
+        uint256 limit = isLong
+            ? SeedLimits.longMaxQuoteIn(vamm, seedSize, feeBps)
+            : SeedLimits.shortMinQuoteOut(vamm, seedSize, feeBps);
+        ch.openPosition(p.marketId, isLong, seedSize, limit, SeedLimits.deadline());
+        if (extraMarginWad != 0) ch.addMargin(p.marketId, extraMarginWad);
+        if (p.broadcast) vm.stopBroadcast();
+        else vm.stopPrank();
     }
 }
