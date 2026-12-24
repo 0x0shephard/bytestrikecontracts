@@ -109,4 +109,69 @@ contract Round38Finding110Test is BaseTest {
         }
         assertTrue(found);
     }
+
+    /// 4. At a loss index below 1e27 a deposit's shares can be worth a unit less than the tokens
+    ///    received: CollateralDeposited reports what the balance grew by, from deposit and depositMargin.
+    function test_CollateralDepositedReportsBalanceGrowthBelowFullIndex() public {
+        fundAndDeposit(bob, 1_000e18);
+        // A loss socialized by the clearing house leaves the index near 0.7e27
+        vm.prank(address(clearingHouse));
+        vault.socializeLoss(address(usdc), 300e18 + 12_345);
+        assertLt(vault.lossIndex(address(usdc)), 1e27);
+
+        fundUser(alice, 10_000e18);
+        vm.startPrank(alice);
+        usdc.approve(address(vault), type(uint256).max);
+        // A first deposit whose credit rounds down a unit
+        (uint256 amount,) = _roundingDeposit(alice);
+        uint256 before = vault.balanceOf(alice, address(usdc));
+        vm.recordLogs();
+        clearingHouse.deposit(address(usdc), amount);
+        uint256 grown = vault.balanceOf(alice, address(usdc)) - before;
+        assertEq(grown, amount - 1);
+        assertEq(_depositedLogged(), grown);
+
+        // depositMargin on an open position short of its initial margin, same rounding
+        clearingHouse.deposit(address(usdc), 1_000e18);
+        clearingHouse.openPosition(ETH_PERP, true, 1e18, 0, block.timestamp);
+        // Whether a credit can round down depends on the shares held: nudge them until one can
+        bool found;
+        (amount, found) = _roundingDeposit(alice);
+        for (uint256 j = 1; !found; j++) {
+            clearingHouse.deposit(address(usdc), 1e18 + 7 * j);
+            (amount, found) = _roundingDeposit(alice);
+        }
+        vm.stopPrank();
+        setOraclePrice(INITIAL_ETH_PRICE - 50e18);
+        vm.startPrank(alice);
+        before = vault.balanceOf(alice, address(usdc));
+        vm.recordLogs();
+        clearingHouse.depositMargin(ETH_PERP, amount);
+        vm.stopPrank();
+        grown = vault.balanceOf(alice, address(usdc)) - before;
+        assertEq(grown, amount - 1);
+        assertEq(_depositedLogged(), grown);
+    }
+
+    /// Smallest amount from 1e18 whose credit grows `user`'s balance by less than the amount, if any
+    /// within 1,000 wei.
+    function _roundingDeposit(address user) internal view returns (uint256 amount, bool found) {
+        uint256 idx = vault.lossIndex(address(usdc));
+        uint256 sh = vault.sharesOf(user, address(usdc));
+        for (amount = 1e18; amount < 1e18 + 1_000; amount++) {
+            if ((sh + amount * 1e27 / idx) * idx / 1e27 - sh * idx / 1e27 < amount) return (amount, true);
+        }
+    }
+
+    function _depositedLogged() internal returns (uint256 amount) {
+        Vm.Log[] memory logs = vm.getRecordedLogs();
+        bool found;
+        for (uint256 i = 0; i < logs.length; i++) {
+            if (logs[i].emitter == address(clearingHouse) && logs[i].topics[0] == COLLATERAL_DEPOSITED) {
+                amount = abi.decode(logs[i].data, (uint256));
+                found = true;
+            }
+        }
+        assertTrue(found);
+    }
 }

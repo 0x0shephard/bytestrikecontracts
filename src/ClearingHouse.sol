@@ -360,7 +360,11 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
             if (i == markets.length) revert TraderNotAllowed();
         }
         if (!(amount > 0)) revert AmountZero();
-        emit CollateralDeposited(msg.sender, token, ICollateralVault(vault).deposit(token, amount, msg.sender));
+        // The event carries what the balance grew by: at a loss index below 1e27 the credit's shares
+        // can be worth a unit less than the tokens received.
+        uint256 before = ICollateralVault(vault).balanceOf(msg.sender, token);
+        ICollateralVault(vault).deposit(token, amount, msg.sender);
+        emit CollateralDeposited(msg.sender, token, ICollateralVault(vault).balanceOf(msg.sender, token) - before);
     }
 
     /// @notice Deposits quote tokens and adds them to an open position's margin in one call.
@@ -389,8 +393,9 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
         if (positions[msg.sender][marketId].size == 0) revert NoPosition();
         IMarketRegistry.Market memory m = IMarketRegistry(marketRegistry).getMarket(marketId);
         uint256 balance = ICollateralVault(vault).balanceOf(msg.sender, m.quoteToken);
-        // What the vault credited (net of a transfer fee), for the event
-        amount = ICollateralVault(vault).depositForMargin(m.quoteToken, amount, msg.sender);
+        ICollateralVault(vault).depositForMargin(m.quoteToken, amount, msg.sender);
+        // What the balance grew by (net of a transfer fee and the share rounding), for the event
+        amount = ICollateralVault(vault).balanceOf(msg.sender, m.quoteToken) - balance;
         // The deposit pays the position's funding debt first, after an underbacked account's margins
         // are scaled to their backing (ClearingHouseLogic.applyMarginDeposit).
         balance = abi.decode(
