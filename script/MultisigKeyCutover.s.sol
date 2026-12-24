@@ -85,7 +85,9 @@ interface IClearingHouseAdmin is IOwnableDirect {
 ///      accepts the pending ownerships and, once its delay has passed, the default admin transfer, and
 ///      proves it holds DEFAULT_ADMIN_ROLE by sweeping the roles again (audit finding 29). If the
 ///      multisig addresses were wrong, the old admin can cancel the default admin transfer at once,
-///      but its powers stay frozen for a week (HANDOVER_CANCEL_DELAY) from the cancellation.
+///      but its powers stay frozen for a week (HANDOVER_CANCEL_DELAY) from the cancellation unless
+///      only that single cancelled address was cancelled in the cooldown and later accepts (cancelling
+///      two different addresses sets `ADMIN_HANDOVER_CANCELLED_MIXED` so no acceptance clears early).
 ///
 /// Sign with the current privileged wallet via `--account <keystore-name> --sender <address>`
 /// (or `--ledger`); no private key is read from the environment.
@@ -217,10 +219,13 @@ interface IClearingHouseAdmin is IOwnableDirect {
 /// Preflight (`_requireCuOracleMaxAge`) enforces three bounds on every CuOracle with a bounded
 /// adapter (`minAge = minActiveMaxAge(cuOracle) != 0`, `step = HANDOVER_ANCHOR_STEP_INTERVAL`,
 /// `delay = minCommitRevealDelay`, `hold = min(2 * delay + 60, min(minAge / 2, 3600) - delay)`):
-/// (1) `minAge >= 2 * (step + delay)` so the suspended-publisher lockout spans consecutive anchor
-/// steps without extra refreshes (R5-L-7), (2) `minAge >= 2 * (step + hold)` for late-reveal
-/// handover margin, and (3) `2 * max(minTimeInterval, delay) + hold + delay <= minAge` (when
-/// `minTimeInterval()` is present) for the eviction-hold cadence margin. An anchor publisher reveal at exactly the current anchor (a refresh) is not a step: it
+/// (1) `minAge >= 2 * (step + delay)` as the minimum floor for consecutive anchor steps without
+/// extra refreshes (R5-L-7; note that at exact equality `publisherSuspended` uses strict `<`, so the
+/// lockout expires right at the next step timestamp, and any late reveal shortens remaining lockout
+/// since lockout runs from commit time), (2) `minAge >= 2 * (step + hold)` to buffer reveals delayed
+/// up to `hold` (longer reveal delays still require an earlier refresh before commit + bound), and
+/// (3) `2 * max(minTimeInterval, delay) + hold + delay <= minAge` (when `minTimeInterval()` is present)
+/// for the eviction-hold cadence margin. An anchor publisher reveal at exactly the current anchor (a refresh) is not a step: it
 /// is exempt from the 10-minute interval and does not restart it, so if ORACLE_PUBLISHER falls silent the
 /// anchor publisher keeps every market fresh by refreshing at least once per maxAge - minCommitRevealDelay
 /// of the shortest adapter (suspending the publisher first if its last price is over half a band away).

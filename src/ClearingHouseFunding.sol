@@ -511,9 +511,12 @@ contract ClearingHouseFunding is ClearingHouseLogicBase {
     /// @notice Sets the aggregate open-interest caps for a market. 0 disables a cap.
     /// @dev Lowering a cap below current OI never traps positions: closes, pure reductions and
     ///      liquidations are never capped. When `maxGrossOI != 0`, the toward-index check applies both
-    ///      above `maxGrossOI` (`gross > maxGrossOI`) and below `maxGrossOI` whenever
-    ///      `grows && side > maxNetOI && 2 * side > maxGrossOI` (capping non-toward opens at
-    ///      `T = max(floor(maxGrossOI / 2), maxNetOI)` per side when `maxNetOI != 0`): in that branch,
+    ///      above `maxGrossOI` (`gross > maxGrossOI`) and at or below `maxGrossOI` (`gross <= maxGrossOI`)
+    ///      whenever `grows && side > maxNetOI && 2 * side > maxGrossOI` — where `grows` is true iff
+    ///      `maxNetOI != 0` and the post-trade larger side strictly exceeds its pre-trade OI (when
+    ///      `maxNetOI == 0`, `grows` is always false, so only `gross > maxGrossOI` triggers the check;
+    ///      when `maxNetOI != 0`, non-toward opens are capped at `T = max(floor(maxGrossOI / 2), maxNetOI)`
+    ///      per side): in that branch,
     ///      a trade is accepted only if it moves the vAMM mark strictly toward the index without
     ///      crossing it AND, whenever `grows`, satisfies the per-side bound
     ///      `2 * side <= maxGrossOI + maxNetOI` (preserving toward-index arbitrage up to
@@ -615,10 +618,12 @@ contract ClearingHouseFunding is ClearingHouseLogicBase {
     ///      the sweep reverts with the first failure, keeping both booked: a pause, a deny list or a
     ///      refusing fund fails both pushes when both ledgers send the fund a share, so it still
     ///      reverts. Outside the combined `(1, 1)` dust escape above (where both callbacks run
-    ///      directly so either rejection reverts both), when one ledger's fund share is 0 (too small
-    ///      for the split, or tradeToFundBps 0), that push does not touch the fund and goes through,
-    ///      and the ledger the fund refused stays booked and backed, reported by FeeSweepFailed:
-    ///      nothing is lost. The event carries what left the vault balance for each ledger.
+    ///      directly so either rejection reverts both), when one ledger's total fund target (`target =
+    ///      oldOwed + newShare` in `FeeRouter._route`) is 0 — i.e., no prior owed balance on that ledger
+    ///      and its new share is 0 (too small for the split, or `tradeToFundBps == 0`) — that push does
+    ///      not touch the fund and goes through, and the ledger the fund refused stays booked and backed,
+    ///      reported by FeeSweepFailed: nothing is lost. The event carries what left the vault balance
+    ///      for each ledger.
     function sweepFees(address feeRouter, address token) external {
         (uint256 tradeFees, uint256 liqPenalties,) = _livePending(feeRouter, token, 0);
         delete pendingTradeFees[feeRouter][token];

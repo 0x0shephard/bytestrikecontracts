@@ -670,9 +670,12 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
     /// @notice Sets the aggregate open-interest caps for a market. 0 disables a cap.
     /// @dev Lowering a cap below current OI never traps positions: closes, pure reductions and
     ///      liquidations are never capped. When `maxGrossOI != 0`, the toward-index check applies both
-    ///      above `maxGrossOI` (`gross > maxGrossOI`) and below `maxGrossOI` whenever
-    ///      `grows && side > maxNetOI && 2 * side > maxGrossOI` (capping non-toward opens at
-    ///      `T = max(floor(maxGrossOI / 2), maxNetOI)` per side when `maxNetOI != 0`): in that branch,
+    ///      above `maxGrossOI` (`gross > maxGrossOI`) and at or below `maxGrossOI` (`gross <= maxGrossOI`)
+    ///      whenever `grows && side > maxNetOI && 2 * side > maxGrossOI` — where `grows` is true iff
+    ///      `maxNetOI != 0` and the post-trade larger side strictly exceeds its pre-trade OI (when
+    ///      `maxNetOI == 0`, `grows` is always false, so only `gross > maxGrossOI` triggers the check;
+    ///      when `maxNetOI != 0`, non-toward opens are capped at `T = max(floor(maxGrossOI / 2), maxNetOI)`
+    ///      per side): in that branch,
     ///      a trade is accepted only if it moves the vAMM mark strictly toward the index without
     ///      crossing it AND, whenever `grows`, satisfies the per-side bound
     ///      `2 * side <= maxGrossOI + maxNetOI` (preserving toward-index arbitrage up to

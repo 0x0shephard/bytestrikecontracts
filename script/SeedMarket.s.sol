@@ -107,7 +107,7 @@ contract SeedMarket is Script {
         uint256 quoteAfterShort = Calculations.mulDivRoundingUp(baseRes, quoteRes, baseRes + seedSize);
         uint256 quoteRecShort = quoteRes - quoteAfterShort;
 
-        // Post-fill long mark strictly bounds `_imrPrice` (ClearingHouseLogic.sol:316,841-851) for both legs.
+        // Post-fill long mark strictly bounds `ClearingHouseLogic._imrPrice` (used in `_applyTrade`) for both legs.
         uint256 markAfterLong = Calculations.mulDivRoundingUp(quoteAfterLong, 1e18, baseRes - seedSize);
         uint256 refPrice = markAfterLong > indexPriceX18 ? markAfterLong : indexPriceX18;
 

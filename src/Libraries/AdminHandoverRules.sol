@@ -77,7 +77,9 @@ abstract contract AdminHandoverRules is AccessControlDefaultAdminRules {
     }
 
     /// @notice Cancels a pending default admin transfer. The default admin powers stay frozen for
-    ///         HANDOVER_CANCEL_DELAY from the cancellation.
+    ///         HANDOVER_CANCEL_DELAY from the cancellation unless only that single cancelled address
+    ///         was cancelled in the cooldown and later accepts (`adminHandoverCancelledTo !=
+    ///         ADMIN_HANDOVER_CANCELLED_MIXED`).
     function cancelDefaultAdminTransfer() public virtual override {
         _requireDefaultAdminForHandover();
         (address pending, uint48 schedule) = pendingDefaultAdmin();

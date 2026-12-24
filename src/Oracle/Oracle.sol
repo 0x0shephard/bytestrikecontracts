@@ -57,11 +57,12 @@ contract Oracle is HandoverOwnable {
 
     /// @notice Latest recorded time at which a token's price became readable again: found on the feed
     ///         by recordPriceResume or before an owner change, or the time of an owner change (new
-    ///         feed, longer stale period) that itself made the price readable. On an unacknowledged
-    ///         aggregator phase mismatch, `priceResumedAt` (and `recordPriceResume`) reports
-    ///         `block.timestamp` even if the price is currently unreadable — including when a nonzero
-    ///         `feedPhase` was recorded and `latestRoundData()` reverts (so `_latestPhase` returns 0,
-    ///         reporting a recovery "now").
+    ///         feed, longer stale period) that itself made the price readable. When
+    ///         `priceStalePeriods[_tokenSymbol] != 0`, on an unacknowledged aggregator phase mismatch,
+    ///         `priceResumedAt` (and `recordPriceResume`) reports `block.timestamp` even if the price
+    ///         is currently unreadable — including when a nonzero `feedPhase` was recorded and
+    ///         `latestRoundData()` reverts (so `_latestPhase` returns 0, reporting a recovery "now").
+    ///         When `priceStalePeriods[_tokenSymbol] == 0`, `_resumeTime` / `_scanResume` return 0.
     mapping(string => uint256) public priceRestoredAt;
     /// @notice Latest recorded end of a sequencer grace period: the grace end a replaced uptime feed
     ///         reported, the time of an uptime feed change that itself made prices readable, or a grace
@@ -97,12 +98,14 @@ contract Oracle is HandoverOwnable {
     /// @notice Whether the token has had both a feed and a stale period at some point. A change that
     ///         makes the price of such a token readable is a recovery (priceRestoredAt).
     mapping(string => bool) public priceConfigured;
-    /// @notice Last acknowledged Chainlink aggregator phase per token symbol. Any proxy phase upgrade
-    ///         holds the reaction window open until either permissionless `recordPriceResume(symbol)`
-    ///         runs while the price is readable and the sequencer is up (calls while the price is
-    ///         unreadable or the sequencer is down/in grace period have no effect on `feedPhase`) or
-    ///         an owner setter (`setPriceFeed` / `setPriceStalePeriodForToken`, via `keepsPriceRecovery`)
-    ///         acknowledges the phase on feed replacement or while the price is readable after the change.
+    /// @notice Last acknowledged Chainlink aggregator phase per token symbol. When
+    ///         `priceStalePeriods[_tokenSymbol] != 0`, any proxy phase upgrade holds the reaction
+    ///         window open until either permissionless `recordPriceResume(symbol)` runs while the price
+    ///         is readable and the sequencer is up (calls while the price is unreadable or the
+    ///         sequencer is down/in grace period have no effect on `feedPhase`) or an owner setter
+    ///         (`setPriceFeed` / `setPriceStalePeriodForToken`, via `keepsPriceRecovery`) acknowledges
+    ///         the phase on feed replacement or while the price is readable after the change (when
+    ///         `priceStalePeriods[_tokenSymbol] == 0`, `_resumeTime` / `_scanResume` return 0).
     mapping(string => uint16) public feedPhase;
     /// @notice Highest observed Chainlink aggregator phase per feed address (initialized on setPriceFeed).
     mapping(address => uint16) public feedMaxObservedPhase;
