@@ -144,8 +144,8 @@ contract ClearingHouseFunding is ClearingHouseLogicBase {
     ///      pays no debt (a further round needs an episode ended or a debt paid in the round before,
     ///      bounded by the active markets), so no healthy position the mode covers is left with its
     ///      episode open. A public settlement (mode 2) must change nothing
-    ///      ClearingHouseViews.settledMargin does not replay: one retry, no episode ended before it.
-    ///      It always resets a healthy `marketId`'s running penalty total (the view never reads it),
+    ///      ClearingHouseViews.settledMargin does not replay: no episode is ended before its retries,
+    ///      which are repeated, as the view's, until a round pays no debt. It always resets a healthy `marketId`'s running penalty total (the view never reads it),
     ///      but collects the owed share only once no market on the quote token carries funding debt,
     ///      and only from free collateral, up to what the loss room allows
     ///      (ClearingHouseLiquidation._endPenaltyEpisode, `kind` 1 or 2): paying owed units from free
@@ -206,7 +206,7 @@ contract ClearingHouseFunding is ClearingHouseLogicBase {
                     if (p.fundingDebt != 0) debt = true;
                 }
             }
-            if (!changed || mode == 2) break;
+            if (!changed) break;
         }
         if (mode == 2 && _isMarketActive[account][marketId]) _endPenaltyEpisodeIfOpen(account, marketId, debt ? 2 : 1);
     }

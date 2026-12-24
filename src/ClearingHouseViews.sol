@@ -275,11 +275,21 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
         // The retry of the markets left in debt. It settles the market again, which nets the debt
         // against the claim the first pass left (ClearingHouseFunding._settleFundingInternal; a claim
         // is left only where the pot ran short, so nothing more is paid from it): only the part of the
-        // debt beyond that claim is charged to the balance again.
-        for (uint256 i = 0; i < n; i++) {
-            if (debt[i] == 0) continue;
-            debt[i] -= claim[i] < debt[i] ? claim[i] : debt[i];
-            if (debt[i] != 0) debt[i] = _replayCreditedDebit(r, i, debt[i], credit);
+        // debt beyond that claim is charged to the balance again. As in settleAccountFunding, the
+        // rounds are repeated while one pays any debt (a debit that wipes a margin can raise the
+        // backing of the markets before it), at most n + 2 of them.
+        for (uint256 round = 0; round <= n + 1; round++) {
+            bool changed;
+            for (uint256 i = 0; i < n; i++) {
+                uint256 d = debt[i];
+                if (d == 0) continue;
+                uint256 off = claim[i] < d ? claim[i] : d;
+                claim[i] -= off;
+                if (d != off) debt[i] = _replayCreditedDebit(r, i, d - off, credit);
+                else debt[i] = 0;
+                if (debt[i] < d) changed = true;
+            }
+            if (!changed) break;
         }
         debtLeft = debt[target];
         margin = int256(_backedMargin(r, r.margin[target])) - int256(debt[target]);
