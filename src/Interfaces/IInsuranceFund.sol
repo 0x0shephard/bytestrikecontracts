@@ -37,10 +37,12 @@ interface IInsuranceFund {
 
     /// @notice Transfer funds out to a target to cover bad-debt shortfalls (liquidation incentives are paid from liquidated collateral, not this fund).
     /// @dev Implementations should restrict caller to an authorized module (e.g., Clearinghouse).
-    ///      Payouts are limited to the fund's spendable balance (modular tracked balance
-    ///      `unchecked { totalReceived() - totalPaid() }`, capped at actual token holdings). Pays less
-    ///      than `amount` (possibly 0) only on proof that `amount` plus any sender-side token surcharge
-    ///      exceeds spendable balance; other transfer failures revert.
+    ///      Reverts if `amount` exceeds the modular tracked balance
+    ///      (`unchecked { totalReceived() - totalPaid() }`) or if the spendable balance (tracked
+    ///      balance capped at actual token holdings) is zero — it does not silently pay a smaller
+    ///      amount in those cases. Otherwise, pays less than `amount` (possibly 0) only on proof that
+    ///      `amount` plus any sender-side token surcharge exceeds spendable balance; other transfer
+    ///      failures revert.
     /// @return paid The amount sent to `to`: `amount`, or less when any sender-side token surcharge
     ///         has to fit the spendable balance too.
     function payout(address to, uint256 amount) external returns (uint256 paid);

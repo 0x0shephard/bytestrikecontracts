@@ -21,8 +21,9 @@ interface IClearingHouseSelfCalls {
 ///         caps, liquidation price band, pending fee reroute) and the fee pushes and sweeps
 ///         (pushFee, sweepFees), moved out of ClearingHouse, ClearingHouseLiquidation,
 ///         ClearingHouseLogic and ClearingHouseViews for contract size.
-/// @dev Deployed on its own and passed to ClearingHouse's constructor; reached only by delegatecall from ClearingHouse
-///      and ClearingHouseLiquidation, i.e. always in ClearingHouse's storage context. Storage layout
+/// @dev Deployed on its own and passed to ClearingHouse's constructor; intended to be reached by
+///      delegatecall from ClearingHouse and ClearingHouseLiquidation in ClearingHouse's storage
+///      context (direct calls operate only on this module's own empty storage). Storage layout
 ///      comes from ClearingHouseLogicBase (script/check-storage-layout.sh).
 contract ClearingHouseFunding is ClearingHouseLogicBase {
     /// @dev Same signature as ClearingHouse.FeesSwept.
@@ -280,8 +281,10 @@ contract ClearingHouseFunding is ClearingHouseLogicBase {
 
     /// @dev Charges a position's holding fee like a funding debit: paid up to its margin plus the free
     ///      collateral, the units debited credited to the market's fee router (booked for sweepFees)
-    ///      or, without a router, to the funding surplus for the insurance fund. The unpaid part is carried
-    ///      as funding debt with a surplus share, so once paid it goes to the insurance fund.
+    ///      or, without a router, to the funding surplus for the insurance fund. The unpaid part becomes
+    ///      funding debt (`fundingDebt` / `fundingDebtSurplus`); when later settled, it can be booked as
+    ///      `fundingSurplus` (subject to `_bookPot` limits) to cover shortfalls or flow to the insurance
+    ///      fund, with no share going to the fee router.
     ///      The position's holding fee rounding credit (what earlier fee debits' rounding up to whole
     ///      token units took beyond the fee, already at the destination) is taken off the fee first,
     ///      and what this debit's rounding takes beyond it becomes the credit, so repeated settlements
@@ -510,18 +513,17 @@ contract ClearingHouseFunding is ClearingHouseLogicBase {
 
     /// @notice Sets the aggregate open-interest caps for a market. 0 disables a cap.
     /// @dev Lowering a cap below current OI never traps positions: closes, pure reductions and
-    ///      liquidations are never capped. When `maxGrossOI != 0`, the toward-index check applies both
-    ///      above `maxGrossOI` (`gross > maxGrossOI`) and at or below `maxGrossOI` (`gross <= maxGrossOI`)
-    ///      whenever `grows && side > maxNetOI && 2 * side > maxGrossOI` — where `side` is the post-trade
-    ///      larger side (selecting the long side on an exact tie if long grew, else short) and `grows`
-    ///      is true iff `maxNetOI != 0` and that selected side strictly exceeds its pre-trade OI (when
-    ///      `maxNetOI == 0`, `grows` is always false, so only `gross > maxGrossOI` triggers the check;
-    ///      when `maxNetOI != 0`, non-toward opens are capped at `T = max(floor(maxGrossOI / 2), maxNetOI)`
-    ///      per side): in that branch,
-    ///      a trade is accepted only if it moves the vAMM mark strictly toward the index without
-    ///      crossing it AND, whenever `grows`, satisfies the per-side bound
-    ///      `2 * side <= maxGrossOI + maxNetOI` (preserving toward-index arbitrage up to
-    ///      `B = floor((maxGrossOI + maxNetOI) / 2)`).
+    ///      liquidations are never capped. When `maxGrossOI != 0`, let `side` be the post-trade OI of
+    ///      the actually growing side when `maxNetOI != 0` (`longOIAfter` if `longOIAfter > longOIBefore`,
+    ///      else `shortOIAfter` if `shortOIAfter > shortOIBefore`, else `0`), or `0` when
+    ///      `maxNetOI == 0`. The toward-index check applies whenever `gross > maxGrossOI` OR
+    ///      `(side > maxNetOI && 2 * side > maxGrossOI)` (capping non-toward opens on any growing side
+    ///      at `T = max(floor(maxGrossOI / 2), maxNetOI)` when `maxNetOI != 0`; when `maxNetOI == 0`,
+    ///      `side == 0`, so only `gross > maxGrossOI` triggers the check): in that branch, a trade is
+    ///      accepted only if it moves the vAMM mark strictly toward the index without crossing it AND
+    ///      satisfies the growing-side bound `2 * side <= maxGrossOI + maxNetOI` (checking `side`
+    ///      directly against `B = floor((maxGrossOI + maxNetOI) / 2)`, preserving toward-index
+    ///      arbitrage up to `B`).
     ///      For net OI, a trade may increase or flip net OI whenever `netAfter <= maxNetOI`; only when
     ///      `netAfter > maxNetOI` must net OI not rise and stay on the same side (see
     ///      ClearingHouseViews.checkOpenInterestCaps).

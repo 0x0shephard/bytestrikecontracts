@@ -110,7 +110,10 @@ contract FeeRouter is IFeeRouter, IBudgetedSender, HandoverOwnable {
 	///      preserving both deferred fund shares and their paired treasury catch-up budget (`tradePool`/`liqPool`).
 	///      Emits newly released treasury funds as `toTreasury` (excluding any deferred fund share and
 	///      its paired deferred pool), and tracks deferrals/write-offs explicitly (`FundShareDeferred`'s
-	///      3rd argument emits that ledger's updated owed balance, not the combined `totalOwed()`).
+	///      3rd argument emits that ledger's updated owed balance, not the combined `totalOwed()`). If
+	///      the router holds zero unreserved balance to split (`actualAmount == 0`), the emitted
+	///      `TradeFeeRouted` / `LiquidationPenaltyRouted` event still reports the full requested `amount`
+	///      as `totalAmount` with `0, 0` splits.
 	function _route(uint256 amount, bool isLiq) internal {
 		IERC20 token = IERC20(quoteToken);
 		uint256 actualBalance = BudgetedTransfer.tokenBalance(quoteToken, address(this));

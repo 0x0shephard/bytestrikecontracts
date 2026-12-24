@@ -669,18 +669,17 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
 
     /// @notice Sets the aggregate open-interest caps for a market. 0 disables a cap.
     /// @dev Lowering a cap below current OI never traps positions: closes, pure reductions and
-    ///      liquidations are never capped. When `maxGrossOI != 0`, the toward-index check applies both
-    ///      above `maxGrossOI` (`gross > maxGrossOI`) and at or below `maxGrossOI` (`gross <= maxGrossOI`)
-    ///      whenever `grows && side > maxNetOI && 2 * side > maxGrossOI` — where `side` is the post-trade
-    ///      larger side (selecting the long side on an exact tie if long grew, else short) and `grows`
-    ///      is true iff `maxNetOI != 0` and that selected side strictly exceeds its pre-trade OI (when
-    ///      `maxNetOI == 0`, `grows` is always false, so only `gross > maxGrossOI` triggers the check;
-    ///      when `maxNetOI != 0`, non-toward opens are capped at `T = max(floor(maxGrossOI / 2), maxNetOI)`
-    ///      per side): in that branch,
-    ///      a trade is accepted only if it moves the vAMM mark strictly toward the index without
-    ///      crossing it AND, whenever `grows`, satisfies the per-side bound
-    ///      `2 * side <= maxGrossOI + maxNetOI` (preserving toward-index arbitrage up to
-    ///      `B = floor((maxGrossOI + maxNetOI) / 2)`).
+    ///      liquidations are never capped. When `maxGrossOI != 0`, let `side` be the post-trade OI of
+    ///      the actually growing side when `maxNetOI != 0` (`longOIAfter` if `longOIAfter > longOIBefore`,
+    ///      else `shortOIAfter` if `shortOIAfter > shortOIBefore`, else `0`), or `0` when
+    ///      `maxNetOI == 0`. The toward-index check applies whenever `gross > maxGrossOI` OR
+    ///      `(side > maxNetOI && 2 * side > maxGrossOI)` (capping non-toward opens on any growing side
+    ///      at `T = max(floor(maxGrossOI / 2), maxNetOI)` when `maxNetOI != 0`; when `maxNetOI == 0`,
+    ///      `side == 0`, so only `gross > maxGrossOI` triggers the check): in that branch, a trade is
+    ///      accepted only if it moves the vAMM mark strictly toward the index without crossing it AND
+    ///      satisfies the growing-side bound `2 * side <= maxGrossOI + maxNetOI` (checking `side`
+    ///      directly against `B = floor((maxGrossOI + maxNetOI) / 2)`, preserving toward-index
+    ///      arbitrage up to `B`).
     ///      For net OI, a trade may increase or flip net OI whenever `netAfter <= maxNetOI`; only when
     ///      `netAfter > maxNetOI` must net OI not rise and stay on the same side (see
     ///      ClearingHouseViews.checkOpenInterestCaps). `maxGrossOI` caps long OI + short OI and
@@ -1170,9 +1169,13 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
 
 
     /// @notice Sets a market's holding fee: a continuing fee per year, in bps, on every open position's
-    ///         absolute notional at the index, charged at funding settlement and routed to the fee router.
+    ///         absolute notional at the index, charged at funding settlement and routed to the fee router
+    ///         when paid at settlement.
     /// @dev Makes holding open interest cost something even for a delta-neutral pair, so filling a
-    ///      gross OI cap is not free. Accrues the old rate up to now first. Runs in ClearingHouseFunding.
+    ///      gross OI cap is not free. Unpaid holding fee becomes `fundingDebt` (with `fundingDebtSurplus`);
+    ///      when later settled, it can be booked as `fundingSurplus` (subject to `_bookPot` limits) to
+    ///      cover shortfalls or flow to the insurance fund, with no share going to the fee router.
+    ///      Accrues the old rate up to now first. Runs in ClearingHouseFunding.
     function setHoldingFeeRate(bytes32 marketId, uint256 rateBpsPerYear) external onlyAdmin {
         _delegateTo(_funding, abi.encodeWithSignature("setHoldingFeeRate(bytes32,uint256)", marketId, rateBpsPerYear));
     }
@@ -1191,7 +1194,9 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
     ///      callers whenever transit burn occurs, i.e., `debited > received`; during an ownership handover
     ///      `activeOwner()` is zero, so nobody can sweep burning/surcharge tokens until the handover ends).
     ///      The amount can only go to the insurance fund; it holds surplus payers already paid into the
-    ///      vault (and holding fees when no fee router is set) as well as ownerless recognized custody
+    ///      vault (and holding fees when no fee router is set, as well as settled unpaid holding-fee debt
+    ///      booked as funding surplus subject to `_bookPot` limits — with no share going to the fee
+    ///      router) as well as ownerless recognized custody
     ///      excess booked at a zero-OI reopen (`pokeQuoteMarkets`) or via `reclaimVaultExcess`. When a booked surplus exists but recognized custody does not exceed total
     ///      vault balances plus funding pots, or while the quote token is wiped out (`wipedOut`), it
     ///      succeeds as a no-op (moves nothing, emitting `FundingSurplusSwept(..., 0)`), whether
@@ -1405,10 +1410,13 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
         return t < a ? t : a;
     }
 
-    /// @notice Checkpoints funding on active markets for `quoteToken` when the vault reopens from a
-    ///         wipe-out. Blocks reopening if recognized custody cannot cover all senior + junior
-    ///         claims (balances + pots + surplus) or if open interest and an unfunded wipe-out hole
-    ///         coexist; rolls empty pots into a fresh epoch and books idle zero-OI excess.
+    /// @notice Checkpoints funding on active markets with open interest for `quoteToken` when the vault
+    ///         reopens from a wipe-out. Blocks reopening if recognized custody cannot cover all senior +
+    ///         junior claims (balances + pots + surplus) or if open interest and an unfunded wipe-out
+    ///         hole coexist; rolls empty pots into a fresh epoch and books idle zero-OI excess.
+    /// @dev Markets with zero open interest (`totalLongOI == 0 && totalShortOI == 0`) do not have their
+    ///      funding clock updated on reopen; their next funding update can count up to one hour
+    ///      (`vAMM.MAX_FUNDING_ELAPSED`) of the wipe-out window, though no position pays for it.
     function pokeQuoteMarkets(address quoteToken) external {
         if (msg.sender != vault) revert InvalidVault();
         bytes32[] memory ids = IMarketRegistry(marketRegistry).marketIdsForQuote(quoteToken);

@@ -24,12 +24,14 @@ interface IFeeRouter {
 
     /// @notice Emitted when a trade fee is split and routed.
     /// @dev `toTreasury` is the newly released treasury share and excludes any deferred fund share
-    ///      (and its paired deferred treasury pool).
+    ///      (and its paired deferred treasury pool). If the router holds zero unreserved balance to
+    ///      split, `totalAmount` still reports the full requested `amount` (with `0, 0` splits).
     event TradeFeeRouted(uint256 totalAmount, uint256 toInsuranceFund, uint256 toTreasury);
 
     /// @notice Emitted when a liquidation penalty is split and routed.
     /// @dev `toTreasury` is the newly released treasury share and excludes any deferred fund share
-    ///      (and its paired deferred treasury pool).
+    ///      (and its paired deferred treasury pool). If the router holds zero unreserved balance to
+    ///      split, `totalAmount` still reports the full requested `amount` (with `0, 0` splits).
     event LiquidationPenaltyRouted(uint256 totalAmount, uint256 toInsuranceFund, uint256 toTreasury);
 
     /// @notice Emitted when a fund share is deferred on a surcharge token, either due to budget

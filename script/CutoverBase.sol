@@ -840,9 +840,11 @@ abstract contract CutoverBase is Script {
     // ------------------------------------------------------------------------------------------
     // What the retiring key granted to other addresses. Each set is read from the contract's own
     // enumeration, so a grantee nobody told the scripts about is still found. The sweeps are sent by
-    // the current owner / role admin: MultisigKeyCutover sweeps before the handover, and
-    // AcceptMultisigOwnership sweeps again once the multisig holds the authority, since the old key
-    // keeps it until then. VerifyProtocolKeyState fails on any grantee left.
+    // the current owner / role admin: MultisigKeyCutover sweeps before the handover (at which point
+    // the old key's owner / default-admin authority freezes immediately via HandoverOwnable /
+    // AdminHandoverRules — it does NOT keep that authority until acceptance), and
+    // AcceptMultisigOwnership sweeps again as defense-in-depth once the multisig accepts (proving
+    // active control). VerifyProtocolKeyState fails on any grantee left.
     // ------------------------------------------------------------------------------------------
 
     /// @dev Revokes every payout authorization on `fund` except the ClearingHouse's. Walks the set from
@@ -1201,8 +1203,9 @@ abstract contract CutoverBase is Script {
     // (before it accepts
     // anything) and VerifyProtocolKeyState recompute it and fail on any difference, naming the
     // setting. The contracts already refuse every owner/admin call from the retiring key while a
-    // handover is pending; the snapshot proves it on the deployed state, so a lever nobody thought
-    // of, or a contract version without the freeze, cannot slip through.
+    // handover is pending; the snapshot verifies on the deployed state that the fixed set of tracked
+    // settings in `stateSnapshot` did not change (it does not automatically cover arbitrary unmodeled
+    // levers outside that tracked set).
     // Pause flags (market pause, vault deposit/withdraw pause) are not recorded: they stay usable by
     // the pause guardian and vault admin multisigs during the window for emergencies.
     // Only configuration is recorded, never state that ordinary or permissionless activity moves during

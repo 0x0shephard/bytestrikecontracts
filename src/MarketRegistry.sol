@@ -99,9 +99,10 @@ contract MarketRegistry is IMarketRegistry, IIndexPublishListener, AdminHandover
     /// @notice Max trade fee in basis points that governance allows (3.00%).
     uint16 public constant MAX_FEE_BPS = 300; // 3.00% cap
 
-    /// @notice Role allowed to add/unpause markets.
+    /// @notice Role allowed to add/unpause markets and change a market's index oracle (`setOracle`);
+    ///         remains active during a `DEFAULT_ADMIN_ROLE` handover.
     bytes32 public constant MARKET_ADMIN_ROLE = keccak256("MARKET_ADMIN_ROLE");
-    /// @notice Role allowed to update fee params.
+    /// @notice Role allowed to update fee params; remains active during a `DEFAULT_ADMIN_ROLE` handover.
     bytes32 public constant PARAM_ADMIN_ROLE = keccak256("PARAM_ADMIN_ROLE");
     /// @notice Role allowed to pause markets quickly.
     bytes32 public constant PAUSE_GUARDIAN_ROLE = keccak256("PAUSE_GUARDIAN_ROLE");

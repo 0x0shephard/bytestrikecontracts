@@ -643,7 +643,9 @@ contract vAMM is Initializable, UUPSUpgradeable, HandoverOwnableUpgradeable, IVA
 
 	/// @notice Accrues funding up to `liveUntil`, then advances the funding clock to now without
 	///         accruing the rest.
-	/// @dev ClearingHouse-only. ClearingHouse calls it with 0 for a market that is not active, whose
+	/// @dev ClearingHouse-only. For an already paused market (`swapsPaused`), this is a no-op
+	///      (`if (swapsPaused) return;`), and unpausing (`setSwapsPaused(false)`) advances the
+	///      funding clock. ClearingHouse calls it with 0 for a market that is not active, whose
 	///      traders cannot act; outage time reflected in oracle history is left out by pokeFunding
 	///      itself (does not apply when the feed call reverts or stops answering while history still
 	///      reports live).

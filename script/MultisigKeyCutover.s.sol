@@ -100,8 +100,9 @@ interface IClearingHouseAdmin is IOwnableDirect {
 ///   transfer target. Required, and it must differ from ORACLE_ADMIN_MULTISIG (a CuOracle cannot start a
 ///   transfer while its owner is the anchor publisher), from ORACLE_PUBLISHER and from every retiring key. It must have ACCEPTED the
 ///   role before this run: run `--sig "nominate()"` with the retiring key first (requires
-///   ORACLE_ADMIN_MULTISIG; skips any CuOracle already owned by or pending to ORACLE_ADMIN_MULTISIG or
-///   in a handover cooldown; clears any stale competing pendingAnchorPublisher and confirms an inherited
+///   ORACLE_ADMIN_MULTISIG; skips any CuOracle already owned by ORACLE_ADMIN_MULTISIG, with an
+///   ownership transfer already pending to ORACLE_ADMIN_MULTISIG or any other address, or in a
+///   handover cooldown; clears any stale competing pendingAnchorPublisher and confirms an inherited
 ///   anchor when anchorPublisher already matches; otherwise nominates it), have it call
 ///   CuOracle.acceptAnchorPublisher() on each nominated CuOracle, then run the cutover. A
 ///   CuOracle whose accepted anchor publisher is not this address stops the run before anything is sent,
@@ -218,7 +219,9 @@ interface IClearingHouseAdmin is IOwnableDirect {
 /// clock.
 /// Preflight (`_requireCuOracleMaxAge`) enforces three bounds on every CuOracle with a bounded
 /// adapter (`minAge = minActiveMaxAge(cuOracle) != 0`, `step = HANDOVER_ANCHOR_STEP_INTERVAL`,
-/// `delay = minCommitRevealDelay`, `hold = min(2 * delay + 60, min(minAge / 2, 3600) - delay)`):
+/// `delay = minCommitRevealDelay`, and the intentionally stricter conservative upper-bound hold
+/// `hold = min(2 * delay + 60, min(minAge / 2, 3600) - delay)`, omitting CuOracle's runtime
+/// `(maxCommitAge + 1) / 2` cap so margins remain safe even if `maxCommitAge` is raised later):
 /// (1) `minAge >= 2 * (step + delay)` as the minimum floor for consecutive anchor steps without
 /// extra refreshes (R5-L-7; note that at exact equality `publisherSuspended` uses strict `<`, so the
 /// lockout expires right at the next step timestamp, and any late reveal shortens remaining lockout
@@ -270,7 +273,8 @@ contract MultisigKeyCutover is CutoverBase {
 
     /// @notice First step, before run(): requires ORACLE_ADMIN_MULTISIG and nominates
     ///         ORACLE_ANCHOR_PUBLISHER as anchor publisher on each eligible CuOracle the cutover hands
-    ///         over (skipping any CuOracle already owned by or pending to ORACLE_ADMIN_MULTISIG or in a
+    ///         over (skipping any CuOracle already owned by ORACLE_ADMIN_MULTISIG, with an ownership
+    ///         transfer already pending to ORACLE_ADMIN_MULTISIG or any other address, or in a
     ///         handover cooldown, and clearing any stale competing pendingAnchorPublisher / confirming
     ///         an inherited anchor if anchorPublisher already matches). The nominee then calls
     ///         acceptAnchorPublisher() on each newly nominated CuOracle; the cutover refuses to start
@@ -280,7 +284,8 @@ contract MultisigKeyCutover is CutoverBase {
     }
 
     /// @notice nominate() from an explicit configuration: requires `c.oracleAdmin != address(0)`, skips
-    ///         CuOracles already owned/pending by `c.oracleAdmin` or in cooldown, clears stale competing
+    ///         CuOracles already owned by `c.oracleAdmin`, with an ownership transfer already pending
+    ///         to `c.oracleAdmin` or any other address, or in cooldown, clears stale competing
     ///         `pendingAnchorPublisher` (and confirms inherited anchor) when `anchorPublisher == anchor`,
     ///         and otherwise nominates `anchor`.
     function executeNominate(Config memory c) public {
@@ -424,7 +429,10 @@ contract MultisigKeyCutover is CutoverBase {
             IClearingHouseAdmin(c.clearingHouse).setWhitelistedLiquidator(c.newLiquidator, true);
             console.log("ClearingHouse new liquidator whitelisted:", c.newLiquidator);
         }
-        // Every change comes before the transfer that freezes the contract it touches
+        // Every change to a given contract comes before the transfer that freezes that contract. Note
+        // that `_cutoverClearingHouse` starts the ClearingHouse transfer before updating routers,
+        // insurance funds, vAMMs, and oracles below, so after an interrupted run, a started
+        // ClearingHouse transfer does NOT mean all subsequent router/oracle changes completed.
         _revokeForeignGrants(c, t);
         _cutoverClearingHouse(c.clearingHouse, c.mainAdmin, c.oldLiquidator, c.newLiquidator);
         for (uint256 i = 0; i < t.routers.length; i++) _cutoverFeeRouter(t.routers[i], c.mainAdmin, c.treasury);
@@ -803,6 +811,10 @@ contract MultisigKeyCutover is CutoverBase {
         }
     }
 
+    /// @dev Enforces handover lockout and eviction-hold cadence margins on bounded CuOracle adapters.
+    ///      Intentionally uses the stricter conservative upper-bound hold
+    ///      `min(2 * delay + 60, bound - delay)` (omitting CuOracle's runtime `(maxCommitAge + 1) / 2`
+    ///      cap) so preflight margins remain safe even if `maxCommitAge` is raised later.
     function _requireCuOracleMaxAge(address cuOracle, address registry) internal view {
         (bool ok, bytes memory ret) =
             registry.staticcall(abi.encodeCall(IRegistryMaxAge.minActiveMaxAge, (cuOracle)));

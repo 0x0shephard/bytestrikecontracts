@@ -9,10 +9,11 @@ import {AccessControlDefaultAdminRules} from "@openzeppelin/contracts/access/ext
 /// @dev Between beginDefaultAdminTransfer and acceptDefaultAdminTransfer the outgoing admin still holds
 ///      DEFAULT_ADMIN_ROLE. Here every check of that role (onlyRole(DEFAULT_ADMIN_ROLE): granting and
 ///      revoking the roles it administers, changing the delay, and the contract's own `_isActiveAdmin`
-///      checks) fails in that window, so what the new admin accepts is what was configured when the
-///      transfer started. Holders of the other roles (market, parameter, pause guardian, vault admin)
-///      keep acting, so a pause guardian or vault admin granted before the transfer can still pause in
-///      an emergency.
+///      checks) fails in that window, freezing default-admin changes until acceptance. Holders of the
+///      other roles (`MARKET_ADMIN_ROLE`, `PARAM_ADMIN_ROLE`, `PAUSE_GUARDIAN_ROLE`, `VAULT_ADMIN_ROLE`)
+///      remain active during a default admin handover, so besides emergency pausing they can still
+///      change settings gated by those roles (such as a market's index oracle via `setOracle`, trade
+///      fees, or collateral haircuts/caps).
 ///      A transfer to a wrong address can be cancelled at once, but the default admin powers then stay
 ///      frozen for HANDOVER_CANCEL_DELAY from the cancellation, whoever is admin by
 ///      then, unless the admin that accepts is the sole one whose transfer was cancelled (then the

@@ -34,8 +34,10 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
     }
 
     /// @dev Forwards the functions that live in ClearingHouseViews (the views, fillOpen, removeMargin,
-    ///      and the open-interest and close-fill checks). Reached only through ClearingHouse's delegatecall, so the second
-    ///      delegatecall keeps ClearingHouse's storage, msg.sender and address(this).
+    ///      and the open-interest and close-fill checks). Intended to be reached through ClearingHouse's
+    ///      delegatecall so the second delegatecall keeps ClearingHouse's storage, msg.sender and
+    ///      address(this); the module can also be called directly, in which case calls operate only on
+    ///      this module's own empty storage.
     fallback() external {
         address target = _views;
         assembly ("memory-safe") {
@@ -236,7 +238,10 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
         uint256 haircutUnits;
         bool walletPaid;
         if (realized != 0) {
-            // Only a liquidation may realize a loss beyond the account's vault balance or the cap above.
+            // Normally only a liquidation may realize a loss beyond the account's vault balance or the
+            // cap above; during a quote-token wipe-out (`wipedOut`), however, a voluntary pure reduction
+            // can also realize a loss exceeding the vault balance/cap, with the trader's wallet paying
+            // the remainder (`_payFromWallet`).
             uint256 moved;
             (moved, haircutUnits, walletPaid) =
                 _settleTradePnL(account, marketId, m.quoteToken, realized, lossCapUnits, pureReduction);

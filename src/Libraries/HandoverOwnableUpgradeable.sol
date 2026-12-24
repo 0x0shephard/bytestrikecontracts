@@ -7,8 +7,10 @@ import {Ownable2StepUpgradeable} from "@openzeppelin/contracts-upgradeable/acces
 /// @notice HandoverOwnable for UUPS proxies (ClearingHouse, vAMM): every owner lever, upgrades included,
 ///         freezes while an ownership transfer is pending.
 /// @dev Same rules as HandoverOwnable: between transferOwnership and acceptOwnership every function
-///      gated by onlyActiveOwner (and _authorizeUpgrade) reverts, so what the new owner accepts is what
-///      was verified when the transfer started.
+///      gated by onlyActiveOwner (and _authorizeUpgrade) reverts, freezing this contract's owner-gated
+///      configuration during the handover. Settings on external contracts controlled by non-default-admin
+///      roles (such as `MARKET_ADMIN_ROLE`, `PARAM_ADMIN_ROLE`, or `VAULT_ADMIN_ROLE` changing a market's
+///      index oracle or collateral haircut) can still be updated by those role holders during a handover.
 ///      A mistyped transfer can be taken back at once (to zero or the current owner), but the levers
 ///      then stay frozen for HANDOVER_CANCEL_DELAY from the cancellation, whoever owns the proxy by
 ///      then, unless the address that accepts is the sole one whose transfer was taken back (then the

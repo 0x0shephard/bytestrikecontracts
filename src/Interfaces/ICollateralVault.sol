@@ -121,9 +121,11 @@ interface ICollateralVault {
     /// @return received Actual amount received by destination (may be less due to transfer fees).
     function withdrawFor(address user, address token, uint256 amount, address to) external returns (uint256 received);
 
-    /// @notice Withdraw up to `budget` of a user's collateral to a destination so that the user's
-    ///         balance is debited at most `budget`, a sender-side surcharge of the token included
-    ///         (CH only). Used for the protocol's own withdrawals, which hold exactly what they send.
+    /// @notice Withdraw up to `budget` of a user's collateral to a destination so that `debited`
+    ///         (amount sent plus any sender-side surcharge) is at most `budget` (CH only). After a
+    ///         socialized loss cut (`lossIndex < 1e27`), the user's balance can still fall by up to 1
+    ///         raw unit more than `budget` because burned shares are rounded up. Used for the protocol's
+    ///         own withdrawals, which hold exactly what they send.
     ///         With `user` 0 it sends tokens the vault holds for no account (a market's funding
     ///         surplus, booked by the clearing house) and debits no balance. Under a supported quote
     ///         token (a plain token, or a sender-surcharge token that reports a shortage with

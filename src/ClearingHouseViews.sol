@@ -12,8 +12,9 @@ import {Calculations} from "./Libraries/Calculations.sol";
 import {ClearingHouseLogicBase} from "./ClearingHouseLogicBase.sol";
 
 /// @notice ClearingHouse views and margin steps moved out of ClearingHouseLogic for contract size.
-/// @dev Deployed by ClearingHouseLogic's constructor and reached through its fallback, i.e. always by
-///      delegatecall in ClearingHouse's storage context.
+/// @dev Deployed by ClearingHouseLogic's constructor and intended to be reached through its fallback
+///      via delegatecall in ClearingHouse's storage context. Its external functions can also be called
+///      directly, in which case calls operate only on this module's own empty storage.
 contract ClearingHouseViews is ClearingHouseLogicBase {
     error LiquidationPriceOutOfBand(uint256 markPriceX18, uint256 indexPriceX18);
     error MarketNotActive();
@@ -117,19 +118,21 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
 
     /// @notice Reverts if an openPosition trade (not a pure reduction) breaks the market's OI caps.
     /// @dev Delegatecall target of ClearingHouse.openPosition, after the trade. When `maxGrossOI != 0`,
-    ///      a trade enters the toward-index check whenever `gross > maxGrossOI` OR
-    ///      `(grows && side > maxNetOI && 2 * side > maxGrossOI)` (where `side = max(longOIAfter, shortOIAfter)`
-    ///      and `grows = (maxNetOI != 0 && side > sideBefore)`), capping non-toward opens at
-    ///      `T = max(floor(maxGrossOI / 2), maxNetOI)` per side when `maxNetOI != 0` (when
-    ///      `maxNetOI == 0`, `grows` is always `false`, disabling the per-side growth trigger so only
-    ///      `gross > maxGrossOI` enters the toward-index check). In that branch, the trade is accepted
-    ///      only if it moved the vAMM mark strictly toward the index without crossing it AND, whenever
-    ///      `grows`, satisfies the per-side bound `2 * side <= maxGrossOI + maxNetOI` (i.e.
-    ///      `side <= B = floor((maxGrossOI + maxNetOI) / 2)`, matching `SafeOiCaps`'s global cross-book
-    ///      bound; when `maxNetOI == 0`, toward-index opens above `maxGrossOI` remain unrestricted).
-    ///      When `maxNetOI != 0`, this preserves a centered `B - T` reserve above the non-toward
-    ///      threshold `T = max(floor(maxGrossOI / 2), maxNetOI)` for toward-index arbitrage up to `B`
-    ///      (which equals `B - maxNetOI` under the default `maxGrossOI = 2 * maxNetOI` ratio),
+    ///      let `side` be the post-trade OI of the actually growing side when `maxNetOI != 0`
+    ///      (`longOIAfter` if `longOIAfter > longOIBefore`, else `shortOIAfter` if
+    ///      `shortOIAfter > shortOIBefore`, else `0`), or `0` when `maxNetOI == 0`. A trade enters the
+    ///      toward-index check whenever `gross > maxGrossOI` OR
+    ///      `(side > maxNetOI && 2 * side > maxGrossOI)`, capping non-toward opens on any growing side
+    ///      at `T = max(floor(maxGrossOI / 2), maxNetOI)` when `maxNetOI != 0` (when `maxNetOI == 0`,
+    ///      `side == 0`, disabling the per-side growth trigger so only `gross > maxGrossOI` enters the
+    ///      toward-index check). In that branch, the trade is accepted only if it moved the vAMM mark
+    ///      strictly toward the index without crossing it AND satisfies the per-side bound
+    ///      `2 * side <= maxGrossOI + maxNetOI` (i.e., checking the growing side directly against
+    ///      `B = floor((maxGrossOI + maxNetOI) / 2)`, matching `SafeOiCaps`'s global cross-book bound;
+    ///      when `maxNetOI == 0`, `side == 0`, so toward-index opens above `maxGrossOI` remain
+    ///      unrestricted). When `maxNetOI != 0`, this preserves a centered `B - T` reserve above the
+    ///      non-toward threshold `T = max(floor(maxGrossOI / 2), maxNetOI)` for toward-index arbitrage
+    ///      up to `B` (which equals `B - maxNetOI` under the default `maxGrossOI = 2 * maxNetOI` ratio),
     ///      though off-center or oscillating index paths can still bring one or both sides to `B`
     ///      until positions close or liquidate (after which no further open on a side at `B` passes).
     ///      For net OI, a trade may increase or flip net OI as long as the post-trade net OI ends within

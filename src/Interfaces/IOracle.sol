@@ -43,10 +43,11 @@ interface IOracleLiveTimeBatch {
 }
 
 /// @notice Index oracle extension a market's index oracle must implement (MarketRegistry refuses any
-///         other): every price it published, oldest first. Funding prices each stretch since its last
-///         accrual at the index that was current in it and leaves out every stretch in which the index
-///         could not be read. Because the publisher notifies the vAMMs before each publish
-///         (IIndexSource), an accrual normally reads only the newest update.
+///         other): its retained published price history, oldest first (e.g. CuOracle omits superseded
+///         reveals and retains only the last price published within a given timestamp second). Funding
+///         prices each stretch since its last accrual at the index that was current in it and leaves
+///         out every stretch in which the index could not be read. Because the publisher notifies the
+///         vAMMs before each publish (IIndexSource), an accrual normally reads only the newest update.
 interface IOracleHistory {
     /// @return How many updates the oracle lists for its price (0 for none).
     function priceUpdateCount() external view returns (uint256);

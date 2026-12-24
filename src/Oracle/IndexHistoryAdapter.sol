@@ -5,11 +5,13 @@ import {IOracleHistory, IIndexSource} from "../Interfaces/IOracle.sol";
 
 /// @title IndexHistoryAdapter
 /// @notice Shared history reporting of the index adapters (CuOracleAdapter, MultiAssetOracleAdapter).
-///         The underlying oracle lists every price it published with the moment it reached readers and
-///         the moment it is stamped with; the adapter's staleness bound turns each into the span in
-///         which getPrice() returned it. The underlying oracle is the publisher (IIndexSource): it
-///         notifies its market registry before every publish, so funding accrues up to that moment at
-///         the price being replaced.
+///         The underlying oracle lists its retained published price history (e.g. CuOracle omits
+///         superseded reveals and retains only the last price published within a given timestamp
+///         second) with the moment each reached readers and the moment it is stamped with; the
+///         adapter's staleness bound turns each into the span in which getPrice() returned it. The
+///         underlying oracle is the publisher (IIndexSource): it notifies its market registry before
+///         every non-superseded publish, so funding accrues up to that moment at the price being
+///         replaced.
 abstract contract IndexHistoryAdapter is IOracleHistory, IIndexSource {
     /// @dev The adapter's staleness bound (0: none).
     function _staleAfter() internal view virtual returns (uint256);

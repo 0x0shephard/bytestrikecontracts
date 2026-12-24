@@ -50,9 +50,10 @@ interface IAcceptClearingHouse {
 ///         main multisig revokes the old admin's MarketRegistry / CollateralVault roles itself.
 /// @dev Must be executed by the pending owner. For a Safe, submit these calls from the Safe UI/transaction builder.
 ///      MultisigKeyCutover already revokes the old admin's operational roles before starting the default
-///      admin transfer; this script accepts the pending default admin transfer (once its delay,
-///      INITIAL_DEFAULT_ADMIN_DELAY, has passed) on AccessControlDefaultAdminRules contracts and then
-///      sweeps/revokes any remaining old-admin or foreign roles to prove DEFAULT_ADMIN_ROLE control.
+///      admin transfer; this script accepts the pending default admin transfer (once the contract's
+///      current default admin delay — initially INITIAL_DEFAULT_ADMIN_DELAY, configurable up to 30
+///      days — has passed) on AccessControlDefaultAdminRules contracts and then sweeps/revokes any
+///      remaining old-admin or foreign roles to prove DEFAULT_ADMIN_ROLE control.
 ///
 /// Required env:
 /// - MAIN_ADMIN_MULTISIG
@@ -175,7 +176,9 @@ contract AcceptMultisigOwnership is CutoverBase {
         // aborts acceptance before broadcast.
         requireSnapshotUnchanged(c, t);
         if (c.acceptMain) {
-            // I-6: validate OLD_ADMIN against pre-acceptance ClearingHouse owner (after _requireFrozenHandover)
+            // I-6: validate OLD_ADMIN against pre-acceptance ClearingHouse owner (after _requireFrozenHandover).
+            // Not compared in the oracle-only acceptance path (`!c.acceptMain`) or after ClearingHouse
+            // has already been accepted (`chOwner == c.mainAdmin`).
             address chOwner = IOwnable2StepAccept(c.clearingHouse).owner();
             if (chOwner != c.mainAdmin) {
                 require(c.oldAdmin == chOwner, "ClearingHouse: OLD_ADMIN != current owner");
@@ -283,8 +286,11 @@ contract AcceptMultisigOwnership is CutoverBase {
         _requireSoleHolder(c.vault, v.DEFAULT_ADMIN_ROLE(), c.mainAdmin, "CollateralVault: unexpected default admin");
     }
 
-    /// @dev Accepts a pending default admin transfer (AccessControlDefaultAdminRules); on a legacy
-    ///      AccessControl deployment the role was granted by the cutover and is only checked.
+    /// @dev Accepts a pending default admin transfer (AccessControlDefaultAdminRules /
+    ///      AdminHandoverRules). MultisigKeyCutover and AcceptMultisigOwnership refuse legacy
+    ///      AccessControl contracts (`_requireAdminFreeze`) rather than granting default admin on them;
+    ///      if `expectedAdmin` already holds DEFAULT_ADMIN_ROLE (e.g. on a rerun after acceptance), this
+    ///      is a no-op.
     function _acceptDefaultAdmin(Config memory c, address target, address expectedAdmin, string memory label) internal {
         IAcceptAccessControl ac = IAcceptAccessControl(target);
         bytes32 role = ac.DEFAULT_ADMIN_ROLE();

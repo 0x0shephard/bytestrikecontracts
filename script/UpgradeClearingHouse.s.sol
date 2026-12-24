@@ -22,7 +22,8 @@ interface IMarketCount {
 /**
  * @title UpgradeClearingHouse
  * @notice Upgrades a live ClearingHouse proxy, and every listed market's vAMM before it, to the
- *         current source. Every ClearingHouse upgrade script runs this procedure.
+ *         current source. Every active ClearingHouse upgrade script runs this procedure (the
+ *         deprecated `MigrateToNewVault` script upgrades ClearingHouse without following it).
  * @dev Scope limit (I-32): a live ClearingHouse proxy's `vault` and `marketRegistry` bindings are
  *      immutable after `initialize` and CANNOT be replaced in-place by an upgrade. If the bound
  *      `CollateralVault` lacks required functions (such as `accounted`/`quoteOracleRestoredAt`) or

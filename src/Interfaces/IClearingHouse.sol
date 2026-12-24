@@ -19,8 +19,10 @@ interface IClearingHouse {
         // at its last settlement.
         uint256 lastFundingSurplusIndex;
         // Part of fundingDebt that is the position's funding surplus share (protocol income, not owed to any receiver),
-        // in quote value (1e18). Eligible for booking to fundingSurplus upon payment, subject to _bookPot
-        // capacity and carry rules; dropped, with no insurance draw for it, if the debt is written off.
+        // including any unpaid holding fee, in quote value (1e18). Eligible for booking to fundingSurplus
+        // upon later settlement, subject to _bookPot capacity and carry rules (to cover shortfalls or flow
+        // to the insurance fund; FeeRouter receives no share); dropped, with no insurance draw for it, if
+        // the debt is written off.
         uint256 fundingDebtSurplus;
         // Market holding fee index (HoldingFee.cumulativeX18) at the position's last settlement.
         uint256 lastHoldingFeeIndexX18;
@@ -71,7 +73,10 @@ interface IClearingHouse {
     }
 
     /// @notice Per-market holding fee: a continuing fee on every open position's absolute notional at
-    ///         the index, settled with funding and routed to the market's fee router.
+    ///         the index, settled with funding and routed to the market's fee router when paid at
+    ///         settlement. Any unpaid holding fee becomes `fundingDebt` (with `fundingDebtSurplus`);
+    ///         when paid later, it can be booked as `fundingSurplus` within `_bookPot` limits (covering
+    ///         shortfalls or flowing to the insurance fund; `FeeRouter` receives no share).
     struct HoldingFee {
         uint256 rateBpsPerYear; // fee per year on notional, in bps
         // Fee accrued per unit of base since the market's first rate, in quote value (1e18): the rate
@@ -236,6 +241,9 @@ interface IClearingHouse {
         uint256 protocolFee,
         uint256 insurancePayout
     );
+    /// @notice Emitted on `openPosition`. On a position flip/reversal, `entryPrice` is the blended
+    ///         execution price across the closing and opening legs, whereas stored
+    ///         `PositionView.entryPriceX18` records the opening leg's exact entry price.
     event PositionOpened(
         address indexed user,
         bytes32 indexed marketId,
@@ -255,6 +263,9 @@ interface IClearingHouse {
     );
     /// @notice Emitted on trade execution. `realizedPnL` reports the pre-haircut realized PnL; during
     ///         a quote-token wipe-out, any profit write-down is emitted separately via `ProfitHaircut`.
+    ///         On a position flip/reversal, `executionPrice` is the blended execution price across the
+    ///         closing and opening legs, whereas stored `PositionView.entryPriceX18` records the
+    ///         opening leg's exact entry price.
     event TradeExecuted(
         address indexed user,
         bytes32 indexed marketId,

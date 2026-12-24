@@ -182,15 +182,16 @@ contract CuOracle is HandoverOwnable {
     mapping(address => bool) public allowedRoles;
     mapping(bytes32 => address) public commitOwners; // Who made each asset's pending commit
     mapping(bytes32 => uint256) public ownerAnchorPrices; // Asset's anchor price (last set by active owner or anchor publisher, incl. handover steps)
-    mapping(bytes32 => uint256) public slotTimestamps; // When each asset's pending commit slot was first taken by its maker
+    mapping(bytes32 => uint256) public slotTimestamps; // When each asset's pending commit slot was first taken by its maker (may be extended to the end of a handover lockout, `lockoutEnd`, on a suspended publisher's first post-lockout self-renewal)
     /// @dev One revealed price: when it reached readers (its reveal) and the commit time it is stamped with.
     struct PriceUpdate {
         uint256 price;
         uint64 revealedAt;
         uint64 stampedAt;
     }
-    /// @dev Every reveal of an asset, oldest first. Funding settlement reads the index history from it
-    ///      through the adapters (IOracleHistory).
+    /// @dev Retained non-superseded reveals of an asset, oldest first (superseded reveals are omitted,
+    ///      and only the last reveal within a given timestamp second is retained). Funding settlement
+    ///      reads the index history from it through the adapters (IOracleHistory).
     mapping(bytes32 => PriceUpdate[]) internal _priceUpdates;
     /// @dev Where the list of an asset's current registration starts: a removed asset's reveals are skipped.
     mapping(bytes32 => uint256) internal _priceUpdatesFrom;
@@ -494,17 +495,20 @@ contract CuOracle is HandoverOwnable {
             && (account == _activeOwner() || (account == anchorPublisher && (!anchorInherited || _handoverFrozen())));
     }
 
-    /// @dev Short eviction-protection window (`min(2 * minCommitRevealDelay + 60s, handoverPriceBound() -
-    ///      minCommitRevealDelay)`, always > `minCommitRevealDelay` because `2 * minCommitRevealDelay <
-    ///      handoverPriceBound()`). Caps the eviction shield for re-admitted suspended makers
-    ///      (`makerSuspendedInWindow`) and for non-anchor-setter makers (`!_setsAnchor(maker)`, including
-    ///      ordinary publishers and an unconfirmed inherited `anchorPublisher` publishing via ordinary
-    ///      `allowedRoles` outside handover) on bounded adapters (`cachedMinAge != 0`); on bounded
-    ///      adapters, if `maker == _latestRevealer[_assetId]` and `n > _priceUpdatesFrom[_assetId]` and
-    ///      `slotTs < revealedAt + hold`, `shielded` is cleared to `false` immediately against other
-    ///      publishers across both branches. Owner and active anchor-setter commits (`_setsAnchor(maker)`
-    ///      and not suspended) retain the full `maxCommitAge` shield (subject to `slotExpiresAt` and
-    ///      `_commitExpiredBefore`).
+    /// @dev Short eviction-protection window:
+    ///      `min(2 * minCommitRevealDelay + 60s, handoverPriceBound() - minCommitRevealDelay, (maxCommitAge + 1) / 2)`
+    ///      (always > `minCommitRevealDelay` because `2 * minCommitRevealDelay < handoverPriceBound()`
+    ///      and `2 * minCommitRevealDelay < maxCommitAge`). Caps the eviction shield for re-admitted
+    ///      suspended makers (`makerSuspendedInWindow`) and for non-anchor-setter makers
+    ///      (`!_setsAnchor(maker)`, including ordinary publishers and an unconfirmed inherited
+    ///      `anchorPublisher` publishing via ordinary `allowedRoles` outside handover) on bounded
+    ///      adapters (`cachedMinAge != 0`); on bounded adapters, if `maker == _latestRevealer[_assetId]`
+    ///      and `n > _priceUpdatesFrom[_assetId]` and `slotTs < revealedAt + hold`, `shielded` is
+    ///      cleared to `false` immediately against other publishers across both branches only when the
+    ///      freshness check holds (`recovery = max(block.timestamp + hold, lastCommit + minTimeInterval)
+    ///      + minCommitRevealDelay` satisfies `recovery >= updatedAt && recovery - updatedAt <= cachedMinAge`).
+    ///      Owner and active anchor-setter commits (`_setsAnchor(maker)` and not suspended) retain the
+    ///      full `maxCommitAge` shield (subject to `slotExpiresAt` and `_commitExpiredBefore`).
     function _suspendedCommitHoldFrom(uint256 bound) internal view returns (uint256) {
         uint256 d = minCommitRevealDelay;
         uint256 want = 2 * d + 60;
@@ -619,8 +623,11 @@ contract CuOracle is HandoverOwnable {
         //   ordinary `allowedRoles` outside handover) on a bounded adapter (`cachedMinAge != 0`): capped
         //   at `hold = _suspendedCommitHoldFrom(cachedBound)` from `slotTs`, AND on bounded adapters
         //   (`cachedMinAge != 0`) cleared immediately (`shielded = false`) across both branches whenever
-        //   `maker == _latestRevealer[_assetId]`, `n > _priceUpdatesFrom[_assetId]`, and
-        //   `slotTs < revealedAt + hold` (back-to-back recommit guard);
+        //   `maker == _latestRevealer[_assetId]`, `n > _priceUpdatesFrom[_assetId]`,
+        //   `slotTs < revealedAt + hold`, AND freshness holds (`recovery = max(block.timestamp + hold,
+        //   _lastCommitByPublisher[_assetId][gen][maker] + minTimeInterval) + minCommitRevealDelay`
+        //   satisfies `recovery >= updatedAt && recovery - updatedAt <= cachedMinAge`, freshness-
+        //   conditional back-to-back recommit guard);
         // - owner or active anchor-setter maker (`_setsAnchor(maker)` and not suspended): keeps the
         //   full live shield.
         bool shielded = live;
@@ -984,7 +991,9 @@ contract CuOracle is HandoverOwnable {
      * eviction holds, or multi-publisher contention and does not alone guarantee a timely refresh
      * (operators must budget additional margin, e.g. via `SafeOiCaps.requireSafeOracleCadence`). The registry
      * cannot be replaced while one of its markets still reads this oracle through any adapter, and
-     * removeAsset refuses an asset one of its markets reads.
+     * removeAsset refuses an asset one of its markets reads. Probes the read-only
+     * `isOracleAssetRead(address(this), bytes32(0))` view on the current (when replacing) and new
+     * registry (not state-changing `onIndexPublish`).
      * @param _marketRegistry The registry; its current freshness limit must already hold.
      */
     function setMarketRegistry(address _marketRegistry) external onlyActiveOwner {
@@ -1090,14 +1099,18 @@ contract CuOracle is HandoverOwnable {
     }
 
     /**
-     * @notice How many prices the asset's current registration has had revealed.
+     * @notice How many retained price updates the asset's current registration has in history
+     *         (superseded reveals are omitted, and only the last reveal within a given timestamp
+     *         second is retained).
      */
     function priceUpdateCount(bytes32 _assetId) external view returns (uint256) {
         return _priceUpdates[_assetId].length - _priceUpdatesFrom[_assetId];
     }
 
     /**
-     * @notice The reveal at position `_i` of the asset's current registration (0 is the oldest).
+     * @notice The retained reveal at position `_i` of the asset's current registration (0 is the
+     *         oldest; superseded reveals are omitted, and only the last reveal within a given
+     *         timestamp second is retained).
      * @return revealedAt When the price reached readers.
      * @return price The price.
      * @return stampedAt The commit time the price is stamped with (lastUpdatedAt).

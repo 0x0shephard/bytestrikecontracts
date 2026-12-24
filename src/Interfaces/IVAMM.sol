@@ -116,7 +116,8 @@ interface IVAMM {
     function pokeFunding() external returns (uint256 longPay, uint256 longReceive, uint256 shortPay, uint256 shortReceive);
 
     /// @notice ClearingHouse-only: accrue funding up to `liveUntil` (0 = not at all), then advance the
-    ///         funding clock to now without accruing (used while funding cannot be settled).
+    ///         funding clock to now without accruing (used while funding cannot be settled). No-op for
+    ///         an already paused market (`swapsPaused`), where unpausing advances the funding clock.
     function skipFunding(uint64 liveUntil) external;
 
     /// @notice Quote token of the vAMM's market, bound by ClearingHouse at its first settlement.

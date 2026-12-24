@@ -29,6 +29,7 @@ contract DeployConfig is Script {
         ChainlinkFeeds priceFeeds;
         /// @dev Canonical native USDC address for this chain (zero on testnets without a canonical USDC)
         address usdc;
+        /// @dev Unused legacy field (defaulted locally in DeployBytestrike, never read afterwards)
         address deployer;
         address treasuryAdmin;
         address pauseGuardian;
@@ -77,7 +78,7 @@ contract DeployConfig is Script {
                 btcStalePeriod: vm.envUint("BTC_STALE_PERIOD")
             }),
             usdc: 0xaf88d065e77c8cC2239327C5EDb3A432268e5831, // Native Arbitrum One USDC
-            deployer: address(0),
+            deployer: address(0), // Unused (never read)
             treasuryAdmin: address(0),
             pauseGuardian: address(0),
             marketAdmin: address(0),
@@ -102,7 +103,7 @@ contract DeployConfig is Script {
                 btcStalePeriod: 90_000
             }),
             usdc: address(0), // No canonical USDC on Sepolia
-            deployer: address(0), // Defaulted to deployer in DeployBytestrike
+            deployer: address(0), // Unused (defaulted locally in DeployBytestrike, never read)
             treasuryAdmin: address(0), // Defaulted to deployer in DeployBytestrike
             pauseGuardian: address(0), // Defaulted to deployer in DeployBytestrike
             marketAdmin: address(0), // Defaulted to deployer in DeployBytestrike
@@ -181,7 +182,7 @@ contract DeployConfig is Script {
     function getUSDCCollateralParams() public pure returns (CollateralParams memory) {
         return CollateralParams({
             baseUnit: 1e6,           // 6 decimals
-            haircutBps: 100,         // 1% haircut
+            haircutBps: 100,         // 1% haircut (100 bps, not 0%)
             liqIncentiveBps: 500,    // 5% (stored & range-checked only; unused/never paid by liquidation paths)
             cap: 10_000_000e6,       // 10M USDC cap
             accountCap: 1_000_000e6, // 1M USDC per account

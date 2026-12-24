@@ -12,11 +12,12 @@ import {ClearingHouseLogicBase} from "./ClearingHouseLogicBase.sol";
 
 /// @notice Liquidation of ClearingHouse positions (liquidate and the penalty episode end), moved out of ClearingHouse, ClearingHouseLogic and
 ///         ClearingHouseViews for contract size.
-/// @dev Deployed by ClearingHouse's constructor and reached only by delegatecall from ClearingHouse,
-///      i.e. always in ClearingHouse's storage context; ClearingHouse checks the access modifiers and
-///      holds the reentrancy guard. Storage layout comes from ClearingHouseLogicBase
-///      (script/check-storage-layout.sh). Funding settlement is delegated to ClearingHouseFunding and
-///      the trade to ClearingHouseLogic (whose fallback reaches ClearingHouseViews).
+/// @dev Deployed by ClearingHouse's constructor and intended to be reached by delegatecall from
+///      ClearingHouse in ClearingHouse's storage context (direct calls operate only on this module's
+///      own empty storage); ClearingHouse checks the access modifiers and holds the reentrancy guard.
+///      Storage layout comes from ClearingHouseLogicBase (script/check-storage-layout.sh). Funding
+///      settlement is delegated to ClearingHouseFunding and the trade to ClearingHouseLogic (whose
+///      fallback reaches ClearingHouseViews).
 contract ClearingHouseLiquidation is ClearingHouseLogicBase {
     /// @dev Mirrors ClearingHouse.LIQUIDATION_REACTION_WINDOW.
     uint256 private constant LIQUIDATION_REACTION_WINDOW = 30 minutes;
@@ -325,7 +326,9 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
     /// @dev Step of liquidate, after the trade. Calculates the percentage penalty on filled size at the
     ///      pre-trade risk price with upward rounding; if `penaltyCap > 0` (`0` disables the cap), also
     ///      limits it to the incremental pro-rata cap over `PositionView.liquidationSizeRef` (size at
-    ///      first liquidation since last trade), so split/repeated liquidations pay no more than one.
+    ///      first liquidation since last trade), so split/repeated liquidations together pay no more
+    ///      than a single liquidation only while `penaltyCap` remains unchanged (`setRiskParams` does
+    ///      not re-base prior calls).
     ///      Returns the keeper's and protocol's shares in token units, adding the protocol's to owed
     ///      units while size stays open; during an active quote-token wipe-out, partial liquidations
     ///      waive the new protocol share (`routeUnits = 0`) after computing the keeper share (keeper

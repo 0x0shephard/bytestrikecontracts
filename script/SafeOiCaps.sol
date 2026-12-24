@@ -18,7 +18,8 @@ import {Calculations} from "../src/Libraries/Calculations.sol";
 ///           satisfying `(X0 + M)^2 * (10_000 + liqPenaltyBps) <= (X0 - M)^2 * (10_000 + imrBps)`;
 ///           paired with `maxNetOI = floor(2 * M / 3)` and `maxGrossOI = 2 * maxNetOI` so
 ///           `maxGrossOI + maxNetOI <= 2 * M` and `ClearingHouseViews.checkOpenInterestCaps`
-///           enforces `max(L, S) <= M` on new opens going forward (bounding the ideal curve price
+///           checks the actually growing side directly against `(maxGrossOI + maxNetOI) / 2` (so
+///           each growing side stays `<= M` on new opens going forward, bounding the ideal curve price
 ///           ratio across `[X0 - M, X0 + M]` to `(1 + IMR) / (1 + PEN)`; note this is NOT
 ///           retroactively enforced on pre-existing open interest from before the caps were set,
 ///           which must be audited via `requireSafeOiCaps` and reduced to `<= M`). Operators seeking
@@ -83,8 +84,9 @@ library SafeOiCaps {
 
     /// @notice Exact penalty-covered `maxNetOI = floor(2 * safeMaxOneSideOI / 3)` paired with
     ///         `maxGrossOI = 2 * maxNetOI` so `maxGrossOI + maxNetOI <= 2 * safeMaxOneSideOI` and
-    ///         `ClearingHouseViews.checkOpenInterestCaps` enforces `max(L, S) <= safeMaxOneSideOI`
-    ///         on subsequent opens (pre-existing open interest from before the caps is not
+    ///         `ClearingHouseViews.checkOpenInterestCaps` checks the actually growing side directly
+    ///         against `(maxGrossOI + maxNetOI) / 2` (keeping each growing side `<= safeMaxOneSideOI`
+    ///         on subsequent opens; pre-existing open interest from before the caps is not
     ///         retroactively reduced and must be audited via `requireSafeOiCaps`).
     function safeMaxNetOI(IVAMM vamm, uint256 imrBps, uint256 liqPenaltyBps) internal view returns (uint128) {
         uint256 cap = (2 * uint256(safeMaxOneSideOI(vamm, imrBps, liqPenaltyBps))) / 3;
@@ -175,8 +177,11 @@ library SafeOiCaps {
     /// @notice Enforces the L-2 Row 4 operational cadence + eviction-hold headroom on bounded CuOracle
     ///         adapters: `2 * max(minTimeInterval, minCommitRevealDelay) + hold + minCommitRevealDelay <= minAge`,
     ///         where `minAge` is the positive minimum of `candidateMaxAge` and the registry's
-    ///         `minActiveMaxAge(pub)`. Skips unbounded adapters (`minAge == 0`) and mock publishers
-    ///         lacking CuOracle cadence getters (e.g., `R4BoundedStepOracle`).
+    ///         `minActiveMaxAge(pub)`. Intentionally uses the stricter conservative upper-bound hold
+    ///         `min(2 * d + 60, bound - d)` (without CuOracle's runtime `(maxCommitAge + 1) / 2` cap)
+    ///         so cadence headroom stays safe even if `maxCommitAge` is raised later. Skips unbounded
+    ///         adapters (`minAge == 0`) and mock publishers lacking CuOracle cadence getters (e.g.,
+    ///         `R4BoundedStepOracle`).
     function requireSafeOracleCadence(address pub, uint256 candidateMaxAge) internal view {
         if (pub.code.length == 0) return;
         uint256 minAge = candidateMaxAge;
@@ -266,11 +271,14 @@ library SafeOiCaps {
     }
 
     /// @notice Returns true if `updatePrices` should be called:
-    ///         - Always true when a matching pending commitment exists on `cu` (preserves intentional
-    ///           same-price refreshes even while the prior reading is still fresh);
-    ///         - False when the commitment is already consumed AND `adapter` is fresh at `priceX18`
-    ///           (or, when `adapter` is unlisted/uncode, `cu.latestPrices(assetId)` is already at
-    ///           `priceX18` within the last hour), allowing idempotent reruns;
+    ///         - Always true when a matching pending commitment exists in `cu.priceCommits(assetId)`
+    ///           (preserves intentional same-price refreshes even while the prior reading is still
+    ///           fresh; note this checks the shared publisher slot only and does NOT see a commitment
+    ///           made by `anchorPublisher` in its separate handover slot via `anchorCommitOf` during
+    ///           a handover window);
+    ///         - False when no matching shared-slot commitment is pending AND `adapter` is fresh at
+    ///           `priceX18` (or, when `adapter` is unlisted/uncode, `cu.latestPrices(assetId)` is
+    ///           already at `priceX18` within the last hour), allowing idempotent reruns;
     ///         - True otherwise so `updatePrices` reverts clearly on missing commit + stale/wrong price.
     function shouldReveal(CuOracle cu, address adapter, bytes32 assetId, uint256 priceX18, bytes32 nonce)
         internal

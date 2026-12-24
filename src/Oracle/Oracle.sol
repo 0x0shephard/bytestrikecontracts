@@ -415,6 +415,10 @@ contract Oracle is HandoverOwnable {
         }
     }
 
+    /// @dev Reads a single `int192` bound word (`minAnswer` / `maxAnswer`) from `aggregatorAddr`.
+    ///      Reverting or OOG calls (after `_requireGas`), non-32-byte returns, and values outside
+    ///      `[type(int192).min, type(int192).max]` all return `(false, 0)` so `_readAggBounds` marks
+    ///      the aggregator broken.
     function _readAggBoundWord(address aggregatorAddr, bytes4 selector) internal view returns (bool ok, int256 val) {
         uint256 g = gasleft();
         uint256 retLen;
@@ -436,6 +440,9 @@ contract Oracle is HandoverOwnable {
         return (true, val);
     }
 
+    /// @dev Reads `minAnswer` and `maxAnswer` from `aggregatorAddr`. Codeless aggregators
+    ///      (`aggregatorAddr.code.length == 0`), reverting/OOG calls, non-32-byte returns, and
+    ///      non-`int192` bounds all return `broken = true` (zero credit).
     function _readAggBounds(address aggregatorAddr)
         internal
         view
@@ -594,7 +601,9 @@ contract Oracle is HandoverOwnable {
      *        the grace period.
      *      Rounds are walked back in a single descending pass under a shared read budget (at most
      *      RESUME_LOOKBACK_ROUNDS price and uptime reads); time the walk does not reach within that
-     *      limit counts as unreadable. Across Chainlink phase upgrades (`phase == prev + 1`), the
+     *      limit counts as unreadable. If a feed has no earlier phase, time before its oldest round
+     *      counts as readable when that oldest round is readable (`W_ALLOW_TAIL | W_NO_EARLIER |
+     *      W_LAST_READABLE`). Across Chainlink phase upgrades (`phase == prev + 1`), the
      *      pre-acknowledgement ambiguity window `(feedPhaseObservedAt[prev], solo]` credits only
      *      seconds readable on both phases (`w ∩ o`, with `w` vouching for pre-round-1 seconds only
      *      when round 1 itself was read); skipped intermediate phases (`phase > prev + 1`) credit 0

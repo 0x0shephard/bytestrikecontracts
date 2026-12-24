@@ -25,7 +25,7 @@ import {SeedLimits} from "./SeedLimits.sol";
 ///
 /// @dev Required configuration (update constants below before running):
 ///      CLEARING_HOUSE   — ClearingHouse proxy address
-///      COLLATERAL_VAULT — CollateralVault proxy address
+///      COLLATERAL_VAULT — CollateralVault address (non-proxy contract)
 ///      USDC             — Quote token (USDC) address
 ///      MARKET_ID        — keccak256 market identifier
 ///
@@ -36,7 +36,7 @@ contract SeedMarket is Script {
     // =========== Configure before running ===========
 
     address constant CLEARING_HOUSE   = address(0); // TODO: set proxy address
-    address constant COLLATERAL_VAULT = address(0); // TODO: set proxy address
+    address constant COLLATERAL_VAULT = address(0); // TODO: set CollateralVault address (non-proxy)
     address constant USDC             = address(0); // TODO: set USDC address
     bytes32 constant MARKET_ID        = keccak256("ETH-PERP"); // TODO: set target market
 
