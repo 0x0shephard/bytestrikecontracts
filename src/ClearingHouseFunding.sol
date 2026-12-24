@@ -120,10 +120,6 @@ contract ClearingHouseFunding is ClearingHouseLogicBase {
         emit FundingSurplusSwept(marketId, m.insuranceFund, received);
     }
 
-    function settleFundingInternal(bytes32 marketId, address account) external {
-        _settleFundingInternal(marketId, account);
-    }
-
     /// @notice Settles funding for `account` in its active markets and in `marketId` (skipped when 0).
     /// @dev `mode` 0 (withdraw, openPosition) settles every market and ends the penalty episode of
     ///      every settled position that is no longer liquidatable; 1 (closePosition, addMargin,

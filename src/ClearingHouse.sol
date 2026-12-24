@@ -483,7 +483,9 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
     /// @param amount The amount of margin to remove (in quote currency value, 1e18).
     function removeMargin(bytes32 marketId, uint256 amount) external override {
         amount;
-        _settleFundingInternal(marketId, msg.sender);
+        // Every position on the market's quote token is settled first, as in addMargin, so the
+        // backing ratio the checks read includes the siblings' settled funding.
+        _settleAccountFunding(msg.sender, marketId, 1);
         // The checks and the margin change run in ClearingHouseViews.removeMargin.
         _delegate(msg.data);
     }
@@ -1045,11 +1047,6 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
                 closeQuote
             )
         );
-    }
-
-    /// @dev Forwards to ClearingHouseFunding.settleFundingInternal via delegatecall.
-    function _settleFundingInternal(bytes32 marketId, address account) internal {
-        _delegateTo(_funding, abi.encodeWithSignature("settleFundingInternal(bytes32,address)", marketId, account));
     }
 
     /// @dev Forwards to ClearingHouseFunding.settleAccountFunding via delegatecall.
