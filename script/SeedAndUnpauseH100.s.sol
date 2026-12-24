@@ -27,9 +27,11 @@ import {ChainGuard} from "./ChainGuard.sol";
 /// @dev MUST be run AT LEAST ONE BLOCK after DeploySepoliaH100 because
 ///      CuOracle::updatePrices requires `block.timestamp >= commitTime + 1s`.
 ///
-/// @dev The market is listed unpaused, so it is open from the price reveal. The seed trades run with
-///      the trader allowlist enforced and only the seed wallets listed (nobody else trades yet), and
-///      with slippage limits a few bps from the expected fill (SeedLimits). Set KEEP_ALLOWLIST_ENFORCED=true
+/// @dev The market is listed unpaused, so it is open from the price reveal. Step 0 enables the
+///      trader allowlist and adds the two seed wallets to it without clearing any previously
+///      allowlisted addresses (so only the seed wallets and any pre-existing allowlisted traders may
+///      trade during seeding), and each seed trade uses slippage limits 10 bps from the expected fill
+///      (SeedLimits). Set KEEP_ALLOWLIST_ENFORCED=true
 ///      to keep the allowlist enforced after seeding (defaults to false, opening public trading).
 ///      If the ClearingHouse already has `allowlistEnforced() == true` before this run, the script
 ///      refuses to run unless `KEEP_ALLOWLIST_ENFORCED=true` (R5-S-1), preventing accidental disabling
@@ -57,7 +59,8 @@ contract SeedAndUnpauseH100 is Script {
     uint256 constant LIQ_PRICE_BAND_BPS = 300;
     uint256 constant LIQ_PENALTY_CAP    = 10_000e18;
 
-    // Seed sizing: 100 H100-hr per side at $4.22 ≈ $422 notional, 0.6% slippage on 10k base reserve.
+    // Seed sizing: 100 H100-hr per side at $4.22 ≈ $422 notional (~1.01% avg-fill price impact on
+    // 10k base reserve; SeedLimits enforces 10 bps / 0.1% slippage tolerance around expected fill).
     uint128 constant SEED_SIZE         = 100e18;
     uint256 constant SEED_DEPOSIT_USDC = 1_000e6;       // $1,000 (USDC has 6 decimals)
     uint256 constant SEED_MARGIN_X18   = 200e18;        // $200 — well above 10% IMR of $42

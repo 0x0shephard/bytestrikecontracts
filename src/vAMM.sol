@@ -90,10 +90,15 @@ contract vAMM is Initializable, UUPSUpgradeable, HandoverOwnableUpgradeable, IVA
 	uint256 public constant MAX_FR_BPS_PER_HOUR = 100;
 
 	// ========= Funding surplus (appended storage) =========
-	/// @dev Per paying unit, the part of the long (short) pay index that no receiver is credited: the
-	///      receiving side earns at most the paying rate per unit, so when the paying side is larger
-	///      its excess payment is owed to the insurance fund. ClearingHouse books each payer's share
-	///      once the payer has actually paid it.
+	/// @dev Per paying unit, the part of the long (short) pay index that no receiver is credited:
+	///      when both sides have non-zero OI and the paying side is larger, receivers earn at most the
+	///      paying rate per unit and the excess is tracked as surplus (rounded down per run).
+	///      ClearingHouse books each payer's paid share into `fundingSurplus` only in whole units from
+	///      unprotected pot capacity above `protectedPotUnits` and aggregate `roundCreditTotalX18`
+	///      (carrying sub-unit/capped remainders in `fundingSurplusCarryX18`; see
+	///      `ClearingHouseLogicBase._bookPot`); unswept `fundingSurplus` can also be consumed by the
+	///      shortfall waterfall before being swept to the insurance fund, and unpaid carried surplus
+	///      (`fundingDebtSurplus`) is dropped first on liquidation shortfalls.
 	uint256 private _cumulativeLongSurplusPerUnitX18;
 	uint256 private _cumulativeShortSurplusPerUnitX18;
 
@@ -682,8 +687,10 @@ contract vAMM is Initializable, UUPSUpgradeable, HandoverOwnableUpgradeable, IVA
 	}
 
 	/// @dev The index oracle's price, 0 when it reverts or returns fewer than 32 bytes.
-	///      Uses bounded zero-allocation assembly staticcall (selector 0x98d5fdca = getPrice()) so an
-	///      empty/malformed return never panics pause/setOracle paths and huge return bombs cannot OOG.
+	///      Uses a zero-allocation assembly staticcall (selector 0x98d5fdca = getPrice()) capped at 32
+	///      bytes of copied return data so empty/malformed returns never panic pause/setOracle paths
+	///      and oversized return payloads cannot OOG; on call failure, invokes `_probeGas` (reverting
+	///      `"probe out of gas"` if fewer than half the pre-call gas remains).
 	function _indexPrice() internal view returns (uint256 price) {
 		address target = oracle;
 		uint256 g = gasleft();
@@ -1124,7 +1131,8 @@ contract vAMM is Initializable, UUPSUpgradeable, HandoverOwnableUpgradeable, IVA
 			// Skip the paused interval for funding so it doesn't retroactively accrue. Only on a
 			// paused-to-unpaused transition: a redundant unpause must not erase funding owed.
 			lastFundingTimestamp = uint64(block.timestamp);
-			// Refresh cached index price fallback on unpause (uses bounded low-level read; reverts on probe OOG)
+			// Refresh cached index price fallback on unpause via `_indexPrice()` (return-size-capped
+			// low-level staticcall; invokes `_probeGas` on call failure and reverts on probe OOG)
 			uint256 price = _indexPrice();
 			if (price > 0) _cachedIndexPriceX18 = price;
 		}

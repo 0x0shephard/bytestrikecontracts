@@ -15,12 +15,17 @@ interface IWiredVamm {
     function oracle() external view returns (address);
 }
 
-/// @notice Pre-flight check every script runs before MarketRegistry.addMarket or setOracle with an
-///         index oracle. Funding prices each stretch at the index current in it only because the
-///         oracle lists its price history and its publisher pokes the market registry before every
-///         publish; MarketRegistry refuses any other index oracle. Checking here first makes a
-///         misconfigured run stop with a message naming the missing step, before anything is
-///         broadcast for the market.
+/// @notice Pre-flight check that listing and oracle-update scripts run before
+///         `MarketRegistry.addMarket` or `setOracle` with an index oracle. Funding prices each stretch
+///         at the index current in it only because the oracle lists its price history and its publisher
+///         pokes the market registry before every publish; MarketRegistry refuses any other index
+///         oracle. Calling this check stops a misconfigured run with a message naming the missing
+///         wiring step before the `addMarket`/`setOracle` call (or before any broadcast when run in a
+///         pre-broadcast preflight). Note: `requireListable` checks `IIndexSource`, non-empty
+///         `IOracleHistory`, `publisher.marketRegistry() == registry`, and a strictly free listener
+///         slot (`indexListeners.length < MAX_INDEX_LISTENERS`, which also rejects same-index
+///         `setOracle` replacements when the roster is already full); it does not check live
+///         `getPrice() > 0` or `CuOracle` cadence bounds, which `MarketRegistry` enforces on-chain.
 library IndexWiring {
     /// @notice Requires `indexOracle` to list its history (IOracleHistory), name its publisher
     ///         (IIndexSource), that publisher to notify `registry` (marketRegistry(); set it with the

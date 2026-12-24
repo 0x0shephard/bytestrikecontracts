@@ -928,10 +928,13 @@ abstract contract ClearingHouseLogicBase {
         }
     }
 
-    /// @dev State-free consumed-weight un-owed debit cap (Slot 34 _unowedSpend.marginSpent = x_i)
-    ///      with gross cross-margin bound: u_i = max(m_i - x_i, 0) references nothing external, so
-    ///      owed increases, lossIndex cuts, depegs, or sibling closes can never make it stale.
-    ///      Conservative <= 1 raw unit/split rounding ensures splitting never exceeds a combined debit.
+    /// @dev Consumed-weight un-owed debit cap (Slot 34 `_unowedSpend.marginSpent = x_i`) with gross
+    ///      cross-margin bound: `u_i = max(m_i - x_i, 0)` avoids caching external balance/price/owed
+    ///      snapshots, so owed increases, `lossIndex` cuts, depegs, or sibling closes do not require
+    ///      rescaling `x_i`. Note that `x_i` is stored state cleared when `owed == 0 || net >= reserved`,
+    ///      on full close/flip, or scaled on margin reductions/rebasing via `_scaleSpent`, while
+    ///      `addMargin` top-ups leave any existing `x_i` in place. Conservative rounding in
+    ///      `_recordUnowedSpend` keeps split debits within the combined un-owed cap.
     function _debitCapUnits(
         address account,
         bytes32 marketId,

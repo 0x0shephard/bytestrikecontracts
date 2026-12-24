@@ -57,7 +57,9 @@ interface IVAMM {
     function cumulativeLongReceivePerUnitX18() external view returns (uint256);
     function cumulativeShortPayPerUnitX18() external view returns (uint256);
     function cumulativeShortReceivePerUnitX18() external view returns (uint256);
-    /// @notice Per paying unit, the part of the pay index owed to the insurance fund rather than receivers.
+    /// @notice Per paying unit, the part of the pay index not credited to receivers (booked by
+    ///         ClearingHouse toward `fundingSurplus` once paid from unprotected pot capacity, available
+    ///         to cover shortfalls or be swept to the insurance fund).
     function cumulativeLongSurplusPerUnitX18() external view returns (uint256);
     function cumulativeShortSurplusPerUnitX18() external view returns (uint256);
 
@@ -78,7 +80,11 @@ interface IVAMM {
     /// @notice Total short open interest tracked for funding scaling.
     function totalShortOI() external view returns (uint256);
 
-    /// @notice Last cached oracle index price, used as fallback during index outages (e.g. lockMarginTopUp).
+    /// @notice Returns the latest non-zero index price from the newest up to `MAX_INDEX_UPDATES_PER_ACCRUAL`
+    ///         (8) entries of `IOracleHistory`, falling back to the stored cached index price
+    ///         (`_cachedIndexPriceX18`, refreshed on `initialize`, `setOracle`, `_pokeFundingInternal`,
+    ///         and `pauseSwaps(false)`) when history is unavailable or contains no non-zero entry.
+    ///         Used as fallback during index outages (e.g. `lockMarginTopUp`).
     function cachedIndexPrice() external view returns (uint256);
 
     /// @notice Get current virtual reserves

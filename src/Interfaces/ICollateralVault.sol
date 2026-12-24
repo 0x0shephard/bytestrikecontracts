@@ -56,8 +56,10 @@ interface ICollateralVault {
         uint256 received
     );
 
-    /// @notice Extra amount the token took from the vault on a withdrawal (sender-side surcharge),
-    ///         debited from the withdrawing user's balance on top of the withdrawn amount.
+    /// @notice Extra amount the token took from the vault on a withdrawal (sender-side surcharge).
+    ///         In `withdrawFor`, debited from `user`'s balance on top of the withdrawn amount; in
+    ///         `withdrawWithin`, paid out of `budget` (debited from `user` when non-zero, or taken
+    ///         from unowned vault holdings with no user debit when `user == address(0)`).
     event WithdrawSurcharge(address indexed user, address indexed token, uint256 surcharge);
 
     event Withdraw(
@@ -106,8 +108,9 @@ interface ICollateralVault {
 
     /// @notice Deposit collateral that ClearingHouse adds to an open position's margin (CH only). Ignores
     ///         ordinary deposit pauses, caps, and enabled flag, but still reverts while `wipedOut[token]` is
-    ///         set until an admin reopens the token via `setPause`; ClearingHouse bounds the amount by the
-    ///         position's shortfall.
+    ///         set until an admin reopens the token via `setPause`; ClearingHouse bounds the amount by
+    ///         initial margin at the index (or carried funding debt cure when the index is readable),
+    ///         or by 100% notional at `vAMM.cachedIndexPrice()` during an index outage.
     /// @return received The amount accounted after fee-on-transfer adjustments.
     function depositForMargin(address token, uint256 amount, address onBehalfOf) external returns (uint256 received);
 
@@ -159,8 +162,11 @@ interface ICollateralVault {
     ///         however little it leaves. Deposits stay refused until the admin reopens them.
     function socializeLoss(address token, uint256 amount) external returns (uint256 removed);
     /// @notice The vault's liability in `token`, derived from the holders' shares: at least the sum
-    ///         of balanceOf over every holder, above it by less than one unit per holder (only after
-    ///         a socialized loss), and 0 when no holder has a share.
+    ///         of `balanceOf` over every holder. Within one epoch after a socialized loss it exceeds
+    ///         that sum by less than one unit per holder; across multiple deep-cut epoch rollovers,
+    ///         unsynced stale holders round down once per rolled epoch (plus current-epoch rounding),
+    ///         and sub-unit dust shares can keep `totalBalances > 0` until synced or cleared via
+    ///         `burnDust`. It is 0 when no holder has live shares.
     function totalBalances(address token) external view returns (uint256);
     /// @notice The token's share index (1e27 = no loss socialized since the last wipe-out or deep-cut
     ///         epoch rollover when `newIndex < MIN_INDEX`).

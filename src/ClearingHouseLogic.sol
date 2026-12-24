@@ -458,11 +458,14 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
         // A voluntary close ends the healthy position's penalty episode before the trade
         // (settleAccountFunding), collecting what free collateral pays of its owed share; the rest
         // stays owed.
-        // The close's own episode end (`kind` 3) runs once the trade has realized the position's PnL
-        // and released its margin: while the account holds another open position on the quote token
-        // the share must be collected in full (or up to 1 raw unit less when `_vaultIndex < 1e27`,
-        // PenaltyShareNotCovered otherwise); the account's last such position pays what its whole
-        // balance holds and only the rest is forgiven (ClearingHouseLiquidation._endPenaltyEpisode). The share never outlives the position.
+        // The close's own episode end (`kind` 3) runs once a full close (`s1 == 0`) has realized the
+        // position's PnL and released its margin: while the account holds another open position on the
+        // quote token the share must be collected in full (or up to 1 raw unit less when `_vaultIndex
+        // < 1e27`, PenaltyShareNotCovered otherwise); the account's last such position pays what its
+        // whole balance holds and only the rest is forgiven (ClearingHouseLiquidation._endPenaltyEpisode).
+        // The share never outlives a full close to zero (`s1 == 0`), but DOES survive a flip (`s1 != 0`),
+        // staying owed on the flipped position in `marketId` until collected, fully closed, or cleared
+        // by a quote-token wipe-out.
         if (s1 == 0 && !isLiquidation && _owedOf(account, marketId, m.quoteToken) != 0) {
             (bool ok, bytes memory ret) = address(this).call(
                 abi.encodeWithSignature("endPenaltyEpisode(address,bytes32,uint256)", account, marketId, uint256(3))

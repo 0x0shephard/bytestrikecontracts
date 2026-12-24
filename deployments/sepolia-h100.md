@@ -64,7 +64,7 @@ Deployed: 2026-05-06 (UTC) via `script/DeploySepoliaH100.s.sol` and `script/Seed
 | Seed long wallet | `0x5618343fce114678a99Cf1Bb214b3E7271D48818` |
 | Seed short wallet | `0xc29D6094F96E7Fd30F18AF95C6A550c40fe85C27` |
 
-> Seed wallet private keys + the H100 oracle nonce are stored in `.env` (gitignored). The same nonce **must not be reused** for any future commit on this CuOracle instance — generate a fresh `openssl rand -hex 32` each cycle (audit I-12). **Never commit `deployments/*.json` files containing unrevealed commit nonces to git before the reveal transaction is mined.**
+> Seed wallet private keys + the H100 oracle nonce are stored in `.env` (gitignored). `H100_NONCE` is single-use for the initial `DeploySepoliaH100` commit + matching `SeedAndUnpauseH100` reveal pair and **must not be reused** for any future commit on this CuOracle instance — generate a fresh `openssl rand -hex 32` each cycle (audit I-12). Likewise, whenever running Sepolia refresh scripts such as `CommitH100Refresh` / `CommitAllSepoliaPrices` (`script/CompleteSepoliaMarkets.s.sol`), always generate and pass a **fresh** `NONCE_BASE` (`openssl rand -hex 32`) on every refresh cycle so derived nonces are never reused. **Never commit `deployments/*.json` files containing unrevealed commit nonces to git before the reveal transaction is mined.**
 
 ## Initial state (verified post-deployment)
 
@@ -85,11 +85,11 @@ Deployed: 2026-05-06 (UTC) via `script/DeploySepoliaH100.s.sol` and `script/Seed
 
 | Caveat | Action required |
 |---|---|
-| **M-16 / H-1** USD/USDC unit mixing (`SW-04b` / `L-32`) & curve-unwind net-OI cap | Quote denomination must be chosen when a market is listed, and a live market's index must **NEVER** be re-denominated (re-denominating reprices every open position by the depeg ratio and can liquidate one side). Every market must enforce `maxNetOI <= floor(X0 * (imrBps - liqPenaltyBps) / (10_000 + liqPenaltyBps))` paired with a non-zero `maxGrossOI` (`script/SafeOiCaps.sol`; `784.31` net / `3,137.25` gross for H100's 10,000 base @ 10% IMR / 2% penalty). During a sustained USDC depeg, tighten to `setOpenInterestCaps(marketId, safeNet, safeNet)` — do **not** set `maxGrossOI = 0` (disables gross cap), do **not** set `maxNetOI = 0` (a gross-only cap exempts toward-index opens and re-opens the `H-1` skew-migration drain), and keep the market **unpaused** so closes and liquidations continue to work. Margin valuation keeps the par-capped USD discount policy (`_parValueX18`, Issue #7 SW-04b acknowledged), while fees, penalties, funding, and PnL all settle at 1:1 quote-token par. |
+| **M-16 / H-1 / M-1 / L-1** USD/USDC unit mixing (`SW-04b` / `L-32`), exact `sqrt` net-OI cap & re-centring | Quote denomination must be chosen when a market is listed, and a live market's index must **NEVER** be re-denominated (re-denominating reprices every open position by the depeg ratio and can liquidate one side). Every market must enforce `maxNetOI <= floor(X0 * (sqrt((10_000 + imrBps) / (10_000 + liqPenaltyBps)) - 1))` paired with `maxGrossOI = 4 * maxNetOI` (`script/SafeOiCaps.sol`; **`384.755` base net / `1,539.020` gross** for H100's 10,000 base @ 10% IMR / 2% penalty, giving a mark-tracking band of **`[-7.27%, +8.16%]`** of zero-net price). This eliminates single-transaction / flash-loan fractional hand-over profit across all hand-over shares `f in (0, 1]` while positions remain at IMR (operators who also want zero residual gap after multi-hour funding erosion down to MMR may substitute `mmrBps` for `imrBps` at the cost of a narrower mark-tracking band). Recalculate and update `SafeOiCaps` whenever pool depth (`resetReserves`) or risk parameters (`imrBps`/`liqPenaltyBps`) change. During a sustained USDC depeg, tighten to `setOpenInterestCaps(marketId, safeNet, safeNet)` — do **not** set `maxGrossOI = 0` (disables gross cap), do **not** set `maxNetOI = 0` (re-opens skew-migration drain), and do **not** try to re-centre via offsetting opens under `(safeNet, safeNet)` (they exceed the gross cap and move the mark the wrong way). To re-centre when the index leaves the mark-tracking band, follow the 5-step runbook: (1) `pauseMarket(true)`, (2) let traders close or equalize OI via a temporary gross-cap increase if needed (unpaused while equalizing), (3) `vAMM.resetReserves`, (4) recalculate `SafeOiCaps` from the new depth, (5) `pauseMarket(false)`. Margin valuation keeps the par-capped USD discount policy (`_parValueX18`, Issue #7 SW-04b acknowledged), while fees, penalties, funding, and PnL all settle at 1:1 quote-token par. |
 | **L-10** stale `isLiquidatable` view | Liquidator bot must use `eth_call` simulation: settleFunding → isLiquidatable → liquidate. Keepers should also watch for Chainlink phase upgrades and call permissionless `Oracle.recordPriceResume(symbol)` (and `Oracle.recordSequencerResume()` on L2). |
 | **L-25 / I-33 / I-34** instant risk & collateral param activation | Announce `setRiskParams` and `CollateralVault.setCollateralParams` changes ≥ 24h in advance — raising `haircutBps` also takes effect immediately with no warning window and can make accounts liquidatable in the same block (`I-33`). Re-read live on-chain `CollateralConfig` before executing queued `setCollateralParams` updates, as it overwrites all fields except `depositPaused` and `withdrawPaused` (`I-34`). Move admin behind multi-sig + timelock for mainnet. |
 | **I-12** predictable nonce | Always generate `H100_NONCE` via CSPRNG. Already enforced in deployment script via env var. Never commit `deployments/*.json` containing unrevealed commit nonces before reveal. |
-| **I-21** per-account active market cap | Already enforced on-chain at `32` active markets per account (`ClearingHouseLogic.MAX_ACTIVE_MARKETS = 32`); keep listed markets per quote token within an operational budget of ~32 and benchmark cold gas before adding markets. |
+| **I-21 / M-2** per-account active market cap | Enforced on-chain at **`12`** active markets per account (`ClearingHouseLogic.MAX_ACTIVE_MARKETS = 12`; measured local Anvil production-oracle tx gas at 12 markets: `liquidate` 9.02M, `closePosition` 13.68M, `closePosition` with 1 sibling down 16.69M — >15M headroom below Arbitrum One's 32M tx gas limit). Batch Sepolia seeding scripts (`SeedMoreMarkets`, `CompleteSepoliaMarkets`) require four distinct seed wallets (`SEED_LONG_PK`, `SEED_SHORT_PK`, `SEED_LONG_PK_2`, `SEED_SHORT_PK_2`) deterministically partitioned via `SafeOiCaps.useSecondSeedPair` so each wallet stays `<= 12` active markets. |
 
 ## Reproducing this deployment
 
@@ -98,7 +98,7 @@ Scripts:
 - `script/DeploySepoliaH100.s.sol` — Phases 1–4 (tokens, oracles, core, vAMM proxy, commit).
 - `script/SeedAndUnpauseH100.s.sol` — Phase 5 (reveal + `addMarket` [starts unpaused] + `setRiskParams` + seed long/short).
 
-Required env vars (sign deployer broadcasts with `--account <keystore>` / `--ledger` rather than storing a raw deployer private key in `.env`; Phase 5 still reads the two non-privileged seed-wallet keys `SEED_LONG_PK` and `SEED_SHORT_PK`):
+Required env vars (sign deployer broadcasts with `--account <keystore>` / `--ledger` rather than storing a raw deployer private key in `.env`; Phase 5 still reads the two non-privileged seed-wallet keys `SEED_LONG_PK` and `SEED_SHORT_PK`; multi-market batch scripts `SeedMoreMarkets` / `CompleteSepoliaMarkets` additionally require `SEED_LONG_PK_2` and `SEED_SHORT_PK_2`, all 4 distinct, partitioned via `SafeOiCaps.useSecondSeedPair` to stay `<= 12` active markets per wallet):
 
 ```
 SEPOLIA_RPC_URL=<provider RPC>
@@ -109,7 +109,8 @@ SEED_LONG_ADDR=<seed long address>
 SEED_SHORT_ADDR=<seed short address>
 SEED_LONG_PK=<non-privileged seed long private key, Phase 5 only>
 SEED_SHORT_PK=<non-privileged seed short private key, Phase 5 only>
-H100_NONCE=<openssl rand -hex 32, prefixed 0x>
+H100_NONCE=<one-time openssl rand -hex 32, prefixed 0x; never reuse for later commits>
+LIQUIDATOR_ADDR=<whitelisted keeper address, must differ from deployer/owner>
 ```
 
 Run:
@@ -120,6 +121,15 @@ forge script script/DeploySepoliaH100.s.sol \
 
 # wait ≥ 1 block (Sepolia: ~12-15 s) for CuOracle minCommitRevealDelay
 
+# Whitelist a liquidator keeper and verify whitelistedLiquidatorCount() > 0 before public Phase 5
+# (or pass KEEP_ALLOWLIST_ENFORCED=true to seed privately, then whitelist a keeper before opening trading)
+CH=$(jq -r '.clearingHouse' deployments/sepolia.json)
+cast send --rpc-url $SEPOLIA_RPC_URL --account $DEPLOYER_KEYSTORE \
+  $CH "setWhitelistedLiquidator(address,bool)" $LIQUIDATOR_ADDR true
+cast call --rpc-url $SEPOLIA_RPC_URL $CH "whitelistedLiquidatorCount()(uint256)"  # must be >= 1
+
+# Phase 5 reveals the initial commit using the SAME one-time H100_NONCE from Phase 4
+# (for any later oracle refresh cycle, always generate a fresh nonce / NONCE_BASE)
 forge script script/SeedAndUnpauseH100.s.sol \
   --rpc-url $SEPOLIA_RPC_URL --account $DEPLOYER_KEYSTORE --broadcast --slow
 ```

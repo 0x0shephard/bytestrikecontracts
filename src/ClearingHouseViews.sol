@@ -117,11 +117,14 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
     /// @notice Reverts if an openPosition trade (not a pure reduction) breaks the market's OI caps.
     /// @dev Delegatecall target of ClearingHouse.openPosition, after the trade. A trade that leaves gross
     ///      OI above its cap is accepted only if it moved the vAMM mark toward the index without
-    ///      crossing it, whether gross rose or not. Arbitrage can then always trade a pushed premium
-    ///      back to the index through a filled gross cap, so a pair of offsetting positions cannot
-    ///      hold funding at its clamp; above the cap gross grows only by what that takes. Net OI above
-    ///      its cap may only fall and stay on its side: moving it up or to the other side is new
-    ///      one-sided exposure.
+    ///      crossing it, whether gross rose or not. While net OI stays within `maxNetOI` (or falls
+    ///      without flipping sides), arbitrage can then trade a pushed premium back to the index
+    ///      through a filled gross cap so offsetting positions cannot hold funding at its clamp;
+    ///      once `maxNetOI` binds, however, arbitrage that would increase or flip net OI still
+    ///      reverts `ExceedsMaxNetOI`. Moreover, because toward-index opens above `maxGrossOI` are
+    ///      permitted on each index move, repeated index swings can allow gross OI to grow well above
+    ///      `maxGrossOI` while net OI stays capped. Net OI above its cap may only fall and stay on
+    ///      its side: moving it up or to the other side is new one-sided exposure.
     function checkOpenInterestCaps(bytes32 marketId, uint256 longOIBefore, uint256 shortOIBefore, uint256 markBefore)
         external
         view

@@ -167,8 +167,12 @@ library SafeOiCaps {
 
     /// @notice Deterministic minimum seed margin target for an existing seed position
     ///         (`baseImr + extraMarginX18` using `min(entryPriceX18, refPriceX18)` and live `imrBps`).
-    ///         Validates expected direction when non-zero; guarantees completed opens+top-ups satisfy
-    ///         `pos.margin >= target` on rerun while interrupted open-only runs satisfy `pos.margin < target`.
+    ///         Validates expected direction when non-zero. Used as a rerun heuristic: on unperturbed
+    ///         fresh seeds, completed open+top-up runs normally satisfy `pos.margin >= target` while
+    ///         interrupted open-only runs satisfy `pos.margin < target`, though later funding/fee
+    ///         debits or margin rebasing can drop a completed position below `target` (triggering a
+    ///         top-up), and a large open-time `_sliceLoss` reserve can put an open-only position at
+    ///         or above `target`.
     function seedMarginTarget(
         IClearingHouse.PositionView memory pos,
         bool isLong,

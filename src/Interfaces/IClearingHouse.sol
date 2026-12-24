@@ -213,7 +213,9 @@ interface IClearingHouse {
     event TraderAllowlistUpdated(address indexed trader, bool isAllowed);
     event OpenInterestCapsSet(bytes32 indexed marketId, uint256 maxGrossOI, uint256 maxNetOI);
     event LiquidationPriceBandSet(bytes32 indexed marketId, uint256 bandBps);
+    /// @notice Legacy event kept for ABI compatibility; never emitted by ClearingHouse.
     event VaultUpdated(address indexed oldVault, address indexed newVault);
+    /// @notice Legacy event kept for ABI compatibility; never emitted by ClearingHouse.
     event LegacyVaultWithdrawal(address indexed user, address indexed legacyVault, address indexed token, uint256 amount, uint256 received);
     /// @notice Emitted on liquidation execution. `penalty`, `liquidatorReward`, and `protocolFee` report
     ///         the charged amounts computed from the fill; actual collected keeper and protocol amounts
@@ -237,6 +239,8 @@ interface IClearingHouse {
         uint256 entryPrice,
         uint256 margin
     );
+    /// @notice Emitted on `closePosition`. `realizedPnL` reports the pre-haircut realized PnL; during
+    ///         a quote-token wipe-out, any profit write-down is emitted separately via `ProfitHaircut`.
     event PositionClosed(
         address indexed user,
         bytes32 indexed marketId,
@@ -244,6 +248,8 @@ interface IClearingHouse {
         uint256 exitPrice,
         int256 realizedPnL
     );
+    /// @notice Emitted on trade execution. `realizedPnL` reports the pre-haircut realized PnL; during
+    ///         a quote-token wipe-out, any profit write-down is emitted separately via `ProfitHaircut`.
     event TradeExecuted(
         address indexed user,
         bytes32 indexed marketId,
@@ -255,6 +261,7 @@ interface IClearingHouse {
         int256 realizedPnL,
         uint256 fee
     );
+    /// @notice Legacy event kept for ABI compatibility; never emitted by ClearingHouse.
     event PositionCleared(
         address indexed user,
         bytes32 indexed marketId,

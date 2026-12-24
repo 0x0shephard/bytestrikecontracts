@@ -81,12 +81,18 @@ contract CollateralVault is ICollateralVault, IBudgetedSender, AdminHandoverRule
     mapping(address token => mapping(uint256 epoch => uint256 index)) public epochCarry;
     /// @notice Precision of the share index.
     uint256 public constant RAY = 1e27;
-    /// @notice Below this index a socialization starts a new epoch, carrying every balance over, so
-    ///         the relative rounding of later socializations and credits stays under 1e-18.
+    /// @notice Below this index a non-zero socialization starts a new epoch at RAY, carrying live
+    ///         balances over (rounded down) so in-epoch `newIndex` rounding stays under 1e-18
+    ///         relative (`newIndex >= MIN_INDEX`); credits still round down by `< 1` share (`< 1` raw
+    ///         unit, and dust deposits that add 0 balance revert). When `newIndex == 0` (a wipe-out),
+    ///         balances are voided rather than carried over (and `lossEpoch` does not advance if no
+    ///         shares exist).
     uint256 public constant MIN_INDEX = 1e18;
     /// @notice Set by a wipe-out of the token's balances, which only a liquidation shortfall reaching
-    ///         the vault (socializeLoss) causes: one that finds no balance left, one that removes the
-    ///         whole total, or one that leaves the liability (totalBalances) below
+    ///         the vault (socializeLoss) causes: (1) one that finds no balance left (`total == 0`),
+    ///         (2) one that removes the whole total (`left == 0`), (3) one so deep that the share
+    ///         index rounds down to zero (`floor(lossIndex * left / total) == 0`, regardless of open
+    ///         interest), or (4) one that leaves the liability (`totalBalances`) below
     ///         max(baseUnit / 1e4, min(baseUnit, 1e6)) raw units while a market quoted in the token has
     ///         open interest (ClearingHouse.hasOpenInterest), which voids what is left. Every deposit path, depositForMargin
     ///         included, is then refused until the admin reopens deposits (setPause), because the
@@ -382,7 +388,10 @@ contract CollateralVault is ICollateralVault, IBudgetedSender, AdminHandoverRule
     /// @dev Refused after a wipe-out until the admin reopens deposits (wipedOut). Otherwise ignores
     /// the deposit pause, the caps and the enabled flag, so a position can be topped up
     /// while they bind, including while its quote token is being retired (disabled for new deposits);
-    /// ClearingHouse.depositMargin bounds each top-up by the position's shortfall from its initial margin.
+    /// ClearingHouse.depositMargin bounds each top-up by the position's initial margin at the index
+    /// (allowing exact carried-funding-debt cures while the index is readable, with up to 1 raw unit
+    /// sub-RAY rounding slack), or by 100% notional at vAMM.cachedIndexPrice() during an index outage;
+    /// dust deposits that add 0 balance revert (`"CV: dust deposit"`).
     /// @param token ERC20 collateral token.
     /// @param amount Amount to transferFrom.
     /// @param onBehalfOf Account whose internal balance increases.
@@ -535,15 +544,19 @@ contract CollateralVault is ICollateralVault, IBudgetedSender, AdminHandoverRule
     /// @inheritdoc ICollateralVault
     /// @dev The index falls by the ratio (total - removed) / total, rounded down, so every balance
     ///      falls in proportion and the liability (derived from the shares) by at least `removed`.
-    ///      Removing the whole total (a wipe-out) starts a new epoch: every existing share is worth
-    ///      nothing and the index is reset, so later deposits are not cut by the past loss. A loss that
-    ///      finds no balance left (total == 0) removes nothing but is a wipe-out all the same: deposits
-    ///      pause, so a new deposit cannot join a book whose open positions have no collateral, and
-    ///      shares worth less than one unit in all are voided. A cut that would leave the liability
-    ///      below max(baseUnit / 1e4, min(baseUnit, 1e6)) raw units while a market quoted in the token
-    ///      still has open interest is a wipe-out too: the shortfall shows the book is insolvent, and that dust
-    ///      cannot back what is still open. These are the only wipe-outs: an ordinary debit never
-    ///      sets wipedOut or pauses deposits. amount == 0 is a no-op.
+    ///      Removing the whole total (`left == 0`, a wipe-out) starts a new epoch: every existing share
+    ///      is worth nothing and the index is reset, so later deposits are not cut by the past loss. A
+    ///      loss that finds no balance left (`total == 0`) removes nothing but is a wipe-out all the
+    ///      same: deposits pause, so a new deposit cannot join a book whose open positions have no
+    ///      collateral, and any remaining dust shares worth less than one unit in all are voided (if
+    ///      no shares exist at all, `_lossIndex` resets to RAY without advancing `lossEpoch`). A deep
+    ///      cut where `left > 0` yet `floor(lossIndex * left / total) == 0` (the share index rounds
+    ///      down to zero) is a wipe-out too, voiding every balance and removing the whole `total`
+    ///      regardless of open interest. Finally, a cut that would leave the liability below
+    ///      max(baseUnit / 1e4, min(baseUnit, 1e6)) raw units while a market quoted in the token still
+    ///      has open interest is a wipe-out too: the shortfall shows the book is insolvent, and that
+    ///      dust cannot back what is still open. These four cases are the only wipe-outs: an ordinary
+    ///      debit never sets wipedOut or pauses deposits. amount == 0 is a no-op.
     function socializeLoss(address token, uint256 amount) external onlyClearingHouse override returns (uint256 removed) {
         if (amount == 0) return 0;
         uint256 total = _liability(token);
@@ -612,10 +625,15 @@ contract CollateralVault is ICollateralVault, IBudgetedSender, AdminHandoverRule
 
     /// @inheritdoc ICollateralVault
     /// @dev Derived from the shares: (totalShares + stale value) * lossIndex / 1e27, rounded down. It
-    ///      is at least the sum of balanceOf (each balance rounds down on its own) and above it by
-    ///      less than one unit per holder, and only after a socialized loss. A credit raises it
-    ///      by at most the amount credited and a debit lowers it by at least the amount debited, so
-    ///      the vault's tokens keep covering it. It is 0 when no holder has shares.
+    ///      is at least the sum of balanceOf (each balance rounds down on its own). Within a single
+    ///      epoch (after a socialized loss moves `lossIndex < 1e27`), it exceeds the sum of `balanceOf`
+    ///      by less than one unit per holder; across `k` deep-cut epoch rollovers, unsynced stale
+    ///      holders' `_sharesOf` also round down once per rolled epoch, so the excess can reach up to
+    ///      `< 1` unit per unsynced holder per rolled epoch (plus `< 1` unit from current-epoch index
+    ///      rounding), and sub-unit dust shares can keep `totalBalances > 0` even when every holder's
+    ///      `balanceOf` is 0 until synced or cleared via `burnDust`. A credit raises it by at most the
+    ///      amount credited and a debit lowers it by at least the amount debited, so the vault's
+    ///      tokens keep covering it. It is 0 when no holder has live shares.
     function totalBalances(address token) external view override returns (uint256) {
         return _liability(token);
     }

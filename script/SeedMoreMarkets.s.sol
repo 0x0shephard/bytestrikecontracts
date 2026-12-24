@@ -25,11 +25,12 @@ import {ChainGuard} from "./ChainGuard.sol";
 /// @dev Sequence (minimises race window):
 ///        1. For each market, deployer reveals its price, then (if unlisted) lists it
 ///           (`addMarket`), pauses it (`pauseMarket`), and sets its risk params (`setRiskParams`).
-///        2. seed_long does one big USDC.approve + ClearingHouse.deposit.
-///        3. seed_short same.
-///        4. For each market: deployer.unpause -> seed_long opens long + addMargin -> seed_short opens short + addMargin.
+///        2. Each needed seed wallet in Pair 1 (`seed_long_1`/`seed_short_1`, 9 markets) and Pair 2
+///           (`seed_long_2`/`seed_short_2`, 10 markets, partitioned via `SafeOiCaps.useSecondSeedPair`)
+///           tops up USDC.approve + ClearingHouse.deposit up to `DEPOSIT_USDC`.
+///        3. For each market: deployer.unpause -> assigned seed long opens long + addMargin -> assigned seed short opens short + addMargin.
 ///
-/// @dev Sign as the deployer via `--account <keystore-name>`. Required env: SEED_LONG_PK, SEED_SHORT_PK, NONCE_BASE
+/// @dev Sign as the deployer via `--account <keystore-name>`. Required env: SEED_LONG_PK, SEED_SHORT_PK, SEED_LONG_PK_2, SEED_SHORT_PK_2, NONCE_BASE
 /// @dev NOTE (R4-S-8): The hardcoded Sepolia constants below point at an older Sepolia deployment whose
 ///      CuOracle predates 3-arg `commitPrice`. Before running against a fresh Sepolia stack, redeploy
 ///      with current `DeploySepoliaH100` and update these constants from the refreshed `deployments/sepolia.json`.
@@ -47,7 +48,7 @@ contract SeedMoreMarkets is Script {
 
     uint128 constant SEED_SIZE       = 100e18;          // 100 base units per side per market
     uint256 constant SEED_MARGIN_X18 = 300e18;          // $300 margin per market per side
-    uint256 constant DEPOSIT_USDC    = 7_000 * 1e6;     // 7,000 USDC per seed wallet (~$5,700 addMargin + ~$931 open IMR + ~$17 fees across 19 markets on the long seed wallet, which opens first; ~$352 nominal buffer, ~$282 after 1% USDC haircut; higher buffer on the short wallet)
+    uint256 constant DEPOSIT_USDC    = 7_000 * 1e6;     // 7,000 USDC per seed wallet (under the two-pair split, each wallet seeds 9 or 10 of the 19 markets — ~$2,700-$3,000 addMargin + open IMR + fees, leaving ample buffer — while also covering legacy single-pair reruns across all 19 markets)
 
     // Slippage limits: SeedLimits, SEED_SLIPPAGE_BPS from the fill expected at the reserves when each
     // seed trade is sent, so a trade sequenced ahead of it makes it revert instead of filling at a loss.

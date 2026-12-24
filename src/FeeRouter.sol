@@ -45,8 +45,8 @@ contract FeeRouter is IFeeRouter, IBudgetedSender, HandoverOwnable {
 	uint16 public liqToFundBps;             // out of 10000
 	uint16 private _tradeFundRemainder;     // sub-unit numerator carry (< BPS_DENOMINATOR), packed
 	uint16 private _liqFundRemainder;       // sub-unit numerator carry (< BPS_DENOMINATOR), packed
-	uint256 public tradeFundOwed;           // deferred fund share (budget-exhausted or uneconomic catch-up; top-ups do not resolve uneconomic deferrals until settleOwed or a larger receipt)
-	uint256 public liqFundOwed;             // deferred fund share (budget-exhausted or uneconomic catch-up; top-ups do not resolve uneconomic deferrals until settleOwed or a larger receipt)
+	uint256 public tradeFundOwed;           // deferred fund share (budget-exhausted or uneconomic catch-up; raw top-ups alone do not resolve uneconomic deferrals until settleOwed, a larger receipt, or later small receipts accumulating above the economic threshold)
+	uint256 public liqFundOwed;             // deferred fund share (budget-exhausted or uneconomic catch-up; raw top-ups alone do not resolve uneconomic deferrals until settleOwed, a larger receipt, or later small receipts accumulating above the economic threshold)
 	uint256 public tradePool;               // gross deferred trade-fee balance (owed + deferred treasury)
 	uint256 public liqPool;                 // gross deferred liq-penalty balance (owed + deferred treasury)
 

@@ -178,7 +178,7 @@ contract DeployConfig is Script {
         return CollateralParams({
             baseUnit: 1e6,           // 6 decimals
             haircutBps: 100,         // 1% haircut
-            liqIncentiveBps: 500,    // 5% liquidation incentive
+            liqIncentiveBps: 500,    // 5% (stored & range-checked only; unused/never paid by liquidation paths)
             cap: 10_000_000e6,       // 10M USDC cap
             accountCap: 1_000_000e6, // 1M USDC per account
             enabled: true,
@@ -192,7 +192,7 @@ contract DeployConfig is Script {
         return CollateralParams({
             baseUnit: 1e18,          // 18 decimals
             haircutBps: 500,         // 5% haircut (more risky than stablecoin)
-            liqIncentiveBps: 1000,   // 10% liquidation incentive
+            liqIncentiveBps: 1000,   // 10% (stored & range-checked only; unused/never paid by liquidation paths)
             cap: 5_000e18,           // 5000 ETH cap
             accountCap: 500e18,      // 500 ETH per account
             enabled: true,
@@ -206,7 +206,7 @@ contract DeployConfig is Script {
         return CollateralParams({
             baseUnit: 1e8,           // 8 decimals
             haircutBps: 500,         // 5% haircut
-            liqIncentiveBps: 1000,   // 10% liquidation incentive
+            liqIncentiveBps: 1000,   // 10% (stored & range-checked only; unused/never paid by liquidation paths)
             cap: 100e8,              // 100 BTC cap
             accountCap: 10e8,        // 10 BTC per account
             enabled: true,

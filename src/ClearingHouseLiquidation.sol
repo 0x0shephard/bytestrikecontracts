@@ -177,8 +177,12 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
 
         // A partial liquidation must not leave the remainder with a worse margin ratio than the
         // position had before (effective margin per unit of size; the index is unchanged), with
-        // 1 wei of slack for the rounding of the released slice margin and of unrealized PnL. A fill
-        // capped by the fill bound is exempt, so the rest can be liquidated once the mark allows.
+        // 1 wei of slack for the rounding of the released slice margin and of unrealized PnL, and
+        // must not leave an underwater remainder (`effectiveMarginAfter <= 0`) when the account has
+        // zero vault balance. The ratio comparison uses checked `int256` cross-multiplication (safe
+        // for realistic sizes and margins; would revert on overflow only for extreme `int256`
+        // magnitudes). A fill capped by the fill bound is exempt, so the rest can be liquidated once
+        // the mark allows.
         if (position.size != 0 && !capped) {
             uint256 absSizeAfter = uint256(position.size > 0 ? position.size : -position.size);
             (, int256 marginAfter) = _settledMargin(account, marketId);
@@ -367,7 +371,7 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
         keeperUnits = units - routeUnits;
         // L-2: during an active quote-token wipe-out, waive new owed protocol penalty shares on partial
         // liquidations so recovered healthy multi-market traders are never trapped by unpayable owed shares
-        // while deposits are paused (and keep line 172 subtraction underflow-safe).
+        // while deposits are paused (and keep the subsequent `_collectQuote` owed-units subtraction underflow-safe).
         if (position.size != 0 && _wipedOut(quoteToken)) routeUnits = 0;
         // On a full close (position.size == 0), release 0 margin here (_collectQuote draws room-bounded
         // sibling surplus). On a partial liquidation, release only for room-bounded payable units and
@@ -678,7 +682,9 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
     ///      debt left) collects nothing. Only a closing position's share draws surplus margin (from
     ///      the open siblings, _collectQuote); a liquidation's penalty charge and keeper payment
     ///      also draw it (_chargeLiquidationPenalty, liquidate).
-    ///      A position that closes ends its episode with the close and never keeps a share:
+    ///      A position that closes to zero (`size == 0`) ends its episode with the close and never
+    ///      keeps a share (a flip leaves `size != 0`, so any uncollected owed share survives onto the
+    ///      flipped position on `marketId`):
     ///      - a voluntary close of the whole position (`kind` 3, ClearingHouseLogic._applyTrade, run
     ///        after the trade has realized its PnL, released its margin and left the active markets)
     ///        while the account still holds another open position on the quote token must collect the
