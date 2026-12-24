@@ -220,6 +220,15 @@ contract R4FlatSurchargeERC20 is MockERC20 {
 /// @dev Arbitrary non-funding contract lacking `viewsModule()` and `fundingModuleV4()` (R4-L-21).
 contract R4DummyModule {}
 
+/// @dev Local mock publisher exposing `maxPriceMoveBps()` within the 5%/2% L-4 step bound (194 bps).
+contract R4BoundedStepOracle is MockOracle {
+    uint256 public maxPriceMoveBps;
+
+    constructor(uint256 initialPrice, uint8 decimals_, uint256 stepBps) MockOracle(initialPrice, decimals_) {
+        maxPriceMoveBps = stepBps;
+    }
+}
+
 /// @dev Harness exposing PostDeploymentSetup._setupMarket for R4-S-6 verification.
 contract R4PostDeploymentHarness is PostDeploymentSetup {
     function setupMarketPublic(
@@ -1307,7 +1316,7 @@ contract R4_FixesTest is BaseTest {
         R4PostDeploymentHarness harness = new R4PostDeploymentHarness();
         MarketRegistry mr2 = new MarketRegistry();
         CollateralVault cv2 = new CollateralVault();
-        MockOracle mo2 = new MockOracle(3_000e18, 18);
+        R4BoundedStepOracle mo2 = new R4BoundedStepOracle(3_000e18, 18, 190);
         mo2.setSymbolPrice("USDC", 1e18);
         mo2.setMarketRegistry(address(mr2));
         cv2.setOracle(address(mo2));
@@ -1360,8 +1369,8 @@ contract R4_FixesTest is BaseTest {
         assertEq(pen, 200);
         assertEq(minSz, 1e15);
         (uint128 maxGross, uint128 maxNet) = ch2.openInterestCaps(ethId);
-        assertEq(maxNet, 38475504067871409241, "H-1/M-1: exact sqrt safe net OI cap set");
-        assertEq(maxGross, 153902016271485636964, "H-1/M-1: safe gross OI cap set (4x net)");
+        assertEq(maxNet, 12583097512852709560, "H-1/M-1: exact cross-book safe net OI cap set");
+        assertEq(maxGross, 25166195025705419120, "H-1/M-1: safe gross OI cap set (2x net)");
     }
 
     // =========================================================================

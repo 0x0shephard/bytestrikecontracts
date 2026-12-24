@@ -43,7 +43,7 @@ contract Issue1CappedCustodyInvariantTest is Issue1InvariantBase {
             (uint128 maxGross, uint128 maxNet) =
                 SafeOiCaps.configureSafeOiCaps(sys.ch, sys.ids[m], IVAMM(address(sys.vamms[m])), 1000, 200);
             assertGt(maxNet, 0, "CAPPED: maxNetOI must be nonzero");
-            assertEq(maxGross, maxNet * 4, "CAPPED: maxGrossOI must be 4x maxNetOI");
+            assertEq(maxGross, maxNet * 2, "CAPPED: maxGrossOI must be 2x maxNetOI");
         }
         vm.stopPrank();
     }
@@ -135,7 +135,7 @@ contract Issue1CappedCustodyInvariantTest is Issue1InvariantBase {
     /// @dev Helper for the deterministic failing-control test: executes a 37% fractional hand-over on m0
     ///      (using the system's real holders traders[4] & traders[5]) after moving m0's index up to match
     ///      the peak mark for `capSize`, then evaluates `_withdrawableCustodySnapshot(0)`.
-    function _runFractionalHandoverOnM0(uint128 capSize)
+    function _runFractionalHandoverOnM0(uint128 capSize, uint128 grossMult)
         internal
         returns (uint256 T, uint256 totalClaims, uint256 erosionSlack)
     {
@@ -157,7 +157,7 @@ contract Issue1CappedCustodyInvariantTest is Issue1InvariantBase {
         vm.stopPrank();
 
         vm.prank(sys.admin);
-        sys.ch.setOpenInterestCaps(mId, capSize * 4, capSize);
+        sys.ch.setOpenInterestCaps(mId, capSize * grossMult, capSize);
 
         // Move index up to match the post-open peak mark (m0 reserves: X0 = 2000e18, Y0 = 4_000_000e18).
         (uint256 x0, uint256 y0) = v.getReserves();
@@ -207,22 +207,22 @@ contract Issue1CappedCustodyInvariantTest is Issue1InvariantBase {
         (uint256 x0,) = sys.vamms[0].getReserves();
         uint128 linearCap = uint128((x0 * (1000 - 200)) / (10_000 + 200));
         uint128 sqrtCap = SafeOiCaps.safeMaxNetOI(IVAMM(address(sys.vamms[0])), 1000, 200);
-        assertEq(sqrtCap, 76_951008135742818483, "M1-CTRL: exact sqrt cap on m0 (X0=2000e18)");
+        assertEq(sqrtCap, 25_166195025705419122, "M1-CTRL: exact cross-book net cap on m0 (X0=2000e18)");
 
         // 1. Superseded linear cap (~156.86 base on X0=2000e18) -> FAILS withdrawable custody invariant!
-        (uint256 tLin, uint256 cLin, uint256 sLin) = _runFractionalHandoverOnM0(linearCap);
+        (uint256 tLin, uint256 cLin, uint256 sLin) = _runFractionalHandoverOnM0(linearCap, 4);
         assertEq(sLin, 0, "M1-CTRL linear: zero erosion slack expected");
         assertGt(cLin, tLin + handler.dustTolUnits(0), "M1-CTRL linear: MUST break withdrawable custody invariant");
 
-        // 2. 6x cap (~461.71 base on X0=2000e18) -> FAILS massively!
+        // 2. 6x cap (~151.00 base on X0=2000e18) -> FAILS massively!
         vm.revertToState(snap);
-        (uint256 t6x, uint256 c6x, uint256 s6x) = _runFractionalHandoverOnM0(sqrtCap * 6);
+        (uint256 t6x, uint256 c6x, uint256 s6x) = _runFractionalHandoverOnM0(sqrtCap * 6, 4);
         assertEq(s6x, 0, "M1-CTRL 6x: zero erosion slack expected");
         assertGt(c6x, t6x + handler.dustTolUnits(0), "M1-CTRL 6x: MUST break withdrawable custody invariant");
 
-        // 3. Round 8 exact sqrt cap (~76.95 base on X0=2000e18) -> PASSES with zero erosion slack!
+        // 3. Round 9 exact cross-book cap (~25.17 base, 2x gross on X0=2000e18) -> PASSES with zero erosion slack!
         vm.revertToState(snap);
-        (uint256 tSqrt, uint256 cSqrt, uint256 sSqrt) = _runFractionalHandoverOnM0(sqrtCap);
+        (uint256 tSqrt, uint256 cSqrt, uint256 sSqrt) = _runFractionalHandoverOnM0(sqrtCap, 2);
         assertEq(sSqrt, 0, "M1-CTRL sqrt: zero erosion slack expected");
         assertGe(tSqrt + handler.dustTolUnits(0), cSqrt, "M1-CTRL sqrt: MUST preserve withdrawable custody");
 

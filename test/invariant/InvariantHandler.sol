@@ -402,13 +402,25 @@ contract InvariantHandler is Test {
         uint256 size = _sizeFor(a, m, levSeed, resSeed);
         if (size == 0) return;
         if (capped) {
-            (, uint128 maxNet) = ch.openInterestCaps(ids[m]);
+            (uint128 maxGross, uint128 maxNet) = ch.openInterestCaps(ids[m]);
             if (maxNet != 0) {
                 uint256 lOI = ch.totalLongOI(ids[m]);
                 uint256 sOI = ch.totalShortOI(ids[m]);
-                uint256 room = isLong
+                int256 curPos = ch.getPosition(a, ids[m]).size;
+                uint256 opp = isLong
+                    ? (curPos < 0 ? uint256(-curPos) : 0)
+                    : (curPos > 0 ? uint256(curPos) : 0);
+                uint256 netRoom = isLong
                     ? (sOI + uint256(maxNet) > lOI ? sOI + uint256(maxNet) - lOI : 0)
                     : (lOI + uint256(maxNet) > sOI ? lOI + uint256(maxNet) - sOI : 0);
+                uint256 room = netRoom;
+                if (maxGross != 0) {
+                    uint256 maxSide = (uint256(maxGross) + uint256(maxNet)) / 2;
+                    uint256 sideRoom = opp
+                        + (isLong ? (maxSide > lOI ? maxSide - lOI : 0) : (maxSide > sOI ? maxSide - sOI : 0));
+                    if (sideRoom < room) room = sideRoom;
+                }
+                if (room < opp) room = opp;
                 if (room > 0 && size > room) size = room;
             }
         }
@@ -1102,7 +1114,7 @@ contract InvariantHandler is Test {
             bool pureReduction = (sizeBefore > 0 && sizeAfter >= 0 && sizeAfter <= sizeBefore)
                 || (sizeBefore < 0 && sizeAfter <= 0 && sizeAfter >= sizeBefore);
             if (!pureReduction) {
-                (, uint128 maxNet) = ch.openInterestCaps(ids[m]);
+                (uint128 maxGross, uint128 maxNet) = ch.openInterestCaps(ids[m]);
                 uint256 longAfter = ch.totalLongOI(ids[m]);
                 uint256 shortAfter = ch.totalShortOI(ids[m]);
                 uint256 netBefore = longBefore > shortBefore ? longBefore - shortBefore : shortBefore - longBefore;
@@ -1110,6 +1122,13 @@ contract InvariantHandler is Test {
                 bool sideChanged = (longAfter > shortAfter) != (longBefore > shortBefore);
                 if (maxNet != 0 && netAfter > maxNet && (netAfter > netBefore || sideChanged)) {
                     _fail("H1-CAP: non-reduction open exceeded maxNetOI");
+                }
+                uint256 sideAfter = longAfter > shortAfter ? longAfter : shortAfter;
+                if (
+                    maxGross != 0 && maxNet != 0 && 2 * sideAfter > uint256(maxGross) + uint256(maxNet)
+                        && sideAfter > longBefore && sideAfter > shortBefore
+                ) {
+                    _fail("H1-CAP: non-reduction open exceeded per-side OI cap");
                 }
             }
         }
@@ -1337,19 +1356,26 @@ contract InvariantHandler is Test {
         uint256 diff = xT > x ? xT - x : x - xT;
         if (diff * 1e7 < x) return true;
         if (capped) {
-            (, uint128 maxNet) = ch.openInterestCaps(ids[m]);
+            (uint128 maxGross, uint128 maxNet) = ch.openInterestCaps(ids[m]);
             if (maxNet != 0) {
                 uint256 lOI = ch.totalLongOI(ids[m]);
                 uint256 sOI = ch.totalShortOI(ids[m]);
-                if (isBuy) {
-                    uint256 maxLong = sOI + uint256(maxNet);
-                    if (lOI >= maxLong) return true;
-                    if (lOI + diff > maxLong) diff = maxLong - lOI;
-                } else {
-                    uint256 maxShort = lOI + uint256(maxNet);
-                    if (sOI >= maxShort) return true;
-                    if (sOI + diff > maxShort) diff = maxShort - sOI;
+                int256 arbPos = ch.getPosition(arb, ids[m]).size;
+                uint256 opp = isBuy
+                    ? (arbPos < 0 ? uint256(-arbPos) : 0)
+                    : (arbPos > 0 ? uint256(arbPos) : 0);
+                uint256 netRoom = isBuy
+                    ? (sOI + uint256(maxNet) > lOI ? sOI + uint256(maxNet) - lOI : 0)
+                    : (lOI + uint256(maxNet) > sOI ? lOI + uint256(maxNet) - sOI : 0);
+                uint256 room = netRoom;
+                if (maxGross != 0) {
+                    uint256 maxSide = (uint256(maxGross) + uint256(maxNet)) / 2;
+                    uint256 sideRoom = opp
+                        + (isBuy ? (maxSide > lOI ? maxSide - lOI : 0) : (maxSide > sOI ? maxSide - sOI : 0));
+                    if (sideRoom < room) room = sideRoom;
                 }
+                if (room < opp) room = opp;
+                if (diff > room) diff = room;
                 if (diff == 0) return true;
             }
         }

@@ -197,8 +197,8 @@ contract R7_H1_SafeOiCapsTest is BaseTest {
         (uint128 maxGross, uint128 maxNet) =
             SafeOiCaps.configureSafeOiCaps(clearingHouse, ETH_PERP, IVAMM(address(vamm)), 500, 150);
         vm.stopPrank();
-        assertEq(maxNet, 17095255431215574782, "exact BaseTest sqrt net cap");
-        assertEq(maxGross, 68381021724862299128, "exact BaseTest gross cap (4x net)");
+        assertEq(maxNet, 5650123326331108415, "exact BaseTest cross-book net cap");
+        assertEq(maxGross, 11300246652662216830, "exact BaseTest gross cap (2x net)");
 
         // Identical initial vault funding to uncapped control (no extra probe deposit buffer!)
         int256 net = _migrateSize(1_600e18, maxNet);
@@ -223,16 +223,16 @@ contract R7_H1_SafeOiCapsTest is BaseTest {
 
         // reconcileSafeOiCaps preserves stricter gross-only caps (gross < safeGross, net == 0)
         vm.startPrank(admin);
-        clearingHouse.setOpenInterestCaps(ETH_PERP, 10e18, 0);
+        clearingHouse.setOpenInterestCaps(ETH_PERP, 3e18, 0);
         assertTrue(SafeOiCaps.reconcileSafeOiCaps(clearingHouse, ETH_PERP, IVAMM(address(vamm)), 500, 150));
         (uint128 g1, uint128 n1) = clearingHouse.openInterestCaps(ETH_PERP);
-        assertEq(g1, 10e18, "stricter grossCap < safeNet must not be loosened");
-        assertEq(n1, 10e18, "netCap clamped to stricter grossCap");
+        assertEq(g1, 3e18, "stricter grossCap < safeNet must not be loosened");
+        assertEq(n1, 3e18, "netCap clamped to stricter grossCap");
 
-        clearingHouse.setOpenInterestCaps(ETH_PERP, 40e18, 0);
+        clearingHouse.setOpenInterestCaps(ETH_PERP, 8e18, 0);
         assertTrue(SafeOiCaps.reconcileSafeOiCaps(clearingHouse, ETH_PERP, IVAMM(address(vamm)), 500, 150));
         (uint128 g2, uint128 n2) = clearingHouse.openInterestCaps(ETH_PERP);
-        assertEq(g2, 40e18, "stricter grossCap < safeGross must not be loosened");
+        assertEq(g2, 8e18, "stricter grossCap < safeGross must not be loosened");
         assertEq(n2, maxNet, "netCap tightened to safeNet");
         assertFalse(SafeOiCaps.reconcileSafeOiCaps(clearingHouse, ETH_PERP, IVAMM(address(vamm)), 500, 150), "already safe -> noop");
         vm.stopPrank();
@@ -243,7 +243,7 @@ contract R7_H1_SafeOiCapsTest is BaseTest {
         (uint128 maxGross, uint128 maxNet) =
             SafeOiCaps.configureSafeOiCaps(clearingHouse, ETH_PERP, IVAMM(address(vamm)), 500, 150);
         vm.stopPrank();
-        assertEq(maxGross, maxNet * 4);
+        assertEq(maxGross, maxNet * 2);
 
         // Index moves up +20%; trader opens maxNet long, pushing mark up
         fundAndDeposit(alice, 50_000e18);
@@ -278,8 +278,8 @@ contract R7_H1_SafeOiCapsTest is BaseTest {
         );
         R7ScriptHelperHarness helper = new R7ScriptHelperHarness();
         uint128 maxNet = helper.safeMaxNetOI(IVAMM(address(h100Vamm)), 1_000, 200);
-        assertEq(maxNet, 384755040678714092415, "exact H100 sqrt safeMaxNetOI");
-        assertEq(maxNet * 4, 1539020162714856369660, "exact H100 maxGrossOI");
+        assertEq(maxNet, 125830975128527095610, "exact H100 cross-book safeMaxNetOI");
+        assertEq(maxNet * 2, 251661950257054191220, "exact H100 maxGrossOI");
     }
 }
 
@@ -947,8 +947,8 @@ contract R7_I7_SeedAndUnpauseH100Test is BaseTest {
         assertFalse(clearingHouse.allowlistEnforced(), "public trading must be open");
         assertFalse(marketRegistry.isPaused(H100_PERP), "market must be unpaused");
         (uint128 gCap, uint128 nCap) = clearingHouse.openInterestCaps(H100_PERP);
-        assertEq(nCap, 384755040678714092415, "exact H100 sqrt net cap");
-        assertEq(gCap, 1539020162714856369660, "exact H100 gross cap");
+        assertEq(nCap, 125830975128527095610, "exact H100 cross-book net cap");
+        assertEq(gCap, 251661950257054191220, "exact H100 gross cap");
         assertGt(vammH100.minReserveBase(), 0);
         assertGt(vammH100.minReserveQuote(), 0);
 
@@ -966,10 +966,10 @@ contract R7_I7_SeedAndUnpauseH100Test is BaseTest {
         assertEq(vault.balanceOf(seedLong, address(usdc6)), longVaultBefore, "seedLong vault balance unchanged on rerun");
         assertEq(vault.balanceOf(seedShort, address(usdc6)), shortVaultBefore, "seedShort vault balance unchanged on rerun");
 
-        // 3. Paused-market + stale-JSON oracle + stricter gross-only cap (300e18, 0) rerun
+        // 3. Paused-market + stale-JSON oracle + stricter gross-only cap (200e18, 0) rerun
         vm.startPrank(DEFAULT_SENDER);
         marketRegistry.pauseMarket(H100_PERP, true);
-        clearingHouse.setOpenInterestCaps(H100_PERP, 300e18, 0);
+        clearingHouse.setOpenInterestCaps(H100_PERP, 200e18, 0);
         vm.stopPrank();
         SeedAndUnpauseH100.RunCtx memory staleCtx = _baseCtx();
         staleCtx.cuOracle = makeAddr("staleJsonCuOracle");
@@ -977,11 +977,18 @@ contract R7_I7_SeedAndUnpauseH100Test is BaseTest {
         script.execute(staleCtx, DEFAULT_SENDER, LONG_PK, SHORT_PK, nonce);
         assertFalse(marketRegistry.isPaused(H100_PERP), "paused rerun must unpause");
         (uint128 gPreserved, uint128 nPreserved) = clearingHouse.openInterestCaps(H100_PERP);
-        assertEq(gPreserved, 300e18, "stricter gross cap preserved");
-        assertEq(nPreserved, 300e18, "net cap clamped to stricter gross cap");
+        assertEq(gPreserved, 200e18, "stricter gross cap preserved");
+        assertEq(nPreserved, 125830975128527095610, "net cap set to safeNet under stricter gross cap");
 
-        // 4. Interrupted run recovery: seedLong opened WITHOUT addMargin, seedShort not yet opened
+        // 4. Interrupted run recovery: close existing seeds and restore clean zero-OI state first,
+        //    then simulate long2 opened WITHOUT addMargin and short2 not yet opened.
         uint256 snap = vm.snapshotState();
+        vm.prank(seedLong);
+        clearingHouse.closePosition(H100_PERP, 100e18, 0, vm.getBlockTimestamp());
+        vm.prank(seedShort);
+        clearingHouse.closePosition(H100_PERP, 100e18, type(uint256).max, vm.getBlockTimestamp());
+        vm.prank(DEFAULT_SENDER);
+        clearingHouse.setOpenInterestCaps(H100_PERP, 0, 0);
         uint256 long2Pk = 0xA11CE2;
         uint256 short2Pk = 0xB0B2;
         address long2 = vm.addr(long2Pk);

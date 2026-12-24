@@ -29,6 +29,10 @@ import {ERC1967Proxy} from "@openzeppelin/contracts/proxy/ERC1967/ERC1967Proxy.s
 // ============================================================================
 
 contract R8SafeOiCapsHarness {
+    function safeMaxOneSideOI(IVAMM vamm, uint256 imrBps, uint256 liqPenaltyBps) external view returns (uint128) {
+        return SafeOiCaps.safeMaxOneSideOI(vamm, imrBps, liqPenaltyBps);
+    }
+
     function safeMaxNetOI(IVAMM vamm, uint256 imrBps, uint256 liqPenaltyBps) external view returns (uint128) {
         return SafeOiCaps.safeMaxNetOI(vamm, imrBps, liqPenaltyBps);
     }
@@ -176,12 +180,12 @@ contract R8_M1_SqrtCapFractionalHandoverTest is Issue1LedgerBase {
     ///      at the exact cap-peak index price, then withdraws all free balance of A and B.
     ///      Returns `(attackerNetProfit, custodyGap)` where `custodyGap > 0` means honest depositor
     ///      custody was breached (`vaultBalance < honestDeposit`).
-    function _execFractionalHandover(uint128 capSize, uint256 shareBps, bool isLong)
+    function _execFractionalHandover(uint128 capSize, uint128 grossMult, uint256 shareBps, bool isLong)
         internal
         returns (int256 attackerNetProfit, int256 custodyGap)
     {
         vm.prank(admin);
-        clearingHouse.setOpenInterestCaps(ETH_PERP, capSize * 4, capSize);
+        clearingHouse.setOpenInterestCaps(ETH_PERP, capSize * grossMult, capSize);
 
         (uint256 x0, uint256 y0) = vamm.getReserves();
         uint256 xPeak = isLong ? x0 - uint256(capSize) : x0 + uint256(capSize);
@@ -250,21 +254,21 @@ contract R8_M1_SqrtCapFractionalHandoverTest is Issue1LedgerBase {
         uint256 snap = vm.snapshotState();
 
         // 1. Superseded linear cap (78.43 base) with 37% hand-over (long): extracts profit & breaches custody
-        (int256 netLin, int256 gapLin) = _execFractionalHandover(78_431372549019607843, 3_700, true);
+        (int256 netLin, int256 gapLin) = _execFractionalHandover(78_431372549019607843, 4, 3_700, true);
         assertGt(netLin, 0, "M-1 control (linear): attacker MUST profit");
         assertGt(gapLin, 0, "M-1 control (linear): honest custody MUST be breached");
 
-        // 2. 6x cap (derived directly from sqrtCap * 6) with 37% hand-over (long): breaches custody massively
+        // 2. 6x cap (derived directly from safeNet * 6) with 37% hand-over (long): breaches custody
         vm.revertToState(snap);
         uint128 sqrtCap = SafeOiCaps.safeMaxNetOI(IVAMM(address(vamm)), 1_000, 200);
-        assertEq(sqrtCap, 38_475504067871409241, "exact sqrt cap at 10%/2%");
-        (int256 net6x, int256 gap6x) = _execFractionalHandover(sqrtCap * 6, 3_700, true);
+        assertEq(sqrtCap, 12_583097512852709560, "exact cross-book net cap at 10%/2%");
+        (int256 net6x, int256 gap6x) = _execFractionalHandover(sqrtCap * 6, 4, 3_700, true);
         assertGt(net6x, 0, "M-1 control (6x): attacker MUST profit");
         assertGt(gap6x, 0, "M-1 control (6x): honest custody MUST be breached");
 
-        // 3. Round 8 exact sqrt cap (38.4755 base) on both long & short: net <= 0 AND custodyGap <= 0
+        // 3. Round 9 exact cross-book cap (12.5831 base, 2x gross) on both long & short: net <= 0 AND custodyGap <= 0
         vm.revertToState(snap);
-        (int256 netLong, int256 gapLong) = _execFractionalHandover(sqrtCap, 3_700, true);
+        (int256 netLong, int256 gapLong) = _execFractionalHandover(sqrtCap, 2, 3_700, true);
         assertLe(netLong, 0, "M-1 fixed (long): attacker cannot profit");
         assertLe(gapLong, 0, "M-1 fixed (long): honest depositor fully backed");
         vm.prank(honest);
@@ -272,7 +276,7 @@ contract R8_M1_SqrtCapFractionalHandoverTest is Issue1LedgerBase {
         assertEq(usdc.balanceOf(honest), 100_000e18);
 
         vm.revertToState(snap);
-        (int256 netShort, int256 gapShort) = _execFractionalHandover(sqrtCap, 3_700, false);
+        (int256 netShort, int256 gapShort) = _execFractionalHandover(sqrtCap, 2, 3_700, false);
         assertLe(netShort, 0, "M-1 fixed (short): attacker cannot profit");
         assertLe(gapShort, 0, "M-1 fixed (short): honest depositor fully backed");
         vm.prank(honest);
@@ -283,7 +287,7 @@ contract R8_M1_SqrtCapFractionalHandoverTest is Issue1LedgerBase {
     function testFuzz_R8_M1_SqrtCapNoCustodyGapAcrossAllHandoverShares(uint16 shareRaw, bool isLong) public {
         uint256 shareBps = bound(uint256(shareRaw), 100, 10_000);
         uint128 sqrtCap = SafeOiCaps.safeMaxNetOI(IVAMM(address(vamm)), 1_000, 200);
-        (int256 net, int256 gap) = _execFractionalHandover(sqrtCap, shareBps, isLong);
+        (int256 net, int256 gap) = _execFractionalHandover(sqrtCap, 2, shareBps, isLong);
         assertLe(net, 0, "M-1 fuzz: attacker net must be <= 0");
         assertLe(gap, 0, "M-1 fuzz: vault custody must cover honest depositor");
     }
@@ -294,17 +298,25 @@ contract R8_M1_SqrtCapFractionalHandoverTest is Issue1LedgerBase {
         // Exact max allowed x0 = type(uint128).max / 2 with imrBps = 10_000, liqPenaltyBps = 200
         uint256 maxX0 = uint256(type(uint128).max) / 2;
         R8MockReserveVamm maxVamm = new R8MockReserveVamm(maxX0, maxX0);
+        uint128 m = harness.safeMaxOneSideOI(IVAMM(address(maxVamm)), 10_000, 200);
         uint128 cap = harness.safeMaxNetOI(IVAMM(address(maxVamm)), 10_000, 200);
-        assertGt(cap, 0);
+        assertGt(m, 0);
+        assertEq(cap, uint128((2 * uint256(m)) / 3));
 
-        // Verify exact floor inequality without 269-bit overflow:
-        // q = floor(x0 * x0 * num / den), r = x0 + cap  =>  r^2 <= q < (r + 1)^2
-        uint256 num = 20_000;
-        uint256 den = 10_200;
-        uint256 q = Calculations.mulDiv(maxX0, maxX0 * num, den);
-        uint256 r = maxX0 + uint256(cap);
-        assertLe(r * r, q, "r^2 must be <= floor(x0^2 * num / den)");
-        assertGt((r + 1) * (r + 1), q, "(r+1)^2 must exceed floor(x0^2 * num / den)");
+        // Verify exact cross-book floor inequality without 256-bit overflow:
+        // (X0 + M)^2 * B <= (X0 - M)^2 * A  <=>  ceil(sqrt((X0 + M)^2 * B / A)) <= X0 - M
+        uint256 a = 20_000;
+        uint256 b = 10_200;
+        assertLe(
+            Calculations.sqrtRatio(maxX0 + uint256(m), (maxX0 + uint256(m)) * b, a, true),
+            maxX0 - uint256(m),
+            "M must satisfy (X0 + M)^2 * B <= (X0 - M)^2 * A"
+        );
+        assertGt(
+            Calculations.sqrtRatio(maxX0 + uint256(m) + 1, (maxX0 + uint256(m) + 1) * b, a, true),
+            maxX0 - uint256(m) - 1,
+            "M+1 must violate (X0 + M + 1)^2 * B <= (X0 - M - 1)^2 * A"
+        );
 
         // x0 = maxX0 + 1 reverts cleanly
         R8MockReserveVamm overVamm = new R8MockReserveVamm(maxX0 + 1, maxX0);
