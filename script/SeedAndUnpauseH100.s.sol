@@ -319,13 +319,9 @@ contract SeedAndUnpauseH100 is Script {
             longSize = paired;
             shortSize = paired;
         } else if (lPos.size == 0) {
-            uint128 matchS = uint128(uint256(sPos.size > 0 ? sPos.size : -sPos.size));
-            longSize = SafeOiCaps.singleLegSeedSize(ch, H100_PERP, true, matchS);
-            SafeOiCaps.requireSeedSizeBounds(ch, H100_PERP, longSize);
+            longSize = SafeOiCaps.matchExistingLegSeedSize(ch, H100_PERP, true, sPos.size);
         } else if (sPos.size == 0) {
-            uint128 matchL = uint128(uint256(lPos.size > 0 ? lPos.size : -lPos.size));
-            shortSize = SafeOiCaps.singleLegSeedSize(ch, H100_PERP, false, matchL);
-            SafeOiCaps.requireSeedSizeBounds(ch, H100_PERP, shortSize);
+            shortSize = SafeOiCaps.matchExistingLegSeedSize(ch, H100_PERP, false, lPos.size);
         }
         _seedSide(ctx, seedLongPk, seedLong, true, longSize);
         _seedSide(ctx, seedShortPk, seedShort, false, shortSize);

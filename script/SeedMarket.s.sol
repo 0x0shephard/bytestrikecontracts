@@ -271,16 +271,12 @@ contract SeedMarket is Script {
 
         if (longSizeBefore == 0 && shortSizeBefore == 0) {
             seedSize = SafeOiCaps.pairedSeedSize(ch, marketId, desired);
+            SafeOiCaps.requireSeedSizeBounds(ch, marketId, seedSize);
         } else if (longSizeBefore == 0) {
-            uint128 matchShort = uint128(uint256(shortSizeBefore > 0 ? shortSizeBefore : -shortSizeBefore));
-            seedSize = SafeOiCaps.singleLegSeedSize(ch, marketId, true, matchShort);
-            require(seedSize == matchShort, "SeedMarket: insufficient cap headroom to match existing short leg");
+            seedSize = SafeOiCaps.matchExistingLegSeedSize(ch, marketId, true, shortSizeBefore);
         } else {
-            uint128 matchLong = uint128(uint256(longSizeBefore > 0 ? longSizeBefore : -longSizeBefore));
-            seedSize = SafeOiCaps.singleLegSeedSize(ch, marketId, false, matchLong);
-            require(seedSize == matchLong, "SeedMarket: insufficient cap headroom to match existing long leg");
+            seedSize = SafeOiCaps.matchExistingLegSeedSize(ch, marketId, false, longSizeBefore);
         }
-        SafeOiCaps.requireSeedSizeBounds(ch, marketId, seedSize);
     }
 
     function _reconcileSeedLeg(

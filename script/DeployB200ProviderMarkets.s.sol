@@ -308,13 +308,9 @@ contract SeedB200ProviderMarkets is B200ProviderBase {
             longSize = paired;
             shortSize = paired;
         } else if (lPos.size == 0) {
-            uint128 matchS = uint128(uint256(sPos.size > 0 ? sPos.size : -sPos.size));
-            longSize = SafeOiCaps.singleLegSeedSize(ch, marketId, true, matchS);
-            SafeOiCaps.requireSeedSizeBounds(ch, marketId, longSize);
+            longSize = SafeOiCaps.matchExistingLegSeedSize(ch, marketId, true, sPos.size);
         } else if (sPos.size == 0) {
-            uint128 matchL = uint128(uint256(lPos.size > 0 ? lPos.size : -lPos.size));
-            shortSize = SafeOiCaps.singleLegSeedSize(ch, marketId, false, matchL);
-            SafeOiCaps.requireSeedSizeBounds(ch, marketId, shortSize);
+            shortSize = SafeOiCaps.matchExistingLegSeedSize(ch, marketId, false, lPos.size);
         }
 
         _seedSide(ch, marketId, market, spec.priceX18, liveImr, seedLongPk, seedLong, true, longSize);

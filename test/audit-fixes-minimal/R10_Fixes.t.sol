@@ -1088,8 +1088,10 @@ contract R10_I5_I7_SeedAndSetupFixesTest is Issue1LedgerBase {
         );
         assertEq(sz3, 2e18, "requestedSize lifted to minPositionSize");
         assertGt(extra3, 0, "extraMarginWad positive on high-IMR market");
-        assertGe(clearingHouse.getPosition(vm.addr(LONG_PK), ETH_PERP).margin, extra3, "high-IMR long margin covers extra");
-        assertGe(clearingHouse.getPosition(vm.addr(SHORT_PK), ETH_PERP).margin, extra3, "high-IMR short margin covers extra");
+        // 25% IMR at >= 1900 index on 2e18 is >= 950e18; extra3 (~800e18) must be added ON TOP of IMR!
+        uint256 minImrFloor = (2e18 * 1_900e18 / 1e18) * 2_500 / 10_000;
+        assertGe(clearingHouse.getPosition(vm.addr(LONG_PK), ETH_PERP).margin, minImrFloor + extra3, "high-IMR long margin includes IMR + extra");
+        assertGe(clearingHouse.getPosition(vm.addr(SHORT_PK), ETH_PERP).margin, minImrFloor + extra3, "high-IMR short margin includes IMR + extra");
         // 4. Deployment-like 6-decimal USDC + 1% haircut (haircutBps = 100) at par ($1.00), above par ($1.0005),
         //    and below par ($0.99), plus interrupted rerun reconciliation (after deposit & after open)!
         vm.revertToState(snap);
@@ -1300,7 +1302,7 @@ contract R10_I5_I7_SeedAndSetupFixesTest is Issue1LedgerBase {
         vm.prank(admin);
         clearingHouse.setOpenInterestCaps(mkt6, 0.007 ether, 0.007 ether);
         usdc6.mint(address(sm), 100_000e6);
-        vm.expectRevert(bytes("SeedMarket: insufficient cap headroom to match existing long leg"));
+        vm.expectRevert(bytes("SafeOiCaps: insufficient cap headroom to match existing leg"));
         sm.execute(
             SeedMarket.SeedParams({
                 chAddr: address(clearingHouse),

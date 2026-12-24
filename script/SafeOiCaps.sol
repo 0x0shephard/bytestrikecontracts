@@ -431,6 +431,22 @@ library SafeOiCaps {
         return uint128(size);
     }
 
+    /// @notice Computes and enforces an exact matching single-leg seed size against an existing
+    ///         opposite seed leg, reverting rather than opening an unequal leg if live cap headroom
+    ///         is insufficient.
+    function matchExistingLegSeedSize(ClearingHouse ch, bytes32 marketId, bool isLong, int256 existingSize)
+        internal
+        view
+        returns (uint128 size)
+    {
+        uint256 absExisting = existingSize > 0 ? uint256(existingSize) : uint256(-existingSize);
+        require(absExisting > 0 && absExisting <= type(uint128).max, "SafeOiCaps: invalid existing leg size");
+        uint128 matchSize = uint128(absExisting);
+        size = singleLegSeedSize(ch, marketId, isLong, matchSize);
+        require(size == matchSize, "SafeOiCaps: insufficient cap headroom to match existing leg");
+        requireSeedSizeBounds(ch, marketId, size);
+    }
+
     /// @notice Validates that a computed seed size satisfies live `[minPositionSize, maxPositionSize]` bounds.
     function requireSeedSizeBounds(ClearingHouse ch, bytes32 marketId, uint128 size) internal view {
         (,,,, uint256 maxPos, uint256 minPos) = ch.marketRiskParams(marketId);

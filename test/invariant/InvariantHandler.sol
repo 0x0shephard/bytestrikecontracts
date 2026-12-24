@@ -422,6 +422,8 @@ contract InvariantHandler is Test {
                     uint256 maxSide = toward ? (uint256(maxGross) + uint256(maxNet)) / 2 : normalSide;
                     uint256 sideRoom = opp
                         + (isLong ? (maxSide > lOI ? maxSide - lOI : 0) : (maxSide > sOI ? maxSide - sOI : 0));
+                    uint256 grossNormalRoom =
+                        uint256(maxGross) + 2 * opp > lOI + sOI ? uint256(maxGross) + 2 * opp - lOI - sOI : 0;
                     if (toward) {
                         // Also prevent crossing index when trading into the above-normal reserve
                         (uint256 rx, uint256 ry) = vamms[m].getReserves();
@@ -431,11 +433,11 @@ contract InvariantHandler is Test {
                         uint256 toIdx = isLong ? (rx > xT ? rx - xT : 0) : (xT > rx ? xT - rx : 0);
                         uint256 normalRoom = opp
                             + (isLong ? (normalSide > lOI ? normalSide - lOI : 0) : (normalSide > sOI ? normalSide - sOI : 0));
-                        uint256 grossNormalRoom =
-                            uint256(maxGross) + 2 * opp > lOI + sOI ? uint256(maxGross) + 2 * opp - lOI - sOI : 0;
                         if (grossNormalRoom < normalRoom) normalRoom = grossNormalRoom;
                         uint256 capWithIdx = toIdx > normalRoom ? toIdx : normalRoom;
                         if (capWithIdx < sideRoom) sideRoom = capWithIdx;
+                    } else if (grossNormalRoom < sideRoom) {
+                        sideRoom = grossNormalRoom;
                     }
                     if (sideRoom < room) room = sideRoom;
                 }
