@@ -842,23 +842,38 @@ abstract contract ClearingHouseLogicBase {
         uint256 carried = payingSurplusX18 < unpaidX18 ? payingSurplusX18 : unpaidX18;
         position.fundingDebt += unpaidX18;
         position.fundingDebtSurplus += carried;
-        uint256 toSurplus = _bookSurplus(marketId, quoteToken, surplusX18 - carried);
-        if (toSurplus > paid) {
-            // The surplus share the credit covered comes out of the pot, which holds its units.
-            uint256 pot = fundingPot[marketId];
-            uint256 take = toSurplus - paid;
-            if (take > pot) take = pot;
-            toSurplus = paid + take;
-            if (take != 0) {
-                fundingPot[marketId] = pot - take;
-                emit IClearingHouse.FundingPotMoved(marketId, account, -int256(take), 0);
-            }
-        }
+        uint256 toSurplus = _takeSurplus(account, marketId, quoteToken, surplusX18 - carried, paid);
         if (toSurplus != 0) fundingSurplus[marketId] += toSurplus;
         if (paid > toSurplus) {
             fundingPot[marketId] += paid - toSurplus;
             emit IClearingHouse.FundingPotMoved(marketId, account, int256(paid - toSurplus), 0);
         }
+    }
+
+    /// @dev Books the surplus share worth `shareX18` of a debit that moved `paid` token units, in whole
+    ///      units with the carried fraction (_bookSurplus). Returns the units to book out of what was
+    ///      paid (at most `paid`); the rest is the share a funding rounding credit covered, which
+    ///      comes out of the pot that holds the credit's units. Units the pot cannot give now are
+    ///      carried again (fundingSurplusCarryX18) and booked by a later debit, so an empty pot
+    ///      never drops a unit of surplus (finding 81).
+    function _takeSurplus(address account, bytes32 marketId, address quoteToken, uint256 shareX18, uint256 paid)
+        internal
+        returns (uint256 toSurplus)
+    {
+        toSurplus = _bookSurplus(marketId, quoteToken, shareX18);
+        if (toSurplus <= paid) return toSurplus;
+        uint256 pot = fundingPot[marketId];
+        uint256 take = toSurplus - paid;
+        if (take > pot) {
+            fundingSurplusCarryX18[marketId] += Calculations.mulDiv(take - pot, 1e18, _baseUnitOf(quoteToken));
+            take = pot;
+        }
+        if (take != 0) {
+            fundingPot[marketId] = pot - take;
+            fundingSurplus[marketId] += take;
+            emit IClearingHouse.FundingPotMoved(marketId, account, -int256(take), 0);
+        }
+        return paid;
     }
 
     /// @dev Whole token units of the market's surplus share to book for a paid share worth `shareX18`

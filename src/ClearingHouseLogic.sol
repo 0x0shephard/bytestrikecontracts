@@ -536,8 +536,8 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
     /// settles all of it: a voluntary trade pays it from the position's margin plus the free
     /// collateral net of the owed penalty shares, and reverts beyond that; a liquidation pays it
     /// from the account's whole balance in the quote token, and the part the balance cannot pay,
-    /// less the surplus share (dropped), goes through the shortfall waterfall into the market's
-    /// pot (_coverShortfall with toPot). What is paid goes into the pot, the surplus share last.
+    /// less the surplus share (dropped in value before the receivers' part is rounded up to units),
+    /// goes through the shortfall waterfall into the market's pot (_coverShortfall with toPot). What is paid goes into the pot, the surplus share last.
     /// The voluntary cap bounds what the balance keeps (_capUnits), as in _chargeFunding, and never
     /// lets the owed penalty share units leave; only a liquidation's settlement may spend them.
     /// As in _chargeToPot, the position's funding rounding credit is taken off the debt first (the
@@ -565,24 +565,33 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
         uint256 credit = position.fundingRoundCreditX18;
         uint256 used = credit < debt ? credit : debt;
         debt -= used;
+        credit -= used;
         uint256 owed = _pnlToQuoteUnits(debt, quoteToken, true);
+        uint256 paid = owed;
+        uint256 bu = _baseUnitOf(quoteToken);
+        if (isLiquidation) {
+            // A liquidation takes the balance first. What it cannot pay is the surplus share first
+            // (the last part paid, which is dropped, in value), and only the receivers' part left
+            // is rounded up to units for the shortfall waterfall: no unit is covered for a debt
+            // that is all surplus share, and nothing is booked or credited beyond what is paid or
+            // covered (no rounding credit is minted for a debt the balance did not pay in full).
+            (uint256 take,) = _fitDebit(account, quoteToken, owed, ICollateralVault(vault).balanceOf(account, quoteToken));
+            if (take < owed) {
+                uint256 takeX18 = Calculations.mulDiv(take, 1e18, bu);
+                uint256 inDebt = surplusX18 < debt ? surplusX18 : debt;
+                uint256 receivers = debt - inDebt;
+                // The share the credit covered stays booked; the unpaid share is dropped.
+                surplusX18 -= inDebt - (takeX18 > receivers ? takeX18 - receivers : 0);
+                paid = take;
+                owed = take + (takeX18 < receivers ? _pnlToQuoteUnits(receivers - takeX18, quoteToken, true) : 0);
+                debt = Calculations.mulDiv(owed, 1e18, bu);
+            }
+        }
         // The debt is paid in full (a voluntary trade reverts otherwise, a liquidation's shortfall is
         // covered into the pot), so the units beyond it are the new credit.
-        credit = credit - used + Calculations.mulDiv(owed, 1e18, _baseUnitOf(quoteToken)) - debt;
+        credit += Calculations.mulDiv(owed, 1e18, bu) - debt;
         if (credit != position.fundingRoundCreditX18) position.fundingRoundCreditX18 = credit;
-        uint256 surplusUnits = _bookSurplus(marketId, quoteToken, surplusX18);
-        if (surplusUnits > owed) {
-            // The surplus share the credit covered comes out of the pot, which holds its units.
-            uint256 pot = fundingPot[marketId];
-            uint256 take = surplusUnits - owed;
-            if (take > pot) take = pot;
-            if (take != 0) {
-                fundingPot[marketId] = pot - take;
-                fundingSurplus[marketId] += take;
-                emit IClearingHouse.FundingPotMoved(marketId, account, -int256(take), 0);
-            }
-            surplusUnits = owed;
-        }
+        uint256 surplusUnits = _takeSurplus(account, marketId, quoteToken, surplusX18, paid);
         if (owed == 0) return 0;
         if (isLiquidation) {
             _debitOrCover(account, marketId, quoteToken, owed, type(uint256).max, surplusUnits, true);
@@ -640,9 +649,9 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
     /// @dev Debits `owed` token units from the account's balance, at most `maxUnits` of it. Beyond
     /// that a voluntary trade (a bounded `maxUnits`) reverts; a liquidation (unbounded) takes the
     /// whole balance and passes the rest to the shortfall waterfall (_coverShortfall). With `toPot`
-    /// the debit is funding: `surplusUnits` of it is the surplus share, the last part paid (an
-    /// unpaid part of it is dropped, not covered), booked to fundingSurplus, and the rest of what is
-    /// paid goes into the market's pot. The balance is taken before the waterfall, so the
+    /// the debit is funding: `surplusUnits` (at most what the balance pays; the caller has dropped
+    /// any unpaid surplus share) is booked to fundingSurplus, and the rest of what is paid goes
+    /// into the market's pot. The balance is taken before the waterfall, so the
     /// socialization never reaches it. Returns the drop of the account's balance.
     function _debitOrCover(
         address account,
@@ -664,9 +673,6 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
             if (maxUnits != type(uint256).max) revert InsufficientQuoteCollateral();
             shortUnits = owed - take;
             owed = take;
-            uint256 dropped = surplusUnits < shortUnits ? surplusUnits : shortUnits;
-            surplusUnits -= dropped;
-            shortUnits -= dropped;
         }
         if (owed != 0) ICollateralVault(vault).settlePnL(account, quoteToken, -int256(owed));
         if (toPot) {
