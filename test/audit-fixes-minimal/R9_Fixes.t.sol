@@ -342,7 +342,7 @@ contract R9_M1_CrossBookSweepAndShortMarginTest is Issue1LedgerBase {
 
     function test_R9_M1_DeterministicOppositeBookLiquidation_BothSidesZeroShortfall() public {
         // Deterministic proof (both long & short) that B actually becomes liquidatable on a full cross-book
-        // swing under Round 9 caps, is liquidated in full, and still produces ZERO shortfall and attackerNet <= 0!
+        // swing under Round 9 caps, is liquidated in full, and still produces ZERO shortfall across all tiers.
         uint256 snap = vm.snapshotState();
         for (uint256 dir = 0; dir < 2; dir++) {
             vm.revertToState(snap);
@@ -376,7 +376,7 @@ contract R9_M1_CrossBookSweepAndShortMarginTest is Issue1LedgerBase {
             vm.prank(attackerA);
             clearingHouse.closePosition(ETH_PERP, maxNet - handoff, isLong ? 0 : type(uint256).max, vm.getBlockTimestamp());
 
-            // Swing index & mark to the opposite book extreme so B IS strictly liquidatable!
+            // Swing index to the opposite extreme (x0 ± maxSide) and mark to ~x0 ± maxNet so B IS strictly liquidatable!
             uint256 xOpp = isLong ? x0 + maxSide : x0 - maxSide;
             uint256 pOpp = Calculations.mulDiv((k0 + xOpp - 1) / xOpp, 1e18, xOpp);
             setOraclePrice(pOpp);

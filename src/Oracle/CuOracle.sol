@@ -17,7 +17,9 @@ interface ICuOracleFreshness {
 /**
  * @title CuOracle
  * @author Sheep
- * @dev A simple price oracle that uses a commit-reveal scheme to prevent front-running (sandwich attacks).
+ * @dev A simple price oracle that uses a commit-reveal scheme enforcing a minimum commit-to-reveal delay
+ * and commit-timestamp ordering. Commit-reveal does NOT prevent front-running of the reveal transaction
+ * itself: the price is a plaintext argument in `updatePrices` and takes effect in that same transaction.
  * A publisher first commits a hash of the price and a nonce, then reveals the price and nonce in a separate transaction.
  * Publishers can only move a price within maxPriceMoveBps of its last value and within maxPriceMoveBps of the
  * asset's current anchor (`ownerAnchorPrices`, written by any anchor setter — the active owner or the
@@ -35,15 +37,20 @@ interface ICuOracleFreshness {
  * start while the owner holds it), so the outgoing owner keeps no price right at all in the window.
  * Price reporting is not frozen: the publishers keep revealing within the band, and the anchor publisher
  * keeps moving the anchor, but in that window it is bounded (_checkHandoverAnchorStep):
- * - it commits and reveals in a slot of its own, and only there, so it can neither replace nor reveal
- *   a publisher's commitment, and a publisher cannot overwrite the anchor's slot (though a publisher
- *   may overwrite its own slot). If the other slot publishes a
- *   newer commit first, a cross-slot reveal with `commitTime < prevTime` is superseded
- *   (`PriceRevealSuperseded`): it clears its commitment and advances its slot watermark without
- *   mutating the live price or calling the publish hook—except in three cases where it reverts
- *   `CommitExpired` instead: (1) a pre-window commit superseded during the handover window
- *   (`inWindow && commitTime < _handoverWindowStartedAt && commitTime < prevTime`), (2) a commit
- *   older than `maxCommitAge` (`block.timestamp > commitTime + maxCommitAge`), or (3) a superseded
+ * - it commits and reveals in a slot of its own (`_anchorCommits`), and only there, so it can
+ *   neither replace nor reveal a publisher's commitment, and a publisher cannot overwrite the anchor's
+ *   slot (on the shared publisher slot, a publisher may overwrite its own slot or replace another
+ *   publisher's slot once its eviction shield expires—bounded by `_suspendedCommitHold()` for
+ *   re-admitted suspended makers and for ordinary publishers on bounded adapters where
+ *   `minActiveMaxAge != 0`—and outside a handover window an anchor setter may replace any publisher
+ *   slot). If the other slot publishes a newer commit first, a cross-slot reveal with
+ *   `commitTime < prevTime` is superseded (`PriceRevealSuperseded`): it clears its commitment and
+ *   advances its slot watermark without mutating the live price or calling the publish hook—except
+ *   in three cases where it reverts `CommitExpired` instead: (1) a pre-window commit superseded
+ *   during the handover window (`inWindow && commitTime < _handoverWindowStartedAt && commitTime <
+ *   prevTime`), (2) a commit expired under its snapshotted `commitExpiresAt` / `a.expiresAt`, the
+ *   live `maxCommitAge` (`block.timestamp > commitTime + maxCommitAge`), or the monotonic
+ *   `_commitExpiredBefore` cutoff (`commitTime < _commitExpiredBefore`), or (3) a superseded
  *   cross-slot commit older than `handoverPriceBound()` at reveal time. On the anchor slot,
  *   a non-reverting superseded reveal still attempts the handover anchor step non-revertingly
  *   (`_tryHandoverAnchorStep`) so a publisher cannot suppress an eligible anchor move, provided the
@@ -51,13 +58,14 @@ interface ICuOracleFreshness {
  *   overlap can narrow to a single valid price, publishers clamping to the dual-band overlap can
  *   always refresh the index before `maxAge`, provided `2 * minTimeInterval + minCommitRevealDelay
  *   <= maxAge`);
- * - each of its reveals must stay within maxPriceMoveBps of the current anchor and, when the last
- *   reference price came from an active non-suspended publisher (`_boundsAnchorStep(ref.revealer)`),
- *   within maxPriceMoveBps of that price; and, while an active non-suspended publisher published a
- *   non-superseded reveal within HANDOVER_PUBLISHER_PRICE_TTL, within half of maxPriceMoveBps of that
- *   latest published publisher price, so against a publisher that keeps landing non-superseded
- *   publications of the real price the anchor stays within half a band of it and the index within one
- *   band of it;
+ * - each of its reveals must stay within maxPriceMoveBps of the current anchor, of `_referencePrices`
+ *   when `_boundsAnchorStep(ref.revealer)` holds (`p != anchorPublisher && allowedRoles[p] &&
+ *   !_suspendedInWindow(p)`), and independently of `latestPrices[_assetId].price` when
+ *   `_boundsAnchorStep(_latestRevealer[_assetId])` holds; and, while an active non-suspended
+ *   non-anchor publisher (`_boundsAnchorStep(pp.publisher)`) published a non-superseded reveal within
+ *   HANDOVER_PUBLISHER_PRICE_TTL, within half of maxPriceMoveBps of that latest published publisher
+ *   price, so against a publisher that keeps landing non-superseded publications of the real price
+ *   the anchor stays within half a band of it and the index within one band of it;
  * - the anchor moves at most once per HANDOVER_ANCHOR_STEP_INTERVAL (its slot is exempt from
  *   minTimeInterval, so that is its only cadence limit besides the commit-reveal delay); a reveal at
  *   exactly the current anchor (a refresh) does not move it and is not limited by the interval, so the
@@ -119,7 +127,7 @@ contract CuOracle is HandoverOwnable {
 
     // --- State Variables ---
     uint256 public maxPriceMoveBps; // Largest move a publisher can make from the last price and the asset's anchor (`ownerAnchorPrices`), and the handover anchor step bound
-    uint256 public minTimeInterval; // Minimum time between commits for same asset
+    uint256 public minTimeInterval; // Per-publisher, per-asset-generation minimum time between commits (`_lastCommitByPublisher`) and between price-moving reveals (`_lastRevealByPublisher`; same-price refreshes and handover anchor slot exempt)
     uint256 public minCommitRevealDelay; // Minimum time between commit and reveal
     uint256 public maxCommitAge; // Maximum time a commit is valid
     /// @notice Number of addresses currently holding the publisher role (the owner is not counted).
@@ -161,7 +169,7 @@ contract CuOracle is HandoverOwnable {
     mapping(bytes32 => bool) public supportedAssets;
     mapping(bytes32 => bytes32) public priceCommits;
     mapping(bytes32 => uint256) public commitTimestamps; // Track when each commit was made
-    mapping(bytes32 => uint256) public lastCommitTimestamp; // Per-asset last commit time
+    mapping(bytes32 => uint256) public lastCommitTimestamp; // Last publisher-slot commit time for the asset (excludes handover anchor-slot commits and suspended self-renewals; `minTimeInterval` is enforced per-publisher, per-generation via `_lastCommitByPublisher` / `_lastRevealByPublisher`)
     mapping(bytes32 => PriceData) public latestPrices;
     mapping(address => bool) public allowedRoles;
     mapping(bytes32 => address) public commitOwners; // Who made each asset's pending commit
@@ -202,7 +210,9 @@ contract CuOracle is HandoverOwnable {
     ///      owner to restart a transfer during the 7-day cooldown while still deactivating anchor rights once
     ///      the cooldown expires until confirmed/replaced/removed.
     bool private _anchorFromCancel;
-    /// @notice When each asset's anchor last moved
+    /// @notice When each asset's anchor was last written: updates on any owner or confirmed-anchor reveal
+    ///         outside a handover window even when the price is unchanged, whereas inside a handover window
+    ///         a refresh at the exact current anchor leaves `anchorMovedAt` unchanged.
     mapping(bytes32 => uint256) public anchorMovedAt;
 
     /// @notice While an ownership transfer is pending or cooling down, the anchor moves at most once per
@@ -265,14 +275,16 @@ contract CuOracle is HandoverOwnable {
 
     mapping(bytes32 => PublisherPrice) internal _lastPublisherPrices;
     /// @notice In a handover window, an anchor publisher reveal must stay within half of maxPriceMoveBps
-    ///         of the latest non-superseded, non-suspended publisher reveal while `block.timestamp -
-    ///         revealedAt <= HANDOVER_PUBLISHER_PRICE_TTL` (measured from reveal time, not commit
-    ///         timestamp). Once that TTL elapses, the half-band check drops out; `_referencePrices`
-    ///         still bounds the anchor within `maxPriceMoveBps` with no TTL whenever its writer
-    ///         currently holds `allowedRoles` and is not suspended (`_boundsAnchorStep`), until
-    ///         overwritten by a non-`allowedRoles` anchor publisher reveal or the publisher is
-    ///         suspended/revoked, leaving the anchor bounded by the anchor band, step interval, and
-    ///         `maxHandoverDriftBps`.
+    ///         of the latest non-superseded, non-suspended, non-anchor publisher reveal while
+    ///         `block.timestamp - revealedAt <= HANDOVER_PUBLISHER_PRICE_TTL` (measured from reveal
+    ///         time, not commit timestamp) and `_boundsAnchorStep(pp.publisher)` holds (`publisher !=
+    ///         anchorPublisher && allowedRoles[publisher] && !_suspendedInWindow(publisher)`). Once that
+    ///         TTL elapses, the half-band check drops out; `_referencePrices` and, independently,
+    ///         `latestPrices[_assetId]` (via `_latestRevealer`) still bound the anchor within
+    ///         `maxPriceMoveBps` with no TTL whenever their writers satisfy `_boundsAnchorStep`, until
+    ///         overwritten by an anchor publisher reveal (even if `anchorPublisher` also holds
+    ///         `allowedRoles`) or the publisher is suspended/revoked, leaving the anchor bounded by the
+    ///         anchor band, step interval, and `maxHandoverDriftBps`.
     uint256 public constant HANDOVER_PUBLISHER_PRICE_TTL = 1 hours;
     /// @dev The anchor publisher's own commitment slot in a handover window, apart from the publishers'
     struct AnchorCommit {
@@ -292,7 +304,10 @@ contract CuOracle is HandoverOwnable {
     mapping(bytes32 => uint256) private _assetGeneration;
     mapping(bytes32 => mapping(uint256 => mapping(address => uint256))) private _lastCommitByPublisher;
     mapping(bytes32 => mapping(uint256 => mapping(address => uint256))) private _lastRevealByPublisher;
-    /// @dev Address that published `latestPrices[_assetId]`; checked via `_boundsAnchorStep` in handover.
+    /// @dev Address that published `latestPrices[_assetId]`; checked via `_boundsAnchorStep` in handover
+    ///      so a publisher suspended in an earlier window still bounds the anchor within `maxPriceMoveBps`
+    ///      in a later window once unsuspended, without letting a suspended publisher overwrite an honest
+    ///      publisher's `_referencePrices` mid-window.
     mapping(bytes32 => address) private _latestRevealer;
     /// @notice The handover window in which each publisher was suspended (0: never). A suspension only
     ///         counts while that window is still open, so it ends with the window, and a later window starts
@@ -309,10 +324,11 @@ contract CuOracle is HandoverOwnable {
 
     /// @dev Single stored reference price overwritten by every published (non-superseded) non-suspended
     ///      revealer (including the anchor publisher and owner), and who revealed it. Superseded reveals do
-    ///      not overwrite `_referencePrices`. `_checkHandoverAnchorStep` checks an anchor reveal against it
-    ///      only when `revealer` currently holds `allowedRoles` and is not suspended in the open window
-    ///      (`_boundsAnchorStep`); when `revealer` lacks `allowedRoles` (as an anchor publisher normally
-    ///      does) or is suspended, this last-price check is skipped.
+    ///      not overwrite `_referencePrices`. `_checkHandoverAnchorStep` / `_tryHandoverAnchorStep` checks
+    ///      an anchor reveal against it (and independently against `latestPrices[_assetId]` via
+    ///      `_latestRevealer`) only when `_boundsAnchorStep` holds (`revealer != anchorPublisher &&
+    ///      allowedRoles[revealer] && !_suspendedInWindow(revealer)`): an anchor publisher also holding
+    ///      `allowedRoles`, a revoked publisher, or a currently suspended publisher does not bind the anchor.
     mapping(bytes32 => ReferencePrice) internal _referencePrices;
     /// @dev Latest revealed commit timestamp per slot so a cross-slot handover refresh cannot expire
     ///      the other slot's pending commit while same-slot and non-handover rewinds stay blocked.
@@ -397,10 +413,13 @@ contract CuOracle is HandoverOwnable {
     ///         latest commit timestamp is handoverPriceBound() old, the suspended publisher may commit
     ///         and reveal within the band again, but its price still does not bound the anchor publisher:
     ///         an anchor publisher reveal is checked against `_referencePrices` (overwritten by every
-    ///         published, non-superseded, non-suspended revealer, including the anchor) only when that writer
-    ///         currently holds `allowedRoles` and is not suspended, as well as against the anchor, and the
-    ///         half-band rule ignores a publisher that is suspended or lacks `allowedRoles`
-    ///         (_checkHandoverAnchorStep).
+    ///         published, non-superseded, non-suspended revealer, including the anchor) and independently
+    ///         against `latestPrices[_assetId]` (via `_latestRevealer`) only when `_boundsAnchorStep`
+    ///         holds (`revealer != anchorPublisher && allowedRoles[revealer] &&
+    ///         !_suspendedInWindow(revealer)`), as well as against the anchor, and the half-band rule
+    ///         likewise requires `_boundsAnchorStep` (_checkHandoverAnchorStep). A re-admitted suspended
+    ///         publisher's commit cannot advance another publisher's `minTimeInterval` clock (though its
+    ///         bounded eviction shield still holds for `_suspendedCommitHold()`).
     ///         The anchor publisher cannot land a price already older than that bound in a window
     ///         (updatePrices), so it cannot hold the lockout with pre-aged prices.
     function publisherSuspended(address account, bytes32 _assetId) public view returns (bool) {
@@ -425,6 +444,10 @@ contract CuOracle is HandoverOwnable {
         }
     }
 
+    /// @notice Maximum commit age accepted for anchor-slot reveals and superseded cross-slot reveals
+    ///         during a handover window, and duration of the suspended-publisher lockout after an anchor
+    ///         reveal: `min(HANDOVER_PUBLISHER_PRICE_TTL, minActiveMaxAge / 2)` (or
+    ///         `HANDOVER_PUBLISHER_PRICE_TTL` when no bounded adapter reads this oracle).
     function handoverPriceBound() public view returns (uint256 bound) {
         (bound,) = _handoverPriceBoundAndMinAge();
     }
@@ -457,9 +480,12 @@ contract CuOracle is HandoverOwnable {
             && (account == _activeOwner() || (account == anchorPublisher && (!anchorInherited || _handoverFrozen())));
     }
 
-    /// @dev Short eviction-protection window for a re-admitted suspended publisher's commitment:
-    ///      2 * minCommitRevealDelay + 60s, capped at handoverPriceBound() - minCommitRevealDelay
-    ///      (always > minCommitRevealDelay because 2 * minCommitRevealDelay < handoverPriceBound()).
+    /// @dev Short eviction-protection window (`min(2 * minCommitRevealDelay + 60s, handoverPriceBound() -
+    ///      minCommitRevealDelay)`, always > `minCommitRevealDelay` because `2 * minCommitRevealDelay <
+    ///      handoverPriceBound()`). Applies unconditionally to re-admitted suspended publishers AND to
+    ///      non-suspended ordinary publishers (`!_setsAnchor(maker)`) on bounded adapters
+    ///      (`minActiveMaxAge != 0`), while owner/anchor commits (`_setsAnchor(maker)` and not suspended)
+    ///      retain the full `maxCommitAge` shield (subject to `slotExpiresAt` and `_commitExpiredBefore`).
     function _suspendedCommitHoldFrom(uint256 bound) internal view returns (uint256) {
         uint256 d = minCommitRevealDelay;
         uint256 want = 2 * d + 60;
@@ -480,7 +506,8 @@ contract CuOracle is HandoverOwnable {
     /**
      * @dev Sets the owner of the contract upon deployment.
      * @param _owner The address of the owner.
-     * @param _minTimeInterval Minimum time between commits for same asset.
+     * @param _minTimeInterval Per-publisher, per-asset-generation minimum time between commits and
+     *        between price-moving reveals (same-price refreshes and handover anchor slot exempt).
      */
     constructor(address _owner, uint256 _minTimeInterval) Ownable(_owner) {
         if (_minTimeInterval == 0 || _minTimeInterval > MAX_COMMIT_AGE) revert InvalidInterval();
@@ -532,6 +559,10 @@ contract CuOracle is HandoverOwnable {
             if (_publisherSuspendedWithBound(msg.sender, _assetId, cachedBound)) revert PublisherIsSuspended();
         }
 
+        // Per-asset-generation, per-publisher commit clock: a suspended or abusive publisher's commit
+        // cannot advance another publisher's `minTimeInterval` clock (though its bounded eviction
+        // shield still holds for `_suspendedCommitHold()`), and suspended self-renewals still obey
+        // `minTimeInterval`.
         uint256 gen = _assetGeneration[_assetId];
         uint256 pubLastCommit = _lastCommitByPublisher[_assetId][gen][msg.sender];
         if (pubLastCommit != 0 && pubLastCommit + minTimeInterval > block.timestamp) {
@@ -553,10 +584,19 @@ contract CuOracle is HandoverOwnable {
         bool makerAuthorized = inWindow
             ? allowedRoles[maker] && maker != anchorPublisher && !makerLockedOut
             : _setsAnchor(maker) || allowedRoles[maker];
+        // A pending slot is live only while authorized, not superseded by a newer publish, and not
+        // expired under its snapshotted `slotExpiresAt`, the live `maxCommitAge`, or the monotonic
+        // `_commitExpiredBefore` cutoff (preventing decrease-expire-increase resurrection).
         uint256 slotTs = slotTimestamps[_assetId];
         bool live = priceCommits[_assetId] != 0 && slotTs >= _commitExpiredBefore
             && block.timestamp <= slotExpiresAt[_assetId] && block.timestamp <= slotTs + maxCommitAge
             && commitTimestamps[_assetId] >= latestPrices[_assetId].lastUpdatedAt && makerAuthorized;
+        // Exclusive slot shield against other non-anchor publishers:
+        // - suspended maker: shielded only for `_suspendedCommitHoldFrom(cachedBound)` from `slotTs`;
+        // - ordinary publisher (`!_setsAnchor(maker)`) on a bounded adapter (`cachedMinAge != 0`):
+        //   also capped at `_suspendedCommitHoldFrom(cachedBound)` so an abandoned commit cannot
+        //   stall freshness for `maxCommitAge`;
+        // - owner/anchor maker (`_setsAnchor(maker)` and not suspended): keeps the full live shield.
         bool shielded = live;
         if (shielded && msg.sender != maker && !senderSetsAnchor) {
             if (makerSuspendedInWindow) {
@@ -579,6 +619,9 @@ contract CuOracle is HandoverOwnable {
             revert CommitPendingFromAnotherPublisher();
         }
 
+        // Preserve `slotTimestamps`/`slotExpiresAt` on self-renewal so a publisher cannot extend its
+        // eviction shield indefinitely; on a suspended publisher's first self-renewal after lockout
+        // expiry (`postLockoutReset`), advance both to `lockoutEnd` / `lockoutEnd + maxCommitAge`.
         bool selfRenew = live && msg.sender == maker && !senderSetsAnchor;
         if (!selfRenew) {
             slotTimestamps[_assetId] = block.timestamp;
@@ -660,9 +703,11 @@ contract CuOracle is HandoverOwnable {
         ) {
             revert CommitExpired();
         }
-        // In a window the anchor publisher's price (and any cross-slot overlapping reveal with
-        // commitTime < prevTime) must still be at most handoverPriceBound() old when it lands, so
-        // neither slot can land pre-aged prices or inherit the other slot's fresher timestamp.
+        // In a handover window, anchor-slot reveals and superseded cross-slot reveals (`commitTime < prevTime`)
+        // must be at most `handoverPriceBound()` old when they land, so neither slot can land pre-aged
+        // prices or inherit the other slot's fresher timestamp. A non-superseded publisher-slot reveal
+        // (`!anchorSlot && commitTime >= prevTime`) is NOT subject to `handoverPriceBound()` and can
+        // still land a price up to `maxCommitAge` old (subject to `commitExpiresAt` / `_commitExpiredBefore`).
         if ((anchorSlot || (inWindow && commitTime < prevTime)) && block.timestamp > commitTime + handoverPriceBound()) {
             revert CommitExpired();
         }
@@ -694,6 +739,8 @@ contract CuOracle is HandoverOwnable {
                     anchorMovedAt[_assetId] = block.timestamp;
                     delete _lastPublisherPrices[_assetId];
                 } else {
+                    // Per-publisher reveal spacing for price-moving reveals (same-price freshness
+                    // refreshes and other publishers' reveals are unaffected).
                     if (_price != latestPrices[_assetId].price) {
                         uint256 gen = _assetGeneration[_assetId];
                         uint256 lastRev = _lastRevealByPublisher[_assetId][gen][msg.sender];
@@ -1052,10 +1099,14 @@ contract CuOracle is HandoverOwnable {
      * @dev Rejects a commit cadence longer than the smallest staleness bound of all registered-market
      * adapters reading this oracle (including paused markets; `minActiveMaxAge` scans every
      * registered market with a non-zero `maxAge`): the price would go stale before the next one could be revealed.
-     * An asset has one pending commitment, and committing again before it is revealed overwrites it,
-     * so the next commit follows the current one by the longer of the interval and the commit-reveal
-     * delay, and its reveal follows it by the delay: the cadence is max(interval, delay) + delay from
-     * the commit that stamps the current price. Adapters without a bound do not count.
+     * Each publisher has per-generation commit and price-moving reveal spacing (`_lastCommitByPublisher`,
+     * `_lastRevealByPublisher` with same-price refreshes exempt) on the shared publisher slot (which
+     * permits self-overwrite and replacement once the prior maker's shield expires or by an anchor setter
+     * outside handover), alongside a separate handover anchor slot (`_anchorCommits`, exempt from
+     * `minTimeInterval`). For a single publisher refreshing sequentially, its next commit follows its
+     * current one by at least `max(interval, delay)` (so it does not overwrite its unrevealed commit) and
+     * its reveal follows by `delay`: the worst-case single-publisher cadence is `max(interval, delay) +
+     * delay` from the commit that stamps the current price. Adapters without a bound do not count.
      * In a handover window an anchor publisher reveal must also land at most handoverPriceBound() after
      * its commit (updatePrices), so twice the delay must stay below that bound, with or without a
      * registry: the reveal window is then longer than the delay. MarketRegistry checks the same when it
@@ -1075,23 +1126,28 @@ contract CuOracle is HandoverOwnable {
         if (2 * _delay >= bound) revert RevealWindowTooShort(_delay, bound);
     }
 
-    /// @dev Whether `p` currently holds `allowedRoles`, is not `anchorPublisher`, and is not suspended in the open handover window.
+    /// @dev Whether `p` currently holds `allowedRoles`, is not `anchorPublisher` (I-2: an anchor
+    ///      publisher also holding `allowedRoles` cannot bind itself), and is not suspended in the open
+    ///      handover window.
     function _boundsAnchorStep(address p) internal view returns (bool) {
         return p != anchorPublisher && allowedRoles[p] && !_suspendedInWindow(p);
     }
 
     /**
      * @dev Bounds an anchor publisher reveal in a handover window, then moves the anchor:
-     * - within maxPriceMoveBps of the current anchor, and of `_referencePrices` when its `revealer`
-     *   currently holds `allowedRoles` and is not suspended in the open window (`_boundsAnchorStep`).
-     *   `_referencePrices` is a single entry overwritten by every published (non-superseded) non-suspended
-     *   revealer (including the anchor publisher itself), so the last-price check is skipped whenever that
-     *   writer lacks `allowedRoles` (as an anchor publisher normally does) or is suspended;
+     * - within maxPriceMoveBps of the current anchor, of `_referencePrices` when `_boundsAnchorStep(ref.revealer)`
+     *   holds, and of `latestPrices[_assetId].price` when `_boundsAnchorStep(_latestRevealer[_assetId])` holds
+     *   (I-1: a publisher suspended in an earlier window still bounds the anchor once unsuspended in a later
+     *   window, without allowing a suspended publisher to overwrite an honest publisher's `_referencePrices`
+     *   mid-window). `_referencePrices` is a single entry overwritten by every published (non-superseded)
+     *   non-suspended revealer (including the anchor publisher itself), so each last-price check is skipped
+     *   whenever its writer equals `anchorPublisher` (I-2), lacks `allowedRoles`, or is suspended;
      * - while a publisher published (non-superseded) a reveal within HANDOVER_PUBLISHER_PRICE_TTL, within
-     *   half of maxPriceMoveBps of the latest publisher price. Superseded publisher reveals do not refresh
-     *   `_lastPublisherPrices`, so a publisher whose reveals are continuously superseded stops imposing the
-     *   half-band constraint after HANDOVER_PUBLISHER_PRICE_TTL; `_referencePrices` continues imposing the
-     *   full-band constraint while its writer remains authorized and unsuspended. A publisher reveals within
+     *   half of maxPriceMoveBps of the latest publisher price (when `_boundsAnchorStep(pp.publisher)` holds).
+     *   Superseded publisher reveals do not refresh `_lastPublisherPrices`, so a publisher whose reveals are
+     *   continuously superseded stops imposing the half-band constraint after HANDOVER_PUBLISHER_PRICE_TTL;
+     *   `_referencePrices` and `_latestRevealer` continue imposing the full-band constraint while their
+     *   writers satisfy `_boundsAnchorStep`. A publisher reveals within
      *   the anchor band, so the anchor publisher can follow the publishers' price in full maxPriceMoveBps
      *   steps (one per publisher reveal); against a publisher publishing the real price R it cannot drift
      *   away: with b = maxPriceMoveBps the anchor stays within b / 2 of R, which the publisher can reveal
@@ -1105,9 +1161,10 @@ contract CuOracle is HandoverOwnable {
      *   half-band rule above;
      * - within maxHandoverDriftBps of the anchor at the start of the window, which caps what the anchor
      *   publisher can do with no publisher revealing at all.
-     * A price revealed by an account that is suspended in the window (suspendPublisher) or lacks
-     * `allowedRoles` (`!allowedRoles[p]`) counts neither as the last price nor for the half-band rule:
-     * the anchor publisher is then bounded as with a silent publisher, so it can step a full band per interval.
+     * A price revealed by an account that is suspended in the window (suspendPublisher), equals
+     * `anchorPublisher` (I-2), or lacks `allowedRoles` (`!allowedRoles[p]`) counts neither as a last-price
+     * reference nor for the half-band rule: the anchor publisher is then bounded as with a silent publisher,
+     * so it can step a full band per interval.
      */
     function _checkHandoverAnchorStep(bytes32 _assetId, uint256 _price) internal {
         uint256 band = maxPriceMoveBps;

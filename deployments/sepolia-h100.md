@@ -1,8 +1,8 @@
 # ByteStrike Sepolia Deployment — H100-PERP
 
-Live on **Sepolia** (chain id `11155111`), market **H100-PERP**, mark = index = **$4.22**, IMR **10%**, MMR **5%**, liquidation penalty **2%** (cap $10,000).
+> **Historical deployment snapshot vs. current `cyfrin/audit-fixes-minimal` scripts:** The contract addresses, initial state, and legacy parameter values below record the historical **2026-05-06 (UTC)** Sepolia deployment. Commit `9e6477430c98` is listed only as a historical reference revision (not an exact reproducible build revision — it lacks `ClearingHouseLogic`, `ClearingHouseFunding`, `script/DeploySepoliaH100.s.sol`, and `script/SeedAndUnpauseH100.s.sol`); the exact original deployment revision is unverified. Fresh deployments and parameter values use the current `cyfrin/audit-fixes-minimal` scripts noted alongside each table below.
 
-Deployed: 2026-05-06 (UTC) via `script/DeploySepoliaH100.s.sol` and `script/SeedAndUnpauseH100.s.sol` against fix commit `9e6477430c98...`.
+Live on **Sepolia** (chain id `11155111`), market **H100-PERP**, mark = index = **$4.22**, IMR **10%**, MMR **5%**, liquidation penalty **2%** (cap $10,000).
 
 ---
 
@@ -26,27 +26,29 @@ Deployed: 2026-05-06 (UTC) via `script/DeploySepoliaH100.s.sol` and `script/Seed
 | vAMM implementation (shared) | [`0xC943C963DAFc8043E349a9191D4c567f2CB693AA`](https://sepolia.etherscan.io/address/0xC943C963DAFc8043E349a9191D4c567f2CB693AA) |
 | H100 base asset (placeholder mock) | [`0xd1F8374cFA52a2b6d7803dCCEf2615b269e59Ca3`](https://sepolia.etherscan.io/address/0xd1F8374cFA52a2b6d7803dCCEf2615b269e59Ca3) |
 
-| Market parameter | Value |
-|---|---|
-| `marketId` | `keccak256("H100-PERP")` = `0x2bc0c3f3ef82289c7da8a9335c83ea4f2b5b8bd62b67c4f4e0dba00b304c2937` |
-| Initial mark / index price | `$4.22` (`4_220_000_000_000_000_000`) |
-| Initial base reserve (virtual) | `10_000` H100-hr |
-| Initial quote reserve (virtual) | `42_200` USDC |
-| Trade fee | `10` bps (0.10%) |
-| Funding clamp | `100` bps/hour |
-| Funding k | `1e18` |
-| **IMR** | **`1000` bps (10%)** |
-| **MMR** | **`500` bps (5%)** |
-| Liquidation penalty | `200` bps (2%) |
-| Penalty cap | `$10,000` |
+| Market parameter | Historical 2026-05-06 value | Current script value (`DeploySepoliaH100` / `SeedAndUnpauseH100`) |
+|---|---|---|
+| `marketId` | `keccak256("H100-PERP")` = `0x2bc0c3f3ef82289c7da8a9335c83ea4f2b5b8bd62b67c4f4e0dba00b304c2937` | same |
+| Initial mark / index price | `$4.22` (`4_220_000_000_000_000_000`) | same |
+| Initial base reserve (virtual) | `10_000` H100-hr | same |
+| Initial quote reserve (virtual) | `42_200` USDC | same |
+| Trade fee | `10` bps (0.10%) | **`20` bps (0.20%)** (incl. former 10 bps vAMM fee; vAMM `feeBps = 0`) |
+| Funding clamp | `100` bps/hour | same |
+| Funding k | `1e18` | same |
+| **IMR** | **`1000` bps (10%)** | same |
+| **MMR** | **`500` bps (5%)** | same |
+| Liquidation penalty | `200` bps (2%) | same |
+| Penalty cap | `$10,000` | same |
+| Safe OI caps (`SafeOiCaps`) | unset on 2026-05-06 snapshot | **`125830975128527095610` (`~125.83e18`) net / `251661950257054191220` (`~251.66e18`) gross** (`M = 188746462692790643415` [`~188.75e18`]; active new-open mark-tracking band **`[-2.47%, +2.56%]`** at `±maxNetOI` assuming balanced reserves centered on index at zero net OI; worst-case `±M` curve envelope `[-3.67%, +3.88%]`) |
+| vAMM reserve floors | `0` (not called on 2026-05-06 snapshot) | **`25%` of initial reserves** (`baseRes / 4`, `quoteRes / 4`) |
 
 ## Oracle stack
 
-| Contract | Address | Notes |
+| Contract | Address | Notes (historical vs. current scripts) |
 |---|---|---|
-| Oracle (Chainlink, collateral valuation) | [`0x27F4970bd037c09440823755657c5fcF107532ae`](https://sepolia.etherscan.io/address/0x27F4970bd037c09440823755657c5fcF107532ae) | USDC/USD via `0xA2F78ab2355fe2f984D808B5CeE7FD0A93D5270E`, stale period 24h |
-| **CuOracle** (commit-reveal H100 index) | [`0x97f557594bA32e51c0eA215B1886111F24E957af`](https://sepolia.etherscan.io/address/0x97f557594bA32e51c0eA215B1886111F24E957af) | Owner = deployer; H100 asset registered |
-| CuOracleAdapter (IOracle wrapper) | [`0xbb296DB60A9BE18CB12ec05e098f8DcfEe4049AD`](https://sepolia.etherscan.io/address/0xbb296DB60A9BE18CB12ec05e098f8DcfEe4049AD) | `assetId = keccak256("H100")`, `maxAge = 1h` |
+| Oracle (Chainlink, collateral valuation) | [`0x27F4970bd037c09440823755657c5fcF107532ae`](https://sepolia.etherscan.io/address/0x27F4970bd037c09440823755657c5fcF107532ae) | USDC/USD via `0xA2F78ab2355fe2f984D808B5CeE7FD0A93D5270E`; historical stale period `24h` (`86_400s`), current `DeploySepoliaH100.s.sol` sets `25h` (`90_000s`) on Sepolia (Arbitrum One uses `600s` via `DeployConfig.sol`) |
+| **CuOracle** (commit-reveal H100 index) | [`0x97f557594bA32e51c0eA215B1886111F24E957af`](https://sepolia.etherscan.io/address/0x97f557594bA32e51c0eA215B1886111F24E957af) | Owner = deployer; H100 asset registered (`minTimeInterval = 1s` testnet script value; raise in production) |
+| CuOracleAdapter (IOracle wrapper) | [`0xbb296DB60A9BE18CB12ec05e098f8DcfEe4049AD`](https://sepolia.etherscan.io/address/0xbb296DB60A9BE18CB12ec05e098f8DcfEe4049AD) | `assetId = keccak256("H100")`; historical `maxAge = 1h` (`3_600s`), current scripts deploy `maxAge = 12h` (`43_200s`) |
 
 ## Tokens
 
@@ -74,22 +76,22 @@ Deployed: 2026-05-06 (UTC) via `script/DeploySepoliaH100.s.sol` and `script/Seed
 - Market active (unpaused): `true`
 - Insurance fund balance: `100,000.42` USDC (100k seed donate + ~$0.42 trade fees from seed trades)
 
-## Parameters configured
+## Parameters configured (historical snapshot vs. current scripts)
 
 - USDC collateral registered: 1% haircut, 5% liq incentive, 10M global cap, 1M per-account cap.
-- Oracle stale period: 24h (Sepolia testnet feed cadence).
+- Oracle stale period: historically 24h (`86,400` s); current `DeploySepoliaH100.s.sol` sets 25h (`90,000` s) on Sepolia (Arbitrum One uses `600` s in `DeployConfig.sol`).
 - vAMM funding parameters: non-zero (audit L-18 mitigation).
-- vAMM `setMinReserves` not called — defaults to zero, no reserve floor on testnet.
+- vAMM `setMinReserves`: not called on the 2026-05-06 snapshot (defaults to 0); current `SeedAndUnpauseH100.s.sol` configures 25% reserve floors (`baseRes / 4`, `quoteRes / 4`).
 
 ## Operational reminders (post-audit caveats)
 
 | Caveat | Action required |
 |---|---|
-| **M-16 / H-1 / M-1 / L-1** USD/USDC unit mixing (`SW-04b` / `L-32`), exact `sqrt` net-OI cap & re-centring | Quote denomination must be chosen when a market is listed, and a live market's index must **NEVER** be re-denominated (re-denominating reprices every open position by the depeg ratio and can liquidate one side). Every market must enforce `maxNetOI <= floor(X0 * (sqrt((10_000 + imrBps) / (10_000 + liqPenaltyBps)) - 1))` paired with `maxGrossOI = 4 * maxNetOI` (`script/SafeOiCaps.sol`; **`384.755` base net / `1,539.020` gross** for H100's 10,000 base @ 10% IMR / 2% penalty, giving a mark-tracking band of **`[-7.27%, +8.16%]`** of zero-net price). This eliminates single-transaction / flash-loan fractional hand-over profit across all hand-over shares `f in (0, 1]` while positions remain at IMR (operators who also want zero residual gap after multi-hour funding erosion down to MMR may substitute `mmrBps` for `imrBps` at the cost of a narrower mark-tracking band). Recalculate and update `SafeOiCaps` whenever pool depth (`resetReserves`) or risk parameters (`imrBps`/`liqPenaltyBps`) change. During a sustained USDC depeg, tighten to `setOpenInterestCaps(marketId, safeNet, safeNet)` — do **not** set `maxGrossOI = 0` (disables gross cap), do **not** set `maxNetOI = 0` (re-opens skew-migration drain), and do **not** try to re-centre via offsetting opens under `(safeNet, safeNet)` (they exceed the gross cap and move the mark the wrong way). To re-centre when the index leaves the mark-tracking band, follow the 5-step runbook: (1) While unpaused, liquidate all liquidatable positions and let traders close or equalize OI (temporarily raising `maxGrossOI` if needed) until `totalLongOI == totalShortOI` (both zero for a depth change); (2) `pauseMarket(marketId, true)` to freeze OI (and verify balance again); (3) call `vAMM.resetReserves` (max price step `max(floor(currentPrice / 10), 1 wei)` per call, 1-hour cooldown; repeat if needed); (4) recalculate and update `SafeOiCaps` (`maxNetOI` / `maxGrossOI`); (5) `pauseMarket(marketId, false)`. Margin valuation keeps the par-capped USD discount policy (`_parValueX18`, Issue #7 SW-04b acknowledged), while fees, penalties, funding, and PnL all settle at 1:1 quote-token par. |
-| **L-10** stale `isLiquidatable` view | Liquidator bot must use `eth_call` simulation: settleFunding → isLiquidatable → liquidate. Keepers should also watch for Chainlink phase upgrades and call permissionless `Oracle.recordPriceResume(symbol)` (and `Oracle.recordSequencerResume()` on L2). |
+| **M-16 / H-1 / M-1 / L-1** USD/USDC unit mixing (`SW-04b` / `L-32`), exact cross-book OI caps & zero-OI re-centring | Quote denomination must be chosen when a market is listed, and a live market's index must **NEVER** be re-denominated (re-denominating reprices every open position by the depeg ratio and can liquidate one side). Every market must enforce the global cross-book bound `maxGrossOI + maxNetOI <= 2 * M` where `M = floor(X0 * (r - 1) / (r + 1))` and `r = sqrt((10_000 + imrBps) / (10_000 + liqPenaltyBps))`, configured via `script/SafeOiCaps.sol` as `maxNetOI = floor(2 * M / 3)` and `maxGrossOI = 2 * maxNetOI` (enforced on-chain with per-side cap `2 * max(L, S) <= maxGrossOI + maxNetOI` preserving Finding #50 toward-index arb up to `(G + C) / 2 <= M`, plus short-side `removeMargin` `imrPrice = max(mark, index, entryPriceX18)`). Distinguish the active new-open **mark-tracking band** at `±maxNetOI = floor(2 * M / 3)` (the re-centring trigger, assuming balanced reserves centered on index at zero net OI) from the worst-case **`±M` curve envelope** (reachable via closes/liquidations or custom `(M, M)` caps): for H100's `10,000` base @ 10% IMR / 2% penalty, exact **`125830975128527095610` (`~125.83e18`) net / `251661950257054191220` (`~251.66e18`) gross** (`M = 188746462692790643415` [`~188.75e18`], tracking band **`[-2.47%, +2.56%]`**, `±M` curve envelope `[-3.67%, +3.88%]`); for Sepolia batch markets (`10,000` base @ 10% IMR / 2.5% penalty), exact **`117683719152877317568` (`~117.68e18`) net / `235367438305754635136` (`~235.37e18`) gross** (`M = 176525578729315976352` [`~176.53e18`], tracking band **`[-2.31%, +2.40%]`**, `±M` curve envelope `[-3.44%, +3.63%]`). Discrete vAMM quote-reserve truncation introduces at most `~1e-19` sub-wei relative rounding at the endpoint (absorbed by integer cap truncation / fees). Existing live markets upgraded from legacy `4x` gross caps must immediately reconcile caps to `G + C <= 2 * M` right after upgrading `ClearingHouseViews`. Operators who also want zero residual gap after multi-hour funding erosion down to MMR may substitute `mmrBps` for `imrBps` at the cost of a narrower mark-tracking band. **Never call `resetReserves` or lower `imrBps` while old positions are open:** to re-centre when the index leaves the mark-tracking band (or lower `imrBps`), follow the zero-OI runbook: (1) While unpaused, restrict new position sizing via `setRiskParams` (`minPositionSize = 0, maxPositionSize = 1` — note this still permits 1-wei opens and is not a hard zero-open freeze), require voluntary exits from healthy holders (liquidations alone cannot close healthy positions) while liquidating any underwater positions, and verify zero OI (`totalLongOI == 0 && totalShortOI == 0`) before resetting; (2) `pauseMarket(marketId, true)` to freeze OI at zero; (3) before a large downward `resetReserves` or depth reduction, lower `vAMM` reserve floors (`setMinReserves`) so new reserves stay `>= 2x` floors; (4) call `vAMM.resetReserves` (max price step `max(floor(currentPrice / 10), 1 wei)` per call, 1-hour cooldown; repeat if needed) and/or change `imrBps`; (5) restore reserve floors and normal `minPositionSize` / `maxPositionSize`, and recalculate/update `SafeOiCaps` (`maxNetOI` / `maxGrossOI`); (6) `pauseMarket(marketId, false)`. During a sustained USDC depeg, tighten to `setOpenInterestCaps(marketId, safeNet, safeNet)` — do **not** set `maxGrossOI = 0` (disables gross cap) and do **not** set `maxNetOI = 0` (re-opens skew-migration drain). Margin valuation keeps the par-capped USD discount policy (`_parValueX18`, Issue #7 SW-04b acknowledged), while fees, penalties, funding, and PnL all settle at 1:1 quote-token par. |
+| **L-10** `isLiquidatable` view & keeper duties | `isLiquidatable` is **not** stale — it replays pending funding, holding fees, and pot/share math directly on-chain (while the quote oracle is down, health views can report a position as liquidatable that could pay, though no liquidation executes during a quote-oracle outage). Keepers should still call `settleFunding(closedMarketId, account)` for any closed market holding a payable claim before `liquidate`, watch for Chainlink phase upgrades, and call permissionless `Oracle.recordPriceResume(symbol)` (and `Oracle.recordSequencerResume()` on L2). |
 | **L-25 / I-33 / I-34** instant risk & collateral param activation | Announce `setRiskParams` and `CollateralVault.setCollateralParams` changes ≥ 24h in advance — raising `haircutBps` also takes effect immediately with no warning window and can make accounts liquidatable in the same block (`I-33`). Re-read live on-chain `CollateralConfig` before executing queued `setCollateralParams` updates, as it overwrites all fields except `depositPaused` and `withdrawPaused` (`I-34`). Move admin behind multi-sig + timelock for mainnet. |
 | **I-12** predictable nonce | Operators must generate `H100_NONCE` using a CSPRNG. The deployment script requires a nonzero environment-supplied nonce. Never commit `deployments/*.json` containing unrevealed commit nonces before reveal. |
-| **I-21 / M-2** per-account active market cap | Enforced on-chain at **`12`** active markets per account (`ClearingHouseLogic.MAX_ACTIVE_MARKETS = 12`; measured local Anvil production-oracle tx gas at 12 markets: `liquidate` 9.02M, `closePosition` 13.68M, `closePosition` with 1 sibling down 16.69M — >15M headroom below Arbitrum One's 32M tx gas limit). Batch Sepolia seeding scripts (`SeedMoreMarkets`, `CompleteSepoliaMarketsSeed`) require four distinct seed wallets (`SEED_LONG_PK`, `SEED_SHORT_PK`, `SEED_LONG_PK_2`, `SEED_SHORT_PK_2`): fresh seeds use the deterministic 9/10-market partition (`SafeOiCaps.useSecondSeedPair`), existing positions retain their wallet, and capacity preflight rejects planned new opens exceeding 12 active markets per wallet. |
+| **I-21 / M-2 / I-17** per-account active market cap | Enforced on-chain at **`12`** active markets per account when **adding a new market** (`ClearingHouseLogic.MAX_ACTIVE_MARKETS = 12`; pre-upgrade accounts that already hold `> 12` active markets keep them until reduced — check accounts before upgrading). Measured local Anvil gas at 12 markets on a **solvent account using a few-round mock Chainlink feed**: `liquidate` 9.02M, `closePosition` 13.68M, `closePosition` with 1 sibling down 16.69M (within 0.5% of Sepolia's 16.78M tx cap; benchmark with a realistic multi-round feed before mainnet). Batch Sepolia seeding scripts (`SeedMoreMarkets`, `CompleteSepoliaMarketsSeed`) require four distinct seed wallets (`SEED_LONG_PK`, `SEED_SHORT_PK`, `SEED_LONG_PK_2`, `SEED_SHORT_PK_2`): fresh seeds use the deterministic 9/10-market partition (`SafeOiCaps.useSecondSeedPair`), existing positions retain their wallet, and capacity preflight rejects planned new opens exceeding 12 active markets per wallet. |
 
 ## Reproducing this deployment
 
@@ -136,7 +138,7 @@ forge script script/SeedAndUnpauseH100.s.sol \
 
 ## Smoke trade for any user (HEAD ClearingHouse ABI)
 
-> Note: On the historical deployment recorded above (commit `9e6477430c98`), `openPosition` took 4 arguments (no `deadline`) and allowed `addMargin` before opening. Against a fresh deployment of current `HEAD` (reading addresses from `deployments/sepolia.json`), `openPosition` requires a `deadline` (5 arguments) and `addMargin` requires an already-open position (`openPosition` first, optional `addMargin` after):
+> Note: On the historical 2026-05-06 deployment recorded above (historical reference revision `9e6477430c98`; exact original deployment revision unverified), `openPosition` took 4 arguments (no `deadline`) and allowed `addMargin` before opening. Against a fresh deployment of current `HEAD` (reading addresses from `deployments/sepolia.json`), `openPosition` requires a `deadline` (5 arguments) and `addMargin` requires an already-open position (`openPosition` first, optional `addMargin` after):
 
 ```bash
 USDC=$(jq -r '.usdc' deployments/sepolia.json)

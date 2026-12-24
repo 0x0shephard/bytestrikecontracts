@@ -48,11 +48,12 @@ contract DeployMoreMarkets is Script {
     uint256 constant FR_MAX_BPS_PER_HOUR  = 100;   // L-18: non-zero
     uint256 constant K_FUNDING_X18        = 1e18;  // L-18: non-zero
     // NOTE (CuOracle cadence): on a MarketRegistry deployed from the current sources, a CuOracleAdapter
-    // with a non-zero maxAge is only accepted when its CuOracle names that registry
+    // with a non-zero maxAge is only accepted at listing time when its CuOracle names that registry
     // (CuOracle.setMarketRegistry, oracle owner) and
     // max(minTimeInterval, minCommitRevealDelay) + minCommitRevealDelay <= maxAge, and
     // 2 * minCommitRevealDelay < min(handoverPriceBound(), maxAge / 2) (the anchor publisher's reveal window).
-    // Run that wiring before this script; the registry call below reverts otherwise.
+    // Complete that wiring before listing the markets in SeedMoreMarkets (this script deploys adapters and
+    // vAMMs without calling MarketRegistry.addMarket).
     uint256 constant CU_ORACLE_MAX_AGE    = 12 hours;
 
     struct Spec {

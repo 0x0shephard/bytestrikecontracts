@@ -72,8 +72,10 @@ interface IAcceptClearingHouse {
 /// - OWNERLESS_ORACLES: as in MultisigKeyCutover
 /// - EXTRA_FEE_ROUTERS: comma-separated retired/standby FeeRouter addresses bound to CLEARING_HOUSE
 /// - EXTRA_INSURANCE_FUNDS: comma-separated retired/standby InsuranceFund addresses bound to CLEARING_HOUSE
-/// - EXPECT_PARAMS (default false): when true, every router's splits must equal EXPECT_TRADE_TO_FUND_BPS /
-///   EXPECT_LIQ_TO_FUND_BPS and every CuOracle's parameters EXPECT_CU_MAX_PRICE_MOVE_BPS,
+/// - EXPECT_PARAMS (default false): when true, `FEE_ROUTER` and every live market's router must equal
+///   EXPECT_TRADE_TO_FUND_BPS / EXPECT_LIQ_TO_FUND_BPS (retired routers in `EXTRA_FEE_ROUTERS` are
+///   printed but not checked against expected splits) and every CuOracle's parameters must equal
+///   EXPECT_CU_MAX_PRICE_MOVE_BPS,
 ///   EXPECT_CU_MIN_TIME_INTERVAL, EXPECT_CU_MIN_COMMIT_REVEAL_DELAY and EXPECT_CU_MAX_COMMIT_AGE (and, when
 ///   set, EXPECT_CU_MAX_HANDOVER_DRIFT_BPS); either way
 ///   they are printed before anything is accepted. Every router, CuOracle and index oracle pending to a
@@ -101,10 +103,11 @@ interface IAcceptClearingHouse {
 ///   When the two multisigs differ, run once per signer with the other flag set to false.
 ///
 /// - CUTOVER_SNAPSHOT (default deployments/cutover-snapshot-<chainid>.json): the snapshot MultisigKeyCutover
-///   wrote. Required: before accepting anything, every recorded setting (proxy implementations and code
-///   hashes, ClearingHouse modules and market settings, vAMM parameters, registry market configs, router
-///   splits, fund grants, oracle publishers and parameters, vault collateral configs, collateral feeds)
-///   must be unchanged, or the run stops naming the setting.
+///   wrote. Required: before accepting anything, every setting in the fixed enumerated critical-settings
+///   snapshot (proxy implementations and code hashes, ClearingHouse modules and market settings, vAMM
+///   parameters, registry market configs, router splits, fund grants, oracle publishers and parameters,
+///   vault collateral configs, collateral feeds; not every contract setting) must be unchanged, or the
+///   run stops naming the setting.
 /// - EXPECT_CH_IMPL, EXPECT_VAMM_IMPL, EXPECT_CH_LOGIC, EXPECT_CH_FUNDING, EXPECT_CH_LIQUIDATION,
 ///   EXPECT_CH_VIEWS and each one's _CODEHASH (required, as in MultisigKeyCutover): the audited build,
 ///   checked by address and runtime code hash before anything is accepted.

@@ -152,9 +152,10 @@ contract ClearingHouseFunding is ClearingHouseLogicBase {
     /// @notice Settles funding for `account` in its active markets and in `marketId` (skipped when 0).
     /// @dev `mode` 0 (withdraw, openPosition) settles every market and ends the penalty episode of
     ///      every settled position that is no longer liquidatable; 1 (closePosition, addMargin,
-    ///      depositMargin), 3 (liquidate) and 2 (settleFunding) settle only the markets sharing
-    ///      `marketId`'s quote token, so markets on other quote tokens cannot block a close or
-    ///      liquidation, and end only `marketId`'s episode. Mode 3 (liquidate) is mode 1 without
+    ///      depositMargin, removeMargin), 3 (liquidate) and 2 (settleFunding) settle only the markets
+    ///      sharing `marketId`'s quote token, so markets on other quote tokens cannot block a close,
+    ///      margin change, or liquidation, and (in mode 1, including `removeMargin`) end `marketId`'s
+    ///      penalty episode and collect the owed share from free collateral when healthy. Mode 3 (liquidate) is mode 1 without
     ///      ending `marketId`'s episode: the liquidation needs it open, and reverts if the settled
     ///      position is healthy, so trying to end it would only repeat the health check. Markets
     ///      left carrying funding debt are
@@ -499,8 +500,11 @@ contract ClearingHouseFunding is ClearingHouseLogicBase {
     /// @notice Sets the aggregate open-interest caps for a market. 0 disables a cap.
     /// @dev Lowering a cap below current OI never traps positions: closes, pure reductions and
     ///      liquidations are never capped. Above the gross cap, a trade is accepted only if it moves the
-    ///      vAMM mark toward the index without crossing it (and still respects maxNetOI if it increases
-    ///      net OI or flips the net side; see ClearingHouseViews.checkOpenInterestCaps).
+    ///      vAMM mark toward the index without crossing it AND, whenever `maxNetOI != 0` and the trade
+    ///      grows the larger side, satisfies the per-side bound `2 * max(L, S) <= maxGrossOI + maxNetOI`.
+    ///      For net OI, a trade may increase or flip net OI whenever `netAfter <= maxNetOI`; only when
+    ///      `netAfter > maxNetOI` must net OI not rise and stay on the same side (see
+    ///      ClearingHouseViews.checkOpenInterestCaps).
     /// @param maxGrossOI Cap on long OI + short OI, in base units (1e18).
     /// @param maxNetOI Cap on |long OI - short OI|, in base units (1e18). Limits new one-sided exposure only;
     ///        closes can still leave net OI above it. Requires a non-zero maxGrossOI.

@@ -252,7 +252,7 @@ contract R7_H1_SafeOiCapsTest is BaseTest {
         vm.prank(alice);
         clearingHouse.openPosition(ETH_PERP, true, maxNet, 0, vm.getBlockTimestamp());
 
-        // Owner/operator opens offsetting short (moving AWAY from +20% index) to equalize OI for resetReserves
+        // Owner/operator opens offsetting short (moving AWAY from +20% index) to offset net OI against index move
         vm.prank(bob);
         clearingHouse.openPosition(ETH_PERP, false, maxNet, 0, vm.getBlockTimestamp());
         assertEq(vamm.totalLongOI(), vamm.totalShortOI(), "OI equalized for resetReserves");

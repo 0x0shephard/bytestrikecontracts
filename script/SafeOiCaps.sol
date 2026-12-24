@@ -11,15 +11,22 @@ import {Calculations} from "../src/Libraries/Calculations.sol";
 
 /// @title SafeOiCaps
 /// @notice Shared deployment and operational preflight helpers enforcing:
-///         - H-1 / M-1 curve-unwind custody net-OI cap:
-///           `maxNetOI <= floor(X0 * (sqrt((10_000 + imrBps) / (10_000 + liqPenaltyBps)) - 1))`
-///           where `X0 = reserveBase + totalLongOI - totalShortOI` is the zero-net-OI base reserve,
-///           paired with `maxGrossOI = 4 * maxNetOI` (preserving gross headroom for balanced trading
-///           and owner `resetReserves` offsetting trades). Operators who also require zero custody gap
-///           after multi-hour funding erosion down to MMR (e.g., high-IMR/low-MMR markets) may pass
-///           `mmrBps` in place of `imrBps` at the cost of a narrower mark-tracking price band.
+///         - H-1 / M-1 global cross-book curve-unwind custody OI caps:
+///           `M = safeMaxOneSideOI = floor(X0 * (r - 1) / (r + 1))` where
+///           `r = sqrt((10_000 + imrBps) / (10_000 + liqPenaltyBps))` and
+///           `X0 = reserveBase + totalLongOI - totalShortOI` is the zero-net-OI base reserve,
+///           satisfying `(X0 + M)^2 * (10_000 + liqPenaltyBps) <= (X0 - M)^2 * (10_000 + imrBps)`;
+///           paired with `maxNetOI = floor(2 * M / 3)` and `maxGrossOI = 2 * maxNetOI` so
+///           `maxGrossOI + maxNetOI <= 2 * M` and `ClearingHouseViews.checkOpenInterestCaps`
+///           enforces `max(L, S) <= M` globally across both books (bounding the ideal curve price
+///           ratio across `[X0 - M, X0 + M]` to `(1 + IMR) / (1 + PEN)`). Operators who also require
+///           zero custody gap after multi-hour funding erosion down to MMR (e.g., high-IMR/low-MMR
+///           markets) may pass `mmrBps` in place of `imrBps` at the cost of a narrower mark-tracking
+///           price band.
 ///         - L-4 exact short-side zero-shortfall single-step bound:
-///           `CuOracle.maxPriceMoveBps * (10_000 + mmrBps - liqPenaltyBps) <= liqPenaltyBps * 10_000`.
+///           `CuOracle.maxPriceMoveBps * (10_000 + mmrBps - liqPenaltyBps) <= liqPenaltyBps * 10_000`
+///           (and fail-closed `requireSafeIndexOracleStep` rejecting push oracles without
+///           `maxPriceMoveBps()`).
 ///         - M-2 active-market cap (`MAX_ACTIVE_MARKETS = 12`) seed-wallet partitioning & preflight.
 ///         - I-7 launch-readiness checks (whitelisted liquidator, live IMR/MMR/penalty parity,
 ///           safe OI caps, and non-zero vAMM reserve floors) and refresh-safe reveal guards.

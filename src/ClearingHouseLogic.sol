@@ -190,8 +190,10 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
         }
 
         position.size = s1;
-        // A voluntary trade happens only while the position is healthy: a later liquidation is a new
-        // episode, and the penalty cap is shared out again over the size the position then has.
+        // A voluntary trade happens while the position is healthy—or, under L-2, as a voluntary full
+        // close when liquidatable solely due to funding/holding-fee debt with `eff >= mm`: either way,
+        // any later liquidation is a new episode, and the penalty cap is shared out again over the
+        // size the position then has.
         if (!isLiquidation) {
             position.liquidationPenaltyCharged = 0;
             if (position.liquidationSizeRef != 0) position.liquidationSizeRef = 0;

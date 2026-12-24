@@ -20,7 +20,7 @@ contract PostDeploymentSetup is Script, DeployConfig {
 
     // Replace these with your deployed contract addresses
     address constant ORACLE = address(0); // Replace with deployed collateral Oracle
-    address constant INDEX_ORACLE = address(0); // Replace with deployed listable index oracle adapter (IOracle + IOracleHistory)
+    address constant INDEX_ORACLE = address(0); // Replace with deployed listable index oracle adapter (IOracle + IOracleHistory); push oracles lacking maxPriceMoveBps() are rejected by SafeOiCaps.requireSafeIndexOracleStep
     address constant MARKET_REGISTRY = address(0); // Replace with deployed MarketRegistry
     address constant COLLATERAL_VAULT = address(0); // Replace with deployed CollateralVault
     address constant INSURANCE_FUND = address(0); // Replace with deployed InsuranceFund

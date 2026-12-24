@@ -59,7 +59,9 @@ contract Oracle is HandoverOwnable {
     ///         by recordPriceResume or before an owner change, or the time of an owner change (new
     ///         feed, longer stale period) that itself made the price readable. On an unacknowledged
     ///         aggregator phase mismatch, `priceResumedAt` (and `recordPriceResume`) reports
-    ///         `block.timestamp` even if the price is currently unreadable.
+    ///         `block.timestamp` even if the price is currently unreadable — including when a nonzero
+    ///         `feedPhase` was recorded and `latestRoundData()` reverts (so `_latestPhase` returns 0,
+    ///         reporting a recovery "now").
     mapping(string => uint256) public priceRestoredAt;
     /// @notice Latest recorded end of a sequencer grace period that the current uptime feed no longer
     ///         shows: the grace end the replaced feed reported, or the time of an uptime feed change
@@ -189,7 +191,9 @@ contract Oracle is HandoverOwnable {
      *      reverted. The later of the recovery found on the current feed (_resumeTime) and
      *      priceRestoredAt, which keeps a recovery across feed and stale period changes and past the
      *      scan's round limit. On an unacknowledged phase mismatch (`_latestPhase != feedPhase`),
-     *      returns `block.timestamp` (when `_within != 0`) even if the price is currently unreadable.
+     *      returns `block.timestamp` (when `_within != 0`) even if the price is currently unreadable,
+     *      including when a nonzero `feedPhase` was recorded and `latestRoundData()` reverts (yielding
+     *      `_latestPhase == 0 != feedPhase` and reporting a recovery "now").
      * @param _tokenSymbol The symbol of the token (e.g., "USDC").
      * @param _within How far back, in seconds, a recovery is still reported.
      * @return The time of the latest recovery within `_within`, or 0.
@@ -525,9 +529,11 @@ contract Oracle is HandoverOwnable {
      *      period is unreadable since it was disabled (or since it went stale before that). When a
      *      Chainlink phase upgrade has not yet been acknowledged, solo seconds on the unacknowledged
      *      phase are not credited (and skipped phases credit 0), so the returned `lastLive` timestamp
-     *      can be earlier than the last moment `getPrice` was readable. Returns 0 when the price is
-     *      readable, or when no readable moment is found (never set up, or the rounds that would show
-     *      one cannot be fetched).
+     *      can be earlier than the last moment `getPrice` was readable. Likewise, if the current feed
+     *      call reverts or its rounds cannot be fetched, `_scan` falls back to earlier `feedEpochs`,
+     *      which can date the outage to an older feed change. Returns 0 when the price is readable, or
+     *      when no readable moment is found (never set up, or no readable rounds can be fetched across
+     *      recorded epochs).
      * @param _tokenSymbol The symbol of the token (e.g., "USDC").
      * @return since Timestamp from which the price has been unreadable, or 0.
      */

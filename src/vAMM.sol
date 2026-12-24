@@ -618,12 +618,14 @@ contract vAMM is Initializable, UUPSUpgradeable, HandoverOwnableUpgradeable, IVA
 
 	/// @notice Updates the cumulative funding index using the current mark price and oracle index price.
 	/// @dev Funding rate is clamped by frMaxBpsPerHour and accumulated into the long/short cumulative indices.
-	/// @dev Funding accrues only over the time in which ClearingHouse could settle it: the seconds
-	///      since the last accrual in which both the index and the quote token's price were readable,
-	///      each priced at the index current in it (_fundingSegments). The rest of the interval is
-	///      skipped, wherever in it the outage lay and whether or not it is over, so payers are never
-	///      charged for time in which they could not close, add margin or withdraw, and readable time
-	///      is not dropped.
+	/// @dev Funding (and holding-fee index time) accrues only over the time in which ClearingHouse
+	///      could settle it: the seconds since the last accrual in which both the index and the quote
+	///      token's price were readable according to oracle history, each priced at the index current
+	///      in it (_fundingSegments). The rest of the interval is skipped, wherever in it the outage
+	///      lay and whether or not it is over, when oracle history reflects the outage (does not apply
+	///      when the feed call reverts or stops answering while history still reports live, and
+	///      readable time can still be dropped on history lookback/phase limits or past
+	///      MAX_FUNDING_ELAPSED).
 	/// @dev Caps the accrued time to 1 hour so a single update never covers more than one funding interval.
 	/// @dev ClearingHouse-only. Keepers advance funding through ClearingHouse.settleFunding.
 	/// @dev Funding for a gap past the cap is not charged, so a keeper must settle every market at least
@@ -642,7 +644,9 @@ contract vAMM is Initializable, UUPSUpgradeable, HandoverOwnableUpgradeable, IVA
 	/// @notice Accrues funding up to `liveUntil`, then advances the funding clock to now without
 	///         accruing the rest.
 	/// @dev ClearingHouse-only. ClearingHouse calls it with 0 for a market that is not active, whose
-	///      traders cannot act; outage time is left out by pokeFunding itself.
+	///      traders cannot act; outage time reflected in oracle history is left out by pokeFunding
+	///      itself (does not apply when the feed call reverts or stops answering while history still
+	///      reports live).
 	/// @param liveUntil Timestamp up to which funding is accrued, or 0 for none of the interval.
 	function skipFunding(uint64 liveUntil) external onlyCH {
 		_skipFunding(liveUntil);
@@ -744,10 +748,13 @@ contract vAMM is Initializable, UUPSUpgradeable, HandoverOwnableUpgradeable, IVA
 	///      whether getPrice() answers now: if it does not while the history calls the current price
 	///      readable (an oracle failing outside its history), the current price's stretch is not
 	///      charged either. Every rule here can only leave seconds out, never charge an unreadable one
-	///      when the vault oracle implements price history (`priceLiveSecondsBatch`) and the oldest
-	///      readable Chainlink round precedes the interval (assuming a Chainlink quote-feed proxy never
-	///      switches to a new aggregator with zero rounds yet; if it did, the gap before round 1 of that
-	///      phase could be charged, up to MAX_FUNDING_ELAPSED / 1 hour). A legacy vault oracle lacking
+	///      when oracle history reflects the outage (does not apply to an earlier outage where the feed
+	///      call reverted or stopped answering while history still reported live, if the feed answers
+	///      again at settlement), the vault oracle implements price history (`priceLiveSecondsBatch`),
+	///      and the oldest readable Chainlink round precedes the interval (assuming a Chainlink
+	///      quote-feed proxy never switches to a new aggregator with zero rounds yet; if it did, the
+	///      gap before round 1 of that phase could be charged, up to MAX_FUNDING_ELAPSED / 1 hour). A
+	///      legacy vault oracle lacking
 	///      `priceLiveSecondsBatch`, or time before the oldest readable Chainlink round on an earliest
 	///      phase, can still count past outage seconds if the price is readable now.
 	function _fundingSegments(uint256 to, bool liveNow, bool fromPublish)
@@ -1050,8 +1057,9 @@ contract vAMM is Initializable, UUPSUpgradeable, HandoverOwnableUpgradeable, IVA
 
 	/// @dev Accrues the funding of the live seconds of (lastFundingTimestamp, `to`] (_fundingSegments)
 	///      and moves the clock to now. Uses two separate indices scaled by OI ratio; a receiver earns
-	///      at most the paying rate per unit, so total paid == total received + surplus. `price` is the
-	///      index read now (0 when getPrice() does not answer). Returns false if deferred under
+	///      at most the paying rate per unit, so total paid matches total received + surplus up to
+	///      integer rounding (with received + surplus <= paid, never over-crediting receivers). `price`
+	///      is the index read now (0 when getPrice() does not answer). Returns false if deferred under
 	///      onIndexPublish read-budget exhaustion without advancing lastFundingTimestamp.
 	function _accrueTo(uint256 to, uint256 price, bool fromPublish) internal returns (bool) {
 		if (swapsPaused) return true;
@@ -1167,7 +1175,7 @@ contract vAMM is Initializable, UUPSUpgradeable, HandoverOwnableUpgradeable, IVA
 	function setOracle(address newOracle) external {
 		require(msg.sender == registry, "Not registry");
 		require(newOracle != address(0), "oracle=0");
-		_flushFunding(); // Flush funding at old oracle price; readable time before any outage is still charged and unreadable time is skipped
+		_flushFunding(); // Flush funding at old oracle price; readable time before a stale outage is charged and unreadable time is skipped only when oracle history reflects the outage (does not apply if the feed call reverts or stops answering while history still reports live, and pre-outage time can be dropped on history lookback/phase limits)
 		uint256 price = IOracle(newOracle).getPrice();
 		require(price > 0, "oracle price=0");
 		oracle = newOracle;
@@ -1187,7 +1195,10 @@ contract vAMM is Initializable, UUPSUpgradeable, HandoverOwnableUpgradeable, IVA
 	///      ClearingHouseViews._bandSwap).
 	///      A reduction takes the floored swap when its band-sized fill would not cross a floor, when the
 	///      index cannot be read, or when the mark is already past the band against the position
-	///      (ClearingHouseViews._bandSwap). A rescue sets the floors after resetReserves, not before.
+	///      (ClearingHouseViews._bandSwap). Before a large downward `resetReserves`, lower the reserve
+	///      floors first (since `resetReserves` requires new reserves to be at least twice (`2x`) the
+	///      active floors, matching `MAX_FLOOR_BPS = 50%`), then restore the floors afterwards via
+	///      `setMinReserves`.
 	/// @param minBase_ Minimum base reserve (1e18 units)
 	/// @param minQuote_ Minimum quote reserve (1e18 units)
 	function setMinReserves(uint256 minBase_, uint256 minQuote_) external onlyActiveOwner {
@@ -1213,10 +1224,13 @@ contract vAMM is Initializable, UUPSUpgradeable, HandoverOwnableUpgradeable, IVA
 	/// current mark must also produce a changed mark after reserve rounding (reverts otherwise). A trade
 	/// that lands first can still revert the call through the open interest checks below, after which
 	/// the owner resubmits.
-	/// Price-only resets (`newBaseReserve == reserveBase`) require balanced open interest
+	/// Price-only resets (`newBaseReserve == reserveBase`) require balanced open interest on-chain
 	/// (`totalLongOI == totalShortOI`); any depth change (`newBaseReserve != reserveBase`) requires zero
 	/// open interest (`totalLongOI == 0 && totalShortOI == 0`), so no open side's exit depth or price
-	/// can be altered without a counterparty paying for it.
+	/// can be altered without a counterparty paying for it. Operationally (M-1 / I-11), always run
+	/// `resetReserves` at zero OI (reducing to zero first), lower `minReserveBase` / `minReserveQuote`
+	/// first before a large downward reset, then restore reserve floors via `setMinReserves` and
+	/// recalculate/reconcile `SafeOiCaps` for the new base reserve before reopening trading.
 	/// Mark is otherwise brought to the index by funding, not by resets.
 	/// @param newPriceX18 Target mark price (quote per base, 1e18); clamped between the mark and the live
 	///        index, then to within max(10% of current mark, 1 wei)

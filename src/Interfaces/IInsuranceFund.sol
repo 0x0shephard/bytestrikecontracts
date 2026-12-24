@@ -36,9 +36,13 @@ interface IInsuranceFund {
     function onFeeReceived(uint256 amount) external;
 
     /// @notice Transfer funds out to a target to cover bad-debt shortfalls (liquidation incentives are paid from liquidated collateral, not this fund).
-    /// @dev Implementations should restrict caller to an authorized module (e.g., Clearinghouse) and ensure sufficient balance.
-    /// @return paid The amount sent to `to`: `amount`, or less when the fund's balance cannot also
-    ///         cover what the token takes from the sender on top of it.
+    /// @dev Implementations should restrict caller to an authorized module (e.g., Clearinghouse).
+    ///      Payouts are limited to the fund's spendable balance (modular tracked balance
+    ///      `unchecked { totalReceived() - totalPaid() }`, capped at actual token holdings). Pays less
+    ///      than `amount` (possibly 0) only on proof that `amount` plus any sender-side token surcharge
+    ///      exceeds spendable balance; other transfer failures revert.
+    /// @return paid The amount sent to `to`: `amount`, or less when any sender-side token surcharge
+    ///         has to fit the spendable balance too.
     function payout(address to, uint256 amount) external returns (uint256 paid);
 
     /// @notice Books up to `amount` quote tokens an authorized module transferred straight to the fund.
@@ -87,6 +91,8 @@ interface IInsuranceFund {
     /// @notice Cumulative accounting: total fees and donations received.
     function totalReceived() external view returns (uint256);
 
-    /// @notice Cumulative accounting: total payouts sent.
+    /// @notice Cumulative accounting: total balance lost by the fund on payouts (payouts sent plus any
+    ///         sender-side surcharge taken by the token); `unchecked { totalReceived() - totalPaid() }`
+    ///         gives the modular tracked balance.
     function totalPaid() external view returns (uint256);
 }

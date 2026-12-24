@@ -87,12 +87,13 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
     ///         liquidation price band: below index * (1 - band) closing a long, above
     ///         index * (1 + band) closing a short.
     /// @dev For a close that skips another
-    ///      position of the account that no keeper can liquidate yet: neither a mark pushed by a
-    ///      second account nor the trade's own price impact may move the collateral that the
-    ///      liquidation will draw on out through the fill. Also enforced during a quote-token wipe-out
-    ///      on a full close beside a debt-only liquidatable sibling whenever the account still has any
-    ///      remaining vault balance (`balance > 0`, mode 4 bit `2`). The band is
-    ///      ClearingHouse.liquidationPriceBandBps; a fill better than the index is never refused.
+    ///      position of the account that no keeper can liquidate yet: bounds collateral outflow
+    ///      through the fill on the adverse side to at most the width of the liquidation price band
+    ///      (with a 1-unit quote adjustment; favorable fills past the opposite bound pass), limiting
+    ///      what a mark pushed by a second account or the trade's own price impact can move out. Also
+    ///      enforced during a quote-token wipe-out on a full close beside a debt-only liquidatable
+    ///      sibling whenever the account still has any remaining vault balance (`balance > 0`, mode 4
+    ///      bit `2`). The band is ClearingHouse.liquidationPriceBandBps.
     ///      Delegatecall target of ClearingHouse.closePosition.
     function checkCloseFill(bytes32 marketId, bool closingLong, int256 baseDelta, int256 quoteDelta) external view {
         uint256 absBase = uint256(baseDelta >= 0 ? baseDelta : -baseDelta);
@@ -116,15 +117,16 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
 
     /// @notice Reverts if an openPosition trade (not a pure reduction) breaks the market's OI caps.
     /// @dev Delegatecall target of ClearingHouse.openPosition, after the trade. A trade that leaves gross
-    ///      OI above its cap is accepted only if it moved the vAMM mark toward the index without
-    ///      crossing it, whether gross rose or not. While net OI stays within `maxNetOI` (or falls
-    ///      without flipping sides), arbitrage can then trade a pushed premium back to the index
-    ///      through a filled gross cap so offsetting positions cannot hold funding at its clamp;
-    ///      once `maxNetOI` binds, however, arbitrage that would increase or flip net OI still
-    ///      reverts `ExceedsMaxNetOI`. Moreover, because toward-index opens above `maxGrossOI` are
-    ///      permitted on each index move, repeated index swings can allow gross OI to grow well above
-    ///      `maxGrossOI` while net OI stays capped. Net OI above its cap may only fall and stay on
-    ///      its side: moving it up or to the other side is new one-sided exposure.
+    ///      OI above `maxGrossOI` is accepted only if it moved the vAMM mark strictly toward the index
+    ///      without crossing it AND, whenever `maxNetOI != 0` and the trade grows the larger side
+    ///      (`side > longOIBefore && side > shortOIBefore`), satisfies the per-side bound
+    ///      `2 * max(L, S) <= maxGrossOI + maxNetOI` (bounding both per-side OI and gross OI to at
+    ///      most `maxGrossOI + maxNetOI`; when `maxNetOI == 0`, toward-index opens above `maxGrossOI`
+    ///      remain unrestricted). This preserves toward-index arbitrage across a full gross cap while
+    ///      keeping both sides within `(maxGrossOI + maxNetOI) / 2` (matching `SafeOiCaps`'s global
+    ///      cross-book bound). For net OI, a trade may increase or flip net OI as long as the post-trade
+    ///      net OI ends within `maxNetOI` (`netAfter <= maxNetOI`); only when `netAfter > maxNetOI`
+    ///      must net OI strictly not rise and stay on the same side (`netAfter <= netBefore && !sideChanged`).
     function checkOpenInterestCaps(bytes32 marketId, uint256 longOIBefore, uint256 shortOIBefore, uint256 markBefore)
         external
         view
@@ -693,7 +695,12 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
         uint256 riskNotional = Calculations.mulDivRoundingUp(absSize, riskPrice, 1e18);
         IClearingHouse.MarketRiskParams storage rp = marketRiskParams[marketId];
         uint256 maintenanceMargin = Calculations.mulDivRoundingUp(riskNotional, rp.mmrBps, BPS_DENOMINATOR);
-        // Use real-time collateral value for the margin component
+        // Use real-time collateral value for the margin component. `marginLocks` stores the nominal
+        // top-up amount and does not scale down permanently on a socialized loss cut: while underbacked
+        // (`vaultValX18 < reserved`), `locked` is pro-rated by `vaultValX18 / reserved` (rounded up),
+        // but once later fresh deposits restore backing (`vaultValX18 >= reserved`), the full nominal
+        // lock applies again and can hold back later fresh collateral until the position is reduced or
+        // closed.
         uint256 nominalAfter = position.margin - amount;
         uint256 marginValueAfter = nominalAfter;
         uint256 locked = marginLocks[msg.sender][marketId].amount;
@@ -720,8 +727,9 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
             if (!(nominalAfter >= minMargin)) revert MarginBelowPenalty();
 
             // The margin left plus min(unrealized PnL at the index, 0) must meet
-            // the initial margin of the whole position at max(mark, index), the price and rate of an
-            // open or increase. Moving the mark can only raise this requirement.
+            // the initial margin of the whole position at max(mark, index) for longs and
+            // max(mark, index, entryPriceX18) for shorts (preventing a short in profit from withdrawing
+            // margin below its entry-price IMR floor). Moving the mark can only raise this requirement.
             uint256 markPrice = _markPrice(IVAMM(m.vamm));
             uint256 imrPrice = markPrice > riskPrice ? markPrice : riskPrice;
             if (position.size < 0 && position.entryPriceX18 > imrPrice) imrPrice = position.entryPriceX18;
@@ -731,7 +739,8 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
             int256 imrEquity = int256(marginValueAfter) + (unrealizedPnL < 0 ? unrealizedPnL : int256(0));
             if (!(imrEquity >= int256(requiredMargin))) revert IMRBreach();
             // Margin that came in through depositMargin stays on top of the initial margin until the
-            // position is reduced or closed (scaled with backing ratio when underbacked).
+            // position is reduced or closed (pro-rated by backing ratio only while underbacked; nominal
+            // lock is not reduced by a socialized loss cut and can hold back later fresh collateral).
             if (!(imrEquity - int256(locked) >= int256(requiredMargin))) {
                 revert MarginTopUpLocked();
             }

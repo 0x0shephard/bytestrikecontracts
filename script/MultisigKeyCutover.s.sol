@@ -97,8 +97,11 @@ interface IClearingHouseAdmin is IOwnableDirect {
 /// - ORACLE_ANCHOR_PUBLISHER: every CuOracle's anchor publisher, named on its own rather than taken from the
 ///   transfer target. Required, and it must differ from ORACLE_ADMIN_MULTISIG (a CuOracle cannot start a
 ///   transfer while its owner is the anchor publisher), from ORACLE_PUBLISHER and from every retiring key. It must have ACCEPTED the
-///   role before this run: run `--sig "nominate()"` with the retiring key first (it nominates it on every
-///   CuOracle found), have it call CuOracle.acceptAnchorPublisher() on each, then run the cutover. A
+///   role before this run: run `--sig "nominate()"` with the retiring key first (requires
+///   ORACLE_ADMIN_MULTISIG; skips any CuOracle already owned by or pending to ORACLE_ADMIN_MULTISIG or
+///   in a handover cooldown; clears any stale competing pendingAnchorPublisher and confirms an inherited
+///   anchor when anchorPublisher already matches; otherwise nominates it), have it call
+///   CuOracle.acceptAnchorPublisher() on each nominated CuOracle, then run the cutover. A
 ///   CuOracle whose accepted anchor publisher is not this address stops the run before anything is sent,
 ///   so a mistyped address can never hold the role (it cannot accept) and no transfer starts.
 /// - TREASURY_MULTISIG
@@ -246,14 +249,21 @@ contract MultisigKeyCutover is CutoverBase {
         execute(loadConfig(msg.sender));
     }
 
-    /// @notice First step, before run(): nominates ORACLE_ANCHOR_PUBLISHER
-    ///         as anchor publisher on every CuOracle the cutover hands over. The nominee then calls
-    ///         acceptAnchorPublisher() on each; the cutover refuses to start until it has.
+    /// @notice First step, before run(): requires ORACLE_ADMIN_MULTISIG and nominates
+    ///         ORACLE_ANCHOR_PUBLISHER as anchor publisher on each eligible CuOracle the cutover hands
+    ///         over (skipping any CuOracle already owned by or pending to ORACLE_ADMIN_MULTISIG or in a
+    ///         handover cooldown, and clearing any stale competing pendingAnchorPublisher / confirming
+    ///         an inherited anchor if anchorPublisher already matches). The nominee then calls
+    ///         acceptAnchorPublisher() on each newly nominated CuOracle; the cutover refuses to start
+    ///         until every CuOracle has the accepted anchor publisher.
     function nominate() external {
         executeNominate(loadConfig(msg.sender));
     }
 
-    /// @notice nominate() from an explicit configuration.
+    /// @notice nominate() from an explicit configuration: requires `c.oracleAdmin != address(0)`, skips
+    ///         CuOracles already owned/pending by `c.oracleAdmin` or in cooldown, clears stale competing
+    ///         `pendingAnchorPublisher` (and confirms inherited anchor) when `anchorPublisher == anchor`,
+    ///         and otherwise nominates `anchor`.
     function executeNominate(Config memory c) public {
         _requireNonZero(c.oracleAdmin, "ORACLE_ADMIN_MULTISIG");
         address anchor = anchorPublisherOf(c);
@@ -283,7 +293,7 @@ contract MultisigKeyCutover is CutoverBase {
             }
         }
         vm.stopBroadcast();
-        console.log("Next: the nominee calls acceptAnchorPublisher() on every CuOracle, then run the cutover.");
+        console.log("Next: the nominee calls acceptAnchorPublisher() on every nominated CuOracle, then run the cutover.");
     }
 
     function _inHandoverCooldown(address target) internal view returns (bool) {

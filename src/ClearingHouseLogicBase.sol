@@ -781,8 +781,13 @@ abstract contract ClearingHouseLogicBase {
     /// @dev Lowers the position's depositMargin lock (marginLocks) by `spent`, floored at zero, where
     ///      the position's margin fell by `spent` without its size changing: a funding, holding-fee or
     ///      funding-debt debit, a liquidation penalty cut, a surplus draw for a sibling, or a realized
-    ///      loss beyond the closed slice's margin. The top-up is treated as spent first, so the lock
-    ///      never keeps margin that later added collateral replaced (removeMargin subtracts it whole).
+    ///      loss beyond the closed slice's margin. For these explicit margin cuts, the top-up is treated
+    ///      as spent first, so the lock does not keep margin that later added collateral replaced
+    ///      (removeMargin subtracts it whole). Socialized loss cuts (`_vaultIndex < 1e27`) are an
+    ///      exception: they do not lower nominal `position.margin` or `marginLocks`, so while
+    ///      underbacked `removeMargin` pro-rates `locked`, and once later fresh deposits restore backing
+    ///      the full nominal lock applies again and can retain replacement collateral until the position
+    ///      is reduced or closed (see ClearingHouseViews.removeMargin).
     ///      Size reductions scale the lock instead (ClearingHouseLogic._applyTrade).
     function _spendMarginLock(address account, bytes32 marketId, uint256 spent) internal {
         if (spent == 0) return;
@@ -1000,7 +1005,9 @@ abstract contract ClearingHouseLogicBase {
     ///      units took beyond them, held in the pot) is taken off the debit first, and what this
     ///      debit's rounding takes beyond it becomes the credit (_roundingExcessX18). The surplus share
     ///      the credit covers is booked to fundingSurplus out of the pot. So repeated settlements of a
-    ///      position take the round-up once in total, and no caller can charge it once per call.
+    ///      position take the whole-token debit round-up once in total; after a socialized loss cut
+    ///      (`_vaultIndex < 1e27`), however, vault share-burn rounding in `_chargeFunding` (`_fitDebit`)
+    ///      can still cost up to 1 extra raw unit of balance drop per charge.
     ///      The surplus share is booked in whole units from unprotected pot capacity above aggregate
     ///      rounding credits; unbooked surplus stays carried for the market (_bookPot).
     function _chargeToPot(

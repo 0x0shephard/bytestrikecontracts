@@ -515,9 +515,13 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
 
     /// @notice Removes margin from a specific position, making it available for withdrawal or use in other positions.
     /// @dev The margin left plus min(unrealized PnL at the index, 0) must meet the initial margin of the
-    ///      whole position at the higher of mark and index, the margin left must stay above maintenance
-    ///      (PnL at the index) and cover the liquidation penalty. Unrealized profit never counts, and
-    ///      neither does margin the position received through depositMargin (marginLocks).
+    ///      whole position at max(mark, index) for longs and max(mark, index, entryPriceX18) for shorts;
+    ///      the margin left must stay above maintenance (PnL at the index) and cover the liquidation
+    ///      penalty, and `fundingDebt` must be zero after settlement. Unrealized profit never counts,
+    ///      and neither does margin locked through `depositMargin` (`marginLocks`, whose nominal lock
+    ///      is not permanently cut on socialization and can hold back later fresh collateral). Also
+    ///      settles same-quote funding in mode 1, ending `marketId`'s penalty episode if healthy and
+    ///      collecting any owed penalty share from free collateral.
     /// @param marketId The ID of the market for the position.
     /// @param amount The amount of margin to remove (in quote currency value, 1e18).
     function removeMargin(bytes32 marketId, uint256 amount) external override nonReentrant {
@@ -663,9 +667,12 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
     /// @notice Sets the aggregate open-interest caps for a market. 0 disables a cap.
     /// @dev Lowering a cap below current OI never traps positions: closes, pure reductions and
     ///      liquidations are never capped. Above the gross cap, a trade is accepted only if it moves the
-    ///      vAMM mark toward the index without crossing it (and still respects maxNetOI if it increases
-    ///      net OI or flips the net side; see ClearingHouseViews.checkOpenInterestCaps). maxGrossOI caps long OI + short OI and
-    ///      maxNetOI caps |long OI - short OI| (base units, 1e18; it limits new one-sided exposure only,
+    ///      vAMM mark toward the index without crossing it AND, whenever `maxNetOI != 0` and the trade
+    ///      grows the larger side, satisfies the per-side bound `2 * max(L, S) <= maxGrossOI + maxNetOI`.
+    ///      For net OI, a trade may increase or flip net OI whenever `netAfter <= maxNetOI`; only when
+    ///      `netAfter > maxNetOI` must net OI not rise and stay on the same side (see
+    ///      ClearingHouseViews.checkOpenInterestCaps). `maxGrossOI` caps long OI + short OI and
+    ///      `maxNetOI` caps |long OI - short OI| (base units, 1e18; it limits new one-sided exposure only,
     ///      and requires a non-zero maxGrossOI at least as large). Runs in
     ///      ClearingHouseFunding.setOpenInterestCaps.
     function setOpenInterestCaps(bytes32, uint128, uint128) external onlyAdmin {
@@ -817,13 +824,16 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
     ///      can cure the liquidatable position with addMargin, after which closes pass again. A
     ///      position whose index cannot be read, or a liquidatable one on a paused market, does not
     ///      block the close, since no keeper can liquidate it either; while one is skipped, the
-    ///      close's average fill must not breach the adverse side of the liquidation price band
-    ///      around the index (with a 1-unit quote adjustment; favorable fills beyond the opposite
-    ///      bound are permitted, `LiquidationPriceOutOfBand` otherwise), so a pushed mark cannot move
-    ///      collateral out.
-    ///      During a quote-token wipe-out (`wipedOut`), a full close can still succeed even if the
-    ///      position or a same-quote sibling is liquidatable solely due to `fundingDebt` (while equity
-    ///      still meets maintenance margin, subject to full-close and band rules).
+    ///      close's average fill is bounded on the adverse side of the liquidation price band around
+    ///      the index (with a 1-unit quote adjustment; favorable fills past the opposite bound pass,
+    ///      `LiquidationPriceOutOfBand` otherwise), so a pushed mark or trade price impact can move
+    ///      collateral out by at most the width of the band.
+    ///      A voluntary full close of a position liquidatable solely due to `fundingDebt` (while
+    ///      effective equity still meets maintenance margin, `eff >= mm`) is allowed at any time (not
+    ///      only during wipe-out), forcing a full fill (`mustClose = true`) so realized profit, margin,
+    ///      and free balance settle the debt in full. Skipping a same-quote sibling that is liquidatable
+    ///      solely due to `fundingDebt` (`sibMode = 4`) remains gated on an active quote-token wipe-out
+    ///      (`wipedOut`) and full close (subject to the adverse band check while vault balance > 0).
     ///      Normally, a realized loss beyond the position's margin plus the account's free collateral
     ///      reverts (InsufficientQuoteCollateral): only a liquidation can realize a shortfall. During
     ///      a wipe-out, however, if a pure reduction (via `closePosition` OR a pure reduction through
@@ -871,6 +881,9 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
         IMarketRegistry.Market memory m = IMarketRegistry(marketRegistry).getMarket(marketId);
         bool wiped = ICollateralVault(vault).wipedOut(m.quoteToken);
         bool mustClose;
+        // L-2: allow voluntary full close whenever a position is liquidatable solely due to fundingDebt
+        // (`eff >= mm`), not only during wipe-out; partial/clamped fills and underwater (`eff < mm`)
+        // positions still revert `PositionLiquidatable`.
         if (_isLiquidatable(msg.sender, marketId)) {
             PositionView storage pos = positions[msg.sender][marketId];
             (, int256 margin) = _settledMargin(msg.sender, marketId);
@@ -885,8 +898,9 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
         uint256 absSize = uint256(position.size > 0 ? position.size : -position.size);
         // A sibling no keeper can liquidate now (its index unreadable, or its market paused) does not
         // block the close, but the close's fill is then bounded on the adverse side of the liquidation
-        // price band (with 1-unit quote adjustment; favorable fills past the opposite bound pass).
-        // During wipe-out, full closes also admit siblings liquidatable solely due to fundingDebt (mode 4).
+        // price band (can move out up to the width of the band, with 1-unit quote adjustment; favorable
+        // fills past the opposite bound pass). Skipping a sibling liquidatable solely due to fundingDebt
+        // (`sibMode = 4`) remains gated on an active wipe-out (`wiped`) and a full close.
         uint256 sibMode = wiped && absSize != 0 && uint256(size) == absSize ? 4 : 2;
         uint256 siblings = _hasLiquidatable(msg.sender, m.quoteToken, marketId, sibMode);
         if ((siblings & 1) != 0) revert HasLiquidatablePosition();

@@ -318,13 +318,16 @@ contract MarketRegistry is IMarketRegistry, IIndexPublishListener, AdminHandover
     ///      calls onIndexPublish before every publish, so each vAMM accrues up to that moment at the
     ///      price being replaced, and it refuses to remove an asset a market reads, or to change its
     ///      registry while one does (isOracleAssetRead).
-    ///      A CuOracleAdapter's freshness clock starts at the commit. A CuOracle holds one pending
-    ///      commitment per asset, so the next commit can only be made once the current one is
-    ///      revealed (minCommitRevealDelay after it) and minTimeInterval has passed, and is revealed
-    ///      minCommitRevealDelay after that. An adapter with a staleness bound is therefore only
+    ///      A CuOracleAdapter's freshness clock starts at the commit. CuOracle enforces per-publisher,
+    ///      per-generation `minTimeInterval` commit spacing (and price-moving reveal spacing, with
+    ///      same-price refreshes exempt) on the shared publisher slot—alongside a separate handover
+    ///      anchor slot exempt from `minTimeInterval`—so for a single publisher refreshing
+    ///      sequentially, its next commit can only be made once its current one is revealed
+    ///      (`minCommitRevealDelay` after it) and `minTimeInterval` has passed, and is revealed
+    ///      `minCommitRevealDelay` after that. An adapter with a staleness bound is therefore only
     ///      accepted when max(minTimeInterval, minCommitRevealDelay) + minCommitRevealDelay <= maxAge,
-    ///      so the earliest next reveal can land before the current price goes stale; its CuOracle's
-    ///      cadence setters keep that bound afterwards (minActiveMaxAge). Listing it also caps the
+    ///      so a single publisher's earliest next reveal can still land before the current price goes
+    ///      stale; its CuOracle's cadence setters keep that bound afterwards (minActiveMaxAge). Listing it also caps the
     ///      CuOracle's handoverPriceBound() at maxAge / 2, and an anchor publisher reveal in a handover
     ///      window must land within that bound of its commit, so 2 * minCommitRevealDelay must stay
     ///      below the bound as it will be once listed (the CuOracle's setters keep it there afterwards):

@@ -368,8 +368,9 @@ abstract contract CutoverBase is Script {
     }
 
     /// @notice Router splits and CuOracle parameters to require on acceptance and verification. With
-    ///         EXPECT_PARAMS=true every value is read from the environment and required on every router
-    ///         and CuOracle; otherwise they are only printed for the signers to compare.
+    ///         EXPECT_PARAMS=true every value is read from the environment and required on `FEE_ROUTER`,
+    ///         every live market's router (retired routers in `EXTRA_FEE_ROUTERS` are printed only), and
+    ///         every CuOracle; otherwise all values are only printed for the signers to compare.
     struct ExpectedParams {
         bool set;
         uint256 tradeToFundBps;
@@ -1142,7 +1143,8 @@ abstract contract CutoverBase is Script {
     }
 
     /// @dev Prints every router's splits and every CuOracle's parameters, and with EXPECT_PARAMS requires
-    ///      them to equal the expected values
+    ///      `FEE_ROUTER` and live-market routers (not retired `EXTRA_FEE_ROUTERS`) plus every CuOracle
+    ///      to equal the expected values
     function _checkParams(Config memory c, Targets memory t) internal view {
         ExpectedParams memory e = c.expected;
         for (uint256 i = 0; i < t.routers.length; i++) {
@@ -1175,9 +1177,10 @@ abstract contract CutoverBase is Script {
     }
 
     // ------------------------------------------------------------------------------------------
-    // State snapshot. MultisigKeyCutover records the settings an owner or admin can change on the
-    // handed-over contracts when it starts the handovers (stateSnapshot lists them, and what it
-    // leaves out); AcceptMultisigOwnership (before it accepts
+    // State snapshot. MultisigKeyCutover records a fixed enumerated list of critical owner/admin
+    // settings on the handed-over contracts when it starts the handovers (not every setting on every
+    // contract; stateSnapshot lists what is recorded and what is left out); AcceptMultisigOwnership
+    // (before it accepts
     // anything) and VerifyProtocolKeyState recompute it and fail on any difference, naming the
     // setting. The contracts already refuse every owner/admin call from the retiring key while a
     // handover is pending; the snapshot proves it on the deployed state, so a lever nobody thought

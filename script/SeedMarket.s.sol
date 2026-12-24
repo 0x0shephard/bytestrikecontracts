@@ -13,12 +13,10 @@ import {SeedLimits} from "./SeedLimits.sol";
 /// @notice Seeds a newly registered market with a minimal paired long+short position.
 ///
 /// @dev Bootstrapping rationale:
-///      The vAMM funding mechanism only accrues when both totalLongOI > 0 and totalShortOI > 0.
-///      Without seed positions, the very first trader on either side operates with zero funding
-///      incentive, because any funding that would be owed to them has no counterparty to pay it.
-///      This also creates a "first trader" vector: a sophisticated actor could open a large
-///      one-sided position before any counterparty exists and earn funding with no risk of the
-///      system rebalancing against them.
+///      The vAMM funding mechanism only accrues receiving funding when opposite OI is non-zero
+///      (both totalLongOI > 0 and totalShortOI > 0). Without seed positions, a lone first trader on
+///      either side earns no funding and faces no counterparty-funded rebalancing pressure until
+///      opposite OI opens. Seeding both sides ensures non-zero long and short OI from the start.
 ///
 ///      Two separate wallets are required because ClearingHouse tracks position size as a single
 ///      signed integer per (address, marketId) — the same address cannot hold both a long and a
