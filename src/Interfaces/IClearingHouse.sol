@@ -270,6 +270,7 @@ interface IClearingHouse {
     /// @notice Get margin ratio of a position.
     function getMarginRatio(address account, bytes32 marketId) external view returns (uint256);
 
-    /// @notice Get total account value.
+    /// @notice Get the account's equity: its collateral balances at par less the haircut, plus its
+    ///         positions' unrealized PnL and pending funding, less funding debt and owed penalty shares.
     function getAccountValue(address account) external view returns (int256);
 }

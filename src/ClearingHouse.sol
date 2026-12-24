@@ -1004,13 +1004,20 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
         return uint256(effectiveMargin).mulDiv(1e18, notional);
     }
 
-    /// @notice Gets the total value of a user's account: for each registered collateral token, its
-    ///         balance at par less the haircut, as margin is valued (one whole token per 1e18, whatever
-    ///         the token's USD price; audit finding 7), minus the margin reserved on it.
-    /// @dev Each token's term is in that token's own unit of account; the terms are summed as is, so
-    ///      the total is exact for an account holding a single quote token.
+    /// @notice Gets the account's equity: its free collateral plus the effective margin of each open
+    ///         position, less the penalty share units its positions still owe. Per registered
+    ///         collateral token (a disabled one too): the balance at par less the haircut, as margin
+    ///         is valued (one whole token per 1e18, whatever the token's USD price; audit finding 7),
+    ///         less the margin reserved on it (not below 0: an underbacked account's margins are
+    ///         valued at their backing), plus each position's margin as settling its funding now would
+    ///         leave it (pending funding and holding fee, net of funding debt) and its unrealized PnL
+    ///         at the index, less the owed penalty share units at par.
+    /// @dev Each token's terms are in that token's own unit of account; the terms are summed as is, so
+    ///      the total is exact for an account on a single quote token. Reverts while the index of an
+    ///      open position cannot be read.
     function getAccountValue(address account) external view override returns (int256 value) {
         ICollateralVault v = ICollateralVault(vault);
+        bytes32[] memory markets = _userActiveMarkets[account];
         for (uint256 i;; i++) {
             address token;
             try v.registeredTokens(i) returns (address t) {
@@ -1018,17 +1025,27 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
             } catch {
                 break;
             }
+            uint256 owed;
+            for (uint256 j; j < markets.length; j++) {
+                IMarketRegistry.Market memory m = IMarketRegistry(marketRegistry).getMarket(markets[j]);
+                if (m.quoteToken != token) continue;
+                owed += liquidationPenaltyOwedUnits[account][markets[j]];
+                (, int256 margin) = _settledMargin(account, markets[j]);
+                value += margin + _computeUnrealizedPnL(positions[account][markets[j]], _getRiskPrice(m));
+            }
             ICollateralVault.CollateralConfig memory cfg = v.getConfig(token);
-            value += int256(
-                Calculations.mulDiv(
-                    Calculations.mulDiv(1e18, v.balanceOf(account, token), cfg.baseUnit),
-                    BPS_DENOMINATOR - cfg.haircutBps,
-                    BPS_DENOMINATOR
-                )
-            ) - int256(_reservedMarginForToken(account, token));
+            uint256 balance = _atPar(v.balanceOf(account, token), cfg);
+            uint256 reserved = _reservedMarginForToken(account, token);
+            value += int256(balance > reserved ? balance - reserved : 0) - int256(_atPar(owed, cfg));
         }
     }
 
+    /// @dev Value of `units` of a token at par (1e18 per whole token) less its haircut.
+    function _atPar(uint256 units, ICollateralVault.CollateralConfig memory cfg) internal pure returns (uint256) {
+        return Calculations.mulDiv(
+            Calculations.mulDiv(1e18, units, cfg.baseUnit), BPS_DENOMINATOR - cfg.haircutBps, BPS_DENOMINATOR
+        );
+    }
 
     /// @notice Sets a market's holding fee: a continuing fee per year, in bps, on every open position's
     ///         absolute notional at the index, charged at funding settlement and routed to the fee router.

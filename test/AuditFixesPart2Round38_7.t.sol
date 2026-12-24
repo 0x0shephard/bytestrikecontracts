@@ -8,6 +8,8 @@ import {InsuranceFund} from "../src/InsuranceFund.sol";
 import {MockOracle} from "./mocks/MockOracle.sol";
 import {IMarketRegistry} from "../src/Interfaces/IMarketRegistry.sol";
 import {ICollateralVault} from "../src/Interfaces/ICollateralVault.sol";
+import {IClearingHouse} from "../src/Interfaces/IClearingHouse.sol";
+import {IOracle} from "../src/Interfaces/IOracle.sol";
 import {ERC1967Proxy} from "@openzeppelin/contracts/proxy/ERC1967/ERC1967Proxy.sol";
 
 /// @notice Audit finding 7, round 38: one unit of account, the quote token. Trade fees, liquidation
@@ -117,6 +119,7 @@ contract Round38Finding7Test is BaseTest {
 
     /// getAccountValue values the balance as margin is valued, at par less the haircut, so a quote
     /// depeg moves nothing and a haircut lowers it exactly as it lowers the margin's backing.
+    /// (Since finding 101 it also counts the position's PnL and no longer subtracts reserved margin.)
     function test_AccountValueAtParLessHaircut() public {
         fundAndDeposit(alice, 1_000e18);
         vm.startPrank(alice);
@@ -124,17 +127,26 @@ contract Round38Finding7Test is BaseTest {
         uint256 reserved = clearingHouse._totalReservedMargin(alice);
         clearingHouse.withdraw(address(usdc), vault.balanceOf(alice, address(usdc)) - reserved);
         vm.stopPrank();
-        assertEq(clearingHouse.getAccountValue(alice), 0);
+        int256 pnl = _pnl(alice, ETH_PERP);
+        assertEq(clearingHouse.getAccountValue(alice), int256(reserved) + pnl);
 
         oracle.setSymbolPrice("USDC", 0.87e18);
         assertFalse(clearingHouse.isLiquidatable(alice, ETH_PERP));
-        assertEq(clearingHouse.getAccountValue(alice), 0, "a depeg moved the account value");
+        assertEq(clearingHouse.getAccountValue(alice), int256(reserved) + pnl, "a depeg moved the account value");
 
         ICollateralVault.CollateralConfig memory cfg = vault.getConfig(address(usdc));
         cfg.haircutBps = 1_000;
         vm.prank(admin);
         vault.setCollateralParams(address(usdc), cfg);
-        assertEq(clearingHouse.getAccountValue(alice), int256(reserved * 9 / 10) - int256(reserved));
+        assertEq(clearingHouse.getAccountValue(alice), int256(reserved * 9 / 10) + pnl);
+    }
+
+    /// Unrealized PnL of the position at the index.
+    function _pnl(address account, bytes32 marketId) internal view returns (int256) {
+        IClearingHouse.PositionView memory p = clearingHouse.getPosition(account, marketId);
+        IMarketRegistry.Market memory m = marketRegistry.getMarket(marketId);
+        uint256 px = IOracle(m.oracle).getPrice();
+        return (int256(px) - int256(p.entryPriceX18)) * p.size / 1e18;
     }
 
     /// On a WETH-quoted market the account value is in WETH (the quote token), not in USD.
@@ -143,8 +155,7 @@ contract Round38Finding7Test is BaseTest {
         assertEq(clearingHouse.getAccountValue(alice), 0.15e18);
         vm.prank(alice);
         clearingHouse.openPosition(WETH_QUOTED, true, 1_000e18, 0, vm.getBlockTimestamp());
-        int256 expected = int256(vault.balanceOf(alice, address(weth)))
-            - int256(clearingHouse._totalReservedMargin(alice));
+        int256 expected = int256(vault.balanceOf(alice, address(weth))) + _pnl(alice, WETH_QUOTED);
         assertEq(clearingHouse.getAccountValue(alice), expected);
     }
 }

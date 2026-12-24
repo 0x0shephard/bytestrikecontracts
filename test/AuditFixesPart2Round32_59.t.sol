@@ -16,7 +16,7 @@ contract Round32Finding59Test is BaseTest {
         fundAndDeposit(alice, 1_300e18);
         vm.prank(alice);
         clearingHouse.openPosition(ETH_PERP, true, 10e18, 0, block.timestamp);
-        uint256 free = uint256(clearingHouse.getAccountValue(alice));
+        uint256 free = getCollateralBalance(alice) - clearingHouse._totalReservedMargin(alice);
         vm.prank(alice);
         clearingHouse.addMargin(ETH_PERP, free);
         vm.prank(alice);
