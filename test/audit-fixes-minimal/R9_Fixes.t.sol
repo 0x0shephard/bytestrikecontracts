@@ -223,25 +223,49 @@ contract R9_M1_CrossBookSweepAndShortMarginTest is Issue1LedgerBase {
         if (zeroFee) marketRegistry.setMarketParams(ETH_PERP, 0, address(feeRouter), address(insuranceFund));
         vm.stopPrank();
 
-        // Seed incumbent opposite OI across [0, maxSide] (using balanced pre-fill + toward-index arb if > maxNet)
+        // Seed incumbent opposite OI across the full [0, maxSide] range:
+        // when oppSize > maxNet, pre-fill maxNet opposite + extra attack-side (carol) + extra opposite (incumbent)
+        // so gross = maxNet + 2 * extra <= 2 * maxNet == maxGross and net = maxNet!
         uint256 maxSide = (uint256(maxGross) + uint256(maxNet)) / 2;
         uint128 oppSize = uint128((maxSide * oppFracBps) / 10_000);
-        if (oppSize > maxNet) oppSize = maxNet; // direct single-open opposite OI up to maxNet
+        uint128 preAttack = 0;
         if (oppSize >= 1e15) {
             fundAndDeposit(incumbent, 200_000e18);
+            uint128 firstLeg = oppSize > maxNet ? maxNet : oppSize;
             vm.prank(incumbent);
             clearingHouse.openPosition(
-                ETH_PERP, !isLong, oppSize, !isLong ? type(uint256).max : 0, vm.getBlockTimestamp()
+                ETH_PERP, !isLong, firstLeg, !isLong ? type(uint256).max : 0, vm.getBlockTimestamp()
             );
+            if (oppSize > maxNet) {
+                preAttack = oppSize - maxNet;
+                if (preAttack >= 1e15) {
+                    fundAndDeposit(carol, 200_000e18);
+                    vm.prank(carol);
+                    clearingHouse.openPosition(
+                        ETH_PERP, isLong, preAttack, isLong ? type(uint256).max : 0, vm.getBlockTimestamp()
+                    );
+                    vm.prank(incumbent);
+                    clearingHouse.openPosition(
+                        ETH_PERP, !isLong, preAttack, !isLong ? type(uint256).max : 0, vm.getBlockTimestamp()
+                    );
+                } else {
+                    preAttack = 0;
+                    oppSize = firstLeg;
+                }
+            }
         }
 
-        // Compute max attack side allowed by per-side cap (G+C)/2 & net cap (oppSize + maxNet)
-        uint256 room = uint256(oppSize) + uint256(maxNet);
-        if (room > maxSide) room = maxSide;
+        // Compute max attack side room remaining up to per-side cap (G+C)/2 & net cap (oppSize + maxNet)
+        uint256 targetAttackTotal = uint256(oppSize) + uint256(maxNet);
+        if (targetAttackTotal > maxSide) targetAttackTotal = maxSide;
+        uint256 room = targetAttackTotal - uint256(preAttack);
+        if (room < 1e15) return;
+        (uint256 xNow, uint256 yNow) = vamm.getReserves();
+        uint256 x0 = xNow + clearingHouse.totalLongOI(ETH_PERP) - clearingHouse.totalShortOI(ETH_PERP);
+        uint256 k0 = xNow * yNow;
         {
-            (uint256 xNow, uint256 yNow) = vamm.getReserves();
             uint256 xPeak = isLong ? xNow - room : xNow + room;
-            uint256 yPeak = (xNow * yNow + xPeak - 1) / xPeak;
+            uint256 yPeak = (k0 + xPeak - 1) / xPeak;
             uint256 pPeak = Calculations.mulDivRoundingUp(yPeak, 1e18, xPeak);
             // 1-wei pad in the trade's direction so discrete vAMM rounding never crosses pPeak on toward-index arb
             setOraclePrice(isLong ? pPeak + 1e6 : pPeak - 1e6);
@@ -293,7 +317,13 @@ contract R9_M1_CrossBookSweepAndShortMarginTest is Issue1LedgerBase {
             clearingHouse.withdraw(address(usdc), balB - mB);
         }
 
-        // If B became liquidatable, liquidate B and confirm zero shortfall across all tiers!
+        // Move index to the opposite extreme of the capped book [X0 - M, X0 + M] and liquidate B if liquidatable!
+        {
+            uint256 xOpp = isLong ? x0 + maxSide : x0 - maxSide;
+            uint256 yOpp = (k0 + xOpp - 1) / xOpp;
+            uint256 pOpp = Calculations.mulDiv(yOpp, 1e18, xOpp);
+            setOraclePrice(pOpp);
+        }
         if (clearingHouse.isLiquidatable(attackerB, ETH_PERP)) {
             int256 szB = clearingHouse.getPosition(attackerB, ETH_PERP).size;
             uint128 absB = uint128(uint256(szB >= 0 ? szB : -szB));
@@ -308,6 +338,61 @@ contract R9_M1_CrossBookSweepAndShortMarginTest is Issue1LedgerBase {
         uint256 nonAttackerClaims = vault.balanceOf(honest, address(usdc))
             + (oppSize >= 1e15 ? vault.balanceOf(incumbent, address(usdc)) - clearingHouse.getPosition(incumbent, ETH_PERP).margin : 0);
         assertGe(usdc.balanceOf(address(vault)), nonAttackerClaims, "honest + incumbent free custody intact");
+    }
+
+    function test_R9_M1_DeterministicOppositeBookLiquidation_BothSidesZeroShortfall() public {
+        // Deterministic proof (both long & short) that B actually becomes liquidatable on a full cross-book
+        // swing under Round 9 caps, is liquidated in full, and still produces ZERO shortfall and attackerNet <= 0!
+        uint256 snap = vm.snapshotState();
+        for (uint256 dir = 0; dir < 2; dir++) {
+            vm.revertToState(snap);
+            bool isLong = dir == 0;
+            vm.startPrank(admin);
+            (uint128 maxGross, uint128 maxNet) =
+                SafeOiCaps.configureSafeOiCaps(clearingHouse, ETH_PERP, IVAMM(address(vamm)), 1_000, 200);
+            marketRegistry.setMarketParams(ETH_PERP, 0, address(feeRouter), address(insuranceFund));
+            vm.stopPrank();
+            uint256 maxSide = (uint256(maxGross) + uint256(maxNet)) / 2;
+
+            (uint256 x0, uint256 y0) = vamm.getReserves();
+            uint256 k0 = x0 * y0;
+            uint256 xPeak = isLong ? x0 - maxNet : x0 + maxNet;
+            uint256 pPeak = Calculations.mulDivRoundingUp((k0 + xPeak - 1) / xPeak, 1e18, xPeak);
+            setOraclePrice(isLong ? pPeak + 1e6 : pPeak - 1e6);
+
+            uint256 dep = 200_000e18;
+            fundAndDeposit(attackerA, dep);
+            fundAndDeposit(attackerB, dep);
+            vm.prank(attackerA);
+            clearingHouse.openPosition(ETH_PERP, isLong, maxNet, isLong ? type(uint256).max : 0, vm.getBlockTimestamp());
+            uint128 handoff = uint128((uint256(maxNet) * 5) / 100);
+            vm.prank(attackerA);
+            clearingHouse.closePosition(ETH_PERP, handoff, isLong ? 0 : type(uint256).max, vm.getBlockTimestamp());
+            vm.prank(attackerB);
+            clearingHouse.openPosition(ETH_PERP, isLong, handoff, isLong ? type(uint256).max : 0, vm.getBlockTimestamp());
+            uint256 freeB = vault.balanceOf(attackerB, address(usdc)) - clearingHouse.getPosition(attackerB, ETH_PERP).margin;
+            vm.prank(attackerB);
+            clearingHouse.withdraw(address(usdc), freeB);
+            vm.prank(attackerA);
+            clearingHouse.closePosition(ETH_PERP, maxNet - handoff, isLong ? 0 : type(uint256).max, vm.getBlockTimestamp());
+
+            // Swing index & mark to the opposite book extreme so B IS strictly liquidatable!
+            uint256 xOpp = isLong ? x0 + maxSide : x0 - maxSide;
+            uint256 pOpp = Calculations.mulDiv((k0 + xOpp - 1) / xOpp, 1e18, xOpp);
+            setOraclePrice(pOpp);
+            fundAndDeposit(incumbent, dep);
+            vm.prank(incumbent);
+            clearingHouse.openPosition(
+                ETH_PERP, !isLong, maxNet, !isLong ? type(uint256).max : 0, vm.getBlockTimestamp()
+            );
+
+            assertTrue(clearingHouse.isLiquidatable(attackerB, ETH_PERP), "B MUST be liquidatable at opposite extreme");
+            vm.prank(liquidator);
+            clearingHouse.liquidate(attackerB, ETH_PERP, handoff, isLong ? 0 : type(uint256).max);
+            assertEq(clearingHouse.getPosition(attackerB, ETH_PERP).size, 0, "B fully liquidated");
+            (uint256 fi, uint256 fs, uint256 soc, uint256 unc, uint256 uf) = clearingHouse.shortfallStats(address(usdc));
+            assertEq(fi + fs + soc + unc + uf, 0, "deterministic opposite-book liquidation MUST have zero shortfall");
+        }
     }
 
     function test_R9_M1_HighImrShortRemoveMarginEntryPriceFloor() public {
@@ -916,10 +1001,16 @@ contract R9_I19_SafeOiCapsGuardsTest is Issue1LedgerBase {
         (uint128 g1, uint128 n1) = clearingHouse.openInterestCaps(ETH_PERP);
         assertLe(uint256(g1) + uint256(n1), 2 * uint256(m), "I-4: reconcile tightened caps after reset");
 
-        // During a ClearingHouse handover (activeOwner == address(0)), _reconcileCapsAfterReset skips cleanly without reverting
-        vm.prank(address(upg));
+        // During a ClearingHouse handover (activeOwner == address(0)) with OVERSIZED caps,
+        // _reconcileCapsAfterReset MUST skip cleanly without reverting AND leave caps unchanged!
+        vm.startPrank(address(upg));
+        clearingHouse.setOpenInterestCaps(ETH_PERP, 100e18, 50e18);
         clearingHouse.transferOwnership(admin);
+        vm.stopPrank();
         assertEq(clearingHouse.activeOwner(), address(0));
         upg.reconcileCapsAfterResetPublic(vamm);
+        (uint128 g2, uint128 n2) = clearingHouse.openInterestCaps(ETH_PERP);
+        assertEq(g2, 100e18, "I-4: handover skip left gross cap untouched");
+        assertEq(n2, 50e18, "I-4: handover skip left net cap untouched");
     }
 }
