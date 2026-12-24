@@ -45,8 +45,8 @@ contract FeeRouter is IFeeRouter, IBudgetedSender, HandoverOwnable {
 	uint16 public liqToFundBps;             // out of 10000
 	uint16 private _tradeFundRemainder;     // sub-unit numerator carry (< BPS_DENOMINATOR), packed
 	uint16 private _liqFundRemainder;       // sub-unit numerator carry (< BPS_DENOMINATOR), packed
-	uint256 public tradeFundOwed;           // deferred fund share (budget-exhausted or uneconomic catch-up; raw top-ups alone do not resolve uneconomic deferrals — settleOwed(), a larger receipt, or accumulated smaller receipts can resolve it once toFund >= max(surcharge - actualAmount, 0))
-	uint256 public liqFundOwed;             // deferred fund share (budget-exhausted or uneconomic catch-up; raw top-ups alone do not resolve uneconomic deferrals — settleOwed(), a larger receipt, or accumulated smaller receipts can resolve it once toFund >= max(surcharge - actualAmount, 0))
+	uint256 public tradeFundOwed;           // deferred fund share (budget-exhausted or uneconomic catch-up; raw top-ups alone do not resolve uneconomic deferrals — larger or accumulated smaller receipts can resolve an uneconomic catch-up once toFund >= max(surcharge - actualAmount, 0); separately, the active owner can use settleOwed() whenever the router can deliver totalOwed() in full, including transfer costs)
+	uint256 public liqFundOwed;             // deferred fund share (budget-exhausted or uneconomic catch-up; raw top-ups alone do not resolve uneconomic deferrals — larger or accumulated smaller receipts can resolve an uneconomic catch-up once toFund >= max(surcharge - actualAmount, 0); separately, the active owner can use settleOwed() whenever the router can deliver totalOwed() in full, including transfer costs)
 	uint256 public tradePool;               // gross deferred trade-fee balance (owed + deferred treasury)
 	uint256 public liqPool;                 // gross deferred liq-penalty balance (owed + deferred treasury)
 

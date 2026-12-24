@@ -35,8 +35,8 @@ interface IFeeRouter {
     /// @notice Emitted when a fund share is deferred on a surcharge token, either due to budget
     ///         exhaustion or because a catch-up transfer from an existing pool is judged uneconomic
     ///         (net surcharge above the current receipt exceeds `toFund`, reverting `UneconomicCatchUp`).
-    ///         In the uneconomic case, raw top-ups alone do not resolve the deferral; `settleOwed()`, a
-    ///         larger receipt, or accumulated smaller receipts can resolve it once `toFund >= max(surcharge - actualAmount, 0)`.
+    ///         In the uneconomic case, raw top-ups alone do not resolve the deferral: larger or accumulated smaller receipts can resolve an uneconomic catch-up once `toFund >= max(surcharge - actualAmount, 0)`.
+    ///         Separately, the active owner can use `settleOwed()` whenever the router can deliver `totalOwed()` in full, including transfer costs.
     /// @dev The 3rd argument (`totalOwed`) emits that ledger's updated owed balance (`tradeFundOwed`
     ///      or `liqFundOwed`), not the combined sum `totalOwed()`.
     event FundShareDeferred(bool indexed isLiquidationPenalty, uint256 fundShare, uint256 totalOwed);

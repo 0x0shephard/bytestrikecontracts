@@ -98,7 +98,9 @@ contract SeedMarket is Script {
 
         IERC20(USDC).approve(COLLATERAL_VAULT, SEED_COLLATERAL);
         ClearingHouse(payable(CLEARING_HOUSE)).deposit(USDC, SEED_COLLATERAL);
-        // Limit a few bps from the expected fill, so a trade sequenced ahead of the seed reverts it
+        // 10-bps slippage limit around the expected fee-adjusted fill (SeedLimits): a preceding trade
+        // that moves the fee-adjusted fill beyond the 10-bps tolerance causes the seed trade to revert;
+        // fills within tolerance remain executable.
         address vamm = SeedLimits.vammOf(ClearingHouse(payable(CLEARING_HOUSE)).marketRegistry(), MARKET_ID);
         IClearingHouse(CLEARING_HOUSE).openPosition(MARKET_ID, true, SEED_SIZE, SeedLimits.longMaxQuoteIn(vamm, SEED_SIZE, SeedLimits.feeBpsOf(ClearingHouse(payable(CLEARING_HOUSE)).marketRegistry(), MARKET_ID)), SeedLimits.deadline());
 

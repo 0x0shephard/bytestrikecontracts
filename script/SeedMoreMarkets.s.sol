@@ -50,8 +50,9 @@ contract SeedMoreMarkets is Script {
     uint256 constant SEED_MARGIN_X18 = 300e18;          // $300 margin per market per side
     uint256 constant DEPOSIT_USDC    = 7_000 * 1e6;     // 7,000 USDC per seed wallet (under the two-pair split, each wallet seeds 9 or 10 of the 19 markets — ~$2,700-$3,000 addMargin + open IMR + fees, leaving ample buffer — while also covering legacy single-pair reruns across all 19 markets)
 
-    // Slippage limits: SeedLimits, SEED_SLIPPAGE_BPS from the fill expected at the reserves when each
-    // seed trade is sent, so a trade sequenced ahead of it makes it revert instead of filling at a loss.
+    // Slippage limits (SeedLimits, 10 bps = SEED_SLIPPAGE_BPS): a preceding trade that moves the
+    // fee-adjusted fill beyond the 10-bps tolerance causes the seed trade to revert; fills within tolerance
+    // remain executable.
 
     struct SeedSpec {
         string  name;

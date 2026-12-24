@@ -188,8 +188,10 @@ library SafeOiCaps {
         return baseImr + extraMarginX18;
     }
 
-    /// @notice Deterministic market-ID partition shared by `SeedMoreMarkets` and `CompleteSepoliaMarkets`
-    ///         so every seed wallet stays within `MAX_ACTIVE_MARKETS = 12` regardless of script array order.
+    /// @notice Deterministic market-ID partition shared by `SeedMoreMarkets` and `CompleteSepoliaMarketsSeed`
+    ///         so fresh seeds stay within `MAX_ACTIVE_MARKETS = 12` regardless of script array order
+    ///         (existing positions retain their wallet, and `requireSeedSlotCapacity` rejects planned new
+    ///         opens exceeding 12).
     ///         Returns `true` for the 11 second-pair markets (10 active per script; V1+V2 union = 11 <= 12);
     ///         Pair 1 holds the remaining 9 active per script (+ optional H100-PERP = 10; V1+V2+H100 = 12 <= 12).
     function useSecondSeedPair(bytes32 marketId) internal pure returns (bool) {

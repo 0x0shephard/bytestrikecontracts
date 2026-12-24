@@ -14,9 +14,10 @@ import {Vm} from "forge-std/Vm.sol";
 ///      risk params are configured (or to everyone when the allowlist is not enforced; existing holders
 ///      retain the quote-token deposit exception), while the seed wallets trade in separate transactions.
 ///      A limit far from the fee-adjusted expected fill lets anyone who trades ahead of a seed trade
-///      make it fill at that limit and take the difference. With these 10 bps limits a trade ahead of
-///      the seed moves the fill past the limit and the seed trade reverts instead. Read the limit right
-///      before each seed trade (after the previous one), since every trade moves the reserves.
+///      make it fill at that limit and take the difference. A preceding trade that moves the fee-adjusted
+///      fill beyond the 10-bps tolerance causes the seed trade to revert; fills within tolerance remain
+///      executable. Read the limit right before each seed trade (after the previous one), since every
+///      trade moves the reserves.
 library SeedLimits {
     /// @notice Room left between the expected fill and the limit (0.1%).
     uint256 internal constant SEED_SLIPPAGE_BPS = 10;

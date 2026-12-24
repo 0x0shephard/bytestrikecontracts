@@ -189,7 +189,9 @@ contract SetupH100Live is Script {
         console.log("Deposited 10,000 USDC into vault");
 
         // ── 12. Open long position: 1 H100 GPU hour ──────────────────────────
-        // Limit a few bps from the expected fill, so a trade sequenced ahead of it reverts it
+        // 10-bps slippage limit around the expected fee-adjusted fill (SeedLimits): a preceding trade
+        // that moves the fee-adjusted fill beyond the 10-bps tolerance causes the seed trade to revert;
+        // fills within tolerance remain executable.
         ClearingHouse(payable(CH)).openPosition(
             H100_PERP_LIVE, true, POSITION_SIZE, SeedLimits.longMaxQuoteIn(address(h100Vamm), POSITION_SIZE, SeedLimits.feeBpsOf(REGISTRY, H100_PERP_LIVE)), SeedLimits.deadline()
         );

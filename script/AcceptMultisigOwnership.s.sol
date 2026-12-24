@@ -164,8 +164,10 @@ contract AcceptMultisigOwnership is CutoverBase {
             }
         }
         _checkParams(c, t);
-        // Nothing an owner or admin can set (implementations, modules, feeds, market, vault, router and
-        // fund configs) may differ from what the cutover recorded
+        // Compare the configuration enumerated by CutoverBase.stateSnapshot (implementations, modules,
+        // feeds, market/vault/router/fund configs; pause flags, the allowlisted trader set, unenumerated
+        // settings, and ordinary operational state are excluded); any mismatch in recorded configuration
+        // aborts acceptance before broadcast.
         requireSnapshotUnchanged(c, t);
         if (c.acceptMain) {
             // S-17: verify no pending default admin delay change before broadcasting acceptance

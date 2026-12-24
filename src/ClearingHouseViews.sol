@@ -745,9 +745,9 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
     ///          (_drawInsurance, which reverts the liquidation if the fund's transfer fails);
     ///      2.  the quote token's unswept funding surplus (`fundingSurplus`) is taken across its
     ///          markets (protocol income is junior to users);
-    ///      2b. for `toPot` shortfalls, any whole-unit unbooked funding surplus carry in
-    ///          `fundingSurplusCarryX18[marketId]` is cancelled (`dropCarry`) before touching haircut
-    ///          credit or user balances;
+    ///      2b. on a `toPot` shortfall, cancels `min(wholeUnitCarry, remainingShortfall)` (`dropCarry`)
+    ///          from the target market's unbooked `fundingSurplusCarryX18[marketId]` before applying
+    ///          haircut credit or depositor socialization;
     ///      2.5 if prior wipe-out profit haircuts left a negative hole (`_wipeoutState[q].hole < 0`),
     ///          that haircut credit absorbs up to `min(-hole, creditCap, rest)` (with `creditCap`
     ///          bounded by pre-draw unowned vault excess when `toPot` is true, else `type(uint256).max`),

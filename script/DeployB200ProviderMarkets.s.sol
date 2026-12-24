@@ -56,8 +56,9 @@ abstract contract B200ProviderBase is Script {
     uint256 constant TARGET_SEED_COLLATERAL_X18 = 10_000e18;
     uint256 constant SEED_TOKEN_BUFFER = 10_000e6;
     uint256 constant GAS_FLOAT = 0.00002 ether;
-    // Seed slippage limits: SeedLimits, SEED_SLIPPAGE_BPS from the fill expected at the reserves when each
-    // seed trade is sent, so a trade sequenced ahead of it makes it revert instead of filling at a loss.
+    // Seed slippage limits (SeedLimits, 10 bps = SEED_SLIPPAGE_BPS): a preceding trade that moves the
+    // fee-adjusted fill beyond the 10-bps tolerance causes the seed trade to revert; fills within tolerance
+    // remain executable.
     uint256 constant SECP256K1_N = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141;
 
     struct Spec {

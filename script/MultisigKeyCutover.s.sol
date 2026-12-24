@@ -216,13 +216,15 @@ interface IClearingHouseAdmin is IOwnableDirect {
 /// markets and MAIN_ADMIN_MULTISIG (vault admin, market admin) can pause collateral and unpause markets
 /// throughout, and the multisigs can accept at any time (the registry/vault default admin after its
 /// 1-day delay), which ends the freeze.
-/// The run records a snapshot of the configuration enumerated by CutoverBase.stateSnapshot, excluding
-/// pause flags and other explicitly omitted state (proxy implementations and code hashes, ClearingHouse
-/// modules and market risk settings, vAMM parameters, registry market configs, router splits, fund
-/// grants, oracle publishers and parameters, vault collateral configs, collateral feeds and stale
-/// periods), and writes it to CUTOVER_SNAPSHOT (default deployments/cutover-snapshot-<chainid>.json).
-/// AcceptMultisigOwnership and VerifyProtocolKeyState require it and fail on any difference. The
-/// snapshot only proves nothing changed after the cutover. S-18: the EXPECT_* build pins ONLY cover the ClearingHouse UUPS
+/// The run records a snapshot of the enumerated configuration in CutoverBase.stateSnapshot (proxy
+/// implementations and code hashes, ClearingHouse modules and market risk settings, vAMM parameters,
+/// registry market configs, router splits, fund grants, oracle publishers and parameters, vault
+/// collateral configs, collateral feeds and stale periods), while pause flags, the allowlisted trader
+/// set, unenumerated settings, and ordinary operational state are excluded, and writes it to
+/// CUTOVER_SNAPSHOT (default deployments/cutover-snapshot-<chainid>.json). AcceptMultisigOwnership and
+/// VerifyProtocolKeyState compare the recorded configuration and abort acceptance before broadcast /
+/// fail on any mismatch. The snapshot only proves the recorded configuration did not change after the
+/// cutover. S-18: the EXPECT_* build pins ONLY cover the ClearingHouse UUPS
 /// implementation, every listed market's vAMM UUPS implementation, and the four ClearingHouse
 /// delegatecall modules (logic, funding, liquidation, views); they do NOT cover ERC1967Proxy shells or
 /// non-proxy contracts (MarketRegistry, CollateralVault, FeeRouter, InsuranceFund, CuOracle, index
@@ -420,9 +422,12 @@ contract MultisigKeyCutover is CutoverBase {
 
         _checkParams(c, t);
 
-        // Record every owner/admin-settable value as handed over; the acceptance and the verifier fail
-        // on any difference. Record handover pins separately via recordHandoverPins() AFTER broadcast
-        // mines so default-admin schedules reflect the mined block timestamp rather than local simulation.
+        // Record the configuration enumerated by CutoverBase.stateSnapshot (implementations, modules,
+        // feeds, market/vault/router/fund configs; pause flags, the allowlisted trader set, unenumerated
+        // settings, and ordinary operational state are excluded); any mismatch in recorded configuration
+        // aborts AcceptMultisigOwnership before broadcast and fails VerifyProtocolKeyState. Record
+        // handover pins separately via recordHandoverPins() AFTER broadcast mines so default-admin
+        // schedules reflect the mined block timestamp rather than local simulation.
         snap = stateSnapshot(c, t);
         if (bytes(c.snapshotPath).length != 0) writeSnapshot(snap, c.snapshotPath);
 

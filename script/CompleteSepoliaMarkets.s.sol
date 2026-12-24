@@ -221,7 +221,9 @@ contract CompleteSepoliaMarketsSeed is Script {
     uint128 constant SEED_SIZE = 100e18;
     uint256 constant SEED_MARGIN_X18 = 300e18;
     uint256 constant DEPOSIT_USDC = 10_000e6;
-    // Seed slippage limits come from SeedLimits (a few bps from the expected fill), finding 65.
+    // Seed slippage limits come from SeedLimits (10 bps = SEED_SLIPPAGE_BPS, finding 65): a preceding
+    // trade that moves the fee-adjusted fill beyond the 10-bps tolerance causes the seed trade to revert;
+    // fills within tolerance remain executable.
 
     struct SeedSpec {
         string name;
@@ -583,7 +585,9 @@ abstract contract SepoliaSeedBase is Script {
     uint128 constant SEED_SIZE = 100e18;
     uint256 constant SEED_MARGIN_X18 = 300e18;
     uint256 constant TARGET_SEED_COLLATERAL_X18 = 10_000e18;
-    // Seed slippage limits come from SeedLimits (a few bps from the expected fill), finding 65.
+    // Seed slippage limits come from SeedLimits (10 bps = SEED_SLIPPAGE_BPS, finding 65): a preceding
+    // trade that moves the fee-adjusted fill beyond the 10-bps tolerance causes the seed trade to revert;
+    // fills within tolerance remain executable.
 
     struct SeedSpec {
         string name;

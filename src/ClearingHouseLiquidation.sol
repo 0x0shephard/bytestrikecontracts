@@ -322,10 +322,10 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
     }
 
     /// @notice Makes a liquidation penalty of `penalty` (1e18 quote value) collectable from the account.
-    /// @dev Step of liquidate, after the trade. The penalty is charged on the filled size at the
-    ///      pre-trade risk price, capped at penaltyCap times the filled share of the size at its first
-    ///      liquidation since its owner last traded it (PositionView.liquidationSizeRef), so split or
-    ///      repeated liquidations after an unobserved recovery pay no more than one done at once.
+    /// @dev Step of liquidate, after the trade. Calculates the percentage penalty on filled size at the
+    ///      pre-trade risk price with upward rounding; if `penaltyCap > 0` (`0` disables the cap), also
+    ///      limits it to the incremental pro-rata cap over `PositionView.liquidationSizeRef` (size at
+    ///      first liquidation since last trade), so split/repeated liquidations pay no more than one.
     ///      Returns the keeper's and protocol's shares in token units, adding the protocol's to owed
     ///      units while size stays open; during an active quote-token wipe-out, partial liquidations
     ///      waive the new protocol share (`routeUnits = 0`) after computing the keeper share (keeper
