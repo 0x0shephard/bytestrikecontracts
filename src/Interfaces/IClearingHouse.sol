@@ -82,8 +82,9 @@ interface IClearingHouse {
     ///         Each reduction of the position scales `amount` down with the size that stays open, as
     ///         it releases that share of the margin; growing the position back does not raise it
     ///         again. It is cleared when the position closes or flips, and does not count towards
-    ///         the initial margin removeMargin must leave. Losses, funding and penalties charged to
-    ///         the position's margin do not lower it: they come out of the margin above the lock.
+    ///         the initial margin removeMargin must leave. Losses, funding, holding fees, penalties
+    ///         and surplus draws charged to the position's margin without a change of size lower it
+    ///         first (ClearingHouseLogicBase._spendMarginLock): the top-up is treated as spent first.
     struct MarginLock {
         uint256 amount;
         uint256 size;

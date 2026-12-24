@@ -106,7 +106,8 @@ interface ICollateralVault {
     function deposit(address token, uint256 amount, address onBehalfOf) external returns (uint256 received);
 
     /// @notice Deposit collateral that ClearingHouse adds to an open position's margin (CH only). Ignores
-    ///         the deposit pause and the caps; ClearingHouse bounds the amount by the position's shortfall.
+    ///         the deposit pause, the caps and the enabled flag, but is refused after a wipe-out until
+    ///         deposits reopen (wipedOut); ClearingHouse bounds the amount by the position's shortfall.
     /// @return received The amount accounted after fee-on-transfer adjustments.
     function depositForMargin(address token, uint256 amount, address onBehalfOf) external returns (uint256 received);
 

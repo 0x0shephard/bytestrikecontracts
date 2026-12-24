@@ -60,7 +60,7 @@ contract vAMM is Initializable, UUPSUpgradeable, HandoverOwnableUpgradeable, IVA
 
 	bool public swapsPaused;
 
-	uint256 private _cachedIndexPriceX18; // Cached oracle price for funding between pokeFunding calls
+	uint256 private _cachedIndexPriceX18; // Last index read; funding does not use it (cachedIndexPrice)
 
 	// ========= Constants =========
 	uint256 public constant BPS_DENOMINATOR = 10_000;
@@ -98,8 +98,9 @@ contract vAMM is Initializable, UUPSUpgradeable, HandoverOwnableUpgradeable, IVA
 
 	// ========= Live funding time (appended storage) =========
 	/// @notice Seconds over which funding has accrued (each accrual capped at MAX_FUNDING_ELAPSED, as
-	///         funding is). Paused time, skipped outage time and time no accrual covers never count, so
-	///         ClearingHouse's holding fee, measured in these seconds, runs on exactly the funding clock.
+	///         funding is). Paused time, skipped outage time and time no accrual covers never count.
+	///         ClearingHouse's holding fee does not read it: it runs on liveIndexSeconds, the index
+	///         integrated over the same seconds.
 	uint256 public liveFundingSeconds;
 
 	// ========= Index-weighted live funding time (appended storage) =========
@@ -192,7 +193,7 @@ contract vAMM is Initializable, UUPSUpgradeable, HandoverOwnableUpgradeable, IVA
 		kFundingX18 = kFundingX18_;
 		lastFundingTimestamp = uint64(block.timestamp);
 
-		// Seed cached oracle price for continuous funding accrual
+		// Seed the cached index price (cachedIndexPrice)
 		try IOracle(_oracle).getPrice() returns (uint256 price) {
 			_cachedIndexPriceX18 = price > 0 ? price : initialPriceX18;
 		} catch {
@@ -553,7 +554,8 @@ contract vAMM is Initializable, UUPSUpgradeable, HandoverOwnableUpgradeable, IVA
 	}
 
 	/// @notice The last index price known: the price of the latest update the index oracle's history
-	///         lists (IOracleHistory), or the price cached for funding accrual when the history lists
+	///         lists (IOracleHistory), or the index price the vAMM last cached (funding does not read
+	///         it; ClearingHouseViews.lockMarginTopUp does, while the index is down) when the history lists
 	///         none, cannot be read, or lists a zero price last (the listed publishers refuse a zero
 	///         price). Only the latest update is read. The cache can lag the history (a publish caches
 	///         the price it replaces, and a paused market caches nothing), so the history is read
@@ -1018,7 +1020,7 @@ contract vAMM is Initializable, UUPSUpgradeable, HandoverOwnableUpgradeable, IVA
 			// Skip the paused interval for funding so it doesn't retroactively accrue. Only on a
 			// paused-to-unpaused transition: a redundant unpause must not erase funding owed.
 			lastFundingTimestamp = uint64(block.timestamp);
-			// Refresh the index cached at pause time so the first accrual prices against the current index
+			// Refresh the cached index price at pause time (cachedIndexPrice)
 			try IOracle(oracle).getPrice() returns (uint256 price) {
 				if (price > 0) _cachedIndexPriceX18 = price;
 			} catch {}

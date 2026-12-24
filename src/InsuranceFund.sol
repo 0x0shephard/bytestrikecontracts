@@ -165,8 +165,9 @@ contract InsuranceFund is IInsuranceFund, IBudgetedSender, HandoverOwnable, Reen
 
     /// @inheritdoc IInsuranceFund
     /// @dev The fund's ClearingHouse cannot lose its payout authorization while a registered market
-    ///      uses this fund (MarketRegistry.fundMarketCount): the market's uncovered losses and keeper
-    ///      incentives would then be refused although the reserves are here. Move every such market to
+    ///      uses this fund (MarketRegistry.fundMarketCount): the market's uncovered losses and funding
+    ///      debt would then be refused although the reserves are here (keepers are paid from the
+    ///      liquidated account only). Move every such market to
     ///      a funded, authorized replacement fund (MarketRegistry.setMarketParams) first.
     function setAuthorized(address caller, bool allowed) external override onlyActiveOwner {
         if (!allowed && caller == _clearinghouse) {

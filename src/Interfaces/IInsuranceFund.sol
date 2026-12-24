@@ -29,7 +29,8 @@ interface IInsuranceFund {
     event TokenRescued(address indexed token, address indexed to, uint256 amount);
 
     // ========= Admin/Mutative =========
-    /// @notice Accounting hook for the fee router to call after transferring quote tokens in.
+    /// @notice Hook for a fee router: the fund pulls `amount` quote tokens from the caller
+    ///         (transferFrom, so the router approves it first) and books what actually arrived.
     /// @dev Implementations should restrict caller to the configured router.
     /// @param amount Amount of quote tokens received (1e18 if quote has 18 decimals).
     function onFeeReceived(uint256 amount) external;
@@ -44,8 +45,8 @@ interface IInsuranceFund {
     /// @return booked The amount added to the tracked balance.
     function onSurplusReceived(uint256 amount) external returns (uint256 booked);
 
-    /// @notice Optional convenience to donate to the fund with prior approval and transferFrom in implementation.
-    /// @dev Implementation may ignore or use this purely for accounting; tokens should already be transferred.
+    /// @notice Donates `amount` quote tokens to the fund: pulled from the caller with transferFrom
+    ///         (approve the fund first), and only what actually arrived is booked.
     function donate(uint256 amount) external;
 
     /// @notice Set or revoke an authorized caller that can request payouts.

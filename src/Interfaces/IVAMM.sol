@@ -77,7 +77,8 @@ interface IVAMM {
     /// @notice Total short open interest tracked for funding scaling.
     function totalShortOI() external view returns (uint256);
 
-    /// @notice Cached oracle index price used for continuous funding accrual.
+    /// @notice Last index price the vAMM read. Funding does not use it; ClearingHouse bounds a
+    ///         depositMargin top-up with it while the index cannot be read.
     function cachedIndexPrice() external view returns (uint256);
 
     /// @notice Get current virtual reserves
@@ -118,7 +119,7 @@ interface IVAMM {
     /// @notice Binds the market's quote token (ClearingHouse-only, once).
     function bindQuoteToken(address quoteToken_) external;
 
-    /// @notice Seconds over which funding has accrued (the holding fee's clock).
+    /// @notice Seconds over which funding has accrued. The holding fee runs on liveIndexSeconds instead.
     function liveFundingSeconds() external view returns (uint256);
 
     /// @notice liveFundingSeconds including the time the next accrual would add now.

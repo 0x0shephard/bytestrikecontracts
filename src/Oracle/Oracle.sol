@@ -1,7 +1,8 @@
 //SPDX-License-Identifier: MIT
 pragma solidity 0.8.28;
 
-//@dev - having same stale time period for uptime and price staleness check
+//@dev - a price is stale after its own per-symbol period (priceStalePeriods); after a sequencer
+//        restart prices are refused for the fixed SEQUENCER_GRACE_PERIOD
 
 import {Ownable} from "@openzeppelin/contracts/access/Ownable2Step.sol";
 import {HandoverOwnable} from "../Libraries/HandoverOwnable.sol";
@@ -258,8 +259,10 @@ contract Oracle is HandoverOwnable {
      *      the previous phase's aggregator printed after the round being checked, as an aggregator
      *      that collected rounds before it was confirmed does), the phase change counts as a
      *      recovery at the later of the two rounds, so an aggregator upgrade within the window never
-     *      ends it early. Returns 0 when no such round is found, when the latest round is itself
-     *      unreadable, when no feed or stale period is set, or when the first round the feed ever
+     *      ends it early. Returns 0 when no such round is found, when the latest round does not pass
+     *      _roundReadable (the answer bounds are applied only when they could be read, and the
+     *      latest round's own staleness is not checked here: priceResumedAt can be nonzero while
+     *      getPrice reverts), when no feed or stale period is set, or when the first round the feed ever
      *      printed is reached. An upgrade whose boundary lies beyond the walk is recorded by
      *      recordPriceResume (lastSeenPhase).
      */

@@ -193,8 +193,8 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
 
         // The episode ends once the position is healthy again (or closed): the protocol's owed share is
         // collected as far as the room allows (from free collateral only, the rest staying owed, while
-        // size stays open) and the
-        // next episode gets a full cap. A call that closes the position passes its own share's units
+        // size stays open) and the running penalty total is reset; the cap stays shared out over
+        // liquidationSizeRef until the owner trades the position. A call that closes the position passes its own share's units
         // here instead of booking them (_chargeLiquidationPenalty); what cannot be collected now is
         // forgiven with the position (_endPenaltyEpisode).
         if (!early) _endPenaltyEpisode(account, marketId, 0, m, room, position.size != 0 ? 0 : routeUnits);
@@ -485,8 +485,9 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
     }
 
     /// @dev While an open position that is not closing is liquidatable, or its state cannot be read
-    ///      (e.g. its index is down), nothing changes. Otherwise the running penalty total is reset, so
-    ///      the next liquidation pays a full penalty, and the protocol's owed share
+    ///      (e.g. its index is down), nothing changes. Otherwise the running penalty total is reset
+    ///      (the next liquidation's cap is still shared out over liquidationSizeRef, which only the
+    ///      owner's next trade clears), and the protocol's owed share
     ///      (liquidationPenaltyOwedUnits, token units) is collected (_routeLiqPenalty) to the market's
     ///      fee router. The units collected are capped, as the keeper's share, at the balance above
     ///      what the account's open positions on the quote token would lose at their liquidation fill

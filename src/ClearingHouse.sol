@@ -164,7 +164,8 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
     uint256 public constant MIN_LIQUIDATION_BAND_BPS = 100;
     /// @notice Time after the quote oracle's post-restart sequencer grace period, and after the quote
     ///         price becomes readable again following a stale round, during which liquidation stays
-    ///         closed, so traders can top up first. Mirrored in ClearingHouseViews.
+    ///         closed, so traders can top up first. Mirrored in ClearingHouseLiquidation, which
+    ///         enforces it (_checkLiquidationWindow).
     uint256 public constant LIQUIDATION_REACTION_WINDOW = 30 minutes;
 
     // =========================================================================
@@ -364,8 +365,9 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
     }
 
     /// @notice Deposits quote tokens and adds them to an open position's margin in one call.
-    /// @dev Stays open while the vault's deposits are paused or its caps are full, so a fully allocated
-    ///      trader can always defend a position. Bounded: the position's equity after the top-up (margin
+    /// @dev Stays open while the vault's deposits are paused, its caps are full or the token is
+    ///      disabled, so a fully allocated trader can defend a position; it is refused only after a
+    ///      wipe-out, until the vault reopens deposits (CollateralVault.wipedOut). Bounded: the position's equity after the top-up (margin
     ///      valued at the backing collateral, plus min(unrealized PnL at the index, 0), minus funding
     ///      debt, as removeMargin measures it) may not exceed its initial margin at the index, so a
     ///      top-up only restores what the position needs and a mark pushed up for one block cannot

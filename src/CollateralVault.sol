@@ -22,7 +22,8 @@ import {VaultTransfers} from "./Libraries/VaultTransfers.sol";
 /// @dev
 /// - Holds ERC20 balances per user for a set of registered collateral tokens.
 /// - Admins configure per-token risk params, caps, and per-token pause flags.
-/// - Only Clearinghouse can move funds out (withdrawFor / seize / sweepFees).
+/// - Only Clearinghouse can move or debit balances (withdrawFor, withdrawWithin, seize, settlePnL,
+///   socializeLoss); fees are pushed out by the permissionless ClearingHouse.sweepFees.
 /// - Valuation helpers call an external Oracle by symbol and apply haircuts.
 /// - While a default admin transfer is pending the outgoing default admin has no powers at all
 ///   (AdminHandoverRules); VAULT_ADMIN_ROLE holders keep working, so a token can still be paused.
@@ -39,8 +40,9 @@ contract CollateralVault is ICollateralVault, IBudgetedSender, AdminHandoverRule
     mapping(address token => CollateralConfig) public collateralConfigs;
     /// @dev Per-user shares of each token held in the vault. A balance is shares * lossIndex / 1e27,
     ///      rounded down (balanceOf); a credit mints shares rounded down and a debit burns them rounded
-    ///      up (all of them when the balance left would be 0), so no holder is ever left with shares
-    ///      a debit could not reach.
+    ///      up (all of them when the balance left would be 0). Below the full index a holder can still
+    ///      hold shares worth less than one unit (after socializeLoss, or a small credit), which read
+    ///      as a zero balance and no debit reaches; clearDust removes those of zero balances.
     mapping(address user => mapping(address token => uint256 shares)) internal _shares;
     /// @notice List of registered collateral token addresses for iteration in views.
     address[] public registeredTokens;

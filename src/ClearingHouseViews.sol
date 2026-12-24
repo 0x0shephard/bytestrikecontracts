@@ -467,8 +467,10 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
 
     /// @notice Takes up to `need` token units of surplus margin from the account's positions in
     ///         `quoteToken` (except `skipMarket`) into free collateral; see _drawSurplusMargin.
-    /// @dev Reached through ClearingHouse.delegateView (ClearingHouseLiquidation._collectQuote runs
-    ///      _drawSurplusMargin directly).
+    /// @dev Not called by the protocol: ClearingHouseLiquidation._collectQuote runs _drawSurplusMargin
+    ///      directly. Only the ClearingHouse itself can reach this through delegateView (tests do);
+    ///      the protocol's views run through the staticcall in ClearingHouse._logicView, where its
+    ///      writes would revert.
     function drawSurplusMargin(address account, address quoteToken, uint256 need, uint256 balanceLeft, bytes32 skipMarket)
         external
         returns (uint256)
