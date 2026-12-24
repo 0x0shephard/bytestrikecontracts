@@ -1003,10 +1003,29 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
         return uint256(effectiveMargin).mulDiv(1e18, notional);
     }
 
-    /// @notice Gets the total value of a user's account.
-    function getAccountValue(address account) external view override returns (int256) {
-        uint256 collateralValue = ICollateralVault(vault).getAccountCollateralValueX18(account);
-        return int256(collateralValue) - int256(_totalReservedMargin[account]);
+    /// @notice Gets the total value of a user's account: for each registered collateral token, its
+    ///         balance at par less the haircut, as margin is valued (one whole token per 1e18, whatever
+    ///         the token's USD price; audit finding 7), minus the margin reserved on it.
+    /// @dev Each token's term is in that token's own unit of account; the terms are summed as is, so
+    ///      the total is exact for an account holding a single quote token.
+    function getAccountValue(address account) external view override returns (int256 value) {
+        ICollateralVault v = ICollateralVault(vault);
+        for (uint256 i;; i++) {
+            address token;
+            try v.registeredTokens(i) returns (address t) {
+                token = t;
+            } catch {
+                break;
+            }
+            ICollateralVault.CollateralConfig memory cfg = v.getConfig(token);
+            value += int256(
+                Calculations.mulDiv(
+                    Calculations.mulDiv(1e18, v.balanceOf(account, token), cfg.baseUnit),
+                    BPS_DENOMINATOR - cfg.haircutBps,
+                    BPS_DENOMINATOR
+                )
+            ) - int256(_reservedMarginForToken(account, token));
+        }
     }
 
 

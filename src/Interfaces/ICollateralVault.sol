@@ -178,6 +178,9 @@ interface ICollateralVault {
     function getTokenValueX18(address token, uint256 amount) external view returns (uint256 usdX18);
     function getAccountCollateralValueX18(address user) external view returns (uint256 usdX18);
 
+    /// @notice The registered collateral tokens, in registration order (reverts past the last).
+    function registeredTokens(uint256 index) external view returns (address);
+
     function isDepositPaused(address token) external view returns (bool);
     function isWithdrawPaused(address token) external view returns (bool);
     function isEnabled(address token) external view returns (bool);

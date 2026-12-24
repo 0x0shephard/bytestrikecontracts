@@ -32,6 +32,7 @@ contract AuditFixesPart2Rescan77Test is BaseTest {
         vm.expectRevert();
         vault.getTokenValueX18(address(dai), 500e18);
         assertEq(vault.getAccountCollateralValueX18(alice), usdcValue, "aggregate view did not skip the failed feed");
-        assertEq(clearingHouse.getAccountValue(alice), int256(usdcValue));
+        // getAccountValue reads no feed: each balance at par less the haircut (audit finding 7)
+        assertEq(clearingHouse.getAccountValue(alice), int256(1_000 * USDC_UNIT + 500e18));
     }
 }

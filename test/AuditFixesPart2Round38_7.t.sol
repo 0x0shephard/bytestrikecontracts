@@ -114,4 +114,37 @@ contract Round38Finding7Test is BaseTest {
         oracle.setSymbolPrice("USDC", 0.87e18);
         assertFalse(clearingHouse.isLiquidatable(carol, ETH_PERP));
     }
+
+    /// getAccountValue values the balance as margin is valued, at par less the haircut, so a quote
+    /// depeg moves nothing and a haircut lowers it exactly as it lowers the margin's backing.
+    function test_AccountValueAtParLessHaircut() public {
+        fundAndDeposit(alice, 1_000e18);
+        vm.startPrank(alice);
+        clearingHouse.openPosition(ETH_PERP, true, 1e18, 0, vm.getBlockTimestamp());
+        uint256 reserved = clearingHouse._totalReservedMargin(alice);
+        clearingHouse.withdraw(address(usdc), vault.balanceOf(alice, address(usdc)) - reserved);
+        vm.stopPrank();
+        assertEq(clearingHouse.getAccountValue(alice), 0);
+
+        oracle.setSymbolPrice("USDC", 0.87e18);
+        assertFalse(clearingHouse.isLiquidatable(alice, ETH_PERP));
+        assertEq(clearingHouse.getAccountValue(alice), 0, "a depeg moved the account value");
+
+        ICollateralVault.CollateralConfig memory cfg = vault.getConfig(address(usdc));
+        cfg.haircutBps = 1_000;
+        vm.prank(admin);
+        vault.setCollateralParams(address(usdc), cfg);
+        assertEq(clearingHouse.getAccountValue(alice), int256(reserved * 9 / 10) - int256(reserved));
+    }
+
+    /// On a WETH-quoted market the account value is in WETH (the quote token), not in USD.
+    function test_AccountValueInQuoteUnits() public {
+        _wethMarket();
+        assertEq(clearingHouse.getAccountValue(alice), 0.15e18);
+        vm.prank(alice);
+        clearingHouse.openPosition(WETH_QUOTED, true, 1_000e18, 0, vm.getBlockTimestamp());
+        int256 expected = int256(vault.balanceOf(alice, address(weth)))
+            - int256(clearingHouse._totalReservedMargin(alice));
+        assertEq(clearingHouse.getAccountValue(alice), expected);
+    }
 }
