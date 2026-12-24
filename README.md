@@ -1132,7 +1132,7 @@ if (canLiquidate) {
 | `imrBps` | Initial Margin Requirement | 1000 (10%) | 10x |
 | `mmrBps` | Maintenance Margin Requirement | 500 (5%) | Liquidation at 5% |
 | `liquidationPenaltyBps` | Penalty on liquidation | 250 (2.5%) | - |
-| `penaltyCap` | Maximum penalty in quote token value (1e18 WAD, not USD) for all liquidations of a position between two trades of its owner while the cap is unchanged — plus up to 1 raw quote unit per recovery across repeated partial liquidations separated by recoveries due to per-settlement upward rounding (`I-3`; `0` disables the absolute penalty cap; when `> 0`, limits the upward-rounded percentage penalty to the incremental pro-rata cap allocated to the filled size, using the cap in force when each call runs, see liquidation step 4) | 1000e18 (1000 quote units) | - |
+| `penaltyCap` | Maximum penalty in quote token value (1e18 WAD, not USD) for all liquidations of a position between two trades of its owner while the cap is unchanged — plus up to 1 raw quote unit per settled recovery across repeated partial liquidations, because WAD-to-unit conversion rounds up cumulatively within an episode when each liquidation is charged and each episode end while the position is healthy restarts that count (`I-3`; `0` disables the absolute penalty cap; when `> 0`, limits the upward-rounded percentage penalty to the incremental pro-rata cap allocated to the filled size, using the cap in force when each call runs, see liquidation step 4) | 1000e18 (1000 quote units) | - |
 | `maxPositionSize` | Maximum position per user | 0 (unlimited) | - |
 | `minPositionSize` | Minimum position size | 1e18 (1 unit) | Prevents dust |
 
