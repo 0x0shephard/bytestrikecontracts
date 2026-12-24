@@ -72,12 +72,14 @@ interface ICuOracleFreshness {
  *   `_boundsAnchorStep(_latestRevealer[_assetId])` holds; and, while an active non-suspended
  *   non-anchor publisher (`_boundsAnchorStep(pp.publisher)`) published a non-superseded reveal within
  *   HANDOVER_PUBLISHER_PRICE_TTL (1 hour), within half of maxPriceMoveBps of that latest published
- *   publisher price (this half-band rule limits ONLY reveals of `anchorPublisher`; a new ordinary
- *   publisher price can still be a full band, `maxPriceMoveBps`, away from the anchor), so against a
- *   publisher whose last non-superseded price is at most HANDOVER_PUBLISHER_PRICE_TTL (1 hour) old
- *   the anchor stays within half a band of it and the index within about one band of it (note: a
- *   single publisher cannot maintain this bound if
- *   `minTimeInterval > HANDOVER_PUBLISHER_PRICE_TTL`);
+ *   publisher price. This half-band rule does NOT keep the anchor continuously within half a band of
+ *   the publisher price—an ordinary publisher reveal can immediately establish up to a full band
+ *   (`maxPriceMoveBps`) of separation from the current anchor—rather, it constrains subsequent
+ *   eligible reveals of `anchorPublisher` while that fresh non-suspended publisher reference remains
+ *   active (within HANDOVER_PUBLISHER_PRICE_TTL and satisfying `_boundsAnchorStep`), so against a
+ *   publisher consistently publishing the real price the anchor publisher cannot pull the anchor
+ *   more than half a band away on any subsequent anchor reveal (note: a single publisher cannot
+ *   maintain this bound if `minTimeInterval > HANDOVER_PUBLISHER_PRICE_TTL`);
  * - the anchor moves at most once per HANDOVER_ANCHOR_STEP_INTERVAL (its slot is exempt from
  *   minTimeInterval, so that is its only cadence limit besides the commit-reveal delay); a reveal at
  *   exactly the current anchor (a refresh) does not move it and is not limited by the interval, so the
@@ -1214,13 +1216,17 @@ contract CuOracle is HandoverOwnable {
      *   Superseded publisher reveals do not refresh `_lastPublisherPrices`, so a publisher whose reveals are
      *   continuously superseded stops imposing the half-band constraint after HANDOVER_PUBLISHER_PRICE_TTL;
      *   `_referencePrices` and `_latestRevealer` continue imposing the full-band constraint while their
-     *   writers satisfy `_boundsAnchorStep`. The half-band rule limits ONLY reveals of `anchorPublisher`;
-     *   a new ordinary publisher price can be a full band (`maxPriceMoveBps`) away from the anchor. A
-     *   publisher reveals within the anchor band, so the anchor publisher can follow the publishers'
-     *   price in full maxPriceMoveBps steps (one per publisher reveal); against a publisher publishing
-     *   the real price R it cannot drift away: with b = maxPriceMoveBps the anchor stays within b / 2 of
-     *   R, which the publisher can reveal again ((1 - b/2)(1 + b) >= 1), keeping the index within one
-     *   band of R. Without the half-band rule
+     *   writers satisfy `_boundsAnchorStep`. The half-band rule limits ONLY subsequent eligible reveals
+     *   of `anchorPublisher` while that fresh non-suspended publisher reference remains active (within
+     *   HANDOVER_PUBLISHER_PRICE_TTL and satisfying `_boundsAnchorStep`); it does NOT keep the anchor
+     *   continuously within half a band of the publisher price, since an ordinary publisher reveal can
+     *   immediately establish up to a full band (`maxPriceMoveBps`) of separation from the current
+     *   anchor. A publisher reveals within the anchor band, so the anchor publisher can follow the
+     *   publishers' price in full maxPriceMoveBps steps (one per publisher reveal); against a publisher
+     *   publishing the real price R, any subsequent eligible anchor reveal while that non-suspended
+     *   publisher reference remains active must land within b / 2 of R (with b = maxPriceMoveBps),
+     *   which the publisher can reveal again ((1 - b/2)(1 + b) >= 1) instead of being drifted away.
+     *   Without the half-band rule
      *   each step could compound a (1 - b)(1 + b) = 1 - b^2 drift, and steps between two reveals would compound fully;
      * - at most once per HANDOVER_ANCHOR_STEP_INTERVAL. A reveal at exactly the current anchor (a refresh)
      *   does not move it, so it is not a step: it is exempt from the interval and does not restart it (only

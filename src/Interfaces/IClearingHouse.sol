@@ -36,11 +36,14 @@ interface IClearingHouse {
         uint256 deprecatedLiquidationPenaltyOwed;
         // Absolute size (base, 1e18) the position had at its first liquidation since its owner last
         // traded it, 0 if none. When penaltyCap > 0 (0 disables the absolute cap), each liquidation's
-        // penalty is additionally capped by the incremental cumulative-floor difference
+        // WAD penalty is additionally capped by the incremental cumulative-floor difference
         // floor(penaltyCap * (ref - after) / ref) - floor(penaltyCap * (ref - before) / ref), so while
-        // unchanged all liquidations between two owner trades pay at most penaltyCap together however
-        // split. setRiskParams does not re-base prior calls, so a cap change can exceed the new cap.
-        // Reset by the owner's next trade.
+        // unchanged the cumulative WAD penalty across all liquidations between two owner trades is at
+        // most penaltyCap. However, raw quote-token units collected are not independent of intervening
+        // healthy settlements/recoveries: each recovery resets liquidationPenaltyCharged, restarting
+        // cumulative WAD-to-unit conversion and adding up to 1 raw quote unit of upward rounding per
+        // recovery (I-3). setRiskParams does not re-base prior calls, so a cap change can exceed the
+        // new cap. Reset by the owner's next trade.
         uint256 liquidationSizeRef;
         // What the position's funding debits, rounded up to whole quote-token units, took beyond the
         // debits (under one unit, in quote value 1e18). The units are in the market's pot, and the

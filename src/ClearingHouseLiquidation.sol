@@ -325,12 +325,14 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
     /// @notice Makes a liquidation penalty of `penalty` (1e18 quote value) collectable from the account.
     /// @dev Step of liquidate, after the trade. Calculates the percentage penalty on filled size at the
     ///      pre-trade risk price with upward rounding; if `penaltyCap > 0` (`0` disables the cap), also
-    ///      limits it to the incremental pro-rata cap over `PositionView.liquidationSizeRef` (size at
-    ///      first liquidation since last trade), so split/repeated liquidations together pay no more
-    ///      than a single liquidation while `penaltyCap` remains unchanged (`setRiskParams` does not
-    ///      re-base prior calls), except that repeated partial liquidations separated by recoveries can
-    ///      exceed `penaltyCap` by up to 1 raw quote unit per recovery due to per-settlement upward
-    ///      rounding (`I-3`).
+    ///      limits the WAD `penalty` to the incremental pro-rata cap over
+    ///      `PositionView.liquidationSizeRef` (size at first liquidation since last trade), so cumulative
+    ///      WAD penalties across split/repeated liquidations between two owner trades never exceed
+    ///      `penaltyCap` while `penaltyCap` remains unchanged (`setRiskParams` does not re-base prior
+    ///      calls). Total raw quote-token units collected are not settlement-independent, however:
+    ///      each healthy recovery or settlement resets `liquidationPenaltyCharged`, restarting the
+    ///      cumulative WAD-to-unit conversion and allowing up to 1 additional raw quote unit of upward
+    ///      rounding per recovery beyond the raw units of `penaltyCap` (`I-3`).
     ///      Returns the keeper's and protocol's shares in token units, adding the protocol's to owed
     ///      units while size stays open; during an active quote-token wipe-out, partial liquidations
     ///      waive the new protocol share (`routeUnits = 0`) after computing the keeper share (keeper

@@ -17,7 +17,8 @@ import {Issue1InvariantBase} from "./Issue1Invariants.t.sol";
 ///      - SafeOiCaps (`M = safeMaxOneSideOI = floor(X0 * (r - 1) / (r + 1))` where
 ///        `r = sqrt((10_000 + IMR) / (10_000 + PEN))`, requiring `G + C <= 2 * M`, with default
 ///        `C = maxNetOI = floor(2 * M / 3)` and `G = maxGrossOI = 2 * C`) enforced via growing-side
-///        `checkOpenInterestCaps` on every non-reduction open (checked in InvariantHandler._trade);
+///        `checkOpenInterestCaps` on every non-reduction open (net-cap and dominant-side growth
+///        assertions in InvariantHandler._trade);
 ///      - Zero shortfall occurs (`NOGAP-1`, under L-4 short-side bounded steps);
 ///      - ALL withdrawable claims across every holder plus funding pots & surplus remain physically backed
 ///        by recognized vault custody (accounting only for exact IMR-to-MMR margin erosion slack and fill dust);

@@ -158,8 +158,8 @@ interface IClearingHouseAdmin is IOwnableDirect {
 ///   afterwards. A CuOracle that reports publisherCount must end with ORACLE_PUBLISHER as its only
 ///   publisher, so a key missing from the roster fails the run there.
 /// - OLD_LIQUIDATOR, OLD_LIQUIDATORS (comma-separated): every liquidator the retiring key whitelisted
-///   except NEW_LIQUIDATOR (once NEW_LIQUIDATOR is whitelisted, listing it in OLD_LIQUIDATORS causes
-///   the scripts to refuse the configuration), built from the ClearingHouse's
+///   except NEW_LIQUIDATOR (`requireFreshKeys` refuses `OLD_LIQUIDATORS` containing `NEW_LIQUIDATOR`
+///   regardless of whether `NEW_LIQUIDATOR` is already whitelisted), built from the ClearingHouse's
 ///   LiquidatorWhitelistUpdated events. The ClearingHouse roster
 ///   (whitelistedLiquidatorCount/At) only lists liquidators whitelisted after the upgrade that added it,
 ///   so a proxy upgraded in place can hold earlier ones it does not list: these addresses, and OLD_ADMIN,
