@@ -414,10 +414,12 @@ contract Round38Finding1OwedTest is Test {
         // The margin falls by no more than the margin the removed value backed (at par, 1e12 per
         // unit: reserved / balance value per unit while the balance is worth less than the reserved
         // margin), not by the whole margin
+        // (one value-wei of rounding up per debit: the settlement retries the debt until a round
+        // pays nothing, finding 61, so the fee can be paid in more than one debit)
         uint256 backedCut = Calculations.mulDivRoundingUp(debited * 1e12, reserved > balBefore * 1e12 ? reserved : balBefore * 1e12, balBefore * 1e12);
-        assertGe(marginAAfter + backedCut + 1, marginABefore, "margin cut beyond the debit");
+        assertGe(marginAAfter + backedCut + 2, marginABefore, "margin cut beyond the debit");
         (uint256 lockAfter,) = ch.marginLocks(alice, MARKET_A);
-        assertGe(lockAfter + backedCut + 1, lockBefore, "lock erased");
+        assertGe(lockAfter + backedCut + 2, lockBefore, "lock erased");
     }
 
     /// @dev Point 8: one position's debit is bounded by its share of the unowed value.
