@@ -40,8 +40,9 @@ interface IClearingHouse {
         // floor(penaltyCap * (ref - after) / ref) - floor(penaltyCap * (ref - before) / ref), so while
         // unchanged the cumulative WAD penalty across all liquidations between two owner trades is at
         // most penaltyCap. However, raw quote-token units collected are not independent of intervening
-        // healthy settlements/recoveries: each recovery resets liquidationPenaltyCharged, restarting
-        // cumulative WAD-to-unit conversion and adding up to 1 raw quote unit of upward rounding per
+        // healthy settlements/recoveries: each episode end while the position is healthy (e.g.,
+        // settling a recovered position) resets liquidationPenaltyCharged, restarting cumulative
+        // WAD-to-unit conversion and adding up to 1 raw quote unit of upward rounding per settled
         // recovery (I-3). setRiskParams does not re-base prior calls, so a cap change can exceed the
         // new cap. Reset by the owner's next trade.
         uint256 liquidationSizeRef;

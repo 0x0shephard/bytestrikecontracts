@@ -330,9 +330,10 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
     ///      WAD penalties across split/repeated liquidations between two owner trades never exceed
     ///      `penaltyCap` while `penaltyCap` remains unchanged (`setRiskParams` does not re-base prior
     ///      calls). Total raw quote-token units collected are not settlement-independent, however:
-    ///      each healthy recovery or settlement resets `liquidationPenaltyCharged`, restarting the
-    ///      cumulative WAD-to-unit conversion and allowing up to 1 additional raw quote unit of upward
-    ///      rounding per recovery beyond the raw units of `penaltyCap` (`I-3`).
+    ///      each episode end while the position is healthy (e.g., settling a recovered position)
+    ///      resets `liquidationPenaltyCharged`, restarting the cumulative WAD-to-unit conversion and
+    ///      allowing up to 1 additional raw quote unit of upward rounding per settled recovery beyond
+    ///      the raw units of `penaltyCap` (`I-3`).
     ///      Returns the keeper's and protocol's shares in token units, adding the protocol's to owed
     ///      units while size stays open; during an active quote-token wipe-out, partial liquidations
     ///      waive the new protocol share (`routeUnits = 0`) after computing the keeper share (keeper

@@ -693,13 +693,14 @@ Flow:
    `penaltyCap > 0`, the cumulative WAD cap is shared out over that size in proportion to what each
    call fills, so while `penaltyCap` is unchanged the cumulative WAD penalty across calls sharing
    `sizeRef` never exceeds `penaltyCap` — **however (`I-3`)**, because converting WAD penalties to
-   raw quote-token units rounds up at each episode settlement (and settling a recovered position
-   while healthy resets `liquidationPenaltyCharged` / ends the episode), repeated partial
-   liquidations separated by healthy recoveries and settlements can pay up to **1 additional raw
-   quote unit per recovery** above the raw-unit equivalent of the cumulative WAD `penaltyCap` (e.g.,
-   `100,000,002` instead of `100,000,000` raw units). A position that recovers and becomes
-   liquidatable again pays the share of the cumulative WAD `penaltyCap` left for the size it still
-   has (plus up to that 1-raw-unit rounding overhead per settled recovery). Only
+   raw quote-token units rounds up cumulatively within an episode when each liquidation is charged,
+   and each episode end while the position is healthy (e.g., settling a recovered position) resets
+   `liquidationPenaltyCharged` and restarts that count, repeated partial liquidations separated by
+   settled healthy recoveries can pay up to **1 additional raw quote unit per settled recovery**
+   above the raw-unit equivalent of the cumulative WAD `penaltyCap` (e.g., `100,000,002` instead of
+   `100,000,000` raw units). A position that recovers and becomes liquidatable again pays the share
+   of the cumulative WAD `penaltyCap` left for the size it still has (plus up to that 1-raw-unit
+   rounding overhead per settled recovery). Only
    the owner's next trade starts a new sizeRef. Each call uses the penaltyCap in
    force when it runs, and setRiskParams does not re-base the shares earlier calls paid, so if the
    owner lowers or sets the cap between two calls, the total for that episode can exceed the new
@@ -1368,7 +1369,7 @@ of the shortest adapter (below). In that window the anchor publisher is bounded:
 
 **Hostile or stuck publisher**: `revokeRole` is frozen in the window, so without a remedy a publisher
 that keeps re-revealing a stale price within `HANDOVER_PUBLISHER_PRICE_TTL` would, through the half-band
-rule, keep the anchor within half a band of that price for the whole window (a 40% real fall never
+rule, constrain every subsequent eligible anchor reveal to land within half a band of that price for the whole window (a 40% real fall never
 followed, underwater positions never liquidatable). In a window the accepted anchor publisher may
 therefore call `suspendPublisher(publisher)` (suspend only; nothing can be granted this way, and no one,
 the suspended publisher included, can lift it). The suspension lasts until the window ends
@@ -1547,8 +1548,7 @@ price within `HANDOVER_PUBLISHER_PRICE_TTL` (1 hour) — note that a single publ
 this 1-hour honest-price band if `minTimeInterval > 1 hour` (`L-2`) — (revealing as early as allowed after committing; if a publisher's reveals are always
 superseded, `_lastPublisherPrices` is not refreshed and stops imposing the half-band constraint
 after `HANDOVER_PUBLISHER_PRICE_TTL` = 1 hour, while the stored `_referencePrices` entry continues
-imposing the full-band constraint while its writer remains authorized and unsuspended), and while the anchor publisher follows it, the anchor stays within half
-a band of it and the index within about one band of it (the half-band rule removes the (1 - b)(1 + b) = 1 - b^2 drift each step could otherwise compound). A
+imposing the full-band constraint while its writer remains authorized and unsuspended), each subsequent eligible anchor reveal must land within half a band of the publisher's latest price (an ordinary publisher reveal can itself immediately open up to a full band of separation until the anchor's next step) and the index within about one band of it (the half-band rule removes the (1 - b)(1 + b) = 1 - b^2 drift each step could otherwise compound). A
 hostile anchor publisher that does not follow a real move beyond the band holds the honest publisher at
 the band edge of the anchor (the publisher cannot reveal beyond it); outside a window the owner removes
 such an anchor publisher at once; within one, ordinary non-superseded publications keep the index
@@ -2206,8 +2206,8 @@ penalty shares (`I-3` / `I-5` / `I-14`).
   auto-confirms the expected anchor publisher when levers are live, and `VerifyProtocolKeyState`
   rejects unconfirmed `anchorInherited`). The reverse case is covered too: the cutover leaves `ORACLE_PUBLISHER` as
   the only publisher and nobody can revoke it in the window, so if it turns hostile or gets stuck
-  re-revealing an old price (which would otherwise hold the anchor within half a band of that price
-  for the whole cooldown), `ORACLE_ANCHOR_PUBLISHER` calls `suspendPublisher(ORACLE_PUBLISHER)` on that
+  re-revealing an old price (which would otherwise constrain every subsequent eligible anchor reveal
+  to land within half a band of that price for the whole cooldown), `ORACLE_ANCHOR_PUBLISHER` calls `suspendPublisher(ORACLE_PUBLISHER)` on that
   CuOracle. The suspension lasts until the window ends; the anchor publisher then publishes the index
   itself (a suspended publisher is locked out whenever the anchor publisher has revealed in the
   current handover window — whether published or superseded — with a commit timestamp younger than
