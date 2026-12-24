@@ -553,14 +553,15 @@ contract FundingTest is BaseTest {
         // Change oracle price
         setOraclePrice(2500 * PRICE_PRECISION);
 
-        // Cache should NOT update yet (no pokeFunding called)
-        assertEq(vamm.cachedIndexPrice(), cachedBefore, "Cache should not update without pokeFunding");
+        // The getter returns the latest price the index history lists, so it follows a publish at
+        // once, before any pokeFunding (round 38, finding 59)
+        assertEq(vamm.cachedIndexPrice(), 2500 * PRICE_PRECISION, "Getter should follow the listed index");
 
-        // A direct buyBase call (not through ClearingHouse which calls pokeFunding) should NOT update the cache
+        // A direct buyBase call (not through ClearingHouse which calls pokeFunding) changes nothing
         skipTime(10 minutes);
         vm.prank(address(clearingHouse));
         vamm.buyBase(ethQty(1), 0);
-        assertEq(vamm.cachedIndexPrice(), cachedBefore, "Cache should not update on swap");
+        assertEq(vamm.cachedIndexPrice(), 2500 * PRICE_PRECISION, "Getter should not change on swap");
 
         // pokeFunding should refresh the cache
         vm.prank(address(clearingHouse));

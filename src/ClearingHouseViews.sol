@@ -151,16 +151,17 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
     ///      (margin * value / reserved when the quote balance is worth less than the reserved margin),
     ///      minus the funding debt left (finding 59).
     ///      When the position has nothing to settle and is the account's only one, or its funding
-    ///      cannot be settled now (quote or own index oracle down), nothing is replayed: `margin` is
+    ///      cannot be settled now (quote oracle down), nothing is replayed: `margin` is
     ///      the backed margin plus pending funding (a credit counted only up to the market's pot, net
     ///      of the holding fee) minus carried debt, and debt is left only if the position carries
     ///      debt that cannot be settled.
     ///      Otherwise replays settleAccountFunding over the account's markets on the same quote token,
     ///      in the same order and with the same rules (ClearingHouseFunding._settleFundingInternal),
-    ///      leaving out the markets whose index oracle cannot be read, which the settlement skips
-    ///      (finding 61). For each market, the set-off with its pot: what the pot owes the position
-    ///      (pending credit plus claim) less what it owes the pot (pending debit and carried debt,
-    ///      net of the surplus share). A net credit is paid only up to the market's pot, the surplus
+    ///      leaving out the other markets whose index oracle cannot be read, which the settlement
+    ///      skips (finding 61); the position's own market is replayed even then, as its settlement
+    ///      will run once its index is back (finding 59). For each market, the set-off with its pot:
+    ///      what the pot owes the position (pending credit plus claim) less what it owes the pot
+    ///      (pending debit and carried debt, net of the surplus share). A net credit is paid only up to the market's pot, the surplus
     ///      share first, and adds the tokens to the balance and their value to that market's margin;
     ///      a surplus share the payment does not cover, or a net debit plus the surplus share, is
     ///      paid up to the backed part of the paying market's margin plus the free collateral value
@@ -185,34 +186,28 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
             return (0, int256(_backedMargin(r, positions[account][marketId].margin)));
         }
         {
-            IClearingHouse.PositionView storage pos = positions[account][marketId];
-            IMarketRegistry.Market memory own = IMarketRegistry(marketRegistry).getMarket(marketId);
-            (int256 targetFunding, uint256 targetFee) = _pendingFundingAndFee(account, marketId, own);
-            r.quote = own.quoteToken;
+            int256 targetFunding;
+            uint256 targetFee;
+            bool alone;
+            {
+                IMarketRegistry.Market memory own = IMarketRegistry(marketRegistry).getMarket(marketId);
+                (targetFunding, targetFee) = _pendingFundingAndFee(account, marketId, own);
+                alone = _userActiveMarkets[account].length <= 1 && _pendingSurplus(account, marketId, own.vamm) == 0;
+            }
             r.bal = ICollateralVault(vault).balanceOf(account, r.quote);
             r.reserved = _reservedMarginForToken(account, r.quote);
+            IClearingHouse.PositionView storage pos = positions[account][marketId];
             // The account's only position, with nothing to settle: the stored margin stands.
             if (
-                targetFee == 0 && targetFunding == int256(pos.fundingDebt) && pos.fundingDebtSurplus == 0
-                    && fundingClaims[account][marketId] == 0 && _pendingSurplus(account, marketId, own.vamm) == 0
-                    && _userActiveMarkets[account].length <= 1
+                alone && targetFee == 0 && targetFunding == int256(pos.fundingDebt) && pos.fundingDebtSurplus == 0
+                    && fundingClaims[account][marketId] == 0
             ) {
                 return (0, int256(_backedMargin(r, pos.margin)));
             }
-            // Funding is not settled while the quote oracle or the position's own index oracle is
-            // down: the carried debt stays as it is. A pending credit counts only up to the pot.
-            if (!_quoteOracleLive(r.quote) || !_indexReadable(own.oracle)) {
-                if (targetFunding > 0) {
-                    uint256 potX18 = Calculations.mulDiv(
-                        fundingPot[marketId], 1e18, _baseUnitOf(r.quote)
-                    );
-                    if (uint256(targetFunding) > potX18) targetFunding = int256(potX18);
-                }
-                return (
-                    targetFee == 0 && targetFunding - int256(pos.fundingDebt) >= 0 ? 0 : pos.fundingDebt,
-                    int256(_backedMargin(r, pos.margin)) + targetFunding - int256(targetFee) - int256(pos.fundingDebt)
-                );
-            }
+            // Funding is not settled while the quote oracle is down: the carried debt stays as it
+            // is. While only the position's own index is down, the replay below includes the
+            // position's market as its settlement will run once the index is back (finding 59).
+            if (!_quoteOracleLive(r.quote)) return _unsettledMargin(r, pos, marketId, targetFunding, targetFee);
         }
 
         bytes32[] memory markets = _userActiveMarkets[account];
@@ -244,7 +239,7 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
             if (mk.quoteToken == r.quote && markets[i] != marketId) r.owed += _owedLive(account, markets[i], r.quote);
             // A market whose index cannot be read is skipped by the settlement (finding 61): its margin
             // stays in the reserved total, and neither its debt is paid nor its credit applied.
-            if (mk.quoteToken != r.quote || !_indexReadable(mk.oracle)) continue;
+            if (mk.quoteToken != r.quote || (markets[i] != marketId && !_indexReadable(mk.oracle))) continue;
             sameQuote[i] = true;
             r.margin[i] = positions[account][markets[i]].margin;
             if (markets[i] == marketId) target = i;
@@ -278,6 +273,17 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
         // debt beyond that claim is charged to the balance again. As in settleAccountFunding, the
         // rounds are repeated while one pays any debt (a debit that wipes a margin can raise the
         // backing of the markets before it), at most n + 2 of them.
+        _replayRetries(r, debt, claim, credit);
+        debtLeft = debt[target];
+        margin = int256(_backedMargin(r, r.margin[target])) - int256(debt[target]);
+    }
+
+    /// @dev settledMargin's retry rounds of the markets left in `debt` (see there).
+    function _replayRetries(FundingReplay memory r, uint256[] memory debt, uint256[] memory claim, uint256[] memory credit)
+        internal
+        view
+    {
+        uint256 n = debt.length;
         for (uint256 round = 0; round <= n + 1; round++) {
             bool changed;
             for (uint256 i = 0; i < n; i++) {
@@ -285,14 +291,31 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
                 if (d == 0) continue;
                 uint256 off = claim[i] < d ? claim[i] : d;
                 claim[i] -= off;
-                if (d != off) debt[i] = _replayCreditedDebit(r, i, d - off, credit);
-                else debt[i] = 0;
+                debt[i] = d == off ? 0 : _replayCreditedDebit(r, i, d - off, credit);
                 if (debt[i] < d) changed = true;
             }
             if (!changed) break;
         }
-        debtLeft = debt[target];
-        margin = int256(_backedMargin(r, r.margin[target])) - int256(debt[target]);
+    }
+
+    /// @dev settledMargin while the position's funding cannot be settled (quote oracle down): the
+    ///      backed margin plus the pending credit up to the pot, less the holding fee and the carried
+    ///      debt, which stays unless the credit covers it.
+    function _unsettledMargin(
+        FundingReplay memory r,
+        IClearingHouse.PositionView storage pos,
+        bytes32 marketId,
+        int256 targetFunding,
+        uint256 targetFee
+    ) internal view returns (uint256, int256) {
+        if (targetFunding > 0) {
+            uint256 potX18 = Calculations.mulDiv(fundingPot[marketId], 1e18, _baseUnitOf(r.quote));
+            if (uint256(targetFunding) > potX18) targetFunding = int256(potX18);
+        }
+        return (
+            targetFee == 0 && targetFunding - int256(pos.fundingDebt) >= 0 ? 0 : pos.fundingDebt,
+            int256(_backedMargin(r, pos.margin)) + targetFunding - int256(targetFee) - int256(pos.fundingDebt)
+        );
     }
 
     /// @dev True if every open position of the account on `quoteToken` was settled at this timestamp
