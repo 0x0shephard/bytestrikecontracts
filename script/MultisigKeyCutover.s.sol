@@ -54,6 +54,7 @@ interface ICuOracleAdmin {
     function anchorPublisher() external view returns (address);
     function pendingAnchorPublisher() external view returns (address);
     function setAnchorPublisher(address nominee) external;
+    function confirmAnchorPublisher(address expected) external;
     function HANDOVER_ANCHOR_STEP_INTERVAL() external view returns (uint256);
     function minCommitRevealDelay() external view returns (uint256);
 }
@@ -258,14 +259,34 @@ contract MultisigKeyCutover is CutoverBase {
         requireConsistent(c, t);
         vm.startBroadcast();
         for (uint256 i = 0; i < t.cuOracles.length; i++) {
+            if (_ownedOrPending(t.cuOracles[i], c.oracleAdmin)) continue;
+            if (_inHandoverCooldown(t.cuOracles[i])) {
+                console.log("CuOracle in handover cooldown (skipped in nominate):", t.cuOracles[i]);
+                continue;
+            }
             ICuOracleAdmin oracle = ICuOracleAdmin(t.cuOracles[i]);
-            if (oracle.anchorPublisher() != anchor && oracle.pendingAnchorPublisher() != anchor) {
+            if (oracle.anchorPublisher() == anchor) {
+                if (_isAnchorInherited(t.cuOracles[i])) {
+                    oracle.confirmAnchorPublisher(anchor);
+                    console.log("CuOracle inherited anchor publisher confirmed:", t.cuOracles[i], anchor);
+                }
+            } else if (oracle.pendingAnchorPublisher() != anchor) {
                 oracle.setAnchorPublisher(anchor);
                 console.log("CuOracle anchor publisher nominated:", t.cuOracles[i], anchor);
             }
         }
         vm.stopBroadcast();
         console.log("Next: the nominee calls acceptAnchorPublisher() on every CuOracle, then run the cutover.");
+    }
+
+    function _inHandoverCooldown(address target) internal view returns (bool) {
+        (bool ok, bytes memory ret) = target.staticcall(abi.encodeWithSignature("handoverCooldownUntil()"));
+        return ok && ret.length == 32 && abi.decode(ret, (uint256)) > block.timestamp;
+    }
+
+    function _isAnchorInherited(address target) internal view returns (bool) {
+        (bool ok, bytes memory ret) = target.staticcall(abi.encodeWithSignature("anchorInherited()"));
+        return ok && ret.length == 32 && abi.decode(ret, (bool));
     }
 
     /// @notice The whole cutover from an explicit configuration (run() reads it from the environment).
@@ -312,7 +333,9 @@ contract MultisigKeyCutover is CutoverBase {
         // so suspended-publisher lockout spans consecutive anchor steps.
         for (uint256 i = 0; i < t.cuOracles.length; i++) {
             _requireAnchorPublisher(t.cuOracles[i], anchorPublisherOf(c));
-            _requireAnchorConfirmed(t.cuOracles[i]);
+            if (!_ownedOrPending(t.cuOracles[i], c.oracleAdmin) && !_inHandoverCooldown(t.cuOracles[i])) {
+                _requireAnchorConfirmed(t.cuOracles[i]);
+            }
             _requireCuOracleMaxAge(t.cuOracles[i], c.registry);
         }
         _requireExpectedImplementations(c, t);

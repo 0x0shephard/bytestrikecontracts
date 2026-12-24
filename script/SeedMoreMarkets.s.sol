@@ -60,9 +60,11 @@ contract SeedMoreMarkets is Script {
 
     function run() external {
         ChainGuard.requireChain(ChainGuard.SEPOLIA);
-        uint256 seedLongPk  = vm.envUint("SEED_LONG_PK");
-        uint256 seedShortPk = vm.envUint("SEED_SHORT_PK");
-        bytes32 nonceBase   = vm.envBytes32("NONCE_BASE");
+        uint256 seedLongPk   = vm.envUint("SEED_LONG_PK");
+        uint256 seedShortPk  = vm.envUint("SEED_SHORT_PK");
+        uint256 seedLongPk2  = vm.envUint("SEED_LONG_PK_2");
+        uint256 seedShortPk2 = vm.envUint("SEED_SHORT_PK_2");
+        bytes32 nonceBase    = vm.envBytes32("NONCE_BASE");
 
         SeedSpec[] memory s = _buildSpecs();
 
@@ -78,6 +80,13 @@ contract SeedMoreMarkets is Script {
         ClearingHouse ch = ClearingHouse(payable(CH));
         address seedLong = vm.addr(seedLongPk);
         address seedShort = vm.addr(seedShortPk);
+        address seedLong2 = vm.addr(seedLongPk2);
+        address seedShort2 = vm.addr(seedShortPk2);
+        require(
+            seedLong != seedShort && seedLong != seedLong2 && seedLong != seedShort2
+                && seedShort != seedLong2 && seedShort != seedShort2 && seedLong2 != seedShort2,
+            "SeedMoreMarkets: seed wallets must be distinct"
+        );
 
         ChainGuard.requireChain(ChainGuard.SEPOLIA);
         vm.startBroadcast();
@@ -128,50 +137,61 @@ contract SeedMoreMarkets is Script {
         vm.stopBroadcast();
         console.log("Phase A complete: oracle prices revealed, markets listed/reconciled with safe OI caps");
 
-        bool anyLongPending;
-        bool anyShortPending;
+        // Resolve per-side seed wallets (preserving legacy positions) and preflight MAX_ACTIVE_MARKETS (12)
+        bytes32[] memory planL1 = new bytes32[](s.length);
+        bytes32[] memory planS1 = new bytes32[](s.length);
+        bytes32[] memory planL2 = new bytes32[](s.length);
+        bytes32[] memory planS2 = new bytes32[](s.length);
+        uint256 nL1; uint256 nS1; uint256 nL2; uint256 nS2;
+        bool needL1; bool needS1; bool needL2; bool needS2;
         for (uint256 i = 0; i < s.length; i++) {
             bytes32 marketId = keccak256(bytes(s[i].name));
-            if (ch.getPosition(seedLong, marketId).size == 0) anyLongPending = true;
-            if (ch.getPosition(seedShort, marketId).size == 0) anyShortPending = true;
-        }
-
-        // ── Phase B: seed_long tops up USDC only if seeding remains and vault balance < DEPOSIT_USDC ──
-        if (anyLongPending) {
-            uint256 longBal = ICollateralVault(VAULT).balanceOf(seedLong, USDC);
-            if (longBal < DEPOSIT_USDC) {
-                uint256 delta = DEPOSIT_USDC - longBal;
-                ChainGuard.requireChain(ChainGuard.SEPOLIA);
-                vm.startBroadcast(seedLongPk);
-                IERC20(USDC).approve(VAULT, delta);
-                ch.deposit(USDC, delta);
-                vm.stopBroadcast();
-                console.log("Phase B complete: seed_long topped up USDC:", delta);
+            (, address lAddr) = SafeOiCaps.resolveSeedWallet(ch, marketId, seedLongPk, seedLong, seedLongPk2, seedLong2);
+            (, address sAddr) = SafeOiCaps.resolveSeedWallet(ch, marketId, seedShortPk, seedShort, seedShortPk2, seedShort2);
+            if (ch.getPosition(lAddr, marketId).size == 0) {
+                if (lAddr == seedLong) { planL1[nL1++] = marketId; needL1 = true; }
+                else { planL2[nL2++] = marketId; needL2 = true; }
+            }
+            if (ch.getPosition(sAddr, marketId).size == 0) {
+                if (sAddr == seedShort) { planS1[nS1++] = marketId; needS1 = true; }
+                else { planS2[nS2++] = marketId; needS2 = true; }
             }
         }
+        SafeOiCaps.requireSeedSlotCapacity(ch, MarketRegistry(REGISTRY), seedLong, planL1, nL1);
+        SafeOiCaps.requireSeedSlotCapacity(ch, MarketRegistry(REGISTRY), seedShort, planS1, nS1);
+        SafeOiCaps.requireSeedSlotCapacity(ch, MarketRegistry(REGISTRY), seedLong2, planL2, nL2);
+        SafeOiCaps.requireSeedSlotCapacity(ch, MarketRegistry(REGISTRY), seedShort2, planS2, nS2);
 
-        // ── Phase C: seed_short tops up USDC only if seeding remains and vault balance < DEPOSIT_USDC ──
-        if (anyShortPending) {
-            uint256 shortBal = ICollateralVault(VAULT).balanceOf(seedShort, USDC);
-            if (shortBal < DEPOSIT_USDC) {
-                uint256 delta = DEPOSIT_USDC - shortBal;
-                ChainGuard.requireChain(ChainGuard.SEPOLIA);
-                vm.startBroadcast(seedShortPk);
-                IERC20(USDC).approve(VAULT, delta);
-                ch.deposit(USDC, delta);
-                vm.stopBroadcast();
-                console.log("Phase C complete: seed_short topped up USDC:", delta);
-            }
-        }
+        // ── Phases B/C: top up each pair's wallets only if seeding remains and vault balance < DEPOSIT_USDC ──
+        if (needL1) _topUpWallet(ch, seedLongPk, seedLong, "seed_long_1");
+        if (needS1) _topUpWallet(ch, seedShortPk, seedShort, "seed_short_1");
+        if (needL2) _topUpWallet(ch, seedLongPk2, seedLong2, "seed_long_2");
+        if (needS2) _topUpWallet(ch, seedShortPk2, seedShort2, "seed_short_2");
 
         // ── Phase D: per-market unpause + seed long + seed short ──────────────
         for (uint256 i = 0; i < s.length; i++) {
-            _seedOne(s[i], seedLongPk, seedShortPk);
+            bytes32 marketId = keccak256(bytes(s[i].name));
+            (uint256 lPk,) = SafeOiCaps.resolveSeedWallet(ch, marketId, seedLongPk, seedLong, seedLongPk2, seedLong2);
+            (uint256 sPk,) = SafeOiCaps.resolveSeedWallet(ch, marketId, seedShortPk, seedShort, seedShortPk2, seedShort2);
+            _seedOne(s[i], lPk, sPk);
         }
 
         console.log("============================================");
         console.log(" Batch seed complete. All markets active.");
         console.log("============================================");
+    }
+
+    function _topUpWallet(ClearingHouse ch, uint256 pk, address wallet, string memory label) internal {
+        uint256 bal = ICollateralVault(VAULT).balanceOf(wallet, USDC);
+        if (bal < DEPOSIT_USDC) {
+            uint256 delta = DEPOSIT_USDC - bal;
+            ChainGuard.requireChain(ChainGuard.SEPOLIA);
+            vm.startBroadcast(pk);
+            IERC20(USDC).approve(VAULT, delta);
+            ch.deposit(USDC, delta);
+            vm.stopBroadcast();
+            console.log("Topped up USDC:", label, delta);
+        }
     }
 
     function _seedOne(

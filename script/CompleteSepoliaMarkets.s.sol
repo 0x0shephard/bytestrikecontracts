@@ -237,6 +237,8 @@ contract CompleteSepoliaMarketsSeed is Script {
         ChainGuard.requireChain(ChainGuard.SEPOLIA);
         uint256 seedLongPk = vm.envUint("SEED_LONG_PK");
         uint256 seedShortPk = vm.envUint("SEED_SHORT_PK");
+        uint256 seedLongPk2 = vm.envUint("SEED_LONG_PK_2");
+        uint256 seedShortPk2 = vm.envUint("SEED_SHORT_PK_2");
         bytes32 nonceBase = vm.envBytes32("NONCE_BASE");
         require(nonceBase != bytes32(0), "NONCE_BASE=0");
 
@@ -244,6 +246,13 @@ contract CompleteSepoliaMarketsSeed is Script {
         ClearingHouse ch = ClearingHouse(payable(CH));
         address seedLong = vm.addr(seedLongPk);
         address seedShort = vm.addr(seedShortPk);
+        address seedLong2 = vm.addr(seedLongPk2);
+        address seedShort2 = vm.addr(seedShortPk2);
+        require(
+            seedLong != seedShort && seedLong != seedLong2 && seedLong != seedShort2
+                && seedShort != seedLong2 && seedShort != seedShort2 && seedLong2 != seedShort2,
+            "CompleteSepoliaMarketsSeed: seed wallets must be distinct"
+        );
 
         ChainGuard.requireChain(ChainGuard.SEPOLIA);
         vm.startBroadcast();
@@ -260,43 +269,55 @@ contract CompleteSepoliaMarketsSeed is Script {
         vm.stopBroadcast();
         console.log("Prices revealed and markets listed/reconciled.");
 
-        bool anyLongPending;
-        bool anyShortPending;
+        bytes32[] memory planL1 = new bytes32[](specs.length);
+        bytes32[] memory planS1 = new bytes32[](specs.length);
+        bytes32[] memory planL2 = new bytes32[](specs.length);
+        bytes32[] memory planS2 = new bytes32[](specs.length);
+        uint256 nL1; uint256 nS1; uint256 nL2; uint256 nS2;
+        bool needL1; bool needS1; bool needL2; bool needS2;
         for (uint256 i = 0; i < specs.length; i++) {
             bytes32 marketId = keccak256(bytes(specs[i].name));
-            if (ch.getPosition(seedLong, marketId).size == 0) anyLongPending = true;
-            if (ch.getPosition(seedShort, marketId).size == 0) anyShortPending = true;
-        }
-
-        if (anyLongPending) {
-            uint256 longBal = ICollateralVault(VAULT).balanceOf(seedLong, USDC);
-            if (longBal < DEPOSIT_USDC) {
-                uint256 delta = DEPOSIT_USDC - longBal;
-                ChainGuard.requireChain(ChainGuard.SEPOLIA);
-                vm.startBroadcast(seedLongPk);
-                IERC20(USDC).approve(VAULT, delta);
-                ch.deposit(USDC, delta);
-                vm.stopBroadcast();
+            (, address lAddr) = SafeOiCaps.resolveSeedWallet(ch, marketId, seedLongPk, seedLong, seedLongPk2, seedLong2);
+            (, address sAddr) = SafeOiCaps.resolveSeedWallet(ch, marketId, seedShortPk, seedShort, seedShortPk2, seedShort2);
+            if (ch.getPosition(lAddr, marketId).size == 0) {
+                if (lAddr == seedLong) { planL1[nL1++] = marketId; needL1 = true; }
+                else { planL2[nL2++] = marketId; needL2 = true; }
+            }
+            if (ch.getPosition(sAddr, marketId).size == 0) {
+                if (sAddr == seedShort) { planS1[nS1++] = marketId; needS1 = true; }
+                else { planS2[nS2++] = marketId; needS2 = true; }
             }
         }
+        SafeOiCaps.requireSeedSlotCapacity(ch, MarketRegistry(REGISTRY), seedLong, planL1, nL1);
+        SafeOiCaps.requireSeedSlotCapacity(ch, MarketRegistry(REGISTRY), seedShort, planS1, nS1);
+        SafeOiCaps.requireSeedSlotCapacity(ch, MarketRegistry(REGISTRY), seedLong2, planL2, nL2);
+        SafeOiCaps.requireSeedSlotCapacity(ch, MarketRegistry(REGISTRY), seedShort2, planS2, nS2);
 
-        if (anyShortPending) {
-            uint256 shortBal = ICollateralVault(VAULT).balanceOf(seedShort, USDC);
-            if (shortBal < DEPOSIT_USDC) {
-                uint256 delta = DEPOSIT_USDC - shortBal;
-                ChainGuard.requireChain(ChainGuard.SEPOLIA);
-                vm.startBroadcast(seedShortPk);
-                IERC20(USDC).approve(VAULT, delta);
-                ch.deposit(USDC, delta);
-                vm.stopBroadcast();
-            }
-        }
+        if (needL1) _topUpCompleteWallet(ch, seedLongPk, seedLong);
+        if (needS1) _topUpCompleteWallet(ch, seedShortPk, seedShort);
+        if (needL2) _topUpCompleteWallet(ch, seedLongPk2, seedLong2);
+        if (needS2) _topUpCompleteWallet(ch, seedShortPk2, seedShort2);
 
         for (uint256 i = 0; i < specs.length; i++) {
-            _seedOne(specs[i], seedLongPk, seedShortPk);
+            bytes32 marketId = keccak256(bytes(specs[i].name));
+            (uint256 lPk,) = SafeOiCaps.resolveSeedWallet(ch, marketId, seedLongPk, seedLong, seedLongPk2, seedLong2);
+            (uint256 sPk,) = SafeOiCaps.resolveSeedWallet(ch, marketId, seedShortPk, seedShort, seedShortPk2, seedShort2);
+            _seedOne(specs[i], lPk, sPk);
         }
 
         console.log("Phase B complete: markets seeded and unpaused.");
+    }
+
+    function _topUpCompleteWallet(ClearingHouse ch, uint256 pk, address wallet) internal {
+        uint256 bal = ICollateralVault(VAULT).balanceOf(wallet, USDC);
+        if (bal < DEPOSIT_USDC) {
+            uint256 delta = DEPOSIT_USDC - bal;
+            ChainGuard.requireChain(ChainGuard.SEPOLIA);
+            vm.startBroadcast(pk);
+            IERC20(USDC).approve(VAULT, delta);
+            ch.deposit(USDC, delta);
+            vm.stopBroadcast();
+        }
     }
 
     function _revealOne(SeedSpec memory spec, bytes32 nonceBase) internal {
@@ -606,12 +627,48 @@ abstract contract SepoliaSeedBase is Script {
         ClearingHouse(payable(CH)).deposit(USDC, depositAmount);
     }
 
-    function _seedRange(uint256 start, uint256 end, uint256 seedLongPk, uint256 seedShortPk) internal {
+    function _seedRange(
+        uint256 start,
+        uint256 end,
+        uint256 seedLongPk,
+        uint256 seedShortPk,
+        uint256 seedLongPk2,
+        uint256 seedShortPk2
+    ) internal {
         SeedSpec[] memory specs = _buildSpecs();
         if (end > specs.length) end = specs.length;
+        address l1 = vm.addr(seedLongPk);
+        address s1 = vm.addr(seedShortPk);
+        address l2 = vm.addr(seedLongPk2);
+        address s2 = vm.addr(seedShortPk2);
+        require(
+            l1 != s1 && l1 != l2 && l1 != s2 && s1 != l2 && s1 != s2 && l2 != s2,
+            "SepoliaSeedBase: seed wallets must be distinct"
+        );
+        ClearingHouse ch = ClearingHouse(payable(CH));
+        uint256 len = end > start ? end - start : 0;
+        bytes32[] memory planL1 = new bytes32[](len);
+        bytes32[] memory planS1 = new bytes32[](len);
+        bytes32[] memory planL2 = new bytes32[](len);
+        bytes32[] memory planS2 = new bytes32[](len);
+        uint256 nL1; uint256 nS1; uint256 nL2; uint256 nS2;
+        for (uint256 i = start; i < end; i++) {
+            bytes32 mid = keccak256(bytes(specs[i].name));
+            (, address lAddr) = SafeOiCaps.resolveSeedWallet(ch, mid, seedLongPk, l1, seedLongPk2, l2);
+            (, address sAddr) = SafeOiCaps.resolveSeedWallet(ch, mid, seedShortPk, s1, seedShortPk2, s2);
+            if (lAddr == l1) planL1[nL1++] = mid; else planL2[nL2++] = mid;
+            if (sAddr == s1) planS1[nS1++] = mid; else planS2[nS2++] = mid;
+        }
+        SafeOiCaps.requireSeedSlotCapacity(ch, MarketRegistry(REGISTRY), l1, planL1, nL1);
+        SafeOiCaps.requireSeedSlotCapacity(ch, MarketRegistry(REGISTRY), s1, planS1, nS1);
+        SafeOiCaps.requireSeedSlotCapacity(ch, MarketRegistry(REGISTRY), l2, planL2, nL2);
+        SafeOiCaps.requireSeedSlotCapacity(ch, MarketRegistry(REGISTRY), s2, planS2, nS2);
 
         for (uint256 i = start; i < end; i++) {
-            _seedOne(specs[i], seedLongPk, seedShortPk);
+            bytes32 mid = keccak256(bytes(specs[i].name));
+            (uint256 lPk,) = SafeOiCaps.resolveSeedWallet(ch, mid, seedLongPk, l1, seedLongPk2, l2);
+            (uint256 sPk,) = SafeOiCaps.resolveSeedWallet(ch, mid, seedShortPk, s1, seedShortPk2, s2);
+            _seedOne(specs[i], lPk, sPk);
         }
     }
 
@@ -943,6 +1000,8 @@ contract PrepareSepoliaSeedWallets is SepoliaSeedBase {
         ChainGuard.requireChain(ChainGuard.SEPOLIA);
         uint256 seedLongPk = vm.envUint("SEED_LONG_PK");
         uint256 seedShortPk = vm.envUint("SEED_SHORT_PK");
+        uint256 seedLongPk2 = vm.envUint("SEED_LONG_PK_2");
+        uint256 seedShortPk2 = vm.envUint("SEED_SHORT_PK_2");
 
         ChainGuard.requireChain(ChainGuard.SEPOLIA);
         vm.startBroadcast(seedLongPk);
@@ -953,13 +1012,23 @@ contract PrepareSepoliaSeedWallets is SepoliaSeedBase {
         vm.startBroadcast(seedShortPk);
         _ensureSeedDeposit(vm.addr(seedShortPk));
         vm.stopBroadcast();
+
+        ChainGuard.requireChain(ChainGuard.SEPOLIA);
+        vm.startBroadcast(seedLongPk2);
+        _ensureSeedDeposit(vm.addr(seedLongPk2));
+        vm.stopBroadcast();
+
+        ChainGuard.requireChain(ChainGuard.SEPOLIA);
+        vm.startBroadcast(seedShortPk2);
+        _ensureSeedDeposit(vm.addr(seedShortPk2));
+        vm.stopBroadcast();
     }
 }
 
 contract SeedSepoliaMarkets0_5 is SepoliaSeedBase {
     function run() external {
         ChainGuard.requireChain(ChainGuard.SEPOLIA);
-        _seedRange(0, 5, vm.envUint("SEED_LONG_PK"), vm.envUint("SEED_SHORT_PK"));
+        _seedRange(0, 5, vm.envUint("SEED_LONG_PK"), vm.envUint("SEED_SHORT_PK"), vm.envUint("SEED_LONG_PK_2"), vm.envUint("SEED_SHORT_PK_2"));
     }
 }
 
@@ -967,27 +1036,27 @@ contract SeedSepoliaMarketByIndex is SepoliaSeedBase {
     function run() external {
         ChainGuard.requireChain(ChainGuard.SEPOLIA);
         uint256 index = vm.envUint("SEED_INDEX");
-        _seedRange(index, index + 1, vm.envUint("SEED_LONG_PK"), vm.envUint("SEED_SHORT_PK"));
+        _seedRange(index, index + 1, vm.envUint("SEED_LONG_PK"), vm.envUint("SEED_SHORT_PK"), vm.envUint("SEED_LONG_PK_2"), vm.envUint("SEED_SHORT_PK_2"));
     }
 }
 
 contract SeedSepoliaMarkets5_10 is SepoliaSeedBase {
     function run() external {
         ChainGuard.requireChain(ChainGuard.SEPOLIA);
-        _seedRange(5, 10, vm.envUint("SEED_LONG_PK"), vm.envUint("SEED_SHORT_PK"));
+        _seedRange(5, 10, vm.envUint("SEED_LONG_PK"), vm.envUint("SEED_SHORT_PK"), vm.envUint("SEED_LONG_PK_2"), vm.envUint("SEED_SHORT_PK_2"));
     }
 }
 
 contract SeedSepoliaMarkets10_15 is SepoliaSeedBase {
     function run() external {
         ChainGuard.requireChain(ChainGuard.SEPOLIA);
-        _seedRange(10, 15, vm.envUint("SEED_LONG_PK"), vm.envUint("SEED_SHORT_PK"));
+        _seedRange(10, 15, vm.envUint("SEED_LONG_PK"), vm.envUint("SEED_SHORT_PK"), vm.envUint("SEED_LONG_PK_2"), vm.envUint("SEED_SHORT_PK_2"));
     }
 }
 
 contract SeedSepoliaMarkets15_19 is SepoliaSeedBase {
     function run() external {
         ChainGuard.requireChain(ChainGuard.SEPOLIA);
-        _seedRange(15, 19, vm.envUint("SEED_LONG_PK"), vm.envUint("SEED_SHORT_PK"));
+        _seedRange(15, 19, vm.envUint("SEED_LONG_PK"), vm.envUint("SEED_SHORT_PK"), vm.envUint("SEED_LONG_PK_2"), vm.envUint("SEED_SHORT_PK_2"));
     }
 }

@@ -2,6 +2,7 @@
 pragma solidity 0.8.28;
 
 import {ClearingHouse} from "../src/ClearingHouse.sol";
+import {MarketRegistry} from "../src/MarketRegistry.sol";
 import {IClearingHouse} from "../src/Interfaces/IClearingHouse.sol";
 import {CuOracle} from "../src/Oracle/CuOracle.sol";
 import {IVAMM} from "../src/Interfaces/IVAMM.sol";
@@ -10,29 +11,38 @@ import {Calculations} from "../src/Libraries/Calculations.sol";
 
 /// @title SafeOiCaps
 /// @notice Shared deployment and operational preflight helpers enforcing:
-///         - H-1 curve-unwind custody net-OI cap:
-///           `maxNetOI <= floor(X0 * (imrBps - liqPenaltyBps) / (10_000 + liqPenaltyBps))`
+///         - H-1 / M-1 curve-unwind custody net-OI cap:
+///           `maxNetOI <= floor(X0 * (sqrt((10_000 + imrBps) / (10_000 + liqPenaltyBps)) - 1))`
 ///           where `X0 = reserveBase + totalLongOI - totalShortOI` is the zero-net-OI base reserve,
 ///           paired with `maxGrossOI = 4 * maxNetOI` (preserving gross headroom for balanced trading
-///           and owner `resetReserves` offsetting trades).
+///           and owner `resetReserves` offsetting trades). Operators who also require zero custody gap
+///           after multi-hour funding erosion down to MMR (e.g., high-IMR/low-MMR markets) may pass
+///           `mmrBps` in place of `imrBps` at the cost of a narrower mark-tracking price band.
 ///         - L-4 exact short-side zero-shortfall single-step bound:
 ///           `CuOracle.maxPriceMoveBps * (10_000 + mmrBps - liqPenaltyBps) <= liqPenaltyBps * 10_000`.
+///         - M-2 active-market cap (`MAX_ACTIVE_MARKETS = 12`) seed-wallet partitioning & preflight.
 ///         - I-7 launch-readiness checks (whitelisted liquidator, live IMR/MMR/penalty parity,
 ///           safe OI caps, and non-zero vAMM reserve floors) and refresh-safe reveal guards.
 library SafeOiCaps {
     uint256 internal constant BPS = 10_000;
+    /// @dev Mirrors private `ClearingHouseLogic.MAX_ACTIVE_MARKETS`.
+    uint256 internal constant MAX_ACTIVE_MARKETS = 12;
 
-    /// @notice Exact penalty-covered `maxNetOI` in 1e18 base units:
-    ///         `floor(X0 * (imrBps - liqPenaltyBps) / (10_000 + liqPenaltyBps))`.
+    /// @notice Exact penalty-covered `maxNetOI` in 1e18 base units across all fractional hand-over shares:
+    ///         `floor(X0 * (sqrt((10_000 + imrBps) / (10_000 + liqPenaltyBps)) - 1))`.
+    ///         Enforcing `imrBps <= 10_000` and `x0 <= type(uint128).max / 2` guarantees `Calculations.sqrtRatio`
+    ///         stays in its exact 256-bit quotient branch (`floor(sqrt(floor(y))) == floor(sqrt(y))`).
     function safeMaxNetOI(IVAMM vamm, uint256 imrBps, uint256 liqPenaltyBps) internal view returns (uint128) {
-        require(imrBps > liqPenaltyBps, "SafeOiCaps: imr <= penalty");
+        require(imrBps > liqPenaltyBps && imrBps <= BPS, "SafeOiCaps: invalid risk bps");
         (uint256 reserveBase,) = vamm.getReserves();
         uint256 longOI = vamm.totalLongOI();
         uint256 shortOI = vamm.totalShortOI();
         uint256 basePlusLong = reserveBase + longOI;
         require(basePlusLong > shortOI, "SafeOiCaps: invalid X0");
         uint256 x0 = basePlusLong - shortOI;
-        uint256 cap = Calculations.mulDiv(x0, imrBps - liqPenaltyBps, BPS + liqPenaltyBps);
+        require(x0 > 0 && x0 <= type(uint128).max / 2, "SafeOiCaps: x0 out of range");
+        uint256 target = Calculations.sqrtRatio(x0, x0 * (BPS + imrBps), BPS + liqPenaltyBps, false);
+        uint256 cap = target > x0 ? target - x0 : 0;
         require(cap > 0 && cap <= type(uint128).max / 4, "SafeOiCaps: cap out of range");
         return uint128(cap);
     }
@@ -172,5 +182,76 @@ library SafeOiCaps {
         uint256 refPx = pos.entryPriceX18 < refPriceX18 ? pos.entryPriceX18 : refPriceX18;
         uint256 baseImr = Calculations.mulDiv(absSize, refPx, 1e18) * imrBps / BPS;
         return baseImr + extraMarginX18;
+    }
+
+    /// @notice Deterministic market-ID partition shared by `SeedMoreMarkets` and `CompleteSepoliaMarkets`
+    ///         so every seed wallet stays within `MAX_ACTIVE_MARKETS = 12` regardless of script array order.
+    ///         Returns `true` for the 11 second-pair markets (10 active per script; V1+V2 union = 11 <= 12);
+    ///         Pair 1 holds the remaining 9 active per script (+ optional H100-PERP = 10; V1+V2+H100 = 12 <= 12).
+    function useSecondSeedPair(bytes32 marketId) internal pure returns (bool) {
+        return marketId == keccak256("H100-HyperScalers-PERP")
+            || marketId == keccak256("H100-non-HyperScalers-PERP")
+            || marketId == keccak256("H100-non-HyperScalers-PERP-V2")
+            || marketId == keccak256("ORACLE-H200-PERP")
+            || marketId == keccak256("T4-PERP")
+            || marketId == keccak256("H100-GPU-PERP")
+            || marketId == keccak256("ORACLE-H200-PERPETUAL")
+            || marketId == keccak256("AWS-H200-PERPETUAL")
+            || marketId == keccak256("COREWEAVE-H200-PERPETUAL")
+            || marketId == keccak256("GCP-H200-PERPETUAL")
+            || marketId == keccak256("AZURE-H200-PERPETUAL");
+    }
+
+    /// @notice Resolves which seed wallet owns a given side of `marketId`: preserves any existing position
+    ///         on either pair (so legacy single-pair reruns never double-seed), otherwise routes via `useSecondSeedPair`.
+    function resolveSeedWallet(
+        ClearingHouse ch,
+        bytes32 marketId,
+        uint256 pk1,
+        address addr1,
+        uint256 pk2,
+        address addr2
+    ) internal view returns (uint256 pk, address addr) {
+        if (ch.getPosition(addr1, marketId).size != 0) return (pk1, addr1);
+        if (ch.getPosition(addr2, marketId).size != 0) return (pk2, addr2);
+        return useSecondSeedPair(marketId) ? (pk2, addr2) : (pk1, addr1);
+    }
+
+    /// @notice Counts active open positions held by `wallet` across all markets registered in `reg`.
+    function countActiveMarkets(ClearingHouse ch, MarketRegistry reg, address wallet) internal view returns (uint256 count) {
+        uint256 n = reg.marketCount();
+        for (uint256 i = 0; i < n; i++) {
+            if (ch.getPosition(wallet, reg.marketIds(i)).size != 0) count++;
+        }
+    }
+
+    /// @notice Preflights active-market capacity before broadcasting opens: when `plannedNew` contains
+    ///         at least one distinct market where `wallet` currently has `size == 0`, requires
+    ///         `countActiveMarkets + newOpens <= MAX_ACTIVE_MARKETS`.
+    function requireSeedSlotCapacity(
+        ClearingHouse ch,
+        MarketRegistry reg,
+        address wallet,
+        bytes32[] memory plannedNew,
+        uint256 plannedLen
+    ) internal view {
+        uint256 newOpens;
+        for (uint256 i = 0; i < plannedLen; i++) {
+            bytes32 mid = plannedNew[i];
+            if (ch.getPosition(wallet, mid).size != 0) continue;
+            bool dup;
+            for (uint256 j = 0; j < i; j++) {
+                if (plannedNew[j] == mid) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (!dup) newOpens++;
+        }
+        if (newOpens == 0) return;
+        require(
+            countActiveMarkets(ch, reg, wallet) + newOpens <= MAX_ACTIVE_MARKETS,
+            "SafeOiCaps: seed wallet would exceed MAX_ACTIVE_MARKETS (12)"
+        );
     }
 }
