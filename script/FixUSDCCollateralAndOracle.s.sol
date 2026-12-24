@@ -50,38 +50,8 @@ contract FixUSDCCollateralAndOracle is Script {
         CollateralVault vault = CollateralVault(COLLATERAL_VAULT);
         Oracle oracle = Oracle(ORACLE);
 
-        // Step 1: Register mUSDC in CollateralVault
-        console.log("Step 1: Registering mUSDC collateral in vault...");
-        console.log("  Base Unit: 1000000 (6 decimals)");
-        console.log("  Haircut: 0 bps (no haircut for stablecoin)");
-        console.log("  Liq Incentive: 500 bps (5%)");
-        console.log("  Oracle Symbol: USDC");
-        console.log("");
-
-        ICollateralVault.CollateralConfig memory config = ICollateralVault.CollateralConfig({
-            token: MOCK_USDC,
-            baseUnit: 1e6,          // USDC has 6 decimals
-            haircutBps: 0,          // No haircut for stablecoin
-            liqIncentiveBps: 500,   // 5% liquidation incentive
-            cap: 0,                 // No protocol-wide cap
-            accountCap: 0,          // No per-account cap
-            enabled: true,
-            depositPaused: false,
-            withdrawPaused: false,
-            oracleSymbol: "USDC"    // Oracle will look up price using this symbol
-        });
-
-        vault.registerCollateral(config);
-        // registerCollateral keeps the pause flags of an already registered token: only setPause
-        // changes them, so this script never lifts an emergency pause.
-        if (vault.isDepositPaused(MOCK_USDC) || vault.isWithdrawPaused(MOCK_USDC)) {
-            console.log("  NOTE: the token stays paused; lift a pause only with vault.setPause");
-        }
-        console.log("SUCCESS: mUSDC registered in vault!");
-        console.log("");
-
-        // Step 2: Configure Oracle price feed for USDC
-        console.log("Step 2: Configuring oracle price feed for USDC...");
+        // Step 1: Configure Oracle price feed for USDC
+        console.log("Step 1: Configuring oracle price feed for USDC...");
 
         // Deploy a simple mock price feed that returns $1.00 (1e8 with 8 decimals like Chainlink)
         // For now, we'll use CuOracle which should already have the price feed
@@ -115,6 +85,37 @@ contract FixUSDCCollateralAndOracle is Script {
             console.log("WARNING: Cannot configure oracle - deployer is not owner");
             console.log("  You need to configure the oracle with the owner account:", oracleOwner);
         }
+        console.log("");
+
+        // Step 2: Register mUSDC in CollateralVault (after the feed: the vault refuses a symbol
+        // the oracle cannot price)
+        console.log("Step 2: Registering mUSDC collateral in vault...");
+        console.log("  Base Unit: 1000000 (6 decimals)");
+        console.log("  Haircut: 0 bps (no haircut for stablecoin)");
+        console.log("  Liq Incentive: 500 bps (5%)");
+        console.log("  Oracle Symbol: USDC");
+        console.log("");
+
+        ICollateralVault.CollateralConfig memory config = ICollateralVault.CollateralConfig({
+            token: MOCK_USDC,
+            baseUnit: 1e6,          // USDC has 6 decimals
+            haircutBps: 0,          // No haircut for stablecoin
+            liqIncentiveBps: 500,   // 5% liquidation incentive
+            cap: 0,                 // No protocol-wide cap
+            accountCap: 0,          // No per-account cap
+            enabled: true,
+            depositPaused: false,
+            withdrawPaused: false,
+            oracleSymbol: "USDC"    // Oracle will look up price using this symbol
+        });
+
+        vault.registerCollateral(config);
+        // registerCollateral keeps the pause flags of an already registered token: only setPause
+        // changes them, so this script never lifts an emergency pause.
+        if (vault.isDepositPaused(MOCK_USDC) || vault.isWithdrawPaused(MOCK_USDC)) {
+            console.log("  NOTE: the token stays paused; lift a pause only with vault.setPause");
+        }
+        console.log("SUCCESS: mUSDC registered in vault!");
         console.log("");
 
         vm.stopBroadcast();
