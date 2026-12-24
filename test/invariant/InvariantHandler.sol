@@ -54,6 +54,7 @@ contract InvariantHandler is Test {
     string[2] internal sym;
 
     // ---------------------------------------------------------------- parameters
+    uint256 internal constant IMR = 1000;
     uint256 internal constant MMR = 500;
     uint256 internal constant PEN = 200;
     uint256 internal constant D = MMR - PEN; // liquidation fill bound
@@ -400,7 +401,11 @@ contract InvariantHandler is Test {
         uint256 m = mSeed % 3;
         if (_absSize(a, m) == 0) return;
         uint256 t = mTok[m];
-        uint256 amount = _bound(amtSeed, unit[t], 20_000 * unit[t]);
+        // depositMargin only tops a position up to its initial margin at the index (ExceedsMarginTopUp,
+        // a313d71), and a position opens at exactly that margin. Three in four calls deposit within
+        // the position's shortfall, so the top-up itself is exercised; the rest deposit any amount.
+        uint256 room = amtSeed % 4 == 0 ? 0 : _topUpRoomUnits(a, m);
+        uint256 amount = room != 0 ? _bound(amtSeed, 1, room) : _bound(amtSeed, unit[t], 20_000 * unit[t]);
         tok[t].mint(a, amount);
         vm.prank(a);
         tok[t].approve(address(vault), amount);
@@ -452,27 +457,35 @@ contract InvariantHandler is Test {
     /// @dev Publisher-bounded index step (CuOracle maxPriceMoveBps; NOGAP mode: at most the penalty rate).
     function indexStep(uint256 mSeed, uint256 bpsSeed, bool up) external {
         _count(11);
-        uint256 m = mSeed % 3;
-        uint256 maxBps = noGap ? PEN : 300;
-        uint256 bps = _bound(bpsSeed, 1, maxBps);
-        if (_moveIndex(m, bps, up, false)) {
-            _ok(11);
-            nIndexStep++;
-        }
+        uint256 moved = _moveIndices(mSeed % 3, bpsSeed, noGap ? PEN : 300, up, false);
+        if (moved != 0) _ok(11);
+        nIndexStep += moved;
         _afterAction();
     }
 
     /// @dev Owner reveal: an index gap of up to 40% (NOGAP mode: at most the penalty rate).
     function indexGap(uint256 mSeed, uint256 bpsSeed, bool up) external {
         _count(12);
-        uint256 m = mSeed % 3;
-        uint256 maxBps = noGap ? PEN : 4000;
-        uint256 bps = _bound(bpsSeed, 1, maxBps);
-        if (_moveIndex(m, bps, up, true)) {
-            _ok(12);
-            nIndexGap++;
-        }
+        uint256 moved = _moveIndices(mSeed % 3, bpsSeed, noGap ? PEN : 4000, up, true);
+        if (moved != 0) _ok(12);
+        nIndexGap += moved;
         _afterAction();
+    }
+
+    /// @dev Moves market m's index by up to maxBps; in NOGAP mode every market's, each by its own step
+    ///      of at most maxBps (the keeper pass still follows the whole action, so no market moves by more
+    ///      than the penalty rate between two passes). With one market a call, the index of a market
+    ///      moved about four times in a 100-call run, too few bounded steps to take a position from its
+    ///      initial margin to maintenance (IMR - MMR = 5%). Returns how many indices moved.
+    function _moveIndices(uint256 m, uint256 bpsSeed, uint256 maxBps, bool up, bool asOwner)
+        internal
+        returns (uint256 moved)
+    {
+        uint256 n = noGap ? 3 : 1;
+        for (uint256 k = 0; k < n; k++) {
+            uint256 seed = k == 0 ? bpsSeed : uint256(keccak256(abi.encode(bpsSeed, k)));
+            if (_moveIndex((m + k) % 3, _bound(seed, 1, maxBps), up, asOwner)) moved++;
+        }
     }
 
     function quotePrice(uint256 tSeed, uint256 pSeed) external {
@@ -1178,8 +1191,16 @@ contract InvariantHandler is Test {
     function _moveIndex(uint256 m, uint256 bps, bool up, bool asOwner) internal returns (bool ok) {
         uint256 cur = adapters[m].getPrice();
         // NOGAP mode: small steps follow a per-market trend (flipped at the price bounds) so positions
-        // actually reach maintenance; three in four steps follow it.
-        if (noGap && bps % 4 != 0) up = trendUp[m];
+        // actually reach maintenance; three in four steps follow it. A publisher can only reveal within
+        // maxPriceMoveBps (1% by default since finding 18) of the price the owner last revealed (the
+        // anchor), so publisher steps cannot compound into a trend: the trend steps are revealed by the
+        // owner, an anchor setter, and stay at most the penalty rate like every NOGAP step. The steps
+        // against the trend keep the signer of the action (the publisher for indexStep), so the
+        // publisher band is still exercised.
+        if (noGap && bps % 4 != 0) {
+            up = trendUp[m];
+            asOwner = true;
+        }
         uint256 next = up ? cur * (10_000 + bps) / 10_000 : cur * (10_000 - bps) / 10_000;
         if (noGap && (next < initIndex[m] / 2 || next > initIndex[m] * 2)) trendUp[m] = !trendUp[m];
         if (next < initIndex[m] * 3 / 10 || next > initIndex[m] * 3) return false;
@@ -1701,6 +1722,30 @@ contract InvariantHandler is Test {
         uint256 index = adapters[m].getPrice();
         if (s > 0) return mark >= index * (10_000 - BAND) / 10_000;
         return mark <= index * (10_000 + BAND) / 10_000;
+    }
+
+    /// @dev Token units a margin top-up can add without exceeding the position's initial margin at the
+    ///      index (ClearingHouseViews.lockMarginTopUp), 0 if none or if the index cannot be read. From
+    ///      getMarginRatio, whose equity also counts an unrealized profit that the bound does not, so
+    ///      this errs low; 99% of it, and the haircut values the units below par.
+    function _topUpRoomUnits(address a, uint256 m) internal view returns (uint256) {
+        uint256 index;
+        try adapters[m].getPrice() returns (uint256 p) {
+            index = p;
+        } catch {
+            return 0;
+        }
+        uint256 notional = _absSize(a, m) * index / 1e18;
+        uint256 imr = notional * IMR / 10_000;
+        uint256 ratio;
+        try ch.getMarginRatio(a, ids[m]) returns (uint256 r) {
+            ratio = r;
+        } catch {
+            return 0;
+        }
+        uint256 equity = notional * ratio / 1e18;
+        if (equity >= imr) return 0;
+        return (imr - equity) * 99 / 100 * unit[mTok[m]] / 1e18;
     }
 
     function _absSize(address a, uint256 m) internal view returns (uint256) {
