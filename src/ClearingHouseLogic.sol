@@ -332,8 +332,11 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
             // it above). After a gain outside a liquidation, release the slice's pre-trade share plus
             // the whole credited profit, which is already in the vault balance, so the size that stays
             // open keeps only its own share. A liquidation in profit or a break-even releases a
-            // proportional share. A flip releases nothing: the new position keeps the margin.
+            // proportional share of the margin the funding debt payment below leaves, so the closed
+            // slice and the size that stays open share the debt (finding 10). A flip releases
+            // nothing: the new position keeps the margin.
             uint256 marginRelease;
+            bool proportional;
             if (flip) {
                 // kept for the new position
             } else if (realized < 0) {
@@ -341,11 +344,12 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
             } else if (realized > 0 && !isLiquidation) {
                 marginRelease = sliceMargin + creditValue;
             } else {
-                uint256 reduceAmt = absBaseDelta <= absS0 ? absBaseDelta : absS0;
-                marginRelease = (position.margin * reduceAmt) / absS0;
+                proportional = true;
             }
-            position.margin -= marginRelease;
-            _totalReservedMargin[account] -= marginRelease;
+            if (marginRelease != 0) {
+                position.margin -= marginRelease;
+                _totalReservedMargin[account] -= marginRelease;
+            }
 
             // Funding debt carried on the side being reduced is paid from the balance, which now
             // includes any profit this trade realized.
@@ -355,6 +359,11 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
                 // A flip pays the whole debt (a voluntary trade reverts otherwise) from the balance
                 // backing the kept margin, so the margin drops by the nominal margin the tokens paid used.
                 if (flip) _reduceMargin(account, marketId, position, used);
+            }
+            if (proportional) {
+                marginRelease = (position.margin * (absBaseDelta <= absS0 ? absBaseDelta : absS0)) / absS0;
+                position.margin -= marginRelease;
+                _totalReservedMargin[account] -= marginRelease;
             }
 
             if (flip) {

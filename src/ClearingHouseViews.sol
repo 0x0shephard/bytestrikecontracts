@@ -645,16 +645,20 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
             uint256 reserved = _reservedMarginForToken(msg.sender, m.quoteToken);
             if (_isMarketActive[msg.sender][marketId]) reserved -= amount;
             if (reserved > 0) {
-                uint256 vaultBal = ICollateralVault(vault).balanceOf(msg.sender, m.quoteToken);
+                // Without the penalty share units still owed on the token, which back no margin.
+                uint256 vaultBal = _spendableUnits(
+                    msg.sender, m.quoteToken, marketId, ICollateralVault(vault).balanceOf(msg.sender, m.quoteToken)
+                );
                 uint256 vaultValX18 = _quoteValueX18(m.quoteToken, vaultBal);
                 if (vaultValX18 < reserved) {
                     marginValueAfter = Calculations.mulDiv(nominalAfter, vaultValX18, reserved);
                 }
             }
         }
-        // Funding debt the position carries counts against the margin left.
-        int256 debt = int256(position.fundingDebt);
-        int256 effectiveMarginAfter = int256(marginValueAfter) + unrealizedPnL - debt;
+        // A position left carrying funding debt by the settlement is liquidatable (as
+        // ClearingHouse._isLiquidatable reads it) and keeps its margin.
+        if (position.fundingDebt != 0) revert WouldBeLiquidatable();
+        int256 effectiveMarginAfter = int256(marginValueAfter) + unrealizedPnL;
         if (!(effectiveMarginAfter >= int256(maintenanceMargin))) revert WouldBeLiquidatable();
 
         if (position.size != 0) {
@@ -663,7 +667,7 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
             if (rp.penaltyCap > 0 && minMargin > rp.penaltyCap) minMargin = rp.penaltyCap;
             if (!(nominalAfter >= minMargin)) revert MarginBelowPenalty();
 
-            // The margin left plus min(unrealized PnL at the index, 0), net of funding debt, must meet
+            // The margin left plus min(unrealized PnL at the index, 0) must meet
             // the initial margin of the whole position at max(mark, index), the price and rate of an
             // open or increase. Moving the mark can only raise this requirement.
             uint256 markPrice = IVAMM(m.vamm).getMarkPrice();
@@ -671,7 +675,7 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
             uint256 requiredMargin = Calculations.mulDiv(
                 Calculations.mulDiv(absSize, imrPrice, 1e18), rp.imrBps, BPS_DENOMINATOR
             );
-            int256 imrEquity = int256(marginValueAfter) + (unrealizedPnL < 0 ? unrealizedPnL : int256(0)) - debt;
+            int256 imrEquity = int256(marginValueAfter) + (unrealizedPnL < 0 ? unrealizedPnL : int256(0));
             if (!(imrEquity >= int256(requiredMargin))) revert IMRBreach();
             // Margin that came in through depositMargin stays on top of the initial margin until the
             // position is reduced or closed.
