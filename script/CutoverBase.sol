@@ -820,6 +820,23 @@ abstract contract CutoverBase is Script {
         require(target.code.length != 0, string.concat(name, " has no code"));
     }
 
+    /// @dev Verifies that each selected non-zero multisig address holds deployed contract code so an
+    ///      EOA or mistyped address cannot silently receive multisig admin authority.
+    function _requireMultisigCode(
+        Config memory c,
+        bool checkMain,
+        bool checkOracle,
+        bool checkRisk,
+        bool checkPause,
+        bool checkTreasury
+    ) internal view {
+        if (checkMain && c.mainAdmin != address(0)) _requireCode(c.mainAdmin, "MAIN_ADMIN_MULTISIG");
+        if (checkOracle && c.oracleAdmin != address(0)) _requireCode(c.oracleAdmin, "ORACLE_ADMIN_MULTISIG");
+        if (checkRisk && c.riskParamAdmin != address(0)) _requireCode(c.riskParamAdmin, "RISK_PARAM_MULTISIG");
+        if (checkPause && c.pauseGuardian != address(0)) _requireCode(c.pauseGuardian, "PAUSE_GUARDIAN_MULTISIG");
+        if (checkTreasury && c.treasury != address(0)) _requireCode(c.treasury, "TREASURY_MULTISIG");
+    }
+
     // ------------------------------------------------------------------------------------------
     // What the retiring key granted to other addresses. Each set is read from the contract's own
     // enumeration, so a grantee nobody told the scripts about is still found. The sweeps are sent by

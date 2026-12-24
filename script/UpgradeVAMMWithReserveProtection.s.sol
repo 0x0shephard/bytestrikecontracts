@@ -125,7 +125,7 @@ contract UpgradeVAMMWithReserveProtection is Script {
         console.log("  Current Quote Reserve:", quoteReserve / 1e18);
 
         uint256 markPrice = proxy.getMarkPrice();
-        console.log("  Current Mark Price: $", markPrice / 1e16, ".", (markPrice % 1e16) / 1e14);
+        console.log(string.concat("  Current Mark Price: $", formatUsd2(markPrice)));
 
         vm.stopBroadcast();
 
@@ -181,6 +181,13 @@ contract UpgradeVAMMWithReserveProtection is Script {
         oldDefaultGross = oldDefaultNet * 2;
     }
 
+    /// @notice Formats an 18-decimal WAD USD price as `<integer>.<2-digit cents>` (truncating sub-cent dust).
+    function formatUsd2(uint256 priceX18) public pure returns (string memory) {
+        uint256 dollars = priceX18 / 1e18;
+        uint256 cents = (priceX18 % 1e18) / 1e16;
+        return string.concat(vm.toString(dollars), cents < 10 ? ".0" : ".", vm.toString(cents));
+    }
+
     /// @dev 1-argument wrapper preserved for R9UpgradeVammHarness compatibility (treats existing caps as non-default).
     function _reconcileCapsAfterReset(vAMM proxy) internal {
         _reconcileCapsAfterReset(proxy, 0, 0);
@@ -219,12 +226,23 @@ contract UpgradeVAMMWithReserveProtection is Script {
         uint128 safeNet = SafeOiCaps.safeMaxNetOI(IVAMM(address(proxy)), imrBps, liqPenaltyBps);
         uint128 safeGross = safeNet * 2;
         if (ch.activeOwner() == proxy.owner()) {
-            if ((curGross == 0 && curNet == 0) || (oldDefaultNet != 0 && curGross == oldDefaultGross && curNet == oldDefaultNet)) {
+            if (
+                (curGross == 0 && curNet == 0)
+                    || (
+                        oldDefaultNet != 0 && curNet == oldDefaultNet
+                            && uint256(curGross) >= uint256(oldDefaultGross)
+                            && uint256(curGross) <= uint256(oldDefaultGross) + 2
+                    )
+            ) {
                 SafeOiCaps.configureSafeOiCaps(ch, marketId, IVAMM(address(proxy)), imrBps, liqPenaltyBps);
                 console.log("Configured post-reset default ClearingHouse OI caps.");
             } else {
                 bool updated = SafeOiCaps.reconcileSafeOiCaps(ch, marketId, IVAMM(address(proxy)), imrBps, liqPenaltyBps);
-                if (updated) console.log("Reconciled ClearingHouse OI caps to post-reset reserve depth.");
+                if (updated) {
+                    console.log("Reconciled ClearingHouse OI caps to post-reset reserve depth.");
+                } else {
+                    console.log("Existing ClearingHouse OI caps already satisfy post-reset reserve depth; left unchanged.");
+                }
             }
         } else {
             console.log("WARNING: ClearingHouse activeOwner != vAMM owner; operator must review/set safe OI caps (do not loosen stricter custom caps unintentionally):");

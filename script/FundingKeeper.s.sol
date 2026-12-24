@@ -52,17 +52,26 @@ interface IFundingKeeperClearingHouse {
  *      liquidation shortfalls through the shortfall waterfall when an unhealthy payer is liquidated
  *      (such payers are found through isLiquidatable by liquidation keepers; see README, "Funding").
  *      Fee sweeping (L-3): `sweep()` (`--sig "sweep()"`) is a separate entry point to run after
- *      `run()` and before bankrupt liquidations; it deduplicates `(feeRouter, quoteToken)` pairs via
- *      `planSweep` pre-broadcast trials, broadcasts `sweepFees` only for succeeding pairs (warning on
- *      skipped reverting pairs for owner escalation), and logs warnings on any partial sweep that
- *      still leaves `pendingTradeFees` or `pendingLiqPenalties` booked. `sweepFeesAll()` provides the
- *      equivalent direct helper (trialing as `address(this)` before executing).
+ *      `run()` and before bankrupt liquidations; it deduplicates `(feeRouter, quoteToken)` pairs
+ *      across `MARKET_IDS` and optional comma-separated `EXTRA_FEE_ROUTERS` (for retired/off-list
+ *      routers) via `planSweep` pre-broadcast trials, broadcasts `sweepFees` only for succeeding
+ *      pairs (warning on skipped unreadable markets or reverting pairs for owner escalation), and
+ *      logs warnings on any partial sweep that still leaves `pendingTradeFees` or
+ *      `pendingLiqPenalties` booked. `sweepFeesAll()` provides the equivalent direct helper
+ *      (trialing as `address(this)` before executing).
+ *      Health check (`check()`): `--sig "check()"` runs `planSettle` without broadcasting and
+ *      reverts if any market is skipped, allowing alerting/monitoring to fail loudly while `run()`
+ *      continues settling healthy markets (and reverts pre-broadcast only when all markets are
+ *      skipped and no oracle resumes are planned).
  *
  *      Run funding settlement (e.g. from cron every 30 minutes):
  *        CLEARING_HOUSE=<proxy> MARKET_IDS=<id1>,<id2>,... \
  *        forge script script/FundingKeeper.s.sol --rpc-url $RPC_URL --account <keeper> --broadcast
- *      Run fee sweeps (after funding settlement, before bankrupt liquidations):
+ *      Run non-broadcasting health check (fails loudly on any skipped market):
  *        CLEARING_HOUSE=<proxy> MARKET_IDS=<id1>,<id2>,... \
+ *        forge script script/FundingKeeper.s.sol --sig "check()" --rpc-url $RPC_URL
+ *      Run fee sweeps (after funding settlement, before bankrupt liquidations):
+ *        CLEARING_HOUSE=<proxy> MARKET_IDS=<id1>,<id2>,... [EXTRA_FEE_ROUTERS=<r1>,<r2>] \
  *        forge script script/FundingKeeper.s.sol --sig "sweep()" --rpc-url $RPC_URL --account <keeper> --broadcast
  *      MARKET_IDS must list every market registered in the MarketRegistry.
  */
@@ -88,6 +97,7 @@ contract FundingKeeper is Script {
     struct SweepPlan {
         SweepPair[] pairsToSweep;
         uint256 skippedReverting;
+        uint256 skippedMarkets;
     }
 
     function run() external {
@@ -98,6 +108,7 @@ contract FundingKeeper is Script {
         // Pre-broadcast trial: isolates reverting markets/resumes BEFORE vm.startBroadcast()
         // so one failing market never aborts Foundry --broadcast simulation for healthy markets.
         SettlePlan memory plan = planSettle(clearingHouse, marketIds, msg.sender);
+        requireActionablePlan(marketIds.length, plan);
 
         vm.startBroadcast();
         if (plan.doSequencerResume) {
@@ -117,15 +128,48 @@ contract FundingKeeper is Script {
         }
     }
 
+    /// @notice Pre-broadcast gate for `run()`: reverts when markets were supplied yet every market
+    ///         was skipped and no oracle resumes are planned.
+    function requireActionablePlan(uint256 marketCount, SettlePlan memory plan) public pure {
+        require(
+            !(
+                marketCount != 0 && plan.marketsToSettle.length == 0 && !plan.doSequencerResume
+                    && plan.priceResumeSymbols.length == 0
+            ),
+            "FundingKeeper: all markets skipped and no oracle resumes planned"
+        );
+    }
+
+    /// @notice Non-broadcasting health check (`--sig "check()"`): runs `planSettle` and reverts if
+    ///         any market was skipped so monitoring alerts loudly while `run()` keeps settling healthy
+    ///         markets.
+    function check() external {
+        address clearingHouse = vm.envAddress("CLEARING_HOUSE");
+        bytes32[] memory marketIds = vm.envBytes32("MARKET_IDS", ",");
+        checkMarkets(clearingHouse, marketIds);
+    }
+
+    /// @notice Parameterized non-broadcasting health check: runs `planSettle` and reverts if any
+    ///         market was skipped (unknown or reverting).
+    function checkMarkets(address clearingHouse, bytes32[] memory marketIds)
+        public
+        returns (SettlePlan memory plan)
+    {
+        require(marketIds.length != 0, "MARKET_IDS empty");
+        plan = planSettle(clearingHouse, marketIds, msg.sender);
+        require(plan.skippedMarkets == 0, "FundingKeeper: skipped markets detected");
+    }
+
     /// @notice Separate entry point for sweeping pending fees (including holding fees) to each
     ///         market's FeeRouter -> InsuranceFund / treasury without risking funding settlement.
     ///         Run after `run()` and before bankrupt liquidations (L-3).
     function sweep() external {
         address clearingHouse = vm.envAddress("CLEARING_HOUSE");
-        bytes32[] memory marketIds = vm.envBytes32("MARKET_IDS", ",");
-        require(marketIds.length != 0, "MARKET_IDS empty");
+        bytes32[] memory marketIds = vm.envOr("MARKET_IDS", ",", new bytes32[](0));
+        address[] memory extraRouters = vm.envOr("EXTRA_FEE_ROUTERS", ",", new address[](0));
+        require(marketIds.length != 0 || extraRouters.length != 0, "MARKET_IDS empty");
 
-        SweepPlan memory plan = planSweep(clearingHouse, marketIds, msg.sender);
+        SweepPlan memory plan = planSweep(clearingHouse, marketIds, msg.sender, extraRouters);
 
         vm.startBroadcast();
         for (uint256 i = 0; i < plan.pairsToSweep.length; i++) {
@@ -149,6 +193,9 @@ contract FundingKeeper is Script {
             }
         }
         console.log("Fee router pairs swept:", plan.pairsToSweep.length);
+        if (plan.skippedMarkets != 0) {
+            console.log("WARNING: skipped unreadable/unknown markets during sweep:", plan.skippedMarkets);
+        }
         if (plan.skippedReverting != 0) {
             console.log("WARNING: skipped reverting fee sweeps (escalate to owner):", plan.skippedReverting);
         }
@@ -239,26 +286,31 @@ contract FundingKeeper is Script {
     ) internal returns (bytes32[] memory okMarkets, uint256 skipped) {
         bytes32[] memory mktBuf = new bytes32[](marketIds.length);
         uint256 mktCount;
+        bytes32[] memory seenMarkets = new bytes32[](marketIds.length);
+        uint256 seenCount;
         for (uint256 i = 0; i < marketIds.length; i++) {
+            bytes32 marketId = marketIds[i];
+            if (_seenBytes32(seenMarkets, seenCount, marketId)) continue;
+            seenMarkets[seenCount++] = marketId;
             if (registryAddr != address(0)) {
-                (bool okMkt, address vammAddr,,) = _staticMarketInfo(registryAddr, marketIds[i]);
+                (bool okMkt, address vammAddr,,) = _staticMarketInfo(registryAddr, marketId);
                 if (okMkt && vammAddr == address(0)) {
                     skipped++;
-                    console.log("WARNING: unknown market skipped:", vm.toString(marketIds[i]));
+                    console.log("WARNING: unknown market skipped:", vm.toString(marketId));
                     continue;
                 }
             }
             uint256 mSnap = vm.snapshotState();
             vm.prank(broadcaster);
             (bool okSettle, bytes memory retSettle) = clearingHouse.call(
-                abi.encodeCall(IFundingKeeperClearingHouse.settleFunding, (marketIds[i], address(0)))
+                abi.encodeCall(IFundingKeeperClearingHouse.settleFunding, (marketId, address(0)))
             );
             vm.revertToState(mSnap);
             if (okSettle) {
-                mktBuf[mktCount++] = marketIds[i];
+                mktBuf[mktCount++] = marketId;
             } else {
                 skipped++;
-                console.log("WARNING: settleFunding trial reverted for market:", vm.toString(marketIds[i]));
+                console.log("WARNING: settleFunding trial reverted for market:", vm.toString(marketId));
                 console.logBytes(retSettle);
             }
         }
@@ -273,25 +325,22 @@ contract FundingKeeper is Script {
         public
         returns (SweepPlan memory plan)
     {
+        return planSweep(clearingHouse, marketIds, broadcaster, new address[](0));
+    }
+
+    /// @notice Pre-broadcast trial for `sweep()` / `sweepFeesAll()` supporting additional retired or
+    ///         off-list `extraRouters` (whose quote token is probed via `FeeRouter.quoteToken()`).
+    function planSweep(
+        address clearingHouse,
+        bytes32[] memory marketIds,
+        address broadcaster,
+        address[] memory extraRouters
+    ) public returns (SweepPlan memory plan) {
         require(clearingHouse.code.length != 0, "FundingKeeper: clearingHouse has no code");
         address registryAddr = _staticAddress(clearingHouse, abi.encodeWithSignature("marketRegistry()"));
-        if (registryAddr == address(0)) return plan;
-
-        SweepPair[] memory uniquePairs = new SweepPair[](marketIds.length);
-        uint256 uniqueCount;
-        for (uint256 i = 0; i < marketIds.length; i++) {
-            (bool okMkt, address vammAddr, address feeRouter, address quoteToken) =
-                _staticMarketInfo(registryAddr, marketIds[i]);
-            if (!okMkt || vammAddr == address(0) || feeRouter == address(0) || quoteToken == address(0)) continue;
-            bool dup;
-            for (uint256 j = 0; j < uniqueCount; j++) {
-                if (uniquePairs[j].router == feeRouter && uniquePairs[j].token == quoteToken) {
-                    dup = true;
-                    break;
-                }
-            }
-            if (!dup) uniquePairs[uniqueCount++] = SweepPair(feeRouter, quoteToken);
-        }
+        (SweepPair[] memory uniquePairs, uint256 uniqueCount, uint256 skippedMarkets) =
+            _collectSweepPairs(registryAddr, marketIds, extraRouters);
+        plan.skippedMarkets = skippedMarkets;
 
         SweepPair[] memory okBuf = new SweepPair[](uniqueCount);
         uint256 okCount;
@@ -321,6 +370,63 @@ contract FundingKeeper is Script {
         for (uint256 i = 0; i < okCount; i++) plan.pairsToSweep[i] = okBuf[i];
     }
 
+    function _collectSweepPairs(
+        address registryAddr,
+        bytes32[] memory marketIds,
+        address[] memory extraRouters
+    ) internal view returns (SweepPair[] memory uniquePairs, uint256 uniqueCount, uint256 skippedMarkets) {
+        uniquePairs = new SweepPair[](marketIds.length + extraRouters.length);
+        bytes32[] memory seenMarkets = new bytes32[](marketIds.length);
+        uint256 seenMarketCount;
+        for (uint256 i = 0; i < marketIds.length; i++) {
+            bytes32 marketId = marketIds[i];
+            if (_seenBytes32(seenMarkets, seenMarketCount, marketId)) continue;
+            seenMarkets[seenMarketCount++] = marketId;
+            if (registryAddr == address(0)) {
+                skippedMarkets++;
+                console.log("WARNING: marketRegistry unreadable; skipping market during sweep:", vm.toString(marketId));
+                continue;
+            }
+            (bool okMkt, address vammAddr, address feeRouter, address quoteToken) =
+                _staticMarketInfo(registryAddr, marketId);
+            if (!okMkt || vammAddr == address(0) || feeRouter == address(0) || quoteToken == address(0)) {
+                skippedMarkets++;
+                console.log("WARNING: unreadable/unknown market skipped during sweep:", vm.toString(marketId));
+                continue;
+            }
+            uniqueCount = _addUniqueSweepPair(uniquePairs, uniqueCount, feeRouter, quoteToken);
+        }
+
+        for (uint256 i = 0; i < extraRouters.length; i++) {
+            address router = extraRouters[i];
+            if (router == address(0)) {
+                console.log("WARNING: zero extra FeeRouter skipped during sweep");
+                continue;
+            }
+            address quoteToken = _staticAddress(router, abi.encodeWithSignature("quoteToken()"));
+            if (quoteToken == address(0)) {
+                console.log("WARNING: unreadable extra FeeRouter (quoteToken() failed/zero) skipped:", router);
+                continue;
+            }
+            uniqueCount = _addUniqueSweepPair(uniquePairs, uniqueCount, router, quoteToken);
+        }
+    }
+
+    function _addUniqueSweepPair(
+        SweepPair[] memory uniquePairs,
+        uint256 uniqueCount,
+        address router,
+        address token
+    ) internal pure returns (uint256) {
+        for (uint256 j = 0; j < uniqueCount; j++) {
+            if (uniquePairs[j].router == router && uniquePairs[j].token == token) {
+                return uniqueCount;
+            }
+        }
+        uniquePairs[uniqueCount] = SweepPair(router, token);
+        return uniqueCount + 1;
+    }
+
     /// @notice Direct helper to sweep all non-reverting pending `(feeRouter, quoteToken)` pairs for
     ///         `marketIds` (trials as `address(this)` before executing), returning counts of swept,
     ///         skipped-reverting, and partial-sweep pairs.
@@ -328,8 +434,18 @@ contract FundingKeeper is Script {
         public
         returns (uint256 sweptCount, uint256 skippedRevertingCount, uint256 partialCount)
     {
+        return sweepFeesAll(clearingHouse, marketIds, new address[](0));
+    }
+
+    /// @notice Direct helper to sweep all non-reverting pending `(feeRouter, quoteToken)` pairs for
+    ///         `marketIds` plus any retired/off-list `extraRouters` (trials as `address(this)` before
+    ///         executing), returning counts of swept, skipped-reverting, and partial-sweep pairs.
+    function sweepFeesAll(address clearingHouse, bytes32[] memory marketIds, address[] memory extraRouters)
+        public
+        returns (uint256 sweptCount, uint256 skippedRevertingCount, uint256 partialCount)
+    {
         // Trial as `address(this)` to match the direct execution caller below (caller-sensitive sweeps).
-        SweepPlan memory plan = planSweep(clearingHouse, marketIds, address(this));
+        SweepPlan memory plan = planSweep(clearingHouse, marketIds, address(this), extraRouters);
         skippedRevertingCount = plan.skippedReverting;
         for (uint256 i = 0; i < plan.pairsToSweep.length; i++) {
             IFundingKeeperClearingHouse(clearingHouse).sweepFees(
@@ -359,18 +475,26 @@ contract FundingKeeper is Script {
             IFundingKeeperOracle(oracleAddr).recordSequencerResume();
         }
 
-        // Track checked quote tokens in memory to avoid redundant probes / recordPriceResume calls
+        // Track checked quote tokens and deduplicated market IDs in memory
         address[] memory seenQuotes = new address[](marketIds.length);
-        uint256 seenCount;
+        uint256 seenQuoteCount;
+        bytes32[] memory seenMarkets = new bytes32[](marketIds.length);
+        uint256 seenMarketCount;
         for (uint256 i = 0; i < marketIds.length; i++) {
+            bytes32 marketId = marketIds[i];
+            if (_seenBytes32(seenMarkets, seenMarketCount, marketId)) continue;
+            seenMarkets[seenMarketCount++] = marketId;
             if (registryAddr != address(0)) {
-                (bool okMkt, address vammAddr,, address quoteToken) = _staticMarketInfo(registryAddr, marketIds[i]);
+                (bool okMkt, address vammAddr,, address quoteToken) = _staticMarketInfo(registryAddr, marketId);
                 if (okMkt && vammAddr == address(0)) {
-                    console.log("WARNING: unknown market skipped:", vm.toString(marketIds[i]));
+                    console.log("WARNING: unknown market skipped:", vm.toString(marketId));
                     continue;
                 }
-                if (oracleAddr != address(0) && quoteToken != address(0) && !_seen(seenQuotes, seenCount, quoteToken)) {
-                    seenQuotes[seenCount++] = quoteToken;
+                if (
+                    oracleAddr != address(0) && quoteToken != address(0)
+                        && !_seen(seenQuotes, seenQuoteCount, quoteToken)
+                ) {
+                    seenQuotes[seenQuoteCount++] = quoteToken;
                     (bool okSym, string memory symbol) = _staticOracleSymbol(vaultAddr, quoteToken);
                     if (okSym && bytes(symbol).length != 0 && _needsPriceResume(oracleAddr, symbol)) {
                         IFundingKeeperOracle(oracleAddr).recordPriceResume(symbol);
@@ -378,10 +502,10 @@ contract FundingKeeper is Script {
                 }
             }
             (bool okSettle, bytes memory retSettle) = clearingHouse.call(
-                abi.encodeCall(IFundingKeeperClearingHouse.settleFunding, (marketIds[i], address(0)))
+                abi.encodeCall(IFundingKeeperClearingHouse.settleFunding, (marketId, address(0)))
             );
             if (!okSettle) {
-                console.log("WARNING: settleFunding reverted for market:", vm.toString(marketIds[i]));
+                console.log("WARNING: settleFunding reverted for market:", vm.toString(marketId));
                 console.logBytes(retSettle);
             }
         }
@@ -526,6 +650,13 @@ contract FundingKeeper is Script {
     function _seen(address[] memory seen, uint256 len, address token) internal pure returns (bool) {
         for (uint256 i = 0; i < len; i++) {
             if (seen[i] == token) return true;
+        }
+        return false;
+    }
+
+    function _seenBytes32(bytes32[] memory seen, uint256 len, bytes32 id) internal pure returns (bool) {
+        for (uint256 i = 0; i < len; i++) {
+            if (seen[i] == id) return true;
         }
         return false;
     }

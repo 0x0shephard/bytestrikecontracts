@@ -126,7 +126,8 @@ library SafeOiCaps {
         uint128 safeNet = uint128((2 * uint256(maxOneSide)) / 3);
         require(safeNet > 0 && safeNet <= type(uint128).max / 2, "SafeOiCaps: cap out of range");
         uint128 targetNet = (curNet != 0 && curNet < safeNet) ? curNet : safeNet;
-        uint256 maxAllowedGross = 2 * uint256(maxOneSide) - uint256(targetNet);
+        uint256 maxAllowedGross =
+            targetNet == safeNet ? uint256(safeNet) * 2 : 2 * uint256(maxOneSide) - uint256(targetNet);
         uint256 defaultGross = curGross != 0 ? uint256(curGross) : uint256(safeNet) * 2;
         uint128 targetGross = uint128(defaultGross < maxAllowedGross ? defaultGross : maxAllowedGross);
         if (targetGross < targetNet) targetNet = targetGross;

@@ -27,6 +27,8 @@ contract DeployConfig is Script {
     // Deployment configuration
     struct Config {
         ChainlinkFeeds priceFeeds;
+        /// @dev Canonical native USDC address for this chain (zero on testnets without a canonical USDC)
+        address usdc;
         address deployer;
         address treasuryAdmin;
         address pauseGuardian;
@@ -74,6 +76,7 @@ contract DeployConfig is Script {
                 usdcStalePeriod: vm.envUint("USDC_STALE_PERIOD"),
                 btcStalePeriod: vm.envUint("BTC_STALE_PERIOD")
             }),
+            usdc: 0xaf88d065e77c8cC2239327C5EDb3A432268e5831, // Native Arbitrum One USDC
             deployer: address(0),
             treasuryAdmin: address(0),
             pauseGuardian: address(0),
@@ -98,11 +101,12 @@ contract DeployConfig is Script {
                 usdcStalePeriod: 90_000,
                 btcStalePeriod: 90_000
             }),
-            deployer: address(0), // Set by msg.sender in deployment
-            treasuryAdmin: address(0), // Set by msg.sender initially
-            pauseGuardian: address(0), // Set by msg.sender initially
-            marketAdmin: address(0), // Set by msg.sender initially
-            paramAdmin: address(0), // Set by msg.sender initially
+            usdc: address(0), // No canonical USDC on Sepolia
+            deployer: address(0), // Defaulted to deployer in DeployBytestrike
+            treasuryAdmin: address(0), // Defaulted to deployer in DeployBytestrike
+            pauseGuardian: address(0), // Defaulted to deployer in DeployBytestrike
+            marketAdmin: address(0), // Defaulted to deployer in DeployBytestrike
+            paramAdmin: address(0), // Defaulted to deployer in DeployBytestrike
             initialEthPrice: 3000e18,  // $3000 per ETH
             initialBtcPrice: 60000e18  // $60000 per BTC
         });

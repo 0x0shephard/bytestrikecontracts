@@ -46,12 +46,15 @@ contract PostDeploymentSetup is Script, DeployConfig {
         console.log("Starting post-deployment setup...");
         console.log("Caller:", msg.sender);
 
-        vm.startBroadcast();
-
         CollateralVault vault = CollateralVault(COLLATERAL_VAULT);
         MarketRegistry registry = MarketRegistry(MARKET_REGISTRY);
-        // I-7: verify configured ORACLE matches CollateralVault's bound oracle
+        // I-7: verify configured ORACLE and ClearingHouse bindings BEFORE broadcasting any mutations
         require(ORACLE == vault.oracle(), "PostDeploymentSetup: ORACLE != vault.oracle()");
+        if (CLEARING_HOUSE != address(0)) {
+            _requireClearingHouseBindings(vault, registry, CLEARING_HOUSE);
+        }
+
+        vm.startBroadcast();
 
         // ===== 1. Register Collateral Tokens =====
         console.log("\n=== Registering Collateral Tokens ===");
@@ -120,9 +123,11 @@ contract PostDeploymentSetup is Script, DeployConfig {
         }
 
         // ===== 3. Add Market (if ClearingHouse and vAMM are deployed) =====
+        bool addedMarket;
         if (CLEARING_HOUSE != address(0) && VAMM_PROXY != address(0)) {
-            console.log("\n=== Adding ETH-PERP Market ===");
+            console.log("\n=== Setting Up ETH-PERP Market ===");
             require(INDEX_ORACLE != address(0), "Set INDEX_ORACLE address");
+            addedMarket = registry.getMarket(keccak256("ETH-PERP")).vamm == address(0);
             _setupMarket(
                 registry,
                 ClearingHouse(payable(CLEARING_HOUSE)),
@@ -134,7 +139,11 @@ contract PostDeploymentSetup is Script, DeployConfig {
                 USDC,
                 true
             );
-            console.log("ETH-PERP market added with safe OI caps, risk params, and liquidation price band");
+            if (addedMarket) {
+                console.log("ETH-PERP added");
+            } else {
+                console.log("ETH-PERP verified existing");
+            }
         } else {
             console.log("\n  Skipping market creation - ClearingHouse or vAMM not set");
         }
@@ -149,7 +158,11 @@ contract PostDeploymentSetup is Script, DeployConfig {
         if (CLEARING_HOUSE != address(0)) {
             console.log("ClearingHouse configured");
             if (VAMM_PROXY != address(0)) {
-                console.log("ETH-PERP market added");
+                if (addedMarket) {
+                    console.log("ETH-PERP added");
+                } else {
+                    console.log("ETH-PERP verified existing");
+                }
             }
         } else {
             console.log("ClearingHouse not configured (deploy it first)");
@@ -160,6 +173,25 @@ contract PostDeploymentSetup is Script, DeployConfig {
         console.log("3. Test trading functionality");
         console.log("4. Hand ownership/admin authority to the multisigs (MultisigKeyCutover)");
         console.log("========================================\n");
+    }
+
+    /// @dev Preflight check: before broadcasting any mutations, verify vault and registry are either
+    ///      unbound or already bound to `chAddr` so a mismatched CLEARING_HOUSE aborts cleanly.
+    function _requireClearingHouseBindings(
+        CollateralVault vault,
+        MarketRegistry registry,
+        address chAddr
+    ) internal view {
+        address vaultCh = vault.clearinghouse();
+        require(
+            vaultCh == address(0) || vaultCh == chAddr,
+            "PostDeploymentSetup: vault.clearinghouse != CLEARING_HOUSE"
+        );
+        address regCh = registry.clearingHouse();
+        require(
+            regCh == address(0) || regCh == chAddr,
+            "PostDeploymentSetup: registry.clearingHouse != CLEARING_HOUSE"
+        );
     }
 
     /// @dev Wires vAMM, lists ETH-PERP on `registry`, configures safe H-1 OI caps BEFORE setting
@@ -235,5 +267,7 @@ contract PostDeploymentSetup is Script, DeployConfig {
             ch.setRiskParams(marketId, 1000, 500, 200, 1000e18, 0, 1e15);
             ch.setLiquidationPriceBand(marketId, 300);
         }
+        (uint256 liveImrAfter,, uint256 livePenAfter,,,) = ch.marketRiskParams(marketId);
+        SafeOiCaps.requireSafeOiCaps(ch, marketId, IVAMM(vammProxy), liveImrAfter, livePenAfter);
     }
 }

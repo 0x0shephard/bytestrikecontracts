@@ -382,6 +382,7 @@ contract MultisigKeyCutover is CutoverBase {
         // ORACLE_ANCHOR_PUBLISHER set and apart from the new owner and the publisher, and the publisher apart
         // from the new owner, before anything is sent (as AcceptMultisigOwnership and VerifyProtocolKeyState)
         if (t.cuOracles.length != 0) anchorPublisherOf(c);
+        _requireMultisigCode(c, true, true, true, true, true);
         // Every CuOracle's anchor publisher must already have accepted the role (nominate(), then
         // acceptAnchorPublisher by the nominee): a CuOracle refuses to start a transfer without an
         // accepted one, and checking here stops a mistyped address before anything is sent.

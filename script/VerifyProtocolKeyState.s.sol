@@ -90,6 +90,7 @@ contract VerifyProtocolKeyState is CutoverBase {
         requireConsistent(c, t);
         // ORACLE_ANCHOR_PUBLISHER set and apart from the new owner and the publisher
         if (t.cuOracles.length != 0) anchorPublisherOf(c);
+        _requireMultisigCode(c, true, true, true, true, true);
         // The audited build, before anything else is reported
         _requireExpectedImplementations(c, t);
 

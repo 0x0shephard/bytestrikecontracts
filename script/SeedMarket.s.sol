@@ -47,6 +47,10 @@ contract SeedMarket is Script {
     // Minimum extra margin buffer added on top of opening IMR (20% of conservative notional).
     uint256 constant EXTRA_MARGIN_BPS = 2_000;
 
+    // Deposit-only buffer (3% of conservative notional) absorbing an intermediate oracle price step
+    // (up to 1.9% even at 25% IMR) between pre-broadcast computation and execution.
+    uint256 internal constant DEPOSIT_BUFFER_BPS = 300;
+
     // ================================================
 
     struct SeedParams {
@@ -85,7 +89,8 @@ contract SeedMarket is Script {
     /// @notice Computes the conservative per-leg collateral deposit (in quote token raw units) and
     ///         extra WAD margin top-up (`addMargin`) required so BOTH the long and short legs succeed
     ///         at `seedSize`, including post-fill `markAfterLong`, directional constant-product slice
-    ///         loss, separate upward rounding of `tradeFeeWad`, and a 2 quote-unit rounding cushion.
+    ///         loss, a 3% deposit-only price-move buffer (`DEPOSIT_BUFFER_BPS`), separate upward
+    ///         rounding of `tradeFeeWad`, and a 2 quote-unit rounding cushion.
     function computeSeedCollateral(
         ClearingHouse ch,
         address vaultAddr,
@@ -122,6 +127,7 @@ contract SeedMarket is Script {
         uint256 tradeFeeWad = Calculations.mulDivRoundingUp(notional, feeBps, 10_000);
 
         extraMarginWad = Calculations.mulDivRoundingUp(notional, EXTRA_MARGIN_BPS, 10_000);
+        uint256 priceMoveBufferWad = Calculations.mulDivRoundingUp(notional, DEPOSIT_BUFFER_BPS, 10_000);
 
         // Mirror ClearingHouse collateral valuation:
         // - Margin backing (`_unitsWorth`): oracle price capped at $1 par (`min(px, 1e18)`), less `haircutBps`.
@@ -130,8 +136,9 @@ contract SeedMarket is Script {
         uint256 quotePriceX18 = IOracle(ICollateralVault(vaultAddr).oracle()).getPrice(cfg.oracleSymbol);
         require(quotePriceX18 > 0 && cfg.baseUnit > 0 && cfg.haircutBps < 10_000, "SeedMarket: invalid quote collateral config");
         uint256 effQuotePx = quotePriceX18 < 1e18 ? quotePriceX18 : 1e18;
-        uint256 marginWadGross =
-            Calculations.mulDivRoundingUp(imrMargin + sliceLoss + extraMarginWad, 10_000, 10_000 - cfg.haircutBps);
+        uint256 marginWadGross = Calculations.mulDivRoundingUp(
+            imrMargin + sliceLoss + extraMarginWad + priceMoveBufferWad, 10_000, 10_000 - cfg.haircutBps
+        );
         uint256 marginUnits = Calculations.mulDivRoundingUp(marginWadGross, cfg.baseUnit, effQuotePx);
         uint256 feeUnits = Calculations.mulDivRoundingUp(tradeFeeWad, cfg.baseUnit, 1e18);
         // 2 quote-unit cushion per leg absorbs discrete rounding across open + addMargin.

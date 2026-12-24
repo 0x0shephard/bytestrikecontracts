@@ -3,6 +3,7 @@ pragma solidity 0.8.28;
 
 import "forge-std/Script.sol";
 import {DeployConfig} from "./DeployConfig.sol";
+import {SafeOiCaps} from "./SafeOiCaps.sol";
 import {Oracle} from "../src/Oracle/Oracle.sol";
 import {MarketRegistry} from "../src/MarketRegistry.sol";
 import {CollateralVault} from "../src/CollateralVault.sol";
@@ -26,6 +27,8 @@ import {ERC1967Proxy} from "@openzeppelin/contracts/proxy/ERC1967/ERC1967Proxy.s
 ///      collateral and adds no market: those steps are listed at the end of the run.
 ///      Required env: QUOTE_TOKEN (the market quote token; no placeholder is used) and
 ///      INDEX_ORACLE (a deployed listable IOracle + IOracleHistory adapter for the vAMM market).
+///      Optional env: BASE_RESERVE (1e18-scaled WAD initial virtual base reserve; defaults to
+///      DeployConfig.getDefaultVAMMParams().initialBaseReserve).
 contract DeployBytestrike is Script, DeployConfig {
 
     // Deployed contract addresses
@@ -50,22 +53,32 @@ contract DeployBytestrike is Script, DeployConfig {
         require(indexOracle.code.length != 0, "INDEX_ORACLE has no code");
         TradingParams memory tradingParams = getDefaultTradingParams();
         VAMMParams memory vammParams = getDefaultVAMMParams();
-
-        // Set admin addresses to deployer if not set
-        if (config.treasuryAdmin == address(0)) config.treasuryAdmin = msg.sender;
-        if (config.pauseGuardian == address(0)) config.pauseGuardian = msg.sender;
-        if (config.marketAdmin == address(0)) config.marketAdmin = msg.sender;
-        if (config.paramAdmin == address(0)) config.paramAdmin = msg.sender;
+        uint256 baseReserve = vm.envOr("BASE_RESERVE", vammParams.initialBaseReserve);
+        _validateBaseReserve(baseReserve);
 
         console.log("Starting ByteStrike deployment, chain id:", block.chainid);
-        console.log("Deployer:", msg.sender);
+
+        if (config.usdc != address(0) && quoteToken != config.usdc) {
+            console.log("WARNING: QUOTE_TOKEN differs from configured canonical USDC");
+            console.log("  QUOTE_TOKEN:", quoteToken);
+            console.log("  Expected USDC:", config.usdc);
+        }
 
         vm.startBroadcast();
 
         // ===== 1. Deploy Oracle =====
         console.log("\n=== Deploying Oracle ===");
         oracle = _deployOracle(config);
+        address deployer = oracle.owner();
         console.log("Oracle deployed at:", address(oracle));
+        console.log("Deployer:", deployer);
+
+        // Default unset admin addresses to the actual broadcast deployer (preserving any nonzero config values)
+        if (config.deployer == address(0)) config.deployer = deployer;
+        if (config.treasuryAdmin == address(0)) config.treasuryAdmin = deployer;
+        if (config.pauseGuardian == address(0)) config.pauseGuardian = deployer;
+        if (config.marketAdmin == address(0)) config.marketAdmin = deployer;
+        if (config.paramAdmin == address(0)) config.paramAdmin = deployer;
 
         // ===== 2. Deploy MarketRegistry =====
         console.log("\n=== Deploying MarketRegistry ===");
@@ -88,7 +101,7 @@ contract DeployBytestrike is Script, DeployConfig {
         console.log("Oracle set in CollateralVault");
 
         // Grant vault admin role
-        collateralVault.grantRole(collateralVault.VAULT_ADMIN_ROLE(), msg.sender);
+        collateralVault.grantRole(collateralVault.VAULT_ADMIN_ROLE(), deployer);
         console.log("Vault admin role granted");
 
         // ===== 4. Deploy ClearingHouse (UUPS proxy) and bind vault and registry to it =====
@@ -98,7 +111,7 @@ contract DeployBytestrike is Script, DeployConfig {
             address(
                 new ERC1967Proxy(
                     address(chImpl),
-                    abi.encodeCall(ClearingHouse.initialize, (address(collateralVault), address(marketRegistry), msg.sender))
+                    abi.encodeCall(ClearingHouse.initialize, (address(collateralVault), address(marketRegistry), deployer))
                 )
             )
         );
@@ -139,11 +152,18 @@ contract DeployBytestrike is Script, DeployConfig {
 
         // Prepare initialization data (S-6 / R4-S-5: vAMM uses a listable IOracle/IOracleHistory index
         // adapter initialized at the adapter's live index price so addMarket sees <= 5% mark/index gap).
-        // I-7: allow overriding initial base reserve via optional BASE_RESERVE env var (defaults to config).
-        uint256 baseReserve = vm.envOr("BASE_RESERVE", vammParams.initialBaseReserve);
-        require(baseReserve > 0, "BASE_RESERVE=0");
+        // I-7 / I-10: BASE_RESERVE (1e18-scaled WAD) was validated above via _validateBaseReserve.
         uint256 initialPriceX18 = IOracle(indexOracle).getPrice();
         require(initialPriceX18 > 0, "INDEX_ORACLE price=0");
+        try oracle.getPrice("ETH") returns (uint256 ethPrice) {
+            uint256 absDiff =
+                initialPriceX18 > ethPrice ? initialPriceX18 - ethPrice : ethPrice - initialPriceX18;
+            if (absDiff > ethPrice / 20) {
+                console.log("WARNING: INDEX_ORACLE price diverges >5% from collateral ETH feed");
+                console.log("  INDEX_ORACLE price (1e18):", initialPriceX18);
+                console.log("  Collateral ETH price (1e18):", ethPrice);
+            }
+        } catch {}
         bytes memory initData = abi.encodeWithSelector(
             vAMM.initialize.selector,
             address(clearingHouse),
@@ -229,7 +249,23 @@ contract DeployBytestrike is Script, DeployConfig {
         require(
             address(o.sequencerUptimeFeed()) == config.priceFeeds.sequencerUptimeFeed, "sequencer uptime feed not set"
         );
-        console.log("Price feeds, base units, stale periods and sequencer uptime feed configured");
+        console.log("Price feeds, base units and stale periods configured");
+        if (config.priceFeeds.sequencerUptimeFeed != address(0)) {
+            console.log("Sequencer uptime feed configured");
+        } else {
+            console.log("No sequencer uptime feed (L1/testnet)");
+        }
+    }
+
+    /// @dev Validates BASE_RESERVE (1e18-scaled WAD): enforces >= 1e18, <= type(uint128).max / 2, and
+    ///      that the derived default safeNet at 1000 bps IMR / 200 bps penalty is >= 1e15 (minPositionSize).
+    function _validateBaseReserve(uint256 baseReserve) internal pure {
+        require(baseReserve >= 1e18, "DeployBytestrike: BASE_RESERVE must be >= 1e18 (18-dec WAD)");
+        require(baseReserve <= type(uint128).max / 2, "DeployBytestrike: BASE_RESERVE exceeds max safe depth");
+        require(
+            (2 * uint256(SafeOiCaps.computeSafeMaxOneSideOI(baseReserve, 1000, 200))) / 3 >= 1e15,
+            "DeployBytestrike: BASE_RESERVE yields safeNet < minPositionSize"
+        );
     }
 
     function _saveDeploymentAddresses() internal virtual {

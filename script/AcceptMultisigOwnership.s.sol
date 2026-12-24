@@ -86,16 +86,18 @@ interface IAcceptClearingHouse {
 /// - ORACLE_ADMIN_MULTISIG defaults to MAIN_ADMIN_MULTISIG
 /// - ORACLE_ANCHOR_PUBLISHER (required, distinct from ORACLE_ADMIN_MULTISIG and ORACLE_PUBLISHER): every
 ///   CuOracle's accepted anchor publisher
-/// - ACCEPT_MAIN (default true): accept ClearingHouse, every fee router, insurance fund and vAMM and the
-///   registry/vault default admin as MAIN_ADMIN_MULTISIG, revoke OLD_ADMIN's registry/vault roles, and
-///   run post-acceptance defense-in-depth checks/cleanup (`requireSnapshotUnchanged` already aborts
-///   acceptance before broadcast on snapshot-covered changes): ensure every router's treasuryAdmin is
-///   TREASURY_MULTISIG, and revoke any unexpected payout authorizations on every insurance fund (the
-///   ClearingHouse keeps its own), whitelisted liquidators other than NEW_LIQUIDATOR (from the roster,
-///   and OLD_ADMIN, OLD_LIQUIDATOR and OLD_LIQUIDATORS by mapping), allowlist manager other than
-///   ALLOWLIST_MANAGER, and registry/vault role holders other than the multisigs; the run reverts if any
-///   remain. Needs TREASURY_MULTISIG, NEW_LIQUIDATOR and PAUSE_GUARDIAN_MULTISIG (RISK_PARAM_MULTISIG
-///   defaults to MAIN_ADMIN_MULTISIG).
+/// - ACCEPT_MAIN (default true): verify before broadcast that every router's treasuryAdmin is
+///   TREASURY_MULTISIG, ClearingHouse.allowlistManager() equals ALLOWLIST_MANAGER, and the registry
+///   grants PARAM_ADMIN_ROLE / PAUSE_GUARDIAN_ROLE to RISK_PARAM_MULTISIG / PAUSE_GUARDIAN_MULTISIG;
+///   accept ClearingHouse, every fee router, insurance fund and vAMM and the registry/vault default
+///   admin as MAIN_ADMIN_MULTISIG, revoke OLD_ADMIN's registry/vault roles, and run post-acceptance
+///   defense-in-depth checks/cleanup (`requireSnapshotUnchanged` already aborts acceptance before
+///   broadcast on snapshot-covered changes): revoke any unexpected payout authorizations on every
+///   insurance fund (the ClearingHouse keeps its own), whitelisted liquidators other than NEW_LIQUIDATOR
+///   (from the roster, and OLD_ADMIN, OLD_LIQUIDATOR and OLD_LIQUIDATORS by mapping), and registry/vault
+///   role holders other than the multisigs, and confirm allowlistManager still equals ALLOWLIST_MANAGER;
+///   the run reverts if any mismatch or extra grant remains. Needs TREASURY_MULTISIG, NEW_LIQUIDATOR and
+///   PAUSE_GUARDIAN_MULTISIG (RISK_PARAM_MULTISIG defaults to MAIN_ADMIN_MULTISIG).
 /// - ACCEPT_ORACLES (default true): accept every CuOracle and index oracle and the collateral Oracle as
 ///   ORACLE_ADMIN_MULTISIG; on every CuOracle, repeat retiring-publisher revocation and checks as defense
 ///   in depth (`requireSnapshotUnchanged` aborts before broadcast on snapshot-covered changes) and
@@ -181,8 +183,9 @@ contract AcceptMultisigOwnership is CutoverBase {
             // S-17: verify no pending default admin delay change before broadcasting acceptance
             _requireNoPendingAdminDelay(c.registry, "MarketRegistry");
             _requireNoPendingAdminDelay(c.vault, "CollateralVault");
-            // S-5 / I-4: verify PARAM_ADMIN_ROLE, PAUSE_GUARDIAN_ROLE, and FeeRouter treasuryAdmin
-            // BEFORE broadcasting acceptance so a mistyped env var aborts instead of revoking or overwriting.
+            // S-5 / I-4 / I-1: verify PARAM_ADMIN_ROLE, PAUSE_GUARDIAN_ROLE, FeeRouter treasuryAdmin,
+            // and ClearingHouse allowlistManager BEFORE broadcasting acceptance so a mistyped env var
+            // aborts instead of revoking or silently overwriting live settings.
             _requireNonZero(c.pauseGuardian, "PAUSE_GUARDIAN_MULTISIG");
             _requireNonZero(c.treasury, "TREASURY_MULTISIG");
             IAcceptRegistryRoles regPre = IAcceptRegistryRoles(c.registry);
@@ -195,7 +198,12 @@ contract AcceptMultisigOwnership is CutoverBase {
                 "MarketRegistry: PAUSE_GUARDIAN_MULTISIG missing PAUSE_GUARDIAN_ROLE"
             );
             _requireRouterTreasuries(t, c.treasury);
+            require(
+                IAcceptClearingHouse(c.clearingHouse).allowlistManager() == c.allowlistManager,
+                "ClearingHouse: ALLOWLIST_MANAGER mismatch"
+            );
         }
+        _requireMultisigCode(c, c.acceptMain, c.acceptOracles, c.acceptMain, c.acceptMain, c.acceptMain);
 
         vm.startBroadcast();
 
@@ -246,8 +254,9 @@ contract AcceptMultisigOwnership is CutoverBase {
 
     /// @dev What the old key granted to other addresses, revoked again now that the multisig owns the
     ///      funds and the ClearingHouse and administers the roles: payout authorizations on every fund,
-    ///      liquidators other than NEW_LIQUIDATOR, the allowlist manager, and role holders other than
-    ///      the multisigs. The run reverts if any remain, or if a fund was not handed over.
+    ///      liquidators other than NEW_LIQUIDATOR, and role holders other than the multisigs; also
+    ///      confirms allowlistManager matches ALLOWLIST_MANAGER (verified pre-broadcast, never
+    ///      overwritten on acceptance). The run reverts if any remain, or if a fund was not handed over.
     function _revokeForeignGrants(Config memory c, Targets memory t) internal {
         _requireNonZero(c.newLiquidator, "NEW_LIQUIDATOR");
         _requireNonZero(c.pauseGuardian, "PAUSE_GUARDIAN_MULTISIG");
@@ -261,9 +270,6 @@ contract AcceptMultisigOwnership is CutoverBase {
         address[] memory retiredKeepers = retiredLiquidators(c);
         _revokeRetiredLiquidators(c.clearingHouse, retiredKeepers);
         _requireLiquidatorsRetired(c.clearingHouse, retiredKeepers);
-        if (IAcceptClearingHouse(c.clearingHouse).allowlistManager() != c.allowlistManager) {
-            IAcceptClearingHouse(c.clearingHouse).setAllowlistManager(c.allowlistManager);
-        }
         _requireClearingHouseGrants(c.clearingHouse, c.newLiquidator, c.allowlistManager);
 
         IAcceptRegistryRoles r = IAcceptRegistryRoles(c.registry);

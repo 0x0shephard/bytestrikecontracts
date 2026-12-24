@@ -109,6 +109,7 @@ contract UpgradeClearingHouse is Script {
         require(proxyAddr.code.length != 0, "CLEARING_HOUSE_PROXY has no code");
         ClearingHouse proxy = ClearingHouse(proxyAddr);
         address registry = proxy.marketRegistry();
+        require(IMarketRegistry(registry).clearingHouse() == proxyAddr, "MarketRegistry clearingHouse mismatch");
         address vaultAddr = proxy.vault();
         {
             (bool okAcc, bytes memory retAcc) = vaultAddr.staticcall(abi.encodeWithSignature("accounted(address)", address(0)));
@@ -288,7 +289,7 @@ contract UpgradeClearingHouse is Script {
             curNet = 0;
         }
         uint256 tNet = curNet != 0 && curNet < safeNet ? curNet : safeNet;
-        uint256 maxAllowedGross = 2 * m - tNet;
+        uint256 maxAllowedGross = tNet == safeNet ? safeNet * 2 : 2 * m - tNet;
         uint256 defaultGross = curGross != 0 ? uint256(curGross) : safeNet * 2;
         uint256 tGross = defaultGross < maxAllowedGross ? defaultGross : maxAllowedGross;
         if (tGross < tNet) tNet = tGross;
@@ -368,7 +369,9 @@ contract UpgradeClearingHouse is Script {
             }
             if (vLong > maxOneSide || vShort > maxOneSide) {
                 console.log(
-                    "WARNING: live OI exceeds custody bound M (upgrade succeeded, but keep market restricted until OI <= M and SafeOiCaps.requireSafeOiCaps passes):",
+                    execute
+                        ? "WARNING: live OI exceeds custody bound M (upgrade succeeded, but keep market restricted until OI <= M and SafeOiCaps.requireSafeOiCaps passes):"
+                        : "WARNING: live OI exceeds custody bound M (ClearingHouse upgrade NOT yet executed; keep market restricted until upgraded, OI <= M, and SafeOiCaps.requireSafeOiCaps passes):",
                     vm.toString(mid)
                 );
             }
