@@ -365,6 +365,10 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
         uint256 units = totalUnits - beforeUnits;
         routeUnits = feeRouter == address(0) ? 0 : totalUnits / 2 - beforeUnits / 2;
         keeperUnits = units - routeUnits;
+        // L-2: during an active quote-token wipe-out, waive new owed protocol penalty shares on partial
+        // liquidations so recovered healthy multi-market traders are never trapped by unpayable owed shares
+        // while deposits are paused (and keep line 172 subtraction underflow-safe).
+        if (position.size != 0 && _wipedOut(quoteToken)) routeUnits = 0;
         // On a full close (position.size == 0), release 0 margin here (_collectQuote draws room-bounded
         // sibling surplus). On a partial liquidation, release only for room-bounded payable units and
         // never cut own margin below the nominal margin needed to preserve pre-liquidation ratio.

@@ -191,10 +191,14 @@ contract CuOracle is HandoverOwnable {
     ///         when removeAnchorPublisher() is called or when a transfer starts or is taken back, so a
     ///         nomination never outlives a removal or the owner that made it.
     address public pendingAnchorPublisher;
-    /// @notice True when `anchorPublisher` was inherited across an ownership transfer and has not yet
-    ///         been confirmed (`confirmAnchorPublisher`), replaced (`acceptAnchorPublisher`), or removed
-    ///         (`removeAnchorPublisher`) by the active owner.
+    /// @notice True when `anchorPublisher` was inherited across an ownership transfer (or carried across a
+    ///         cancelled handover) and has not yet been confirmed (`confirmAnchorPublisher`), replaced
+    ///         (`acceptAnchorPublisher`), or removed (`removeAnchorPublisher`) by the active owner.
     bool public anchorInherited;
+    /// @dev True only when `anchorInherited` was set by cancelling a pending handover; allows the outgoing
+    ///      owner to restart a transfer during the 7-day cooldown while still deactivating anchor rights once
+    ///      the cooldown expires until confirmed/replaced/removed.
+    bool private _anchorFromCancel;
     /// @notice When each asset's anchor last moved
     mapping(bytes32 => uint256) public anchorMovedAt;
 
@@ -320,7 +324,9 @@ contract CuOracle is HandoverOwnable {
         if (allowedRoles[currentOwner]) revert OwnerIsPublisher();
         address anchor = anchorPublisher;
         if (publisherCount == (allowedRoles[anchor] ? 1 : 0)) revert OnlyAllowedRole();
-        if (anchor == address(0) || anchor == currentOwner || anchorInherited) revert AnchorPublisherRequired();
+        if (anchor == address(0) || anchor == currentOwner || (anchorInherited && !(_anchorFromCancel && _handoverFrozen()))) {
+            revert AnchorPublisherRequired();
+        }
         // The anchor publisher must be able to reveal within handoverPriceBound() (updatePrices), which
         // the setters and MarketRegistry already keep above twice the delay; re-checked as the window opens
         uint256 delay = minCommitRevealDelay;
@@ -500,18 +506,25 @@ contract CuOracle is HandoverOwnable {
         }
 
         // A live commit can only be replaced by its maker or an anchor setter, so one publisher cannot
-        // keep blocking another's (or an anchor setter's) reveal. An expired commit, or one whose maker
-        // is no longer authorized, can be replaced by anyone. In a handover window the only anchor setter
-        // (the anchor publisher) uses its own slot, so this slot is the publishers' alone: a commitment the
-        // anchor publisher left in it is not live, and no one has precedence over a publisher's.
+        // keep blocking another's (or an anchor setter's) reveal. An expired or already-superseded commit,
+        // or one whose maker is no longer authorized, can be replaced by anyone. In a handover window the
+        // only anchor setter (the anchor publisher) uses its own slot, so this slot is the publishers' alone:
+        // a commitment the anchor publisher left in it is not live, and no one has precedence over a publisher's.
         address maker = commitOwners[_assetId];
+        bool suspendedSender = _suspendedInWindow(msg.sender);
+        if (
+            msg.sender == maker && suspendedSender && priceCommits[_assetId] != 0
+                && commitTimestamps[_assetId] + minTimeInterval > block.timestamp
+        ) {
+            revert MinTimeIntervalNotMet();
+        }
         bool senderSetsAnchor = _setsAnchor(msg.sender);
         bool inWindow = _handoverFrozen();
         bool makerAuthorized = inWindow
             ? allowedRoles[maker] && maker != anchorPublisher && !publisherSuspended(maker, _assetId)
             : _setsAnchor(maker) || allowedRoles[maker];
         bool live = priceCommits[_assetId] != 0 && block.timestamp <= slotTimestamps[_assetId] + maxCommitAge
-            && makerAuthorized;
+            && commitTimestamps[_assetId] >= latestPrices[_assetId].lastUpdatedAt && makerAuthorized;
         bool shielded = live
             && (!_suspendedInWindow(maker) || block.timestamp < slotTimestamps[_assetId] + _suspendedCommitHold());
         if (shielded && msg.sender != maker && !senderSetsAnchor) {
@@ -520,15 +533,23 @@ contract CuOracle is HandoverOwnable {
 
         // A publisher renewing its own live commit keeps the slot's original start, so the slot still
         // expires maxCommitAge after the first commit however often it renews; an anchor setter's
-        // renewals restart it as before.
-        if (!(live && msg.sender == maker && !senderSetsAnchor)) {
+        // renewals restart it as before. A suspended publisher whose leftover commit was interrupted by
+        // an anchor lockout receives one fresh slot start after lockout lapses; ordinary suspended
+        // self-renewals do not advance the shared lastCommitTimestamp so they cannot block other publishers.
+        bool selfRenew = live && msg.sender == maker && !senderSetsAnchor;
+        bool postLockoutReset = selfRenew && suspendedSender
+            && _lastAnchorRevealWindow[_assetId] == handoverWindow
+            && slotTimestamps[_assetId] < _lastAnchorCommitTime[_assetId] + handoverPriceBound();
+        if (!selfRenew || postLockoutReset) {
             slotTimestamps[_assetId] = block.timestamp;
         }
 
         priceCommits[_assetId] = _commit;
         commitOwners[_assetId] = msg.sender;
         commitTimestamps[_assetId] = block.timestamp;
-        lastCommitTimestamp[_assetId] = block.timestamp;
+        if (!(selfRenew && suspendedSender && !postLockoutReset)) {
+            lastCommitTimestamp[_assetId] = block.timestamp;
+        }
 
         emit PriceCommitted(_assetId, block.timestamp);
     }
@@ -686,6 +707,7 @@ contract CuOracle is HandoverOwnable {
         delete pendingAnchorPublisher;
         anchorPublisher = msg.sender;
         anchorInherited = false;
+        _anchorFromCancel = false;
         emit AnchorPublisherSet(msg.sender);
     }
 
@@ -698,6 +720,7 @@ contract CuOracle is HandoverOwnable {
         address current = anchorPublisher;
         if (current == address(0) || current != expected) revert AnchorPublisherRequired();
         anchorInherited = false;
+        _anchorFromCancel = false;
         emit AnchorPublisherConfirmed(current);
     }
 
@@ -709,19 +732,28 @@ contract CuOracle is HandoverOwnable {
         delete anchorPublisher;
         delete pendingAnchorPublisher;
         anchorInherited = false;
+        _anchorFromCancel = false;
         emit AnchorPublisherSet(address(0));
     }
 
     /**
      * @dev Starting or taking back a transfer also withdraws any anchor publisher nomination, so a
-     * nominee of the outgoing owner can never accept after the handover.
+     * nominee of the outgoing owner can never accept after the handover. Cancelling a pending transfer
+     * marks a distinct anchorPublisher as `anchorInherited` (`_anchorFromCancel = true`) so its
+     * unrestricted post-window rights stay inactive at cooldown expiry until confirmed/replaced, while
+     * still permitting the outgoing owner to restart the transfer during the 7-day cooldown.
      */
     function transferOwnership(address newOwner) public override {
         // The owner never holds the publisher role (grantRole refuses it), so neither may the next one
         if (allowedRoles[newOwner]) revert OwnerIsPublisher();
         bool wasFrozen = _handoverFrozen();
+        bool wasPending = pendingOwner() != address(0);
         super.transferOwnership(newOwner);
         if (pendingAnchorPublisher != address(0)) delete pendingAnchorPublisher;
+        if (wasPending && pendingOwner() == address(0) && anchorPublisher != address(0) && anchorPublisher != owner()) {
+            anchorInherited = true;
+            _anchorFromCancel = true;
+        }
         // A new handover window starts: the anchor drift cap and pre-window commit floor count from now
         if (!wasFrozen && _handoverFrozen()) {
             handoverWindow += 1;
@@ -736,6 +768,7 @@ contract CuOracle is HandoverOwnable {
         if (allowedRoles[msg.sender]) revert OwnerIsPublisher();
         super.acceptOwnership();
         anchorInherited = (anchorPublisher != address(0) && anchorPublisher != msg.sender);
+        _anchorFromCancel = false;
     }
 
     /**

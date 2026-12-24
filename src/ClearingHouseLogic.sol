@@ -69,7 +69,7 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
     // External entry points (delegatecall targets from ClearingHouse)
     // =========================================================================
 
-    uint256 private constant MAX_ACTIVE_MARKETS = 32;
+    uint256 private constant MAX_ACTIVE_MARKETS = 12;
 
     function applyTrade(
         address account,

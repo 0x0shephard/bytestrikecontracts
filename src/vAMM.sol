@@ -681,14 +681,21 @@ contract vAMM is Initializable, UUPSUpgradeable, HandoverOwnableUpgradeable, IVA
 		_pokeFundingInternal(false);
 	}
 
-	/// @dev The index oracle's price, 0 when it reverts.
+	/// @dev The index oracle's price, 0 when it reverts or returns fewer than 32 bytes.
+	///      Uses bounded zero-allocation assembly staticcall (selector 0x98d5fdca = getPrice()) so an
+	///      empty/malformed return never panics pause/setOracle paths and huge return bombs cannot OOG.
 	function _indexPrice() internal view returns (uint256 price) {
+		address target = oracle;
 		uint256 g = gasleft();
-		try IOracle(oracle).getPrice() returns (uint256 p) {
-			price = p;
-		} catch {
-			_probeGas(g);
+		bool ok;
+		assembly ("memory-safe") {
+			mstore(0x00, 0x98d5fdca00000000000000000000000000000000000000000000000000000000)
+			ok := staticcall(gas(), target, 0x00, 4, 0x00, 32)
+			if and(ok, iszero(lt(returndatasize(), 32))) {
+				price := mload(0x00)
+			}
 		}
+		if (!ok) _probeGas(g);
 	}
 
 	/// @dev One stretch of an accrual interval with a single index: the seconds of it in which both the
@@ -1117,10 +1124,9 @@ contract vAMM is Initializable, UUPSUpgradeable, HandoverOwnableUpgradeable, IVA
 			// Skip the paused interval for funding so it doesn't retroactively accrue. Only on a
 			// paused-to-unpaused transition: a redundant unpause must not erase funding owed.
 			lastFundingTimestamp = uint64(block.timestamp);
-			// Refresh cached index price fallback on unpause
-			try IOracle(oracle).getPrice() returns (uint256 price) {
-				if (price > 0) _cachedIndexPriceX18 = price;
-			} catch {}
+			// Refresh cached index price fallback on unpause (uses bounded low-level read; reverts on probe OOG)
+			uint256 price = _indexPrice();
+			if (price > 0) _cachedIndexPriceX18 = price;
 		}
 		swapsPaused = paused;
 		emit SwapsPaused(paused);
