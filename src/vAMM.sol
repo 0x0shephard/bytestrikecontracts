@@ -358,7 +358,11 @@ contract vAMM is Initializable, UUPSUpgradeable, HandoverOwnableUpgradeable, IVA
 			}
 		}
 
-		require(quoteOut > 0, "no out");
+		// A sale too small to be paid any quote (y * dx < x + dx, the fee being 0) is refused on the
+		// floored swap, which opens shorts, but not through the floors: it moves no quote reserve,
+		// and a dust long a liquidation or a close (ClearingHouseViews._reduceSwap) must sell would
+		// otherwise be locked whenever the mark is at or below 1e18.
+		require(quoteOut > 0 || !useFloor, "no out");
 
 		avgPriceX18 = Calculations.mulDiv(quoteOut, 1e18, grossBaseIn);
 		// minQuoteOut is a total for baseAmount: scale it to a clamped fill (rounded up)

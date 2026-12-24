@@ -872,7 +872,7 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
         int256 oldRealizedPnL = position.realizedPnL;
         _applyTrade(msg.sender, marketId, baseDelta, quoteDelta, false, 0);
         // A close that skipped a sibling no keeper can liquidate must have filled inside the
-        // liquidation price band (ClearingHouseViews.checkCloseFill).
+        // liquidation price band (ClearingHouseLogic.checkCloseFill).
         if (siblings == 2) {
             _delegate(
                 abi.encodeWithSignature(

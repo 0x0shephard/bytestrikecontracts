@@ -52,7 +52,7 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
     }
 
     /// @dev Forwards the functions that live in ClearingHouseViews (the views, fillOpen, removeMargin,
-    ///      lockMarginTopUp and the open-interest and close-fill checks). Reached only through ClearingHouse's delegatecall, so the second
+    ///      lockMarginTopUp and the open-interest check). Reached only through ClearingHouse's delegatecall, so the second
     ///      delegatecall keeps ClearingHouse's storage, msg.sender and address(this).
     fallback() external {
         address target = _views;
@@ -70,6 +70,9 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
     // Events — signatures must match IClearingHouse exactly so that events
     // emitted via delegatecall are decodable from the ClearingHouse ABI.
     // =========================================================================
+
+    /// @dev checkCloseFill's error, with ClearingHouse's signature.
+    error LiquidationPriceOutOfBand(uint256 markPriceX18, uint256 indexPriceX18);
 
     event TradeExecuted(
         address indexed user,
@@ -96,6 +99,34 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
         uint256 closeQuote
     ) external {
         _applyTrade(account, marketId, baseDelta, quoteDelta, isLiquidation, closeQuote);
+    }
+
+    /// @notice Reverts if a close's average fill is worse than the index by more than the market's
+    ///         liquidation price band: below index * (1 - band) closing a long, above
+    ///         index * (1 + band) closing a short.
+    /// @dev For a close that skips another
+    ///      position of the account that no keeper can liquidate yet: neither a mark pushed by a
+    ///      second account nor the trade's own price impact may move the collateral that the
+    ///      liquidation will draw on out through the fill. The band is
+    ///      ClearingHouse.liquidationPriceBandBps; a fill better than the index is never refused.
+    ///      Delegatecall target of ClearingHouse.closePosition (lives here, not in ClearingHouseViews,
+    ///      for code size).
+    function checkCloseFill(bytes32 marketId, bool closingLong, int256 baseDelta, int256 quoteDelta) external view {
+        uint256 absBase = uint256(baseDelta >= 0 ? baseDelta : -baseDelta);
+        if (absBase == 0) return;
+        IMarketRegistry.Market memory m = IMarketRegistry(marketRegistry).getMarket(marketId);
+        // A dust long's close paid no quote (ClearingHouseViews._reduceSwap) is held to the band at
+        // the mark instead.
+        uint256 fillX18 = quoteDelta == 0
+            ? IVAMM(m.vamm).getMarkPrice()
+            : Calculations.mulDiv(uint256(quoteDelta >= 0 ? quoteDelta : -quoteDelta), 1e18, absBase);
+        uint256 indexX18 = _getRiskPrice(m);
+        uint256 band = _bandBps(marketId);
+        if (
+            closingLong
+                ? fillX18 < Calculations.mulDiv(indexX18, BPS_DENOMINATOR - band, BPS_DENOMINATOR)
+                : fillX18 > Calculations.mulDiv(indexX18, BPS_DENOMINATOR + band, BPS_DENOMINATOR)
+        ) revert LiquidationPriceOutOfBand(fillX18, indexX18);
     }
 
     /// @notice Applies a depositMargin deposit before ClearingHouseViews.lockMarginTopUp adds what is
@@ -169,9 +200,9 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
     // Core logic (moved from ClearingHouse)
     // =========================================================================
 
-    /// @param closeQuote For a flip filled as two swaps, the quote of the swap that closed the old
-    ///        position (0 otherwise): the closed size is realized at its price and the new position
-    ///        entered at the price of the rest of the quote.
+    /// @param closeQuote For a flip (filled as two swaps), the quote of the swap that closed the old
+    ///        position, possibly 0 (0 otherwise): the closed size is realized at its price and the new
+    ///        position entered at the price of the rest of the quote.
     function _applyTrade(
         address account,
         bytes32 marketId,
@@ -210,8 +241,9 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
         } else {
             uint256 reduceAmt = absBaseDelta <= absS0 ? absBaseDelta : absS0;
             bool flips = (s0 > 0 && s1 < 0) || (s0 < 0 && s1 > 0);
-            // A flip filled as two swaps prices each leg at its own fill.
-            uint256 closePxX18 = flips && closeQuote != 0 ? Calculations.mulDiv(closeQuote, 1e18, absS0) : execPxX18;
+            // A flip (always filled as two swaps, ClearingHouseViews.fillOpen) prices each leg at its
+            // own fill, also a closing swap paid no quote.
+            uint256 closePxX18 = flips ? Calculations.mulDiv(closeQuote, 1e18, absS0) : execPxX18;
             if (s0 > 0) {
                 realized = (int256(closePxX18) - int256(position.entryPriceX18)) * int256(reduceAmt) / 1e18;
             } else {
@@ -227,8 +259,7 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
             if (absS1 == 0) {
                 position.entryPriceX18 = 0;
             } else if (flips) {
-                position.entryPriceX18 =
-                    closeQuote != 0 ? Calculations.mulDiv(absQuote - closeQuote, 1e18, absS1) : execPxX18;
+                position.entryPriceX18 = Calculations.mulDiv(absQuote - closeQuote, 1e18, absS1);
             }
         }
 
