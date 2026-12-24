@@ -8,6 +8,7 @@ import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol
 import {BudgetedTransfer, IBudgetedSender} from "./Libraries/BudgetedTransfer.sol";
 import {Ownable} from "@openzeppelin/contracts/access/Ownable2Step.sol";
 import {HandoverOwnable} from "./Libraries/HandoverOwnable.sol";
+import {Calculations} from "./Libraries/Calculations.sol";
 
 /// @dev The ClearingHouse's registry getter.
 interface IRouterClearingHouse {
@@ -115,16 +116,16 @@ contract FeeRouter is IFeeRouter, IBudgetedSender, HandoverOwnable {
 		actualAmount = actualBalance < amount ? actualBalance : amount;
 		if (actualAmount == 0) return (amount, 0, 0);
 
-		uint256 num;
-		if (liq) {
-			num = actualAmount * liqToFundBps + liqFundRemainder;
-			liqFundRemainder = num % BPS_DENOMINATOR;
-		} else {
-			num = actualAmount * tradeToFundBps + tradeFundRemainder;
-			tradeFundRemainder = num % BPS_DENOMINATOR;
-		}
+		// (actualAmount * bps + remainder) / BPS_DENOMINATOR, without forming the product, which can
+		// overflow for a token with a very large supply: the whole part by mulDiv, the sub-unit parts
+		// (each below BPS_DENOMINATOR) added up separately.
+		uint256 bps = liq ? liqToFundBps : tradeToFundBps;
+		uint256 rem = mulmod(actualAmount, bps, BPS_DENOMINATOR) + (liq ? liqFundRemainder : tradeFundRemainder);
+		if (liq) liqFundRemainder = rem % BPS_DENOMINATOR;
+		else tradeFundRemainder = rem % BPS_DENOMINATOR;
 		uint256 loss;
-		(toFund, loss) = _payFund(num / BPS_DENOMINATOR, actualAmount);
+		(toFund, loss) =
+			_payFund(Calculations.mulDiv(actualAmount, bps, BPS_DENOMINATOR) + rem / BPS_DENOMINATOR, actualAmount);
 		toTreasury = actualAmount - loss;
 	}
 

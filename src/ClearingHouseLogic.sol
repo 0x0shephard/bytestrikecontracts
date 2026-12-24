@@ -374,7 +374,7 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
         uint256 sliceMargin;
         if (reducing && !flip) {
             uint256 reduceAmt = absBaseDelta <= absS0 ? absBaseDelta : absS0;
-            sliceMargin = (position.margin * reduceAmt) / absS0;
+            sliceMargin = Calculations.mulDiv(position.margin, reduceAmt, absS0);
         }
         // The depositMargin lock follows the position down: a reduction releases the same share of
         // the locked top-up as of the margin, so the stored lock is scaled to the size that stays
@@ -467,7 +467,7 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
                 if (flip) _reduceMargin(account, marketId, position, used);
             }
             if (proportional) {
-                marginRelease = (position.margin * (absBaseDelta <= absS0 ? absBaseDelta : absS0)) / absS0;
+                marginRelease = Calculations.mulDiv(position.margin, absBaseDelta <= absS0 ? absBaseDelta : absS0, absS0);
                 position.margin -= marginRelease;
                 _totalReservedMargin[account] -= marginRelease;
             } else if (lossShare != 0) {

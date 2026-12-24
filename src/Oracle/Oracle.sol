@@ -6,6 +6,7 @@ pragma solidity 0.8.28;
 import {Ownable} from "@openzeppelin/contracts/access/Ownable2Step.sol";
 import {HandoverOwnable} from "../Libraries/HandoverOwnable.sol";
 import {AggregatorV3Interface, AggregatorInterface, AggregatorPhaseInterface} from "./Interfaces/AggregatorV3Interface.sol";
+import {Calculations} from "../Libraries/Calculations.sol";
 
 // --- Errors ---
 error ChainlinkOracle_NoPriceFeed();
@@ -19,6 +20,7 @@ error GracePeriodNotOver();
 error PriceOutOfBounds();
 error Oracle_RenounceOwnershipDisabled();
 error Oracle_ProbeOutOfGas();
+error Oracle_InvalidBaseUnit();
 
 /**
  * @title Oracle
@@ -471,7 +473,9 @@ contract Oracle is HandoverOwnable {
         uint256 normalizedPrice = _normalizeTo1e18(price, feedDecimals);
         uint256 baseUnit = baseUnits[_tokenSymbol];
         require(baseUnit != 0, "Oracle: base unit not set");
-        return (normalizedPrice * 1e18) / baseUnit;
+        uint256 underlying = Calculations.mulDiv(normalizedPrice, 1e18, baseUnit);
+        if (underlying == 0) revert ChainlinkOracle_ZeroPrice();
+        return underlying;
     }
 
     /**
@@ -821,9 +825,10 @@ contract Oracle is HandoverOwnable {
      * @notice Sets the base unit for a token, used in price calculations.
      * @dev The base unit is the token's value with its native decimals (e.g., 1e18 for ETH, 1e6 for USDC).
      * @param _tokenSymbol The symbol of the token (e.g., "ETH").
-     * @param _baseUnit The base unit of the token.
+     * @param _baseUnit The base unit of the token: a power of ten, at most 1e36.
      */
     function setBaseUnit(string memory _tokenSymbol, uint256 _baseUnit) external onlyActiveOwner {
+        if (_baseUnit == 0 || _baseUnit > 1e36) revert Oracle_InvalidBaseUnit();
         baseUnits[_tokenSymbol] = _baseUnit;
         emit BaseUnitSet(_tokenSymbol, _baseUnit);
     }
@@ -980,6 +985,9 @@ contract Oracle is HandoverOwnable {
         }
         uint256 divisor = 10**(feedDecimals - 18);
         require(divisor != 0, "Oracle: invalid decimals");
-        return price / divisor;
+        // A positive answer below one 1e18 unit would read as a zero price
+        uint256 normalized = price / divisor;
+        if (normalized == 0) revert ChainlinkOracle_ZeroPrice();
+        return normalized;
     }
 }

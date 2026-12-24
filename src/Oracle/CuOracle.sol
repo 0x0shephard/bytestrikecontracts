@@ -91,6 +91,9 @@ contract CuOracle is HandoverOwnable {
 
     // --- Constants ---
     uint256 public constant BPS_DENOMINATOR = 10_000;
+    /// @notice Largest price that can be published (1e18 scale): 1e18 quote units per base unit. Keeps
+    ///         price * size products in ClearingHouse's PnL and margin maths far inside 256 bits.
+    uint256 public constant MAX_PRICE = 1e36;
     /// @notice Largest maxCommitAge the owner can set. A commit's expiry is commitTime + maxCommitAge,
     ///         so the age must stay far below what would overflow that sum.
     uint256 public constant MAX_COMMIT_AGE = 30 days;
@@ -477,7 +480,7 @@ contract CuOracle is HandoverOwnable {
     function updatePrices(bytes32 _assetId, uint256 _price, bytes32 _nonce) external onlyAllowedRole {
         if (!supportedAssets[_assetId]) revert AssetNotSupported();
         if (_nonce == 0) revert InvalidNonce();
-        if (_price == 0) revert InvalidPrice();
+        if (_price == 0 || _price > MAX_PRICE) revert InvalidPrice();
 
         // In a handover window the anchor publisher reveals only its own slot's commitment
         bool anchorSlot = _usesAnchorSlot(msg.sender);
