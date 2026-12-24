@@ -378,7 +378,11 @@ contract CollateralVault is ICollateralVault, IBudgetedSender, AdminHandoverRule
         require(amount > 0, "CV: amount=0");
         require(user != address(0), "CV: zero address");
         require(to != address(0), "CV: to zero address");
-        require(_balanceOf(user, token) >= amount, "CV: insufficient balance");
+        // The amount is debited before the transfer, so no token callback sees it still credited.
+        _syncShares(user, token);
+        uint256 burned = _shares[user][token];
+        _debit(user, token, amount);
+        burned -= _shares[user][token];
 
         // Balance deltas: what the destination received and what the vault actually lost
         uint256 balanceBefore = IERC20(token).balanceOf(to);
@@ -389,14 +393,15 @@ contract CollateralVault is ICollateralVault, IBudgetedSender, AdminHandoverRule
 
         // Sender-side surcharge: the vault lost more than `amount`; the withdrawing account pays it.
         // The amount and the surcharge are debited as one (one share burn rounded up), so a
-        // withdrawal of the whole balance less the surcharge is not refused for a second rounding.
+        // withdrawal of the whole balance less the surcharge is not refused for a second rounding:
+        // the amount's burn is put back and the whole loss debited in its place.
         if (lost > amount) {
+            _shares[user][token] += burned;
+            totalShares[token] += burned;
             require(_balanceOf(user, token) >= lost, "CV: surcharge exceeds balance");
             emit WithdrawSurcharge(user, token, lost - amount);
-        } else {
-            lost = amount;
+            _debit(user, token, lost);
         }
-        _debit(user, token, lost);
 
         emit Withdraw(msg.sender, user, token, amount, to, received);
     }
