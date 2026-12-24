@@ -1193,12 +1193,17 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
     ///         whole token of balances in all behind open interest. Holders that each round to
     ///         nothing can keep the pooled liability above the vault's dust threshold, so its own
     ///         check never fires while no one can withdraw anything; deposits must not reopen into
-    ///         that book. Owner only, and only in that state (NotInsolventDust otherwise).
+    ///         that book. Owner only, and only in that state (NotInsolventDust otherwise): the
+    ///         balances in all must be less than one whole token and worth less than 1 USD
+    ///         (CollateralVault.getTokenValueX18), so the solvent book of a token worth more than
+    ///         1 USD a token cannot be wiped out with up to a whole token behind it.
     function wipeOutQuote(address quoteToken) external onlyAdmin nonReentrant {
         ICollateralVault v = ICollateralVault(vault);
+        uint256 total = v.totalBalances(quoteToken);
         if (
             v.wipedOut(quoteToken) || (v.lossIndex(quoteToken) == 1e27 && v.lossEpoch(quoteToken) == 0)
-                || v.totalBalances(quoteToken) >= v.getConfig(quoteToken).baseUnit || !hasOpenInterest(quoteToken)
+                || total >= v.getConfig(quoteToken).baseUnit || v.getTokenValueX18(quoteToken, total) >= 1e18
+                || !hasOpenInterest(quoteToken)
         ) revert NotInsolventDust();
         v.socializeLoss(quoteToken, type(uint256).max);
     }
