@@ -339,18 +339,26 @@ contract LiquidationTest is BaseTest {
         fundAndDeposit(alice, depositAmount);
         openLongPosition(alice, size, 0);
 
-        // Price drops
+        // Price drops — Alice's 2 ETH long (200 USDC reserved margin) is now liquidatable (-1200 uPnL),
+        // so a raw self-close must be rejected with PositionLiquidatable() to prevent penalty dodging.
         setOraclePrice(1400 * PRICE_PRECISION);
-
-        // Close half the position to reduce risk
+        assertTrue(isLiquidatable(alice), "Alice should be liquidatable after drop to 1400");
         vm.prank(alice);
+        vm.expectRevert(ClearingHouse.PositionLiquidatable.selector);
         clearingHouse.closePosition(ETH_PERP, size / 2, 0, block.timestamp);
+
+        // Restoring margin brings Alice back above maintenance so she can reduce her position safely.
+        vm.startPrank(alice);
+        clearingHouse.addMargin(ETH_PERP, 1500 * USDC_UNIT);
+        clearingHouse.closePosition(ETH_PERP, size / 2, 0, block.timestamp);
+        vm.stopPrank();
 
         // Continue price drop
         setOraclePrice(1300 * PRICE_PRECISION);
 
-        // Should still be safe due to reduced position
+        // Should still be safe due to reduced position and added margin
         bool liquidatable = isLiquidatable(alice);
+        assertFalse(liquidatable, "Alice should stay safe after margin top-up and partial close");
         console.log("Liquidatable after partial close:", liquidatable);
     }
 

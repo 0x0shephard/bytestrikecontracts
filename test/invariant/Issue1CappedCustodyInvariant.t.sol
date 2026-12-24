@@ -159,7 +159,7 @@ contract Issue1CappedCustodyInvariantTest is Issue1InvariantBase {
         vm.prank(sys.admin);
         sys.ch.setOpenInterestCaps(mId, capSize * 4, capSize);
 
-        // Move index up to match the post-open peak mark (x0 = 1000e18, y0 = 2_000_000e18).
+        // Move index up to match the post-open peak mark (m0 reserves: X0 = 2000e18, Y0 = 4_000_000e18).
         (uint256 x0, uint256 y0) = v.getReserves();
         uint256 xPeak = x0 - uint256(capSize);
         uint256 yPeak = (x0 * y0 + xPeak - 1) / xPeak;

@@ -234,42 +234,30 @@ contract AuditFindingsTest is BaseTest {
         clearingHouse.addMargin(ETH_PERP, 50000 * USDC_UNIT);
         vm.stopPrank();
 
-        // Alice closes her position at a massive loss
-        // Loss = 1 ETH * ($2000 - $1000) = ~$1000 loss
-        // But her margin is only ~$100-200
+        // Alice is now liquidatable (margin ~$200 vs ~$1,000 unrealized loss): raw self-close must revert
+        // with PositionLiquidatable() instead of letting a liquidatable trader close out and dodge penalties.
+        assertTrue(clearingHouse.isLiquidatable(alice, ETH_PERP), "Alice must be liquidatable at $1000");
         vm.prank(alice);
+        vm.expectRevert(ClearingHouse.PositionLiquidatable.selector);
         clearingHouse.closePosition(ETH_PERP, positionSize, 0, block.timestamp);
+
+        // Restoring margin lets Alice close cleanly, and her FULL realized loss is deducted from collateral
+        // (zero loss forgiven — verifying the Part-1 High finding remains fixed).
+        vm.startPrank(alice);
+        clearingHouse.addMargin(ETH_PERP, 1500 * USDC_UNIT);
+        clearingHouse.closePosition(ETH_PERP, positionSize, 0, block.timestamp);
+        vm.stopPrank();
 
         IClearingHouse.PositionView memory posAfter = clearingHouse.getPosition(alice, ETH_PERP);
         uint256 totalCollateralAfter = vault.getAccountCollateralValueX18(alice);
         uint256 reservedAfter = clearingHouse._totalReservedMargin(alice);
 
-        console.log("");
-        console.log("=== After Closing at Loss ===");
-        console.log("Total collateral after:", totalCollateralAfter);
-        console.log("Reserved margin after:", reservedAfter);
-        console.log("Realized PnL:");
-        console.logInt(posAfter.realizedPnL);
-
-        // The bug: if loss > margin, the excess is forgiven
-        // Alice should have lost more from her collateral
-        int256 realizedLoss = posAfter.realizedPnL;
+        assertEq(posAfter.size, 0, "Alice closed");
+        assertEq(reservedAfter, 0, "Reserved margin cleared");
+        assertLt(posAfter.realizedPnL, 0, "Realized loss booked");
+        uint256 absLoss = uint256(-posAfter.realizedPnL);
         uint256 actualCollateralLost = totalCollateralBefore - totalCollateralAfter;
-
-        console.log("");
-        console.log("=== Analysis ===");
-        console.log("Collateral lost:", actualCollateralLost);
-
-        if (realizedLoss < 0) {
-            uint256 absLoss = uint256(-realizedLoss);
-            console.log("Absolute realized loss:", absLoss);
-
-            if (absLoss > actualCollateralLost + marginBefore) {
-                uint256 forgiven = absLoss - actualCollateralLost - marginBefore;
-                console.log("!!! BUG: Loss forgiven amount:", forgiven);
-                console.log("Free collateral was NOT used to cover the loss!");
-            }
-        }
+        assertGe(actualCollateralLost, absLoss, "Full realized loss must be deducted (zero loss forgiven)");
     }
 
     // ============================================================

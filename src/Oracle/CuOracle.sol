@@ -534,20 +534,24 @@ contract CuOracle is HandoverOwnable {
         // A publisher renewing its own live commit keeps the slot's original start, so the slot still
         // expires maxCommitAge after the first commit however often it renews; an anchor setter's
         // renewals restart it as before. A suspended publisher whose leftover commit was interrupted by
-        // an anchor lockout receives one fresh slot start after lockout lapses; ordinary suspended
-        // self-renewals do not advance the shared lastCommitTimestamp so they cannot block other publishers.
+        // an anchor lockout receives one fresh slot hold anchored at lockout end (not block.timestamp),
+        // and suspended self-renewals never advance the shared lastCommitTimestamp so they cannot stall
+        // honest publishers past maxAge.
         bool selfRenew = live && msg.sender == maker && !senderSetsAnchor;
+        uint256 lockoutEnd = _lastAnchorCommitTime[_assetId] + handoverPriceBound();
         bool postLockoutReset = selfRenew && suspendedSender
             && _lastAnchorRevealWindow[_assetId] == handoverWindow
-            && slotTimestamps[_assetId] < _lastAnchorCommitTime[_assetId] + handoverPriceBound();
-        if (!selfRenew || postLockoutReset) {
+            && slotTimestamps[_assetId] < lockoutEnd;
+        if (!selfRenew) {
             slotTimestamps[_assetId] = block.timestamp;
+        } else if (postLockoutReset) {
+            slotTimestamps[_assetId] = lockoutEnd;
         }
 
         priceCommits[_assetId] = _commit;
         commitOwners[_assetId] = msg.sender;
         commitTimestamps[_assetId] = block.timestamp;
-        if (!(selfRenew && suspendedSender && !postLockoutReset)) {
+        if (!(selfRenew && suspendedSender)) {
             lastCommitTimestamp[_assetId] = block.timestamp;
         }
 

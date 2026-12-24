@@ -93,6 +93,20 @@ contract R8ChainlinkFeed {
     }
 }
 
+contract R8MinMaxAgeRegistryStub {
+    uint256 public immutable maxAge;
+
+    constructor(uint256 _maxAge) {
+        maxAge = _maxAge;
+    }
+
+    function minActiveMaxAge(address) external view returns (uint256) {
+        return maxAge;
+    }
+
+    function onIndexPublish(bytes32) external {}
+}
+
 contract R8EmptyPriceOracle {
     uint256 public price;
     uint256 public immutable born;
@@ -240,16 +254,16 @@ contract R8_M1_SqrtCapFractionalHandoverTest is Issue1LedgerBase {
         assertGt(netLin, 0, "M-1 control (linear): attacker MUST profit");
         assertGt(gapLin, 0, "M-1 control (linear): honest custody MUST be breached");
 
-        // 2. 6x cap (230.85 base) with 37% hand-over (long): breaches custody massively
+        // 2. 6x cap (derived directly from sqrtCap * 6) with 37% hand-over (long): breaches custody massively
         vm.revertToState(snap);
-        (int256 net6x, int256 gap6x) = _execFractionalHandover(230_853024407228455449, 3_700, true);
+        uint128 sqrtCap = SafeOiCaps.safeMaxNetOI(IVAMM(address(vamm)), 1_000, 200);
+        assertEq(sqrtCap, 38_475504067871409241, "exact sqrt cap at 10%/2%");
+        (int256 net6x, int256 gap6x) = _execFractionalHandover(sqrtCap * 6, 3_700, true);
         assertGt(net6x, 0, "M-1 control (6x): attacker MUST profit");
         assertGt(gap6x, 0, "M-1 control (6x): honest custody MUST be breached");
 
         // 3. Round 8 exact sqrt cap (38.4755 base) on both long & short: net <= 0 AND custodyGap <= 0
         vm.revertToState(snap);
-        uint128 sqrtCap = SafeOiCaps.safeMaxNetOI(IVAMM(address(vamm)), 1_000, 200);
-        assertEq(sqrtCap, 38_475504067871409241, "exact sqrt cap at 10%/2%");
         (int256 netLong, int256 gapLong) = _execFractionalHandover(sqrtCap, 3_700, true);
         assertLe(netLong, 0, "M-1 fixed (long): attacker cannot profit");
         assertLe(gapLong, 0, "M-1 fixed (long): honest depositor fully backed");
@@ -425,7 +439,7 @@ contract R8_M2_MaxActiveMarketsAndSeedSplitTest is Issue1LedgerBase {
         clearingHouse.closePosition(prodMarkets[0], 1e18, 0, vm.getBlockTimestamp());
         uint256 outageCloseGas = g1 - gasleft();
         console.log("R8 M-2 12-market prod closePosition (1 sibling down) gas:", outageCloseGas);
-        assertLt(outageCloseGas, 24_000_000, "outage closePosition at 12 prod markets must stay well below 32M");
+        assertLt(outageCloseGas, 22_000_000, "outage closePosition at 12 prod markets must stay well below 32M");
 
         // 3. liquidate at 12 production markets
         vm.revertToState(snap);
@@ -508,6 +522,22 @@ contract R8_M2_MaxActiveMarketsAndSeedSplitTest is Issue1LedgerBase {
         overflowTargets[0] = ETH_PERP;
         vm.expectRevert(bytes("SafeOiCaps: seed wallet would exceed MAX_ACTIVE_MARKETS (12)"));
         h.requireSeedSlotCapacity(clearingHouse, marketRegistry, alice, overflowTargets);
+
+        // Duplicate planned IDs are deduplicated (11 active + [ETH_PERP, ETH_PERP] == 12 -> OK!)
+        vm.prank(alice);
+        clearingHouse.closePosition(prodMarkets[11], 1e18, 0, vm.getBlockTimestamp());
+        bytes32[] memory dupTargets = new bytes32[](2);
+        dupTargets[0] = ETH_PERP;
+        dupTargets[1] = ETH_PERP;
+        h.requireSeedSlotCapacity(clearingHouse, marketRegistry, alice, dupTargets);
+
+        // resolveSeedWallet preserves legacy Pair-1 position even on a Pair-2 market ID
+        bytes32 pair2Mkt = keccak256("T4-PERP");
+        assertTrue(SafeOiCaps.useSecondSeedPair(pair2Mkt));
+        (, address resolvedFresh) = SafeOiCaps.resolveSeedWallet(clearingHouse, pair2Mkt, 1, alice, 2, bob);
+        assertEq(resolvedFresh, bob, "fresh Pair-2 market routes to Pair-2 wallet");
+        (, address resolvedExisting) = SafeOiCaps.resolveSeedWallet(clearingHouse, prodMarkets[0], 1, alice, 2, bob);
+        assertEq(resolvedExisting, alice, "existing Pair-1 position keeps Pair-1 wallet");
     }
 }
 
@@ -582,6 +612,7 @@ contract R8_L2_WipeoutPartialLiqExitTest is Issue1LedgerBase {
         // Band-capped partial liquidation of Alice on BOTH markets during active wipe-out (100 bps band caps 20 ETH -> ~14.4 ETH)
         setOraclePrice(vamm.getMarkPrice());
         o2.setPrice(v2.getMarkPrice());
+        uint256 keeperBefore = vault.balanceOf(liquidator, address(usdc));
         vm.startPrank(liquidator);
         clearingHouse.liquidate(alice, ETH_PERP, 20e18, 0);
         clearingHouse.liquidate(alice, M2, 20e18, 0);
@@ -590,7 +621,10 @@ contract R8_L2_WipeoutPartialLiqExitTest is Issue1LedgerBase {
         int256 rem1 = clearingHouse.getPosition(alice, ETH_PERP).size;
         int256 rem2 = clearingHouse.getPosition(alice, M2).size;
         assertGt(rem1, 1e18, "M1 partially liquidated");
+        assertLt(rem1, int256(20e18), "M1 size strictly reduced");
         assertGt(rem2, 1e18, "M2 partially liquidated");
+        assertLt(rem2, int256(20e18), "M2 size strictly reduced");
+        assertGt(vault.balanceOf(liquidator, address(usdc)), keeperBefore, "keeper still paid during wipeout");
         assertEq(clearingHouse.liquidationPenaltyOwedUnits(alice, ETH_PERP), 0, "M1 owed must be 0 during wipeout");
         assertEq(clearingHouse.liquidationPenaltyOwedUnits(alice, M2), 0, "M2 owed must be 0 during wipeout");
 
@@ -617,8 +651,6 @@ contract R8_L2_WipeoutPartialLiqExitTest is Issue1LedgerBase {
         assertEq(clearingHouse.getPosition(alice, ETH_PERP).size, 0, "M1 full close succeeded");
         assertEq(clearingHouse.getPosition(alice, M2).size, 0, "M2 full close succeeded");
     }
-
-    address internal charlie = makeAddr("charlie");
 }
 
 // ============================================================================
@@ -685,7 +717,10 @@ contract R8_L3_CuOracleCommitSemanticsTest is Test {
 
     function test_R8_L3_SuspendedCadenceEnforcedAcrossMaxCommitAgeExpiry() public {
         _setupCu(10, 60);
-        cu.updateMaxCommitAge(30); // maxCommitAge (30) < minTimeInterval (60)
+        // maxCommitAge = 85 (> minTimeInterval = 60, > hold = 80) so p1 can self-renew at t0+65
+        // leaving lastCommitTimestamp == t0, then warp past BOTH lastCommitTimestamp+60 AND slot+85
+        // while still < commitTimestamps+60 -> specifically exercises the new individual commitTimestamps check!
+        cu.updateMaxCommitAge(85);
         cu.setAnchorPublisher(anchor);
         vm.prank(anchor);
         cu.acceptAnchorPublisher();
@@ -694,13 +729,27 @@ contract R8_L3_CuOracleCommitSemanticsTest is Test {
         cu.suspendPublisher(p1);
 
         vm.warp(vm.getBlockTimestamp() + 61);
-        uint256 tExp = vm.getBlockTimestamp();
+        uint256 t0 = vm.getBlockTimestamp();
         vm.prank(p1);
-        cu.commitPrice(A, _h(2_010e18, "e0"), tExp);
-        vm.warp(tExp + 31); // expired (> maxCommitAge=30) but < minTimeInterval=60
+        cu.commitPrice(A, _h(2_010e18, "e0"), t0);
+
+        // Self-renew at t0 + 65: lastCommitTimestamp stays t0, slotTimestamps stays t0, commitTimestamps becomes t0 + 65
+        vm.warp(t0 + 65);
+        vm.prank(p1);
+        cu.commitPrice(A, _h(2_011e18, "e1"), t0 + 65);
+        assertEq(cu.lastCommitTimestamp(A), t0, "shared lastCommitTimestamp stayed at t0");
+        assertEq(cu.slotTimestamps(A), t0, "slotTimestamps stayed at t0");
+        assertEq(cu.commitTimestamps(A), t0 + 65, "individual commitTimestamps advanced to t0+65");
+
+        // At t0 + 90: BOTH shared cadence (t0+60) AND maxCommitAge (t0+85) have elapsed,
+        // so ONLY the new individual commitTimestamps (t0+65+60 = t0+125) guard rejects!
+        vm.warp(t0 + 90);
+        assertLe(cu.lastCommitTimestamp(A) + cu.minTimeInterval(), vm.getBlockTimestamp(), "shared cadence passed");
+        assertGt(vm.getBlockTimestamp(), cu.slotTimestamps(A) + cu.maxCommitAge(), "commit expired past maxCommitAge");
+        assertGt(cu.commitTimestamps(A) + cu.minTimeInterval(), vm.getBlockTimestamp(), "individual cadence still active");
         vm.prank(p1);
         vm.expectRevert(CuOracle.MinTimeIntervalNotMet.selector);
-        cu.commitPrice(A, _h(2_011e18, "e1"), vm.getBlockTimestamp());
+        cu.commitPrice(A, _h(2_012e18, "e2"), vm.getBlockTimestamp());
     }
 
     function test_R8_L3_DeadPreAnchorCommitImmediatelyReplaceableAfterLockout() public {
@@ -766,19 +815,74 @@ contract R8_L3_CuOracleCommitSemanticsTest is Test {
         cu.updatePrices(A, 2_010e18, "anc");
         assertTrue(cu.publisherSuspended(p1, A), "p1 locked out during anchor window");
 
-        // Lockout ends; p1 recommits a fresh commit -> postLockoutReset grants one fresh hold window!
-        uint256 tPost = tAncCommit + cu.handoverPriceBound() + 5;
+        // Lockout ends; p1 recommits a fresh commit -> postLockoutReset anchors slotTimestamps to lockoutEnd
+        // (NOT block.timestamp) and leaves lastCommitTimestamp unchanged at tPreLock!
+        uint256 lockoutEnd = tAncCommit + cu.handoverPriceBound();
+        uint256 tPost = lockoutEnd + 5;
         vm.warp(tPost);
         vm.prank(p1);
         cu.commitPrice(A, _h(2_015e18, "post"), tPost);
-        assertEq(cu.slotTimestamps(A), tPost, "S3b: post-lockout recommit resets slotTimestamps");
-        assertEq(cu.lastCommitTimestamp(A), tPost, "S3b: post-lockout recommit updates lastCommitTimestamp");
+        assertEq(cu.slotTimestamps(A), lockoutEnd, "S3b: post-lockout recommit anchors slotTimestamps at lockoutEnd");
+        assertEq(cu.lastCommitTimestamp(A), tPreLock, "S3b: post-lockout recommit does not advance lastCommitTimestamp");
         // Now p1 can reveal after delay without being sniped immediately!
         vm.warp(tPost + 61);
         vm.prank(p1);
         cu.updatePrices(A, 2_015e18, "post");
         (uint256 pxPost,) = cu.latestPrices(A);
         assertEq(pxPost, 2_015e18);
+    }
+
+    /// @notice Stage 4 R1 Claude regression: under README's guaranteed refresh parameters
+    ///         (minTimeInterval=599, delay=300, maxAge=1800 -> handoverPriceBound=900),
+    ///         a suspended publisher recommitting over a pre-lockout leftover at +999 CANNOT
+    ///         push honest p2's reveal past +1800!
+    function test_R8_L3_PostLockoutRecommitCannotStaleIndexUnderGuaranteedParams() public {
+        _setupCu(300, 599);
+        CuOracleAdapter ad = new CuOracleAdapter(address(cu), A, 1_800);
+        R8MinMaxAgeRegistryStub regStub = new R8MinMaxAgeRegistryStub(1_800);
+        cu.setMarketRegistry(address(regStub));
+        assertEq(cu.handoverPriceBound(), 900, "handoverPriceBound == maxAge / 2 == 900");
+
+        cu.setAnchorPublisher(anchor);
+        vm.prank(anchor);
+        cu.acceptAnchorPublisher();
+        cu.transferOwnership(makeAddr("ms"));
+        vm.prank(anchor);
+        cu.suspendPublisher(p1);
+
+        // +0: anchor commits
+        vm.warp(vm.getBlockTimestamp() + 601);
+        uint256 t0 = vm.getBlockTimestamp();
+        vm.prank(anchor);
+        cu.commitPrice(A, _h(2_010e18, "anc"), t0);
+
+        // +400: suspended p1 commits; +401: anchor reveals & goes silent (lockout lasts until t0 + 900)
+        vm.warp(t0 + 400);
+        vm.prank(p1);
+        cu.commitPrice(A, _h(2_012e18, "p1-leftover"), t0 + 400);
+        vm.warp(t0 + 401);
+        vm.prank(anchor);
+        cu.updatePrices(A, 2_010e18, "anc");
+        assertEq(ad.getPrice(), 2_010e18);
+
+        // +999: p1 recommits over its leftover commit -> hold is anchored at lockoutEnd (t0+900),
+        //       NOT t0+999, and lastCommitTimestamp stays at t0+400!
+        //       Wait: with delay=300, bound=900, _suspendedCommitHold() = min(2*300+60=660, 900-300=600) = 600,
+        //       so hold ends at (t0+900)+600 = t0+1500!
+        vm.warp(t0 + 999);
+        vm.prank(p1);
+        cu.commitPrice(A, _h(2_014e18, "p1-recommit"), t0 + 999);
+        assertEq(cu.slotTimestamps(A), t0 + 900, "slotTimestamps anchored at lockoutEnd");
+        assertEq(cu.lastCommitTimestamp(A), t0 + 400, "lastCommitTimestamp NOT advanced to t0+999");
+
+        // +1500: honest p2 takes slot immediately when hold expires, reveals at +1800 -> index stays FRESH!
+        vm.warp(t0 + 1_500);
+        vm.prank(p2);
+        cu.commitPrice(A, _h(2_015e18, "p2-fresh"), t0 + 1_500);
+        vm.warp(t0 + 1_800);
+        vm.prank(p2);
+        cu.updatePrices(A, 2_015e18, "p2-fresh");
+        assertEq(ad.getPrice(), 2_015e18, "index stayed fresh at +1800");
     }
 }
 
@@ -842,6 +946,9 @@ contract R8_L4_NegativeCreditReopenControlTest is Issue1LedgerBase {
         // Old loser liquidates -> Step 2.5 negative credit absorbs oldLoser's shortfall -> newDep cut == 0!
         vm.prank(liquidator);
         clearingHouse.liquidate(oldLoser, ETH_PERP, 10e18, type(uint256).max);
+        assertEq(clearingHouse.getPosition(oldLoser, ETH_PERP).size, 0, "oldLoser fully liquidated");
+        int128 rawHoleAfter = int128(uint128(uint256(vm.load(address(clearingHouse), slot32)) >> 128));
+        assertGt(rawHoleAfter, rawHole, "negative haircut credit was consumed by oldLoser shortfall");
         assertEq(vault.balanceOf(newDep, address(usdc)), 10_000e18, "new depositor cut must be 0");
     }
 }
@@ -998,10 +1105,13 @@ contract R8_I10_EmptyReturndataIndexRecoveryTest is Issue1LedgerBase {
         marketRegistry.pauseMarket(ETH_PERP, true);
         assertTrue(marketRegistry.isPaused(ETH_PERP));
 
-        // 2. pauseMarket(false) succeeds (exercises vAMM.pauseSwaps(false) -> _indexPrice)
+        // 2. pauseMarket(false) succeeds (exercises vAMM.pauseSwaps(false) -> _indexPrice) and preserves cached index
+        uint256 cachedBefore = vamm.cachedIndexPrice();
+        assertEq(cachedBefore, INITIAL_ETH_PRICE, "initial cached index price set");
         vm.prank(admin);
         marketRegistry.pauseMarket(ETH_PERP, false);
         assertFalse(marketRegistry.isPaused(ETH_PERP));
+        assertEq(vamm.cachedIndexPrice(), cachedBefore, "empty-returndata unpause preserves cached index");
 
         // 3. setOracle replacement succeeds cleanly
         address goodOracle = address(new MockOracle(INITIAL_ETH_PRICE, 18));

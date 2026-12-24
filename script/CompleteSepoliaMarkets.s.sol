@@ -1003,24 +1003,34 @@ contract PrepareSepoliaSeedWallets is SepoliaSeedBase {
         uint256 seedLongPk2 = vm.envUint("SEED_LONG_PK_2");
         uint256 seedShortPk2 = vm.envUint("SEED_SHORT_PK_2");
 
+        address seedLong = vm.addr(seedLongPk);
+        address seedShort = vm.addr(seedShortPk);
+        address seedLong2 = vm.addr(seedLongPk2);
+        address seedShort2 = vm.addr(seedShortPk2);
+        require(
+            seedLong != seedShort && seedLong != seedLong2 && seedLong != seedShort2
+                && seedShort != seedLong2 && seedShort != seedShort2 && seedLong2 != seedShort2,
+            "All 4 seed wallets (Pair 1 & Pair 2) must be distinct"
+        );
+
         ChainGuard.requireChain(ChainGuard.SEPOLIA);
         vm.startBroadcast(seedLongPk);
-        _ensureSeedDeposit(vm.addr(seedLongPk));
+        _ensureSeedDeposit(seedLong);
         vm.stopBroadcast();
 
         ChainGuard.requireChain(ChainGuard.SEPOLIA);
         vm.startBroadcast(seedShortPk);
-        _ensureSeedDeposit(vm.addr(seedShortPk));
+        _ensureSeedDeposit(seedShort);
         vm.stopBroadcast();
 
         ChainGuard.requireChain(ChainGuard.SEPOLIA);
         vm.startBroadcast(seedLongPk2);
-        _ensureSeedDeposit(vm.addr(seedLongPk2));
+        _ensureSeedDeposit(seedLong2);
         vm.stopBroadcast();
 
         ChainGuard.requireChain(ChainGuard.SEPOLIA);
         vm.startBroadcast(seedShortPk2);
-        _ensureSeedDeposit(vm.addr(seedShortPk2));
+        _ensureSeedDeposit(seedShort2);
         vm.stopBroadcast();
     }
 }
