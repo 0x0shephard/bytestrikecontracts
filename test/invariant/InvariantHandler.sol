@@ -401,6 +401,17 @@ contract InvariantHandler is Test {
         uint256 m = mSeed % 3;
         uint256 size = _sizeFor(a, m, levSeed, resSeed);
         if (size == 0) return;
+        if (capped) {
+            (, uint128 maxNet) = ch.openInterestCaps(ids[m]);
+            if (maxNet != 0) {
+                uint256 lOI = ch.totalLongOI(ids[m]);
+                uint256 sOI = ch.totalShortOI(ids[m]);
+                uint256 room = isLong
+                    ? (sOI + uint256(maxNet) > lOI ? sOI + uint256(maxNet) - lOI : 0)
+                    : (lOI + uint256(maxNet) > sOI ? lOI + uint256(maxNet) - sOI : 0);
+                if (room > 0 && size > room) size = room;
+            }
+        }
         if (_trade(a, m, isLong, size)) _ok(2);
         _afterAction();
     }
@@ -1377,17 +1388,8 @@ contract InvariantHandler is Test {
         // actually reach maintenance; three in four steps follow it.
         if (noGap && bps % 4 != 0) up = trendUp[m];
         uint256 next = up ? cur + cur * bps / 10_000 : cur - cur * bps / 10_000;
-        if (capped) {
-            uint256 lo = initIndex[m] * 87 / 100;
-            uint256 hi = initIndex[m] * 116 / 100;
-            if (next < lo || next > hi) {
-                trendUp[m] = !trendUp[m];
-                return false;
-            }
-        } else {
-            if (noGap && (next < initIndex[m] / 2 || next > initIndex[m] * 2)) trendUp[m] = !trendUp[m];
-            if (next < initIndex[m] * 3 / 10 || next > initIndex[m] * 3) return false;
-        }
+        if (noGap && (next < initIndex[m] / 2 || next > initIndex[m] * 2)) trendUp[m] = !trendUp[m];
+        if (next < initIndex[m] * 3 / 10 || next > initIndex[m] * 3) return false;
         if (next == cur) return false;
         address signer = asOwner ? admin : publisher;
         _pre();

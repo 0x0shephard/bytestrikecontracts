@@ -1251,7 +1251,8 @@ contract R2_WipeoutFundingTest is BaseTest {
         assertEq(vault.totalBalances(address(usdc)), 0, "totalBalances == 0");
         assertEq(_wipeoutEpoch(address(usdc)), 1, "initial wipeout bumped epoch to 1");
 
-        // 2. Band-capped partial liquidation of Alice (20 ETH -> ~14.4 ETH filled) books post-wipeout owed penalty at epoch 1
+        // 2. Band-capped partial liquidation of Alice (20 ETH -> ~14.4 ETH filled) during active wipe-out:
+        //    R8 L-2 waives new protocol penalty share (routeUnits = 0) while keeping keeper reward & epoch 1 intact
         skipBlocks(1);
         oracle.setPrice(vamm.getMarkPrice());
         vm.prank(liquidator);
@@ -1259,8 +1260,20 @@ contract R2_WipeoutFundingTest is BaseTest {
 
         assertGt(clearingHouse.getPosition(alice, ETH_PERP).size, 0, "Alice band-capped partial liquidation");
         assertEq(_wipeoutEpoch(address(usdc)), 1, "subsequent shortfall at totalBalances == 0 did not bump epoch");
-        uint256 owedAfterPartial = clearingHouse.liquidationPenaltyOwedUnits(alice, ETH_PERP);
-        assertGt(owedAfterPartial, 0, "Alice booked post-wipeout owed penalty at epoch 1");
+        assertEq(
+            clearingHouse.liquidationPenaltyOwedUnits(alice, ETH_PERP),
+            0,
+            "R8 L-2: partial liquidation during active wipe-out must not book new protocol penalty share"
+        );
+
+        // Seed an epoch-1 owed penalty entry (e.g., recorded after a reopen in epoch 1) to verify CL-20:
+        // a subsequent zero-balance shortfall must NOT bump _wipeoutState.epoch or wipe epoch-1 owed entries.
+        uint256 syntheticOwed = 50 * USDC_UNIT;
+        bytes32 owedSlot = keccak256(abi.encode(ETH_PERP, keccak256(abi.encode(alice, uint256(27)))));
+        bytes32 epochSlot = keccak256(abi.encode(ETH_PERP, keccak256(abi.encode(alice, uint256(33)))));
+        vm.store(address(clearingHouse), owedSlot, bytes32(syntheticOwed));
+        vm.store(address(clearingHouse), epochSlot, bytes32(uint256(1)));
+        assertEq(clearingHouse.liquidationPenaltyOwedUnits(alice, ETH_PERP), syntheticOwed, "epoch-1 owed seeded");
 
         // 3. Full liquidation of bankrupt Charlie at totalBalances == 0 must NOT bump epoch or wipe Alice's owed penalty
         skipBlocks(1);
@@ -1271,8 +1284,8 @@ contract R2_WipeoutFundingTest is BaseTest {
         assertEq(_wipeoutEpoch(address(usdc)), 1, "epoch remained 1 across subsequent zero-balance shortfall");
         assertEq(
             clearingHouse.liquidationPenaltyOwedUnits(alice, ETH_PERP),
-            owedAfterPartial,
-            "Alice's post-wipeout owed penalty preserved"
+            syntheticOwed,
+            "Alice's epoch-1 owed penalty preserved across zero-balance shortfall"
         );
     }
 

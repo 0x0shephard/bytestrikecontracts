@@ -195,20 +195,20 @@ contract G2_FundingViewsTest is BaseTest {
         assertEq(vamm.lastFundingTimestamp(), vm.getBlockTimestamp(), "clock must advance past wipeout");
     }
 
-    // 7. #1 BCB-L24: MAX_ACTIVE_MARKETS = 32 enforced
+    // 7. #1 BCB-L24 / R8 M-2: MAX_ACTIVE_MARKETS = 12 enforced (keeps production-oracle liquidation < 32M Arbitrum tx gas)
     function test_G2_MaxActiveMarketsEnforced() public {
         fundAndDeposit(alice, 500_000 * USDC_UNIT);
-        for (uint256 i = 0; i < 32; i++) {
+        for (uint256 i = 0; i < 12; i++) {
             bytes32 id = keccak256(abi.encode("MKT", i));
             _deployExtraMarket(id, new MockOracle(INITIAL_ETH_PRICE, 18));
             vm.prank(alice);
             clearingHouse.openPosition(id, true, 1e18, 0, block.timestamp);
         }
-        bytes32 id33 = keccak256(abi.encode("MKT", uint256(32)));
-        _deployExtraMarket(id33, new MockOracle(INITIAL_ETH_PRICE, 18));
+        bytes32 id13 = keccak256(abi.encode("MKT", uint256(12)));
+        _deployExtraMarket(id13, new MockOracle(INITIAL_ETH_PRICE, 18));
         vm.prank(alice);
         vm.expectRevert(ClearingHouse.TooManyActiveMarkets.selector);
-        clearingHouse.openPosition(id33, true, 1e18, 0, block.timestamp);
+        clearingHouse.openPosition(id13, true, 1e18, 0, block.timestamp);
     }
 
     // 8. I-1: getAccountValue deduplicates quote tokens across markets, includes uPnL, does not subtract reserved margin

@@ -1360,8 +1360,8 @@ contract R4_FixesTest is BaseTest {
         assertEq(pen, 200);
         assertEq(minSz, 1e15);
         (uint128 maxGross, uint128 maxNet) = ch2.openInterestCaps(ethId);
-        assertEq(maxNet, 78431372549019607843, "H-1: safe net OI cap set");
-        assertEq(maxGross, 313725490196078431372, "H-1: safe gross OI cap set (4x net)");
+        assertEq(maxNet, 38475504067871409241, "H-1/M-1: exact sqrt safe net OI cap set");
+        assertEq(maxGross, 153902016271485636964, "H-1/M-1: safe gross OI cap set (4x net)");
     }
 
     // =========================================================================
