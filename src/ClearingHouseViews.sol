@@ -515,7 +515,7 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
     ///      The caller's amountLimit bounds what the trader pays or gets all in: buying base, the
     ///      quote plus the market's trade fee may not exceed it; selling base, the quote less the
     ///      trade fee may not fall below it. The fee is the one applyTrade charges on the summed quote
-    ///      (rounded up), at the rate read in this transaction, so a fee raised before the trade
+    ///      (rounded up, then to whole token units as it is collected), at the rate read in this transaction, so a fee raised before the trade
     ///      executes refuses it instead of charging past the limit. A limit is a total for `size`,
     ///      scaled to the filled size if a reserve floor clamps the fill, as the vAMM scales it.
     ///      Returns the trade deltas, the closing swap quote of a flip (else 0) and the average price.
@@ -552,8 +552,10 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
         uint256 filled = uint256(baseDelta >= 0 ? baseDelta : -baseDelta);
         uint256 totalQuote = uint256(quoteDelta >= 0 ? quoteDelta : -quoteDelta);
         if (amountLimit != 0) {
-            // The trade fee ClearingHouseLogic._applyTrade charges on this quote.
-            uint256 fee = Calculations.mulDivRoundingUp(totalQuote, m.feeBps, BPS_DENOMINATOR);
+            // The trade fee ClearingHouseLogic._applyTrade charges on this quote, as _routeTradeFee
+            // collects it: rounded up to whole token units (_feeCollectedX18).
+            uint256 fee =
+                _feeCollectedX18(Calculations.mulDivRoundingUp(totalQuote, m.feeBps, BPS_DENOMINATOR), m.quoteToken);
             require(
                 isLong
                     ? totalQuote + fee <= Calculations.mulDiv(amountLimit, filled, size)
