@@ -441,7 +441,16 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
                 uint256 openNotional = Calculations.mulDivRoundingUp(openAmt, imrPrice, 1e18);
                 uint256 marginRequired = Calculations.mulDivRoundingUp(openNotional, rp.imrBps, BPS_DENOMINATOR)
                     + _sliceLoss(s1 > 0, position.entryPriceX18, openAmt, oraclePrice);
-                // Only what the kept margin is short of the new position's requirement is reserved.
+                // Only what the kept margin is short of the new position's requirement is reserved. A
+                // voluntary flip releases the kept margin above that requirement up to its realized
+                // profit plus its trade fee, so a fully allocated trader's flip can pay the fee.
+                if (marginRequired < position.margin && !isLiquidation) {
+                    uint256 release = position.margin - marginRequired;
+                    uint256 cap = creditValue + Calculations.mulDivRoundingUp(absQuote, m.feeBps, BPS_DENOMINATOR);
+                    if (release > cap) release = cap;
+                    position.margin -= release;
+                    _totalReservedMargin[account] -= release;
+                }
                 marginRequired = marginRequired > position.margin ? marginRequired - position.margin : 0;
                 if (!isLiquidation && marginRequired > 0) {
                     _ensureAvailableCollateral(account, marginRequired, m.quoteToken, marketId);
