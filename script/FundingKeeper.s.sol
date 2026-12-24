@@ -313,7 +313,8 @@ contract FundingKeeper is Script {
         public
         returns (uint256 sweptCount, uint256 skippedRevertingCount, uint256 partialCount)
     {
-        SweepPlan memory plan = planSweep(clearingHouse, marketIds, msg.sender);
+        // Trial as `address(this)` to match the direct execution caller below (caller-sensitive sweeps).
+        SweepPlan memory plan = planSweep(clearingHouse, marketIds, address(this));
         skippedRevertingCount = plan.skippedReverting;
         for (uint256 i = 0; i < plan.pairsToSweep.length; i++) {
             IFundingKeeperClearingHouse(clearingHouse).sweepFees(

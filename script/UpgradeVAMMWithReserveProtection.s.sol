@@ -163,7 +163,15 @@ contract UpgradeVAMMWithReserveProtection is Script {
         if (chAddr == address(0)) return (0, 0);
         (uint256 imrBps,, uint256 liqPenaltyBps,,,) = ClearingHouse(payable(chAddr)).marketRiskParams(marketId);
         if (!(imrBps > liqPenaltyBps && imrBps <= 10_000)) return (0, 0);
-        oldDefaultNet = SafeOiCaps.safeMaxNetOI(IVAMM(address(proxy)), imrBps, liqPenaltyBps);
+        (uint256 reserveBase,) = proxy.getReserves();
+        uint256 lOI = proxy.totalLongOI();
+        uint256 sOI = proxy.totalShortOI();
+        if (reserveBase > type(uint256).max - lOI || reserveBase + lOI <= sOI) return (0, 0);
+        uint256 x0 = reserveBase + lOI - sOI;
+        uint128 m = SafeOiCaps.computeSafeMaxOneSideOI(x0, imrBps, liqPenaltyBps);
+        uint256 net = (2 * uint256(m)) / 3;
+        if (net == 0 || net > type(uint128).max / 2) return (0, 0);
+        oldDefaultNet = uint128(net);
         oldDefaultGross = oldDefaultNet * 2;
     }
 

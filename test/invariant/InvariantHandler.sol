@@ -418,15 +418,30 @@ contract InvariantHandler is Test {
                     uint256 mark = vamms[m].getMarkPrice();
                     uint256 idx = adapters[m].getPrice();
                     bool toward = isLong ? mark < idx : mark > idx;
-                    uint256 maxSide = toward
-                        ? (uint256(maxGross) + uint256(maxNet)) / 2
-                        : (uint256(maxGross) / 2 > uint256(maxNet) ? uint256(maxGross) / 2 : uint256(maxNet));
+                    uint256 normalSide = uint256(maxGross) / 2 > uint256(maxNet) ? uint256(maxGross) / 2 : uint256(maxNet);
+                    uint256 maxSide = toward ? (uint256(maxGross) + uint256(maxNet)) / 2 : normalSide;
                     uint256 sideRoom = opp
                         + (isLong ? (maxSide > lOI ? maxSide - lOI : 0) : (maxSide > sOI ? maxSide - sOI : 0));
+                    if (toward) {
+                        // Also prevent crossing index when trading into the above-normal reserve
+                        (uint256 rx, uint256 ry) = vamms[m].getReserves();
+                        uint256 xT = isLong
+                            ? Calculations.sqrtRatio(rx, ry * 1e18, idx, true) + Calculations.mulDivRoundingUp(1e18, 1, idx) + 2
+                            : _sqrt(rx * ry / idx * 1e18);
+                        uint256 toIdx = isLong ? (rx > xT ? rx - xT : 0) : (xT > rx ? xT - rx : 0);
+                        uint256 normalRoom = opp
+                            + (isLong ? (normalSide > lOI ? normalSide - lOI : 0) : (normalSide > sOI ? normalSide - sOI : 0));
+                        uint256 capWithIdx = toIdx > normalRoom ? toIdx : normalRoom;
+                        if (capWithIdx < sideRoom) sideRoom = capWithIdx;
+                    }
                     if (sideRoom < room) room = sideRoom;
                 }
                 if (room < opp) room = opp;
-                if (room > 0 && size > room) size = room;
+                if (room == 0) {
+                    _afterAction();
+                    return;
+                }
+                if (size > room) size = room;
             }
         }
         if (_trade(a, m, isLong, size)) _ok(2);

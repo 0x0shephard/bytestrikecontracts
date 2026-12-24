@@ -10,6 +10,7 @@ import {IMarketRegistry} from "../../src/Interfaces/IMarketRegistry.sol";
 import {IVAMM} from "../../src/Interfaces/IVAMM.sol";
 import {Calculations} from "../../src/Libraries/Calculations.sol";
 import {ClearingHouse} from "../../src/ClearingHouse.sol";
+import {CollateralVault} from "../../src/CollateralVault.sol";
 import {MarketRegistry} from "../../src/MarketRegistry.sol";
 import {FeeRouter} from "../../src/FeeRouter.sol";
 import {InsuranceFund} from "../../src/InsuranceFund.sol";
@@ -29,6 +30,9 @@ import {SeedB200ProviderMarkets} from "../../script/DeployB200ProviderMarkets.s.
 import {SeedSepoliaMarketFreshByIndex} from "../../script/CompleteSepoliaMarkets.s.sol";
 import {PostDeploymentSetup} from "../../script/PostDeploymentSetup.s.sol";
 import {DeployWithMocks} from "../../script/DeployWithMocks.s.sol";
+import {SeedAndUnpauseH100} from "../../script/SeedAndUnpauseH100.s.sol";
+import {MockERC20} from "../../script/MockERC20.sol";
+import {ICollateralVault} from "../../src/Interfaces/ICollateralVault.sol";
 import {ERC1967Proxy} from "@openzeppelin/contracts/proxy/ERC1967/ERC1967Proxy.sol";
 import {R8MinMaxAgeRegistryStub} from "./R8_Fixes.t.sol";
 import {R4BoundedStepOracle} from "./R4_Fixes.t.sol";
@@ -57,6 +61,44 @@ contract R10MutableRegistryStub {
     }
 
     function onIndexPublish(bytes32) external {}
+}
+
+contract R10UpgradeChHarness is UpgradeClearingHouse {
+    function reconcileAndCheckPublic(ClearingHouse proxy, bytes32[] memory mids, address[] memory vamms, bool exec)
+        external
+    {
+        _reconcileAndCheckCaps(proxy, mids, vamms, exec);
+    }
+}
+
+contract R10MalformedCapsCH {
+    function marketRiskParams(bytes32) external pure returns (uint256, uint256, uint256, uint256, uint256, uint256) {
+        return (1_000, 500, 200, 1_000e18, 0, 1e15);
+    }
+
+    function openInterestCaps(bytes32) external pure returns (uint256, uint256) {
+        return (type(uint256).max, type(uint256).max); // malformed > uint128.max words!
+    }
+}
+
+contract R10CutoverMaxAgeHarness is MultisigKeyCutover {
+    function requireCuOracleMaxAgePublic(address cuOracle, address registry) external view {
+        _requireCuOracleMaxAge(cuOracle, registry);
+    }
+}
+
+contract R10RevertingOracle {
+    function getPrice() external pure returns (uint256) {
+        revert("oracle down");
+    }
+
+    function priceUpdateCount() external pure returns (uint256) {
+        revert("oracle down");
+    }
+
+    function indexSource() external view returns (address, bytes32) {
+        return (address(this), bytes32(0));
+    }
 }
 
 contract R10SafeOiCapsHarness {
@@ -431,7 +473,8 @@ contract R10_L2_CuOracleRow6AndCadenceTest is Test {
     }
 
     function test_R10_L2_Row6_SuspendedMaker_SupersededAnchor_PostLockout_Unbounded_RemoveAsset() public {
-        // 1. Generation reset via removeAsset clears _latestRevealer
+        // 1. Generation reset via removeAsset clears _latestRevealer:
+        //    even on a bounded adapter, p1's first commit in gen 2 is SHIELDED against p2!
         vm.warp(vm.getBlockTimestamp() + 10);
         _commit(p1, 2_005e18, keccak256("gen1"));
         vm.warp(vm.getBlockTimestamp() + 2);
@@ -444,6 +487,17 @@ contract R10_L2_CuOracleRow6AndCadenceTest is Test {
         _commit(owner, P0, keccak256("gen2-init"));
         vm.warp(vm.getBlockTimestamp() + 2);
         _reveal(owner, P0, keccak256("gen2-init"));
+        regStub.setMinAge(3_600);
+        vm.warp(vm.getBlockTimestamp() + 2);
+        _commit(p1, 2_004e18, keccak256("gen2-p1-first"));
+        vm.prank(p2);
+        vm.expectRevert(CuOracle.CommitPendingFromAnotherPublisher.selector);
+        cu.commitPrice(
+            ASSET, keccak256(abi.encodePacked(uint256(2_005e18), keccak256("gen2-p2-blocked"))), vm.getBlockTimestamp()
+        );
+        vm.warp(vm.getBlockTimestamp() + 2);
+        _reveal(p1, 2_004e18, keccak256("gen2-p1-first"));
+        regStub.setMinAge(0);
 
         // 2. Unbounded adapter (cachedMinAge == 0): p1 reveals then immediately re-commits -> STILL shielded!
         vm.warp(vm.getBlockTimestamp() + 10);
@@ -537,7 +591,17 @@ contract R10_L2_CuOracleRow6AndCadenceTest is Test {
         vm.expectRevert(bytes("SafeOiCaps: CuOracle cadence lacks hold margin"));
         h.requireSafeOracleCadence(address(cu), 3_600);
 
-        // Pre-addMarket adapter maxAge() check via requireSafeIndexOracleStep ALSO catches 1500/300!
+        // 3000/300 at 3600s also rejected (update interval while minAge is 0 so _checkCadence allows setting 3000/300)
+        regStub.setMinAge(0);
+        vm.prank(owner);
+        cu.updateMinTimeInterval(3_000);
+        vm.expectRevert(bytes("SafeOiCaps: CuOracle cadence lacks hold margin"));
+        h.requireSafeOracleCadence(address(cu), 3_600);
+
+        // Restore 1500/300 for pre-addMarket adapter maxAge() check via requireSafeIndexOracleStep
+        vm.prank(owner);
+        cu.updateMinTimeInterval(1_500);
+        regStub.setMinAge(3_600);
         CuOracleAdapter freshAdapter = new CuOracleAdapter(address(cu), ASSET, 3_600);
         vm.expectRevert(bytes("SafeOiCaps: CuOracle cadence lacks hold margin"));
         h.requireSafeIndexOracleStep(address(freshAdapter), 500, 200);
@@ -545,6 +609,28 @@ contract R10_L2_CuOracleRow6AndCadenceTest is Test {
         // Mock R4BoundedStepOracle (lacks minTimeInterval/minCommitRevealDelay) skips cadence cleanly!
         R4BoundedStepOracle mockBounded = new R4BoundedStepOracle(2_000e18, 18, 190);
         h.requireSafeIndexOracleStep(address(mockBounded), 500, 200);
+
+        // MultisigKeyCutover._requireCuOracleMaxAge: preserves R4 900s error, rejects tight late-reveal & Row 4 hold!
+        R10CutoverMaxAgeHarness cutH = new R10CutoverMaxAgeHarness();
+        vm.startPrank(owner);
+        cu.updateCommitRevealDelay(1);
+        cu.updateMinTimeInterval(1);
+        vm.stopPrank();
+        regStub.setMinAge(900);
+        vm.expectRevert(bytes("CuOracle adapter maxAge too short for handover lockout"));
+        cutH.requireCuOracleMaxAgePublic(address(cu), address(regStub));
+
+        // 2*(step+1) = 1202, 2*(step+hold) = 1324 -> 1250 passes R4 check, rejects late-reveal handover margin!
+        regStub.setMinAge(1_250);
+        vm.expectRevert(bytes("CuOracle adapter maxAge lacks late-reveal handover margin"));
+        cutH.requireCuOracleMaxAgePublic(address(cu), address(regStub));
+
+        // 3600 with interval=2400, delay=1 passes handover margins, fails Row 4 eviction-hold margin!
+        regStub.setMinAge(3_600);
+        vm.prank(owner);
+        cu.updateMinTimeInterval(2_400);
+        vm.expectRevert(bytes("CuOracle cadence lacks eviction-hold margin"));
+        cutH.requireCuOracleMaxAgePublic(address(cu), address(regStub));
     }
 }
 
@@ -583,10 +669,15 @@ contract R10_L1_I3_CapsAndUpgradeTest is Issue1LedgerBase {
         vm.prank(alice);
         clearingHouse.closePosition(ETH_PERP, 5e18, 0, block.timestamp);
         h.requireSafeOiCaps(clearingHouse, ETH_PERP, IVAMM(address(vamm)), 1_000, 200);
+
+        // CH / vAMM OI mismatch MUST be rejected by requireSafeOiCaps!
+        R10MockLegacyVamm mismatchedVamm = new R10MockLegacyVamm(1_000e18, 2_000_000e18, 1e18, 0, false);
+        vm.expectRevert(bytes("SafeOiCaps: CH/vAMM OI mismatch"));
+        h.requireSafeOiCaps(clearingHouse, ETH_PERP, IVAMM(address(mismatchedVamm)), 1_000, 200);
     }
 
-    function test_R10_L1_UpgradeClearingHouseTryComputeSafeCapsGuards() public {
-        UpgradeClearingHouse upg = new UpgradeClearingHouse();
+    function test_R10_L1_UpgradeClearingHouseTryComputeSafeCapsGuardsAndReconcileModes() public {
+        R10UpgradeChHarness upg = new R10UpgradeChHarness();
 
         // 1. Unreadable legacy vAMM getters return ok=false without reverting
         R10MockLegacyVamm revertingVamm = new R10MockLegacyVamm(0, 0, 0, 0, true);
@@ -598,6 +689,28 @@ contract R10_L1_I3_CapsAndUpgradeTest is Issue1LedgerBase {
         (bool ok2,,,,,,,) = upg.tryComputeSafeCaps(address(clearingHouse), ETH_PERP, address(hugeVamm));
         assertFalse(ok2, "x0 == type(uint128).max/2 + 1 returns ok=false");
 
+        // 2b. Largest ACCEPTED x0 = type(uint128).max / 2 MUST NOT overflow and MUST match SafeOiCaps!
+        R10MockLegacyVamm maxOkVamm = new R10MockLegacyVamm(uint256(type(uint128).max) / 2, 1e18, 0, 0, false);
+        (bool okMax, uint128 mMax,,,,,,) = upg.tryComputeSafeCaps(address(clearingHouse), ETH_PERP, address(maxOkVamm));
+        assertTrue(okMax, "x0 == type(uint128).max/2 MUST succeed without overflow");
+        assertEq(mMax, SafeOiCaps.safeMaxOneSideOI(IVAMM(address(maxOkVamm)), 500, 150), "exact parity at max x0");
+
+        // 2c. Exact parity at x0 = 2000e18 (IMR 1000, PEN 200) — verifies upward correction matches SafeOiCaps!
+        vm.prank(admin);
+        clearingHouse.setRiskParams(ETH_PERP, 1_000, 500, 200, 1_000e18, 0, 1e15);
+        R10MockLegacyVamm v2000 = new R10MockLegacyVamm(2_000e18, 4_000_000e18, 0, 0, false);
+        (bool ok2k, uint128 m2k, uint128 g2k, uint128 n2k,,,,) =
+            upg.tryComputeSafeCaps(address(clearingHouse), ETH_PERP, address(v2000));
+        assertTrue(ok2k);
+        assertEq(m2k, SafeOiCaps.safeMaxOneSideOI(IVAMM(address(v2000)), 1_000, 200));
+        assertEq(n2k, SafeOiCaps.safeMaxNetOI(IVAMM(address(v2000)), 1_000, 200));
+        assertEq(g2k, n2k * 2);
+
+        // 2d. Malformed 64-byte openInterestCaps (> uint128.max) handled non-revertingly!
+        R10MalformedCapsCH badCh = new R10MalformedCapsCH();
+        (bool okBadCaps,,,,,,,) = upg.tryComputeSafeCaps(address(badCh), ETH_PERP, address(v2000));
+        assertTrue(okBadCaps, "malformed openInterestCaps does not revert tryComputeSafeCaps");
+
         // 3. Addition overflow (baseReserve + longOI > uint256.max) returns ok=false without reverting
         R10MockLegacyVamm ovfVamm = new R10MockLegacyVamm(type(uint256).max, 1e18, 1, 0, false);
         (bool ok3,,,,,,,) = upg.tryComputeSafeCaps(address(clearingHouse), ETH_PERP, address(ovfVamm));
@@ -608,13 +721,40 @@ contract R10_L1_I3_CapsAndUpgradeTest is Issue1LedgerBase {
         (bool ok4,,,,,,,) = upg.tryComputeSafeCaps(address(clearingHouse), ETH_PERP, address(tinyVamm));
         assertFalse(ok4, "safeNet == 0 returns ok=false");
 
-        // 5. Valid live vAMM returns ok=true with exact SafeOiCaps targets
-        (bool ok5, uint128 m5, uint128 g5, uint128 n5,,,,) =
-            upg.tryComputeSafeCaps(address(clearingHouse), ETH_PERP, address(vamm));
-        assertTrue(ok5);
-        assertEq(m5, SafeOiCaps.safeMaxOneSideOI(IVAMM(address(vamm)), 500, 150));
-        assertEq(n5, SafeOiCaps.safeMaxNetOI(IVAMM(address(vamm)), 500, 150));
-        assertEq(g5, n5 * 2);
+        // 5. Execute _reconcileAndCheckCaps in BOTH print-only (exec=false) and active (exec=true) modes!
+        bytes32[] memory mids = new bytes32[](1);
+        address[] memory vs = new address[](1);
+        mids[0] = ETH_PERP;
+        vs[0] = address(vamm);
+        vm.startPrank(admin);
+        clearingHouse.setOpenInterestCaps(ETH_PERP, 500e18, 250e18);
+        // Print-only mode leaves caps untouched without reverting
+        upg.reconcileAndCheckPublic(clearingHouse, mids, vs, false);
+        (uint128 gPrint,) = clearingHouse.openInterestCaps(ETH_PERP);
+        assertEq(gPrint, 500e18, "exec=false print-only does not mutate caps");
+        // Transfer CH ownership to harness and execute active reconciliation
+        clearingHouse.transferOwnership(address(upg));
+        vm.stopPrank();
+        vm.prank(address(upg));
+        clearingHouse.acceptOwnership();
+        upg.reconcileAndCheckPublic(clearingHouse, mids, vs, true);
+        (uint128 gExec, uint128 nExec) = clearingHouse.openInterestCaps(ETH_PERP);
+        uint128 mLive = SafeOiCaps.safeMaxOneSideOI(IVAMM(address(vamm)), 1_000, 200);
+        assertLe(uint256(gExec) + uint256(nExec), 2 * uint256(mLive), "exec=true tightened oversized caps");
+    }
+
+    function testFuzz_R10_L1_TryComputeSafeCapsMatchesSafeOiCaps(uint128 rawX0, uint16 rawImr, uint16 rawPen) public {
+        uint256 x0 = bound(uint256(rawX0), 1_000e18, uint256(type(uint128).max) / 2);
+        uint256 imr = bound(uint256(rawImr), 400, 5_000);
+        uint256 pen = bound(uint256(rawPen), 50, imr - 200);
+        vm.prank(admin);
+        clearingHouse.setRiskParams(ETH_PERP, imr, pen + 150, pen, 1_000e18, 0, 1e15);
+        R10MockLegacyVamm mv = new R10MockLegacyVamm(x0, 1e18, 0, 0, false);
+        UpgradeClearingHouse upg = new UpgradeClearingHouse();
+        (bool ok, uint128 m1,, uint128 n1,,,,) = upg.tryComputeSafeCaps(address(clearingHouse), ETH_PERP, address(mv));
+        assertTrue(ok);
+        assertEq(m1, SafeOiCaps.safeMaxOneSideOI(IVAMM(address(mv)), imr, pen));
+        assertEq(n1, SafeOiCaps.safeMaxNetOI(IVAMM(address(mv)), imr, pen));
     }
 
     function test_R10_I3_UpgradeVammPauseCheckAndDefaultVsCustomCaps() public {
@@ -659,6 +799,15 @@ contract R10_L1_I3_CapsAndUpgradeTest is Issue1LedgerBase {
         (uint128 gCust, uint128 nCust) = clearingHouse.openInterestCaps(ETH_PERP);
         assertEq(gCust, 5e18, "stricter custom gross cap preserved");
         assertEq(nCust, 2e18, "stricter custom net cap preserved");
+
+        // Clamped 10% step reset: when index moves +30%, single resetReserves clamps at +10% (> 1 bps off index)
+        vm.warp(vm.getBlockTimestamp() + 1 hours + 1);
+        oracle.setPrice(2_600e18);
+        vm.prank(address(upg));
+        vamm.resetReserves(2_600e18, 2_000e18);
+        uint256 postMark = vamm.getMarkPrice();
+        uint256 diff = 2_600e18 > postMark ? 2_600e18 - postMark : postMark - 2_600e18;
+        assertGt(diff * 10_000, 2_600e18, "clamped reset leaves > 1 bps gap requiring follow-up step");
     }
 }
 
@@ -731,19 +880,43 @@ contract R10_L3_FundingKeeperTest is Issue1LedgerBase {
         assertEq(clearingHouse.pendingTradeFees(address(feeRouter), address(usdc)), 0, "healthy router cleared");
         assertGt(clearingHouse.pendingTradeFees(address(badRouter), address(usdc)), 0, "bad router stayed booked");
 
-        // 2. Partial sweep: allow trade fee push on badRouter while keeping liq penalty blocked;
-        //    also verify settleAll / planSettle isolate unknown market beside healthy market!
-        bytes32[] memory settleIds = new bytes32[](2);
+        // 2. REAL partial sweep: trigger a liquidation on mkt2 so badRouter has BOTH pendingTradeFees > 0
+        //    AND pendingLiqPenalties > 0, then unblock trade fees while keeping liq penalties blocked!
+        fundAndDeposit(bob, 750e18);
+        vm.prank(bob);
+        clearingHouse.openPosition(mkt2, true, 5e18, type(uint256).max, block.timestamp);
+        // Drop index by 6% -> bob becomes liquidatable on mkt2 (MMR 2.5%), booking pendingLiqPenalties on badRouter!
+        oracle.setPrice(1_880e18);
+        vm.prank(liquidator);
+        clearingHouse.liquidate(bob, mkt2, 5e18, 0);
+        assertGt(clearingHouse.pendingTradeFees(address(badRouter), address(usdc)), 0, "badRouter has trade fees");
+        assertGt(clearingHouse.pendingLiqPenalties(address(badRouter), address(usdc)), 0, "badRouter has liq penalties");
+        badRouter.setFail(false, true);
+        (uint256 sweptP, uint256 skippedP, uint256 partialP) = keeper.sweepFeesAll(address(clearingHouse), mids);
+        assertEq(sweptP, 1, "partial-sweep router executed");
+        assertEq(skippedP, 0);
+        assertEq(partialP, 1, "partial sweep detected and counted");
+        assertEq(clearingHouse.pendingTradeFees(address(badRouter), address(usdc)), 0, "trade fee ledger cleared");
+        assertGt(clearingHouse.pendingLiqPenalties(address(badRouter), address(usdc)), 0, "blocked liq ledger kept booked");
+
+        // 3. REAL reverting registered market beside healthy ETH_PERP in BOTH planSettle & settleAll:
+        //    force mkt2's vAMM pokeFunding to revert so settleFunding(mkt2) reverts, while ETH_PERP settles!
+        vm.mockCallRevert(address(vamm2), abi.encodeWithSelector(IVAMM.pokeFunding.selector), bytes("vamm settle revert"));
+        bytes32[] memory settleIds = new bytes32[](3);
         settleIds[0] = keccak256("UNKNOWN-MARKET");
-        settleIds[1] = ETH_PERP;
-        vm.warp(block.timestamp + 60);
+        settleIds[1] = mkt2; // registered market whose settleFunding reverts!
+        settleIds[2] = ETH_PERP;
+        uint256 tsBefore = vamm.lastFundingTimestamp();
+        vm.warp(vm.getBlockTimestamp() + 120);
         oracle.setPrice(2_000e18);
         FundingKeeper.SettlePlan memory sp = keeper.planSettle(address(clearingHouse), settleIds, address(this));
         assertEq(sp.marketsToSettle.length, 1, "healthy market planned");
-        assertEq(sp.skippedMarkets, 1, "unknown market isolated");
+        assertEq(sp.marketsToSettle[0], ETH_PERP);
+        assertEq(sp.skippedMarkets, 2, "unknown AND reverting registered market isolated");
         keeper.settleAll(address(clearingHouse), settleIds);
+        assertGt(vamm.lastFundingTimestamp(), tsBefore, "healthy ETH_PERP advanced funding timestamp despite bad mkt2");
 
-        // 3. Empty-code clearingHouse fails closed on both settle and sweep paths
+        // 4. Empty-code clearingHouse fails closed on both settle and sweep paths
         vm.expectRevert(bytes("FundingKeeper: clearingHouse has no code"));
         keeper.planSettle(address(0x1234), settleIds, address(this));
         vm.expectRevert(bytes("FundingKeeper: clearingHouse has no code"));
@@ -915,10 +1088,133 @@ contract R10_I5_I7_SeedAndSetupFixesTest is Issue1LedgerBase {
                 broadcast: false
             })
         );
-        assertEq(sz3, 2e18, "size lifted to live minPositionSize");
-        assertGt(extra3, 0);
-        assertGe(clearingHouse.getPosition(vm.addr(LONG_PK), ETH_PERP).margin, extra3);
-        assertGe(clearingHouse.getPosition(vm.addr(SHORT_PK), ETH_PERP).margin, extra3);
+        // 4. Deployment-like 6-decimal USDC + 1% haircut (haircutBps = 100) at par ($1.00), above par ($1.0005),
+        //    and below par ($0.99), plus interrupted rerun reconciliation (after deposit & after open)!
+        vm.revertToState(snap);
+        MockERC20 usdc6 = new MockERC20("USD Coin", "USDC6", 6);
+        bytes32 mkt6 = keccak256("ETH6-PERP");
+        vAMM vammImpl = new vAMM();
+        vAMM vamm6 = vAMM(
+            address(
+                new ERC1967Proxy(
+                    address(vammImpl),
+                    abi.encodeCall(vAMM.initialize, (address(clearingHouse), address(oracle), 2_000e18, 1_000e18, 1e24, 0, 100, 1e18))
+                )
+            )
+        );
+        vamm6.setRegistry(address(marketRegistry));
+        InsuranceFund fund6 = new InsuranceFund(address(usdc6), address(clearingHouse));
+        FeeRouter router6 = new FeeRouter(address(usdc6), address(fund6), admin, address(clearingHouse), 5_000, 5_000);
+        fund6.setFeeRouter(address(router6), true);
+        vm.startPrank(admin);
+        vault.registerCollateral(
+            ICollateralVault.CollateralConfig({
+                token: address(usdc6),
+                baseUnit: 1e6,
+                haircutBps: 100, // 1% default USDC haircut (DeployConfig.sol:180)
+                liqIncentiveBps: 200,
+                cap: type(uint256).max,
+                accountCap: type(uint256).max,
+                enabled: true,
+                depositPaused: false,
+                withdrawPaused: false,
+                oracleSymbol: "USDC"
+            })
+        );
+        marketRegistry.addMarket(
+            IMarketRegistry.AddMarketConfig({
+                marketId: mkt6,
+                vamm: address(vamm6),
+                feeBps: 20,
+                oracle: address(oracle),
+                feeRouter: address(router6),
+                insuranceFund: address(fund6),
+                baseAsset: address(0xBEEF),
+                quoteToken: address(usdc6),
+                baseUnit: 1e18
+            })
+        );
+        clearingHouse.setRiskParams(mkt6, 1_000, 500, 200, 1_000e18, 0, 1e15);
+        SafeOiCaps.configureSafeOiCaps(clearingHouse, mkt6, IVAMM(address(vamm6)), 1_000, 200);
+        vm.stopPrank();
+
+        uint256 snap6 = vm.snapshotState();
+        // 4a. 6-dec 1% haircut at $1.0005 (above par — par ceiling applies!)
+        oracle.setSymbolPrice("USDC", 1_000_500_000_000_000_000);
+        usdc6.mint(address(sm), 100_000e6);
+        (, uint256 depAbove, uint256 extraAbove) = sm.execute(
+            SeedMarket.SeedParams({
+                chAddr: address(clearingHouse),
+                vaultAddr: address(vault),
+                quoteToken: address(usdc6),
+                marketId: mkt6,
+                requestedSize: 0.001 ether,
+                seedLongPk: LONG_PK,
+                seedShortPk: SHORT_PK,
+                broadcast: false
+            })
+        );
+        assertGt(depAbove, 0);
+        assertGt(clearingHouse.getPosition(vm.addr(LONG_PK), mkt6).margin, extraAbove, "long margin includes IMR + extra");
+        assertGt(clearingHouse.getPosition(vm.addr(SHORT_PK), mkt6).margin, extraAbove, "short margin includes IMR + extra");
+
+        // 4b. 6-dec 1% haircut at $0.99 (below par!)
+        vm.revertToState(snap6);
+        oracle.setSymbolPrice("USDC", 990_000_000_000_000_000);
+        usdc6.mint(address(sm), 100_000e6);
+        (,, uint256 extraBelow) = sm.execute(
+            SeedMarket.SeedParams({
+                chAddr: address(clearingHouse),
+                vaultAddr: address(vault),
+                quoteToken: address(usdc6),
+                marketId: mkt6,
+                requestedSize: 0.001 ether,
+                seedLongPk: LONG_PK,
+                seedShortPk: SHORT_PK,
+                broadcast: false
+            })
+        );
+        assertGt(clearingHouse.getPosition(vm.addr(LONG_PK), mkt6).margin, extraBelow);
+        assertGt(clearingHouse.getPosition(vm.addr(SHORT_PK), mkt6).margin, extraBelow);
+
+        // 4c. Interrupted rerun: (i) after deposit before open -> zero duplicate transfer;
+        //     (ii) after open before addMargin -> tops up missing margin on existing open legs!
+        vm.revertToState(snap6);
+        (uint256 needDep, uint256 needExtra) = sm.computeSeedCollateral(clearingHouse, address(vault), address(usdc6), mkt6, 0.001 ether);
+        usdc6.mint(vm.addr(LONG_PK), needDep);
+        vm.startPrank(vm.addr(LONG_PK));
+        usdc6.approve(address(vault), needDep);
+        clearingHouse.deposit(address(usdc6), needDep);
+        // Also open long WITHOUT addMargin (simulating interruption between open and addMargin)
+        clearingHouse.openPosition(mkt6, true, 0.001 ether, type(uint256).max, block.timestamp);
+        vm.stopPrank();
+        uint256 longMarginPreRerun = clearingHouse.getPosition(vm.addr(LONG_PK), mkt6).margin;
+        // Pre-deposit short wallet BEFORE open (simulating interruption between deposit and open)
+        usdc6.mint(vm.addr(SHORT_PK), needDep);
+        vm.startPrank(vm.addr(SHORT_PK));
+        usdc6.approve(address(vault), needDep);
+        clearingHouse.deposit(address(usdc6), needDep);
+        vm.stopPrank();
+        uint256 shortVaultPre = vault.balanceOf(vm.addr(SHORT_PK), address(usdc6));
+        // Mint only tiny dust (20 units = $0.00002) to sm so ANY duplicate deposit (~600k units) would revert!
+        usdc6.mint(address(sm), 20);
+        sm.execute(
+            SeedMarket.SeedParams({
+                chAddr: address(clearingHouse),
+                vaultAddr: address(vault),
+                quoteToken: address(usdc6),
+                marketId: mkt6,
+                requestedSize: 0.001 ether,
+                seedLongPk: LONG_PK,
+                seedShortPk: SHORT_PK,
+                broadcast: false
+            })
+        );
+        assertEq(usdc6.balanceOf(vm.addr(SHORT_PK)), 0, "no duplicate transfer to pre-deposited short");
+        assertLe(vault.balanceOf(vm.addr(SHORT_PK), address(usdc6)), shortVaultPre, "short vault deposit NOT duplicated");
+        assertGt(clearingHouse.getPosition(vm.addr(LONG_PK), mkt6).margin, longMarginPreRerun, "interrupted long margin restored");
+        assertEq(clearingHouse.getPosition(vm.addr(SHORT_PK), mkt6).size, -int256(uint256(0.001 ether)), "interrupted short opened");
+        assertGt(clearingHouse.getPosition(vm.addr(SHORT_PK), mkt6).margin, needExtra, "interrupted short margin topped up");
     }
 
     function test_R10_I5_SeedWalletSaltStableAcrossNonceChanges() public {
@@ -957,6 +1253,78 @@ contract R10_I5_I7_SeedAndSetupFixesTest is Issue1LedgerBase {
         assertFalse(marketRegistry.isPaused(ETH_PERP), "rerun MUST NOT re-pause live configured market");
         (uint256 imrAfter,,,,,) = clearingHouse.marketRiskParams(ETH_PERP);
         assertEq(imrAfter, 500, "rerun MUST NOT overwrite tuned risk params");
+
+        // 1b. PostDeploymentSetup interrupted-listing recovery: fresh CH + vault + registry where ETH-PERP is ALREADY
+        //     listed (vamm != 0) with imrBps == 0 -> setupMarketPublic skips addMarket, pauses, and sets caps/risk!
+        MarketRegistry reg2 = new MarketRegistry();
+        MockOracle oracle2 = new MockOracle(2_000e18, 18);
+        oracle2.setMarketRegistry(address(reg2));
+        CollateralVault vault2 = new CollateralVault();
+        vault2.setOracle(address(oracle2));
+        vault2.registerCollateral(
+            ICollateralVault.CollateralConfig({
+                token: address(usdc),
+                baseUnit: 1e18,
+                haircutBps: 0,
+                liqIncentiveBps: 150,
+                cap: type(uint256).max,
+                accountCap: type(uint256).max,
+                enabled: true,
+                depositPaused: false,
+                withdrawPaused: false,
+                oracleSymbol: "USDC"
+            })
+        );
+        address chImplAddr = address(
+            uint160(uint256(vm.load(address(clearingHouse), bytes32(uint256(keccak256("eip1967.proxy.implementation")) - 1))))
+        );
+        ClearingHouse ch2 = ClearingHouse(
+            address(
+                new ERC1967Proxy(
+                    chImplAddr,
+                    abi.encodeCall(ClearingHouse.initialize, (address(vault2), address(reg2), address(setup)))
+                )
+            )
+        );
+        vault2.setClearinghouse(address(ch2));
+        reg2.grantRole(reg2.MARKET_ADMIN_ROLE(), address(setup));
+        reg2.grantRole(reg2.PARAM_ADMIN_ROLE(), address(setup));
+        reg2.grantRole(reg2.PAUSE_GUARDIAN_ROLE(), address(setup));
+        reg2.setClearingHouse(address(ch2));
+        vAMM vammImpl2 = new vAMM();
+        vAMM vammFresh = vAMM(
+            address(
+                new ERC1967Proxy(
+                    address(vammImpl2),
+                    abi.encodeCall(vAMM.initialize, (address(ch2), address(oracle2), 2_000e18, 1_000e18, 1e24, 0, 100, 1e18))
+                )
+            )
+        );
+        vammFresh.setRegistry(address(reg2));
+        InsuranceFund fundFresh = new InsuranceFund(address(usdc), address(ch2));
+        FeeRouter routerFresh = new FeeRouter(address(usdc), address(fundFresh), admin, address(ch2), 5_000, 5_000);
+        fundFresh.setFeeRouter(address(routerFresh), true);
+        reg2.addMarket(
+            IMarketRegistry.AddMarketConfig({
+                marketId: ETH_PERP,
+                vamm: address(vammFresh),
+                feeBps: 20,
+                oracle: address(oracle2),
+                feeRouter: address(routerFresh),
+                insuranceFund: address(fundFresh),
+                baseAsset: address(0x1),
+                quoteToken: address(usdc),
+                baseUnit: 1e18
+            })
+        );
+        (uint256 imrFreshBefore,,,,,) = ch2.marketRiskParams(ETH_PERP);
+        assertEq(imrFreshBefore, 0, "interrupted listing starts with imrBps == 0");
+        setup.setupMarketPublic(
+            reg2, ch2, address(vammFresh), address(oracle2), address(routerFresh), address(fundFresh), address(0x1), address(usdc), true
+        );
+        (uint256 imrFreshAfter,,,,,) = ch2.marketRiskParams(ETH_PERP);
+        assertEq(imrFreshAfter, 1_000, "interrupted listing recovered risk params cleanly");
+        assertTrue(reg2.isPaused(ETH_PERP), "interrupted listing paused until liquidator & floors configured");
 
         // 2. DeployWithMocks fails fast when ADMIN_ADDRESS != msg.sender
         vm.chainId(11155111); // Sepolia (testnet)

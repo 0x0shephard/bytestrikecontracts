@@ -100,11 +100,10 @@ contract SeedMarket is Script {
         require(baseRes > seedSize, "SeedMarket: seedSize >= baseReserve");
         uint256 indexPriceX18 = IOracle(IVAMM(vammAddr).oracle()).getPrice();
 
-        // Exact constant-product directional fills (zero vAMM fee)
-        uint256 k = baseRes * quoteRes;
-        uint256 quoteAfterLong = Calculations.mulDivRoundingUp(k, 1, baseRes - seedSize);
+        // Exact 512-bit constant-product directional fills (zero vAMM fee; avoids baseRes * quoteRes overflow)
+        uint256 quoteAfterLong = Calculations.mulDivRoundingUp(baseRes, quoteRes, baseRes - seedSize);
         uint256 quotePaidLong = quoteAfterLong - quoteRes;
-        uint256 quoteAfterShort = Calculations.mulDivRoundingUp(k, 1, baseRes + seedSize);
+        uint256 quoteAfterShort = Calculations.mulDivRoundingUp(baseRes, quoteRes, baseRes + seedSize);
         uint256 quoteRecShort = quoteRes - quoteAfterShort;
 
         // Post-fill long mark strictly bounds `_imrPrice` (ClearingHouseLogic.sol:316,841-851) for both legs.
@@ -127,20 +126,24 @@ contract SeedMarket is Script {
         extraMarginWad = targetExtra > imrMargin ? targetExtra - imrMargin : 0;
         if (minExtra > extraMarginWad) extraMarginWad = minExtra;
 
-        // Convert WAD amounts to quote-token raw units using the vault's configured baseUnit and live
-        // collateral oracle price (upward rounding; fee rounded separately matching ClearingHouse).
+        // Mirror ClearingHouse collateral valuation:
+        // - Margin backing (`_unitsWorth`): oracle price capped at $1 par (`min(px, 1e18)`), less `haircutBps`.
+        // - Trade fees (`_pnlToQuoteUnits`): converted at $1 par (`1e18`) separately from margin.
         ICollateralVault.CollateralConfig memory cfg = ICollateralVault(vaultAddr).getConfig(quoteToken);
         uint256 quotePriceX18 = IOracle(ICollateralVault(vaultAddr).oracle()).getPrice(cfg.oracleSymbol);
-        require(quotePriceX18 > 0 && cfg.baseUnit > 0, "SeedMarket: invalid quote collateral config");
-        uint256 feeUnits = Calculations.mulDivRoundingUp(tradeFeeWad, cfg.baseUnit, quotePriceX18);
-        uint256 marginUnits = Calculations.mulDivRoundingUp(
-            imrMargin + sliceLoss + extraMarginWad, cfg.baseUnit, quotePriceX18
-        );
+        require(quotePriceX18 > 0 && cfg.baseUnit > 0 && cfg.haircutBps < 10_000, "SeedMarket: invalid quote collateral config");
+        uint256 effQuotePx = quotePriceX18 < 1e18 ? quotePriceX18 : 1e18;
+        uint256 marginWadGross =
+            Calculations.mulDivRoundingUp(imrMargin + sliceLoss + extraMarginWad, 10_000, 10_000 - cfg.haircutBps);
+        uint256 marginUnits = Calculations.mulDivRoundingUp(marginWadGross, cfg.baseUnit, effQuotePx);
+        uint256 feeUnits = Calculations.mulDivRoundingUp(tradeFeeWad, cfg.baseUnit, 1e18);
         // 2 quote-unit cushion per leg absorbs discrete rounding across open + addMargin.
         depositQuoteUnits = feeUnits + marginUnits + 2;
     }
 
-    /// @notice Executes the full seed flow (exposed for regression testing without hardcoded addresses).
+    /// @notice Executes the full seed flow (exposed for regression testing without hardcoded addresses),
+    ///         reconciling deposit, open, and margin top-up independently per leg so interrupted reruns
+    ///         never duplicate deposits/opens and always restore missing margin.
     function execute(SeedParams memory p)
         public
         returns (uint128 seedSize, uint256 depositQuoteUnits, uint256 extraMarginWad)
@@ -152,29 +155,77 @@ contract SeedMarket is Script {
 
         IClearingHouse.PositionView memory longBefore = ch.getPosition(seedLong, p.marketId);
         IClearingHouse.PositionView memory shortBefore = ch.getPosition(seedShort, p.marketId);
-        bool needLong = longBefore.size == 0;
-        bool needShort = shortBefore.size == 0;
-        if (!needLong && !needShort) return (0, 0, 0);
+        bool needLongOpen = longBefore.size == 0;
+        bool needShortOpen = shortBefore.size == 0;
 
-        seedSize = _resolveSeedSize(ch, p.marketId, p.requestedSize, longBefore.size, shortBefore.size);
+        seedSize = (needLongOpen || needShortOpen)
+            ? _resolveSeedSize(ch, p.marketId, p.requestedSize, longBefore.size, shortBefore.size)
+            : uint128(uint256(longBefore.size > 0 ? longBefore.size : -longBefore.size));
         (depositQuoteUnits, extraMarginWad) =
             computeSeedCollateral(ch, p.vaultAddr, p.quoteToken, p.marketId, seedSize);
 
-        if (p.broadcast) vm.startBroadcast();
-        if (needLong) IERC20(p.quoteToken).transfer(seedLong, depositQuoteUnits);
-        if (needShort) IERC20(p.quoteToken).transfer(seedShort, depositQuoteUnits);
-        if (p.broadcast) vm.stopBroadcast();
+        (uint256 longTopUpUnits, bool needLongMargin, uint256 longTarget) =
+            _legRequirements(ch, p.vaultAddr, p.quoteToken, p.marketId, seedLong, longBefore, true, depositQuoteUnits, extraMarginWad);
+        (uint256 shortTopUpUnits, bool needShortMargin, uint256 shortTarget) =
+            _legRequirements(ch, p.vaultAddr, p.quoteToken, p.marketId, seedShort, shortBefore, false, depositQuoteUnits, extraMarginWad);
 
-        if (needLong) {
-            _openSeedLeg(p, seedLong, p.seedLongPk, true, seedSize, depositQuoteUnits, extraMarginWad);
+        if (!needLongOpen && !needShortOpen && !needLongMargin && !needShortMargin) {
+            return (0, 0, extraMarginWad);
         }
-        if (needShort) {
-            _openSeedLeg(p, seedShort, p.seedShortPk, false, seedSize, depositQuoteUnits, extraMarginWad);
+
+        if (longTopUpUnits != 0 || shortTopUpUnits != 0) {
+            if (p.broadcast) vm.startBroadcast();
+            if (longTopUpUnits != 0) IERC20(p.quoteToken).transfer(seedLong, longTopUpUnits);
+            if (shortTopUpUnits != 0) IERC20(p.quoteToken).transfer(seedShort, shortTopUpUnits);
+            if (p.broadcast) vm.stopBroadcast();
+        }
+
+        if (needLongOpen || needLongMargin) {
+            _reconcileSeedLeg(
+                p, seedLong, p.seedLongPk, true, seedSize, needLongOpen, longTopUpUnits, extraMarginWad, longTarget
+            );
+        }
+        if (needShortOpen || needShortMargin) {
+            _reconcileSeedLeg(
+                p, seedShort, p.seedShortPk, false, seedSize, needShortOpen, shortTopUpUnits, extraMarginWad, shortTarget
+            );
         }
 
         console.log("SeedMarket complete; seedSize:", uint256(seedSize));
         console.log("  depositQuoteUnits per leg:", depositQuoteUnits);
         console.log("  extraMarginWad per leg:   ", extraMarginWad);
+    }
+
+    function _legRequirements(
+        ClearingHouse ch,
+        address vaultAddr,
+        address quoteToken,
+        bytes32 marketId,
+        address seedWallet,
+        IClearingHouse.PositionView memory pos,
+        bool isLong,
+        uint256 fullDepositUnits,
+        uint256 extraMarginWad
+    ) internal view returns (uint256 topUpUnits, bool needMargin, uint256 targetMargin) {
+        uint256 vaultBal = ICollateralVault(vaultAddr).balanceOf(seedWallet, quoteToken);
+        if (pos.size == 0) {
+            topUpUnits = vaultBal < fullDepositUnits ? fullDepositUnits - vaultBal : 0;
+            return (topUpUnits, true, extraMarginWad);
+        }
+        address vammAddr = SeedLimits.vammOf(ch.marketRegistry(), marketId);
+        uint256 refPx = IVAMM(vammAddr).getMarkPrice();
+        (uint256 imrBps,,,,,) = ch.marketRiskParams(marketId);
+        targetMargin = SafeOiCaps.seedMarginTarget(pos, isLong, refPx, imrBps, extraMarginWad);
+        needMargin = pos.margin < targetMargin;
+        if (!needMargin) return (0, false, targetMargin);
+        uint256 missingWad = targetMargin - pos.margin;
+        ICollateralVault.CollateralConfig memory cfg = ICollateralVault(vaultAddr).getConfig(quoteToken);
+        uint256 quotePriceX18 = IOracle(ICollateralVault(vaultAddr).oracle()).getPrice(cfg.oracleSymbol);
+        uint256 effQuotePx = quotePriceX18 < 1e18 ? quotePriceX18 : 1e18;
+        uint256 totalNeedWad = pos.margin + missingWad;
+        uint256 grossWad = Calculations.mulDivRoundingUp(totalNeedWad, 10_000, 10_000 - cfg.haircutBps);
+        uint256 totalNeedUnits = Calculations.mulDivRoundingUp(grossWad, cfg.baseUnit, effQuotePx) + 2;
+        topUpUnits = vaultBal < totalNeedUnits ? totalNeedUnits - vaultBal : 0;
     }
 
     function _resolveSeedSize(
@@ -198,22 +249,24 @@ contract SeedMarket is Script {
             seedSize = SafeOiCaps.pairedSeedSize(ch, marketId, desired);
         } else if (longSizeBefore == 0) {
             uint128 matchShort = uint128(uint256(shortSizeBefore > 0 ? shortSizeBefore : -shortSizeBefore));
-            seedSize = SafeOiCaps.singleLegSeedSize(ch, marketId, true, matchShort > desired ? matchShort : desired);
+            seedSize = SafeOiCaps.singleLegSeedSize(ch, marketId, true, matchShort);
         } else {
             uint128 matchLong = uint128(uint256(longSizeBefore > 0 ? longSizeBefore : -longSizeBefore));
-            seedSize = SafeOiCaps.singleLegSeedSize(ch, marketId, false, matchLong > desired ? matchLong : desired);
+            seedSize = SafeOiCaps.singleLegSeedSize(ch, marketId, false, matchLong);
         }
         SafeOiCaps.requireSeedSizeBounds(ch, marketId, seedSize);
     }
 
-    function _openSeedLeg(
+    function _reconcileSeedLeg(
         SeedParams memory p,
         address seedWallet,
         uint256 seedPk,
         bool isLong,
         uint128 seedSize,
-        uint256 depositQuoteUnits,
-        uint256 extraMarginWad
+        bool needOpen,
+        uint256 depositDelta,
+        uint256 extraMarginWad,
+        uint256 targetMargin
     ) internal {
         ClearingHouse ch = ClearingHouse(payable(p.chAddr));
         address registry = ch.marketRegistry();
@@ -222,13 +275,22 @@ contract SeedMarket is Script {
 
         if (p.broadcast) vm.startBroadcast(seedPk);
         else vm.startPrank(seedWallet);
-        IERC20(p.quoteToken).approve(p.vaultAddr, depositQuoteUnits);
-        ch.deposit(p.quoteToken, depositQuoteUnits);
-        uint256 limit = isLong
-            ? SeedLimits.longMaxQuoteIn(vamm, seedSize, feeBps)
-            : SeedLimits.shortMinQuoteOut(vamm, seedSize, feeBps);
-        ch.openPosition(p.marketId, isLong, seedSize, limit, SeedLimits.deadline());
-        if (extraMarginWad != 0) ch.addMargin(p.marketId, extraMarginWad);
+        if (depositDelta != 0) {
+            IERC20(p.quoteToken).approve(p.vaultAddr, depositDelta);
+            ch.deposit(p.quoteToken, depositDelta);
+        }
+        if (needOpen) {
+            uint256 limit = isLong
+                ? SeedLimits.longMaxQuoteIn(vamm, seedSize, feeBps)
+                : SeedLimits.shortMinQuoteOut(vamm, seedSize, feeBps);
+            ch.openPosition(p.marketId, isLong, seedSize, limit, SeedLimits.deadline());
+            if (extraMarginWad != 0) ch.addMargin(p.marketId, extraMarginWad);
+        } else {
+            IClearingHouse.PositionView memory cur = ch.getPosition(seedWallet, p.marketId);
+            if (cur.margin < targetMargin) {
+                ch.addMargin(p.marketId, targetMargin - cur.margin);
+            }
+        }
         if (p.broadcast) vm.stopBroadcast();
         else vm.stopPrank();
     }

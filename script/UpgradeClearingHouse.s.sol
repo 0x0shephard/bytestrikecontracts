@@ -258,24 +258,18 @@ contract UpgradeClearingHouse is Script {
         uint256 x0 = basePlusLong - vShort;
         if (x0 == 0 || x0 > type(uint128).max / 2) return (false, 0, 0, 0, vLong, vShort, imrBps, liqPenaltyBps);
 
-        uint256 a = 10_000 + imrBps;
-        uint256 b = 10_000 + liqPenaltyBps;
-        uint256 y = Calculations.sqrtRatio(x0, x0 * b, a, true);
-        if (x0 <= y) return (false, 0, 0, 0, vLong, vShort, imrBps, liqPenaltyBps);
-        uint256 m = (x0 * (x0 - y)) / (x0 + y);
-        while (m > 0 && (x0 + m) * (x0 + m) * b > (x0 - m) * (x0 - m) * a) m--;
-        if (m == 0) return (false, 0, 0, 0, vLong, vShort, imrBps, liqPenaltyBps);
+        uint128 m128 = SafeOiCaps.computeSafeMaxOneSideOI(x0, imrBps, liqPenaltyBps);
+        if (m128 == 0) return (false, 0, 0, 0, vLong, vShort, imrBps, liqPenaltyBps);
+        uint256 m = uint256(m128);
 
         uint256 safeNet = (2 * m) / 3;
-        if (safeNet == 0) return (false, uint128(m), 0, 0, vLong, vShort, imrBps, liqPenaltyBps);
-        maxOneSide = uint128(m);
+        if (safeNet == 0) return (false, m128, 0, 0, vLong, vShort, imrBps, liqPenaltyBps);
+        maxOneSide = m128;
 
-        uint128 curGross;
-        uint128 curNet;
-        (bool okCaps, bytes memory retCaps) =
-            proxyAddr.staticcall(abi.encodeWithSignature("openInterestCaps(bytes32)", marketId));
-        if (okCaps && retCaps.length == 64) {
-            (curGross, curNet) = abi.decode(retCaps, (uint128, uint128));
+        (bool capsReadable, uint128 curGross, uint128 curNet) = _tryReadOiCaps(proxyAddr, marketId);
+        if (!capsReadable) {
+            curGross = 0;
+            curNet = 0;
         }
         uint256 tNet = curNet != 0 && curNet < safeNet ? curNet : safeNet;
         uint256 maxAllowedGross = 2 * m - tNet;
@@ -283,6 +277,19 @@ contract UpgradeClearingHouse is Script {
         uint256 tGross = defaultGross < maxAllowedGross ? defaultGross : maxAllowedGross;
         if (tGross < tNet) tNet = tGross;
         return (true, maxOneSide, uint128(tGross), uint128(tNet), vLong, vShort, imrBps, liqPenaltyBps);
+    }
+
+    function _tryReadOiCaps(address proxyAddr, bytes32 marketId)
+        internal
+        view
+        returns (bool ok, uint128 curGross, uint128 curNet)
+    {
+        (bool callOk, bytes memory ret) =
+            proxyAddr.staticcall(abi.encodeWithSignature("openInterestCaps(bytes32)", marketId));
+        if (!callOk || ret.length != 64) return (false, 0, 0);
+        (uint256 gWord, uint256 nWord) = abi.decode(ret, (uint256, uint256));
+        if (gWord > type(uint128).max || nWord > type(uint128).max) return (false, 0, 0);
+        return (true, uint128(gWord), uint128(nWord));
     }
 
     /// @notice Reconciles safe OI caps (when `execute` is true) or prints exact target calldata
@@ -311,20 +318,19 @@ contract UpgradeClearingHouse is Script {
                 console.log("WARNING: unable to compute safe OI caps for market (not launch-ready):", vm.toString(mid));
                 continue;
             }
+            (bool capsReadable, uint128 curGross, uint128 curNet) = _tryReadOiCaps(proxyAddr, mid);
             if (execute) {
-                bool updated = SafeOiCaps.reconcileSafeOiCaps(proxy, mid, IVAMM(vamms[i]), imrBps, liqPenaltyBps);
-                if (updated) {
-                    console.log("Reconciled OI caps for market:", vm.toString(mid));
+                if (!capsReadable) {
+                    console.log("WARNING: ClearingHouse openInterestCaps unreadable; skipping reconcileSafeOiCaps:", vm.toString(mid));
+                } else {
+                    bool updated = SafeOiCaps.reconcileSafeOiCaps(proxy, mid, IVAMM(vamms[i]), imrBps, liqPenaltyBps);
+                    if (updated) {
+                        console.log("Reconciled OI caps for market:", vm.toString(mid));
+                    }
                 }
             } else {
-                bool capsSafe;
-                (bool okCaps, bytes memory retCaps) =
-                    proxyAddr.staticcall(abi.encodeWithSignature("openInterestCaps(bytes32)", mid));
-                if (okCaps && retCaps.length == 64) {
-                    (uint128 curGross, uint128 curNet) = abi.decode(retCaps, (uint128, uint128));
-                    capsSafe = curNet > 0 && curNet <= maxOneSide && curGross >= curNet
-                        && uint256(curGross) + uint256(curNet) <= 2 * uint256(maxOneSide);
-                }
+                bool capsSafe = capsReadable && curNet > 0 && curNet <= maxOneSide && curGross >= curNet
+                    && uint256(curGross) + uint256(curNet) <= 2 * uint256(maxOneSide);
                 if (!capsSafe) {
                     console.log("Owner must reconcile OI caps for market:", vm.toString(mid));
                     console.logBytes(abi.encodeCall(ClearingHouse.setOpenInterestCaps, (mid, targetGross, targetNet)));

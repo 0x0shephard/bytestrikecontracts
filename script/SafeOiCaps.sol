@@ -41,15 +41,14 @@ library SafeOiCaps {
     ///         Satisfies `(X0 + M)^2 * (10_000 + liqPenaltyBps) <= (X0 - M)^2 * (10_000 + imrBps)`
     ///         so the ideal curve price ratio across `[X0 - M, X0 + M]` stays within
     ///         `(1 + IMR) / (1 + PEN)`.
-    function safeMaxOneSideOI(IVAMM vamm, uint256 imrBps, uint256 liqPenaltyBps) internal view returns (uint128) {
-        require(imrBps > liqPenaltyBps && imrBps <= BPS, "SafeOiCaps: invalid risk bps");
-        (uint256 reserveBase,) = vamm.getReserves();
-        uint256 longOI = vamm.totalLongOI();
-        uint256 shortOI = vamm.totalShortOI();
-        uint256 basePlusLong = reserveBase + longOI;
-        require(basePlusLong > shortOI, "SafeOiCaps: invalid X0");
-        uint256 x0 = basePlusLong - shortOI;
-        require(x0 > 0 && x0 <= type(uint128).max / 2, "SafeOiCaps: x0 out of range");
+    /// @notice Pure overflow-safe calculation of `M = floor(X0 * (r - 1) / (r + 1))` shared by
+    ///         `safeMaxOneSideOI` and `UpgradeClearingHouse.tryComputeSafeCaps` (returns 0 if `m == 0`).
+    function computeSafeMaxOneSideOI(uint256 x0, uint256 imrBps, uint256 liqPenaltyBps)
+        internal
+        pure
+        returns (uint128)
+    {
+        if (x0 == 0 || x0 > type(uint128).max / 2 || !(imrBps > liqPenaltyBps && imrBps <= BPS)) return 0;
         uint256 a = BPS + imrBps;
         uint256 b = BPS + liqPenaltyBps;
         uint256 y = Calculations.sqrtRatio(x0, x0 * b, a, true);
@@ -60,8 +59,22 @@ library SafeOiCaps {
         ) {
             m += 1;
         }
-        require(m > 0 && m <= type(uint128).max, "SafeOiCaps: cap out of range");
+        if (m == 0 || m > type(uint128).max) return 0;
         return uint128(m);
+    }
+
+    function safeMaxOneSideOI(IVAMM vamm, uint256 imrBps, uint256 liqPenaltyBps) internal view returns (uint128) {
+        require(imrBps > liqPenaltyBps && imrBps <= BPS, "SafeOiCaps: invalid risk bps");
+        (uint256 reserveBase,) = vamm.getReserves();
+        uint256 longOI = vamm.totalLongOI();
+        uint256 shortOI = vamm.totalShortOI();
+        uint256 basePlusLong = reserveBase + longOI;
+        require(basePlusLong > shortOI, "SafeOiCaps: invalid X0");
+        uint256 x0 = basePlusLong - shortOI;
+        require(x0 > 0 && x0 <= type(uint128).max / 2, "SafeOiCaps: x0 out of range");
+        uint128 m = computeSafeMaxOneSideOI(x0, imrBps, liqPenaltyBps);
+        require(m > 0, "SafeOiCaps: cap out of range");
+        return m;
     }
 
     /// @notice Exact penalty-covered `maxNetOI = floor(2 * safeMaxOneSideOI / 3)` paired with

@@ -718,8 +718,27 @@ abstract contract SepoliaSeedBase is Script {
         }
         vm.stopBroadcast();
 
-        _seedSideBase(ch, marketId, seedVamm, spec.priceX18, liveImr, seedLongPk, seedLong, true);
-        _seedSideBase(ch, marketId, seedVamm, spec.priceX18, liveImr, seedShortPk, seedShort, false);
+        IClearingHouse.PositionView memory lPos = ch.getPosition(seedLong, marketId);
+        IClearingHouse.PositionView memory sPos = ch.getPosition(seedShort, marketId);
+        uint128 longSize;
+        uint128 shortSize;
+        if (lPos.size == 0 && sPos.size == 0) {
+            uint128 paired = SafeOiCaps.pairedSeedSize(ch, marketId, SEED_SIZE);
+            SafeOiCaps.requireSeedSizeBounds(ch, marketId, paired);
+            longSize = paired;
+            shortSize = paired;
+        } else if (lPos.size == 0) {
+            uint128 matchS = uint128(uint256(sPos.size > 0 ? sPos.size : -sPos.size));
+            longSize = SafeOiCaps.singleLegSeedSize(ch, marketId, true, matchS);
+            SafeOiCaps.requireSeedSizeBounds(ch, marketId, longSize);
+        } else if (sPos.size == 0) {
+            uint128 matchL = uint128(uint256(lPos.size > 0 ? lPos.size : -lPos.size));
+            shortSize = SafeOiCaps.singleLegSeedSize(ch, marketId, false, matchL);
+            SafeOiCaps.requireSeedSizeBounds(ch, marketId, shortSize);
+        }
+
+        _seedSideBase(ch, marketId, seedVamm, spec.priceX18, liveImr, seedLongPk, seedLong, true, longSize);
+        _seedSideBase(ch, marketId, seedVamm, spec.priceX18, liveImr, seedShortPk, seedShort, false, shortSize);
 
         console.log("Seeded/skipped:", spec.name);
     }
@@ -732,7 +751,8 @@ abstract contract SepoliaSeedBase is Script {
         uint256 liveImr,
         uint256 seedPk,
         address seedAddr,
-        bool isLong
+        bool isLong,
+        uint128 openSize
     ) internal {
         IClearingHouse.PositionView memory pos = ch.getPosition(seedAddr, marketId);
         uint256 target = SafeOiCaps.seedMarginTarget(pos, isLong, refPriceX18, liveImr, SEED_MARGIN_X18);
@@ -745,9 +765,9 @@ abstract contract SepoliaSeedBase is Script {
         if (needOpen) {
             uint256 feeBps = SeedLimits.feeBpsOf(REGISTRY, marketId);
             uint256 limit = isLong
-                ? SeedLimits.longMaxQuoteIn(seedVamm, SEED_SIZE, feeBps)
-                : SeedLimits.shortMinQuoteOut(seedVamm, SEED_SIZE, feeBps);
-            ch.openPosition(marketId, isLong, SEED_SIZE, limit, SeedLimits.deadline());
+                ? SeedLimits.longMaxQuoteIn(seedVamm, openSize, feeBps)
+                : SeedLimits.shortMinQuoteOut(seedVamm, openSize, feeBps);
+            ch.openPosition(marketId, isLong, openSize, limit, SeedLimits.deadline());
         }
         IClearingHouse.PositionView memory afterOpen = ch.getPosition(seedAddr, marketId);
         uint256 want = needOpen ? afterOpen.margin + SEED_MARGIN_X18 : target;
@@ -860,10 +880,16 @@ contract SeedSepoliaMarketFreshByIndex is SepoliaSeedBase {
             longOpenSize = paired;
             shortOpenSize = paired;
         } else if (needLongOpen) {
-            longOpenSize = SafeOiCaps.singleLegSeedSize(ch, marketId, true, SEED_SIZE);
+            uint128 targetL = shortPos.size != 0
+                ? uint128(uint256(shortPos.size > 0 ? shortPos.size : -shortPos.size))
+                : SEED_SIZE;
+            longOpenSize = SafeOiCaps.singleLegSeedSize(ch, marketId, true, targetL);
             SafeOiCaps.requireSeedSizeBounds(ch, marketId, longOpenSize);
         } else if (needShortOpen) {
-            shortOpenSize = SafeOiCaps.singleLegSeedSize(ch, marketId, false, SEED_SIZE);
+            uint128 targetS = longPos.size != 0
+                ? uint128(uint256(longPos.size > 0 ? longPos.size : -longPos.size))
+                : SEED_SIZE;
+            shortOpenSize = SafeOiCaps.singleLegSeedSize(ch, marketId, false, targetS);
             SafeOiCaps.requireSeedSizeBounds(ch, marketId, shortOpenSize);
         }
 
