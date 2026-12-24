@@ -415,19 +415,38 @@ contract Oracle is HandoverOwnable {
         }
     }
 
+    function _readAggBoundWord(address aggregatorAddr, bytes4 selector) internal view returns (bool ok, int256 val) {
+        uint256 g = gasleft();
+        uint256 retLen;
+        assembly ("memory-safe") {
+            mstore(0, selector)
+            ok := staticcall(gas(), aggregatorAddr, 0, 4, 0, 32)
+            retLen := returndatasize()
+            if and(ok, eq(retLen, 32)) {
+                val := mload(0)
+            }
+        }
+        if (!ok) {
+            _requireGas(g);
+            return (false, 0);
+        }
+        if (retLen != 32 || val < int256(type(int192).min) || val > int256(type(int192).max)) {
+            return (false, 0);
+        }
+        return (true, val);
+    }
+
     function _readAggBounds(address aggregatorAddr)
         internal
         view
         returns (bool bounded, int256 minAnswer, int256 maxAnswer, bool broken)
     {
-        broken = true;
-        uint256 g4 = gasleft();
-        try AggregatorInterface(aggregatorAddr).minAnswer() returns (int192 lo) {
-            uint256 g5 = gasleft();
-            try AggregatorInterface(aggregatorAddr).maxAnswer() returns (int192 hi) {
-                return (true, int256(lo), int256(hi), false);
-            } catch { _requireGas(g5); }
-        } catch { _requireGas(g4); }
+        if (aggregatorAddr.code.length == 0) return (false, 0, 0, true);
+        (bool okLo, int256 lo) = _readAggBoundWord(aggregatorAddr, AggregatorInterface.minAnswer.selector);
+        if (!okLo) return (false, 0, 0, true);
+        (bool okHi, int256 hi) = _readAggBoundWord(aggregatorAddr, AggregatorInterface.maxAnswer.selector);
+        if (!okHi) return (false, 0, 0, true);
+        return (true, lo, hi, false);
     }
 
     /// @dev Called first in every catch block with the gas left before the call. A call that fails

@@ -143,32 +143,29 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
         uint256 longOIAfter = totalLongOI[marketId];
         uint256 shortOIAfter = totalShortOI[marketId];
 
+        uint256 maxGross = oiCaps.maxGrossOI;
+        uint256 maxNet = oiCaps.maxNetOI;
         uint256 gross = longOIAfter + shortOIAfter;
-        bool longIsMax =
-            longOIAfter > shortOIAfter || (longOIAfter == shortOIAfter && longOIAfter > longOIBefore);
-        (uint256 side, uint256 sideBefore) =
-            longIsMax ? (longOIAfter, longOIBefore) : (shortOIAfter, shortOIBefore);
-        bool grows = oiCaps.maxNetOI != 0 && side > sideBefore;
+        uint256 side = maxNet == 0
+            ? 0
+            : (longOIAfter > longOIBefore ? longOIAfter : (shortOIAfter > shortOIBefore ? shortOIAfter : 0));
 
-        if (
-            oiCaps.maxGrossOI != 0
-                && (gross > oiCaps.maxGrossOI || (grows && side > oiCaps.maxNetOI && 2 * side > oiCaps.maxGrossOI))
-        ) {
+        if (maxGross != 0 && (gross > maxGross || (side > maxNet && 2 * side > maxGross))) {
             IMarketRegistry.Market memory m = _readMarket(marketId);
             if (
-                (grows && 2 * side > uint256(oiCaps.maxGrossOI) + oiCaps.maxNetOI)
+                2 * side > maxGross + maxNet
                     || !_towardIndex(markBefore, _markPrice(IVAMM(m.vamm)), _getRiskPrice(m))
             ) {
                 revert ExceedsMaxGrossOI();
             }
         }
 
-        if (oiCaps.maxNetOI != 0) {
-            uint256 netAfter = 2 * side - gross;
-            uint256 netBefore =
-                longOIBefore > shortOIBefore ? longOIBefore - shortOIBefore : shortOIBefore - longOIBefore;
-            bool sideChanged = (longOIAfter > shortOIAfter) != (longOIBefore > shortOIBefore);
-            if (netAfter > oiCaps.maxNetOI && (netAfter > netBefore || sideChanged)) revert ExceedsMaxNetOI();
+        if (maxNet != 0) {
+            bool longDomAfter = longOIAfter > shortOIAfter;
+            bool longDomBefore = longOIBefore > shortOIBefore;
+            uint256 netAfter = longDomAfter ? longOIAfter - shortOIAfter : shortOIAfter - longOIAfter;
+            uint256 netBefore = longDomBefore ? longOIBefore - shortOIBefore : shortOIBefore - longOIBefore;
+            if (netAfter > maxNet && (netAfter > netBefore || longDomAfter != longDomBefore)) revert ExceedsMaxNetOI();
         }
     }
 

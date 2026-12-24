@@ -509,6 +509,8 @@ contract CuOracle is HandoverOwnable {
         uint256 d = minCommitRevealDelay;
         uint256 want = 2 * d + 60;
         uint256 cap = bound > d ? bound - d : 0;
+        uint256 ageCap = (maxCommitAge + 1) / 2;
+        if (ageCap < cap) cap = ageCap;
         return want < cap ? want : cap;
     }
 
@@ -637,7 +639,14 @@ contract CuOracle is HandoverOwnable {
                             n > _priceUpdatesFrom[_assetId]
                                 && slotTs < uint256(_priceUpdates[_assetId][n - 1].revealedAt) + hold
                         ) {
-                            shielded = false;
+                            uint256 next = block.timestamp + hold;
+                            uint256 clock = _lastCommitByPublisher[_assetId][gen][maker] + minTimeInterval;
+                            if (clock > next) next = clock;
+                            uint256 updatedAt = latestPrices[_assetId].lastUpdatedAt;
+                            uint256 recovery = next + minCommitRevealDelay;
+                            if (recovery >= updatedAt && recovery - updatedAt <= cachedMinAge) {
+                                shielded = false;
+                            }
                         }
                     }
                 }
@@ -985,6 +994,7 @@ contract CuOracle is HandoverOwnable {
             current != address(0) && current != _marketRegistry
                 && ICuOracleFreshness(current).isOracleAssetRead(address(this), bytes32(0))
         ) revert MarketRegistryInUse();
+        ICuOracleFreshness(_marketRegistry).isOracleAssetRead(address(this), bytes32(0));
         marketRegistry = _marketRegistry;
         _checkCadence(minTimeInterval, minCommitRevealDelay);
         emit MarketRegistrySet(_marketRegistry);
