@@ -1016,7 +1016,7 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
     ///         at the index, less the owed penalty share units at par.
     /// @dev Each token's terms are in that token's own unit of account; the terms are summed as is, so
     ///      the total is exact for an account on a single quote token. Reverts while the index of an
-    ///      open position cannot be read.
+    ///      open position, or the price of its quote token, cannot be read.
     function getAccountValue(address account) external view override returns (int256 value) {
         ICollateralVault v = ICollateralVault(vault);
         bytes32[] memory markets = _userActiveMarkets[account];

@@ -273,5 +273,6 @@ interface IClearingHouse {
 
     /// @notice Get the account's equity: its collateral balances at par less the haircut, plus its
     ///         positions' unrealized PnL and pending funding, less funding debt and owed penalty shares.
+    ///         Reverts while an open position's index or its quote token's price cannot be read.
     function getAccountValue(address account) external view returns (int256);
 }
