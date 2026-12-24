@@ -866,9 +866,8 @@ contract R8_L3_CuOracleCommitSemanticsTest is Test {
         assertEq(ad.getPrice(), 2_010e18);
 
         // +999: p1 recommits over its leftover commit -> hold is anchored at lockoutEnd (t0+900),
-        //       NOT t0+999, and lastCommitTimestamp stays at t0+400!
-        //       Wait: with delay=300, bound=900, _suspendedCommitHold() = min(2*300+60=660, 900-300=600) = 600,
-        //       so hold ends at (t0+900)+600 = t0+1500!
+        //       NOT t0+999, and lastCommitTimestamp stays at t0+400. With delay=300 and bound=900,
+        //       _suspendedCommitHold() = min(2*300+60=660, 900-300=600) = 600, so hold ends at t0+1500.
         vm.warp(t0 + 999);
         vm.prank(p1);
         cu.commitPrice(A, _h(2_014e18, "p1-recommit"), t0 + 999);

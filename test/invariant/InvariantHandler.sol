@@ -1388,6 +1388,9 @@ contract InvariantHandler is Test {
         // actually reach maintenance; three in four steps follow it.
         if (noGap && bps % 4 != 0) up = trendUp[m];
         uint256 next = up ? cur + cur * bps / 10_000 : cur - cur * bps / 10_000;
+        // NOGAP (including CAPPED): trend reverses at [50%, 200%] with [30%, 300%] hard limits.
+        // Narrowing CAPPED to [94%, 107%] starves the 15% liquidation vacuity floor under halved sqrt caps;
+        // keeping the full NOGAP range exercises liquidations and proves custody even beyond the cap band.
         if (noGap && (next < initIndex[m] / 2 || next > initIndex[m] * 2)) trendUp[m] = !trendUp[m];
         if (next < initIndex[m] * 3 / 10 || next > initIndex[m] * 3) return false;
         if (next == cur) return false;

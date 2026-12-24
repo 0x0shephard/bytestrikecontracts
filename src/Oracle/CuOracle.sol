@@ -538,14 +538,13 @@ contract CuOracle is HandoverOwnable {
         // and suspended self-renewals never advance the shared lastCommitTimestamp so they cannot stall
         // honest publishers past maxAge.
         bool selfRenew = live && msg.sender == maker && !senderSetsAnchor;
-        uint256 lockoutEnd = _lastAnchorCommitTime[_assetId] + handoverPriceBound();
-        bool postLockoutReset = selfRenew && suspendedSender
-            && _lastAnchorRevealWindow[_assetId] == handoverWindow
-            && slotTimestamps[_assetId] < lockoutEnd;
         if (!selfRenew) {
             slotTimestamps[_assetId] = block.timestamp;
-        } else if (postLockoutReset) {
-            slotTimestamps[_assetId] = lockoutEnd;
+        } else if (suspendedSender && _lastAnchorRevealWindow[_assetId] == handoverWindow) {
+            uint256 lockoutEnd = _lastAnchorCommitTime[_assetId] + handoverPriceBound();
+            if (slotTimestamps[_assetId] < lockoutEnd) {
+                slotTimestamps[_assetId] = lockoutEnd;
+            }
         }
 
         priceCommits[_assetId] = _commit;

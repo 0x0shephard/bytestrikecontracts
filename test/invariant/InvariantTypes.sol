@@ -36,5 +36,5 @@ struct Sys {
     address[6] traders; // traders[4], traders[5] are the colluding pair
     bool funded; // insurance funded mode (false: empty fund, no fee split, no surplus sweep)
     bool noGap; // NOGAP mode: bounded index steps, keeper pass after every action
-    bool capped; // H-1 / M-1 capped-OI mode: exact sqrt SafeOiCaps configured; index uses full NOGAP [50%, 200%] range
+    bool capped; // H-1 / M-1 capped-OI mode: exact sqrt SafeOiCaps configured; index uses NOGAP bounds ([50%, 200%] trend reversal, [30%, 300%] hard limits)
 }
