@@ -108,6 +108,10 @@ contract R8MinMaxAgeRegistryStub {
         return maxAge;
     }
 
+    function isOracleAssetRead(address, bytes32) external pure returns (bool) {
+        return false;
+    }
+
     function onIndexPublish(bytes32) external {}
 }
 

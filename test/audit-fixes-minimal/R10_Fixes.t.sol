@@ -1334,11 +1334,28 @@ contract R10_I5_I7_SeedAndSetupFixesTest is Issue1LedgerBase {
     }
 
     function test_R10_I7_PostDeploymentSetupRerunDoesNotRepauseLiveMarket_AndDeployWithMocksAdminGuard() public {
-        // 1. PostDeploymentSetup rerun on an already-listed, active, configured market MUST NOT pause or overwrite params!
+        // 1. PostDeploymentSetup rerun on an already-listed, active, configured market MUST reject missing
+        //    OI caps (Round 11 I-7), and once valid safe OI caps are configured MUST NOT pause or overwrite params!
         R10PostDeploymentHarness setup = new R10PostDeploymentHarness();
         assertFalse(marketRegistry.isPaused(ETH_PERP));
-        (uint256 imrBefore,,,,,) = clearingHouse.marketRiskParams(ETH_PERP);
+        (uint256 imrBefore,, uint256 penBefore,,,) = clearingHouse.marketRiskParams(ETH_PERP);
         assertEq(imrBefore, 500);
+        assertEq(penBefore, 150);
+        vm.expectRevert(bytes("SafeOiCaps: netCap unsafe or unset"));
+        setup.setupMarketPublic(
+            marketRegistry,
+            clearingHouse,
+            address(vamm),
+            address(oracle),
+            address(feeRouter),
+            address(insuranceFund),
+            address(0x1),
+            address(usdc),
+            true
+        );
+        vm.startPrank(admin);
+        SafeOiCaps.configureSafeOiCaps(clearingHouse, ETH_PERP, IVAMM(address(vamm)), 500, 150);
+        vm.stopPrank();
         setup.setupMarketPublic(
             marketRegistry,
             clearingHouse,

@@ -122,6 +122,10 @@ contract AuditFixesPart2Round32_86Test is CutoverFixture {
         _grantEverything(mainMs, attacker);
         address[] memory main = _mainOwnables();
         vm.startPrank(mainMs);
+        // Round 11 I-1: AcceptMultisigOwnership verifies live allowlistManager == c.allowlistManager
+        // pre-broadcast instead of silently overwriting it, so clear attacker's allowlistManager
+        // while mainMs still holds active owner authority (before starting transfers).
+        clearingHouse.setAllowlistManager(address(0));
         for (uint256 i = 0; i < main.length; i++) IOwnable2StepT(main[i]).transferOwnership(deployer);
         marketRegistry.grantRole(marketRegistry.MARKET_ADMIN_ROLE(), deployer);
         marketRegistry.grantRole(marketRegistry.PARAM_ADMIN_ROLE(), deployer);

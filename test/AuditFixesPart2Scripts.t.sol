@@ -13,7 +13,7 @@ contract AuditFixesPart2ScriptsTest is Test {
         uint256 checked;
         for (uint256 i; i < entries.length; i++) {
             Vm.DirEntry memory e = entries[i];
-            if (e.isDir || !_endsWith(e.path, ".s.sol")) continue;
+            if (e.isDir || (!_endsWith(e.path, ".s.sol") && !_endsWith(e.path, ".bak"))) continue;
             string memory src = vm.readFile(e.path);
             assertEq(vm.indexOf(src, "PRIVATE_KEY"), type(uint256).max, e.path);
             checked++;

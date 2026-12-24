@@ -78,6 +78,13 @@ abstract contract CutoverFixture is BaseTest {
         publisher = makeAddr("publisher");
         keeper = makeAddr("keeperBot");
 
+        // Round 11 I-2: cutover scripts require deployed code on incoming multisig addresses
+        _etchIfEmpty(mainMs);
+        _etchIfEmpty(oracleMs);
+        _etchIfEmpty(treasuryMs);
+        _etchIfEmpty(pauseMs);
+        _etchIfEmpty(deployer);
+
         vm.startPrank(admin);
         cuOracle = new CuOracle(admin, 1);
         collateralOracle = new Oracle();
@@ -115,6 +122,10 @@ abstract contract CutoverFixture is BaseTest {
         vamm5 = _addMarket(B200_PERP, address(new CuOracleAdapter(address(cuOracle), B200_ASSET, 0)), 5e18, address(feeRouter), address(insuranceFund));
         vm.stopPrank();
         _pinCurrentBuild();
+    }
+
+    function _etchIfEmpty(address addr) internal {
+        if (addr.code.length == 0) vm.etch(addr, hex"00");
     }
 
     /// @dev Pins the ClearingHouse implementation and modules and every vAMM implementation deployed

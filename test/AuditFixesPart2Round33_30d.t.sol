@@ -347,6 +347,7 @@ contract AuditFixesPart2Round33_30dScriptTest is CutoverFixture {
     ///         anchor publisher trails a 20% move through the cooldown in steps
     function test_Finding30d_separateAnchorPublisherSurvivesATypoedTransfer() public {
         address typo = makeAddr("typoOracleMultisig");
+        if (typo.code.length == 0) vm.etch(typo, hex"00");
         CutoverBase.Config memory c = _config();
         c.oracleAdmin = typo;
         new MultisigKeyCutover().execute(c);

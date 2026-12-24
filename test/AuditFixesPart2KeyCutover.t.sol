@@ -23,10 +23,20 @@ contract AuditFixesPart2KeyCutoverTest is BaseTest {
     address internal mainMs;
     address internal oracleMs;
 
+    function _etchIfEmpty(address addr) internal {
+        if (addr.code.length == 0) vm.etch(addr, hex"00");
+    }
+
     function setUp() public override {
         super.setUp();
         mainMs = makeAddr("mainMultisig");
         oracleMs = makeAddr("oracleMultisig");
+        // Round 11 I-2: cutover scripts require deployed code on incoming multisig addresses
+        _etchIfEmpty(mainMs);
+        _etchIfEmpty(oracleMs);
+        _etchIfEmpty(makeAddr("treasuryMultisig"));
+        _etchIfEmpty(makeAddr("pauseMultisig"));
+        _etchIfEmpty(DEFAULT_SENDER);
         vm.startPrank(admin);
         cuOracle = new CuOracle(admin, 1);
         collateralOracle = new Oracle();

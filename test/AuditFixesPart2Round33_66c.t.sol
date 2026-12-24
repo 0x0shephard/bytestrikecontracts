@@ -311,6 +311,36 @@ contract AuditFixesPart2Round33_66cTest is Test {
         assertEq(fund.totalPaid(), 1_000);
     }
 
+    /// @dev Documented rounding ambiguity boundary (`BudgetedTransfer` NatSpec): at `held = target = amount = 106`
+    ///      under a 5% rounded-up sender surcharge with a non-OZ5 shortage message (`report != 0`), 100 costs 105
+    ///      (leaving 1 unit of apparent headroom) while 101 costs 107 > 106. The transfer cannot distinguish that
+    ///      failure at 101 from a refusal right above the part, so it reverts; `_assertRevertAllowed` reaches
+    ///      `shown && partMoves` and cleanly exempts this exact boundary.
+    function test_DocumentedRoundingAmbiguityBoundary_106At5Pct() public {
+        Case memory c;
+        c.s = _pct(500, false, 3);
+        c.balance = 106;
+        c.donation = 0;
+        c.amount = 106;
+
+        (Round33cShapeToken token, InsuranceFund fund) = _fund(c.s, 106, 0);
+        assertEq(token.costOf(100), 105);
+        assertEq(token.costOf(101), 107);
+        assertEq(token.costOf(106), 112);
+
+        bool reverted;
+        vm.prank(ch);
+        try fund.payout(to, 106) returns (uint256) {}
+        catch {
+            reverted = true;
+            _assertRevertAllowed(token, c, 106, 106, 106, false);
+        }
+        assertTrue(reverted, "106 at 5% rounded-up with non-OZ5 message must revert");
+
+        _checkPayout(c);
+        _checkVault(c);
+    }
+
     // ----------------------------------------------------------------- fuzz
 
     struct Case {
@@ -534,6 +564,17 @@ contract AuditFixesPart2Round33_66cTest is Test {
         // one unit per unit sent, reads as a refusal between the bounds)
         bool steep = (s.stepAbove != 0 && s.stepFee > 1) || s.pctBps > 10_000;
         if (s.report != 0 && steep) return;
+        // Documented in BudgetedTransfer: under a non-OZ5 shortage message, if the largest affordable
+        // accepted amount `f` leaves 1 unit of apparent headroom (`costOf(f) + 1 <= target`) while
+        // `f + 1` exceeds `held`, the probe cannot distinguish a shortage from a refusal.
+        if (s.report != 0) {
+            uint256 f = amount - 1;
+            while (f > 0 && (!token.accepts(f) || token.costOf(f) > target)) f--;
+            if (
+                f != 0 && token.accepts(f + 1) && token.costOf(f + 1) > held
+                    && token.costOf(f) + 1 <= target
+            ) return;
+        }
         if (shown && partMoves) revert("a shortage shown with a part that fits must not revert");
         if (!partMoves && s.report == 0 && token.accepts(1)) revert("a holder named short for one unit sends nothing");
         if (!partMoves && zeroMoves && target < 1 + token.costOf(0)) revert("a zero move shows nothing fits");

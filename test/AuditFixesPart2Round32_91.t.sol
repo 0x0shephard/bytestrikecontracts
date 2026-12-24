@@ -46,7 +46,13 @@ contract AuditFixesPart2Round32_91Test is Test {
         d.run();
 
         address ch = address(d.clearingHouse());
+        address deployer = d.oracle().owner();
         assertTrue(ch.code.length != 0, "no ClearingHouse");
+        assertEq(d.clearingHouse().owner(), deployer, "ClearingHouse owner != deployer");
+        assertTrue(
+            d.collateralVault().hasRole(d.collateralVault().VAULT_ADMIN_ROLE(), deployer),
+            "deployer missing VAULT_ADMIN_ROLE"
+        );
         assertEq(d.collateralVault().clearinghouse(), ch, "vault not bound");
         assertEq(d.marketRegistry().clearingHouse(), ch, "registry not bound");
         assertTrue(d.insuranceFund().isAuthorized(ch), "fund does not authorize the ClearingHouse");
