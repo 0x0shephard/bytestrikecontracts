@@ -211,6 +211,7 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
     error LiquidationPriceOutOfBand(uint256 markPriceX18, uint256 indexPriceX18);
     error LiquidationReactionWindow();
     error MMRZero();
+    error RiskParamsOutOfRange();
     error MarginBelowPenalty();
     error MarginTopUpLocked();
     error MarketNotActive();

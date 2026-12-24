@@ -99,8 +99,8 @@ contract LiquidationProtectionTest is BaseTest {
 
         // The band is capped at mmrBps - liquidationPenaltyBps, so widening it means raising the MMR.
         vm.prank(admin);
-        clearingHouse.setRiskParams(ETH_PERP, 10_000, 10_000, LIQUIDATION_PENALTY_BPS, PENALTY_CAP, 0, 0);
-        _setBand(10_000 - LIQUIDATION_PENALTY_BPS);
+        clearingHouse.setRiskParams(ETH_PERP, 10_000, 9_999, LIQUIDATION_PENALTY_BPS, PENALTY_CAP, 0, 0);
+        _setBand(9_999 - LIQUIDATION_PENALTY_BPS);
         vm.prank(liquidator);
         clearingHouse.liquidate(alice, ETH_PERP, VICTIM_SIZE, 0);
         vm.roll(vm.getBlockNumber() + 1);

@@ -194,10 +194,11 @@ contract AuditFixesPart2Rescan4Test is BaseTest {
     }
     function test_SetRiskParams_RejectsFullAllowance() public {
         vm.startPrank(admin);
-        vm.expectRevert(ClearingHouse.InvalidLiquidationPriceBand.selector);
-        clearingHouse.setRiskParams(ETH_PERP, 10_100, 10_100, 100, PENALTY_CAP, 0, 0);
-        vm.expectRevert(ClearingHouse.InvalidLiquidationPriceBand.selector);
-        clearingHouse.setRiskParams(ETH_PERP, 20_200, 20_200, 100, PENALTY_CAP, 0, 0);
+        // An mmr at or above 100% + penalty needs an imr above 100%, which is refused
+        vm.expectRevert(ClearingHouse.RiskParamsOutOfRange.selector);
+        clearingHouse.setRiskParams(ETH_PERP, 10_200, 10_100, 100, PENALTY_CAP, 0, 0);
+        vm.expectRevert(ClearingHouse.RiskParamsOutOfRange.selector);
+        clearingHouse.setRiskParams(ETH_PERP, 20_300, 20_200, 100, PENALTY_CAP, 0, 0);
         vm.stopPrank();
     }
 }

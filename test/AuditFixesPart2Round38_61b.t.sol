@@ -158,8 +158,8 @@ contract Round38Finding61bGasTest is BaseTest {
                     ids[i], address(v), address(idx[i]), address(weth), address(usdc), U, 0, address(feeRouter), address(insuranceFund)
                 )
             );
-            // 1% initial and maintenance margin, no penalty
-            clearingHouse.setRiskParams(ids[i], 100, 100, 0, 0, 0, 0);
+            // 1% maintenance margin, initial margin one bps above it, no penalty
+            clearingHouse.setRiskParams(ids[i], 101, 100, 0, 0, 0, 0);
         }
         clearingHouse.setWhitelistedLiquidator(liquidator, true);
         vm.stopPrank();

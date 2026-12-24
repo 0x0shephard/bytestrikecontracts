@@ -21,7 +21,7 @@ contract SetRiskParams is Script {
 
     // Risk Parameters - TESTNET ONLY: low values for high leverage
     // WARNING: DO NOT USE ON MAINNET - Allows about 50x leverage
-    uint256 constant IMR_BPS = 200;               // 2% initial margin requirement (must be >= MMR)
+    uint256 constant IMR_BPS = 250;               // 2.5% initial margin requirement (must be > MMR)
     uint256 constant MMR_BPS = 200;               // 2%: lowest MMR allowed with a 1% penalty
                                                   // (MMR - penalty >= MIN_LIQUIDATION_BAND_BPS = 1%)
     // 1% liquidation penalty: no lower than the index oracle's largest honest step (CuOracle

@@ -45,6 +45,7 @@ contract ClearingHouseFunding is ClearingHouseLogicBase {
     // Errors of the admin setters: same signatures as ClearingHouse's.
     error IMRBelowMMR();
     error MMRZero();
+    error RiskParamsOutOfRange();
     error MinExceedsMax();
     error InvalidLiquidationPriceBand();
     error InvalidOpenInterestCaps();
@@ -476,7 +477,8 @@ contract ClearingHouseFunding is ClearingHouseLogicBase {
     // =========================================================================
 
     /// @notice Sets the risk parameters for a market. Delegatecall target of ClearingHouse.setRiskParams
-    ///         (owner only).
+    ///         (owner only). Requires mmrBps > 0, mmrBps < imrBps <= BPS_DENOMINATOR and
+    ///         band + liquidationPenaltyBps <= mmrBps.
     function setRiskParams(
         bytes32 marketId,
         uint256 imrBps,
@@ -487,11 +489,14 @@ contract ClearingHouseFunding is ClearingHouseLogicBase {
         uint256 minPositionSize
     ) external {
         if (!(IMarketRegistry(marketRegistry).getMarket(marketId).vamm != address(0))) revert MarketNotFound();
-        if (!(imrBps >= mmrBps)) revert IMRBelowMMR();
+        // The initial margin must exceed maintenance, so a fresh position is not liquidatable on the
+        // next wei of price or funding, and is at most 100% (1x leverage). Then mmr < 100% and the
+        // penalty (at most mmr - band, below) stays under 100% of notional, and the liquidation fill
+        // bound index * (1 -/+ (mmr - penalty)) keeps a positive long-side floor price
+        // (liquidationFill divides by it).
+        if (!(imrBps > mmrBps)) revert IMRBelowMMR();
         if (!(mmrBps > 0)) revert MMRZero();
-        // The liquidation fill bound is index * (1 -/+ (mmr - penalty)): the gap must stay below 100%
-        // for the long-side floor price to be positive (liquidationFill divides by it).
-        if (!(mmrBps < BPS_DENOMINATOR + liquidationPenaltyBps)) revert InvalidLiquidationPriceBand();
+        if (!(imrBps <= BPS_DENOMINATOR)) revert RiskParamsOutOfRange();
         if (!(minPositionSize <= maxPositionSize || maxPositionSize == 0)) revert MinExceedsMax();
         // A liquidation inside the band must leave a position at the maintenance threshold enough
         // margin to fund the penalty: band + penalty <= mmr. An unset band is capped by the getter
