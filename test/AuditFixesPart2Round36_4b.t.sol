@@ -103,6 +103,17 @@ abstract contract Round36Finding4bBase is BaseTest {
         return clearingHouse.getPosition(alice, marketId).margin;
     }
 
+    // The margin as the balance backs it (margin * value / reserved while underbacked). A top-up on
+    // an underbacked account first scales every margin to this backing (audit finding 24).
+    function _backed(bytes32 marketId) internal view returns (uint256) {
+        uint256 m = _margin(marketId);
+        uint256 bal = _bal();
+        uint256 v = vault.getTokenValueX18(address(usdc), bal);
+        if (v > bal) v = bal;
+        uint256 r = clearingHouse._totalReservedMargin(alice);
+        return v < r ? m * v / r : m;
+    }
+
     function _bal() internal view returns (uint256) {
         return vault.balanceOf(alice, address(usdc));
     }
@@ -169,7 +180,7 @@ abstract contract Round36Finding4bBase is BaseTest {
     // The largest margin top-up A admits, in steps of 10, starting at `start`. Records the margin
     // A held before, the value the top-up added and the penalty routed by the call.
     function _topUpA(uint256 start) internal returns (uint256 amount) {
-        marginBefore = _margin(ETH_PERP);
+        marginBefore = _backed(ETH_PERP);
         amount = start;
         vm.recordLogs();
         while (true) {
@@ -190,9 +201,8 @@ abstract contract Round36Finding4bBase is BaseTest {
 // An underbacked account (quote token at 0.80) with two positions on it, A and B, each owing a
 // protocol share. B is healthy without surplus margin. The owner cures A with depositMargin, which
 // keeps all of its margin because an open position's share is collected from free collateral only.
-// A full close of A beside B then reverts with PenaltyShareNotCovered while the margin it releases
-// is needed to back B, and goes through, collecting A's share in full, once the account deposits or
-// closes B first. At par the top-up's episode end pays A's share from free collateral at once.
+// The top-up first scales both margins to their backing (audit finding 24), so a full close of A
+// beside B, or after closing B, goes through and collects A's share in full. At par the top-up's episode end pays A's share from free collateral at once.
 contract Round36Finding4bTest is Round36Finding4bBase {
     bytes4 internal constant NOT_COVERED = bytes4(keccak256("PenaltyShareNotCovered()"));
 
@@ -214,17 +224,12 @@ contract Round36Finding4bTest is Round36Finding4bBase {
         assertEq(clearingHouse.liquidationPenaltyOwedUnits(alice, ETH_PERP), 0, "A share left owed");
     }
 
-    function test_UnderbackedFullCloseRevertsUntilTheAccountDeposits() public {
+    // The top-up first scaled the underbacked margins to their backing (audit finding 24), so the
+    // margin A's full close releases is not needed to back B: the close goes through at once and
+    // collects A's share in full.
+    function test_UnderbackedFullCloseGoesThroughAfterTheTopUp() public {
         _cureAt(0.8e18);
         assertEq(routed, 0, "underbacked top-up collected a share");
-        uint128 size = uint128(uint256(clearingHouse.getPosition(alice, ETH_PERP).size));
-        vm.prank(alice);
-        vm.expectRevert(NOT_COVERED);
-        clearingHouse.closePosition(ETH_PERP, size, 0, vm.getBlockTimestamp());
-        assertEq(clearingHouse.liquidationPenaltyOwedUnits(alice, ETH_PERP), owedA, "share of A changed");
-
-        vm.prank(alice);
-        clearingHouse.deposit(address(usdc), 5_000e18);
         uint256 got = _closeA();
         assertGe(got, owedA, "share of A not collected in full");
         assertEq(clearingHouse.liquidationPenaltyOwedUnits(alice, MARKET_B), owedB, "share of B changed");

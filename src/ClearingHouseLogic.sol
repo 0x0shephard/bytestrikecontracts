@@ -98,6 +98,73 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
         _applyTrade(account, marketId, baseDelta, quoteDelta, isLiquidation, closeQuote);
     }
 
+    /// @notice Applies a depositMargin deposit before ClearingHouseViews.lockMarginTopUp adds what is
+    ///         left of it to the margin. Returns the balance to measure that rest from.
+    /// @dev Delegatecall target of ClearingHouse.depositMargin, after the vault credited the deposit;
+    ///      `balanceBefore` is the account's balance in the quote token before it.
+    ///      1. An account whose balance before the deposit was worth less than the margin reserved on
+    ///         the token has every margin on the token, and its depositMargin lock, scaled down to that
+    ///         backing first, so the top-up adds to backed margin and collateral added later is free
+    ///         instead of filling a stale nominal gap.
+    ///      2. The deposited units pay the position's funding debt first, at par into the market's pot
+    ///         with the surplus share as the last part paid, as a settlement pays it. Only the
+    ///         deposited units pay it, so the owed penalty share units in the balance before stay.
+    function applyMarginDeposit(address account, bytes32 marketId, uint256 balanceBefore)
+        external
+        returns (uint256)
+    {
+        address quote = _quoteOf(marketId);
+        uint256 reserved = _reservedMarginForToken(account, quote);
+        uint256 value = balanceBefore == 0 ? 0 : _quoteValueX18(quote, balanceBefore);
+        if (value < reserved) {
+            bytes32[] memory markets = _userActiveMarkets[account];
+            uint256 cut;
+            for (uint256 i = 0; i < markets.length; i++) {
+                if (_quoteOf(markets[i]) != quote) continue;
+                IClearingHouse.PositionView storage p = positions[account][markets[i]];
+                uint256 kept = Calculations.mulDiv(p.margin, value, reserved);
+                cut += p.margin - kept;
+                p.margin = kept;
+                IClearingHouse.MarginLock storage lock = marginLocks[account][markets[i]];
+                uint256 locked = lock.amount;
+                if (locked != 0) {
+                    locked = Calculations.mulDivRoundingUp(locked, value, reserved);
+                    lock.amount = locked < kept ? locked : kept;
+                }
+            }
+            _totalReservedMargin[account] = _totalReservedMargin[account] > cut ? _totalReservedMargin[account] - cut : 0;
+        }
+        IClearingHouse.PositionView storage position = positions[account][marketId];
+        uint256 debt = position.fundingDebt;
+        uint256 grown = ICollateralVault(vault).balanceOf(account, quote) - balanceBefore;
+        if (debt != 0 && grown != 0) {
+            uint256 bu = _baseUnitOf(quote);
+            uint256 units = _pnlToQuoteUnits(debt, quote, true);
+            uint256 paidX18 = debt;
+            if (units > grown) {
+                units = grown;
+                paidX18 = Calculations.mulDiv(units, 1e18, bu);
+            } else {
+                // The units beyond the debt are its rounding credit, held in the pot.
+                position.fundingRoundCreditX18 += Calculations.mulDiv(units, 1e18, bu) - debt;
+            }
+            uint256 s = position.fundingDebtSurplus;
+            uint256 fromS = paidX18 + s > debt ? paidX18 + s - debt : 0;
+            if (fromS > paidX18) fromS = paidX18;
+            position.fundingDebt = debt - paidX18;
+            position.fundingDebtSurplus = s - fromS;
+            ICollateralVault(vault).settlePnL(account, quote, -int256(units));
+            uint256 toSurplus = _bookSurplus(marketId, quote, fromS);
+            if (toSurplus != 0) fundingSurplus[marketId] += toSurplus;
+            if (units > toSurplus) {
+                fundingPot[marketId] += units - toSurplus;
+                emit IClearingHouse.FundingPotMoved(marketId, account, int256(units - toSurplus), 0);
+            }
+        }
+        uint256 balance = ICollateralVault(vault).balanceOf(account, quote);
+        return balance < balanceBefore ? balance : balanceBefore;
+    }
+
     // =========================================================================
     // Core logic (moved from ClearingHouse)
     // =========================================================================

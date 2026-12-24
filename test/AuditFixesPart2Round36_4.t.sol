@@ -111,6 +111,17 @@ contract Round36Finding4Test is BaseTest {
         return clearingHouse.getPosition(alice, marketId).margin;
     }
 
+    // The margin as the balance backs it (margin * value / reserved while underbacked). A top-up on
+    // an underbacked account first scales every margin to this backing (audit finding 24).
+    function _backed(bytes32 marketId) internal view returns (uint256) {
+        uint256 m = _margin(marketId);
+        uint256 bal = _bal();
+        uint256 v = vault.getTokenValueX18(address(usdc), bal);
+        if (v > bal) v = bal;
+        uint256 r = clearingHouse._totalReservedMargin(alice);
+        return v < r ? m * v / r : m;
+    }
+
     function _bal() internal view returns (uint256) {
         return vault.balanceOf(alice, address(usdc));
     }
@@ -177,7 +188,7 @@ contract Round36Finding4Test is BaseTest {
     // The largest margin top-up A admits, in steps of 10, starting at `start`. Records the margin
     // A held before, the value the top-up added and the penalty routed by the call.
     function _topUpA(uint256 start) internal returns (uint256 amount) {
-        marginBefore = _margin(ETH_PERP);
+        marginBefore = _backed(ETH_PERP);
         amount = start;
         vm.recordLogs();
         while (true) {
@@ -197,7 +208,7 @@ contract Round36Finding4Test is BaseTest {
     // owed shares stay owed (no free collateral pays them), and A stays healthy through a 1% fall.
     function test_CuringTopUpKeepsMargin_SiblingSurplus() public {
         oracle.setSymbolPrice("USDC", 0.95e18);
-        uint256 marginB = _margin(MARKET_B);
+        uint256 marginB = _backed(MARKET_B);
         _topUpA(2_000e18);
         assertGt(addedValue, 0, "nothing added");
         assertEq(_margin(ETH_PERP), marginBefore + addedValue, "top-up margin released");
@@ -215,7 +226,7 @@ contract Round36Finding4Test is BaseTest {
     function test_CuringTopUpKeepsMargin_SiblingAtEdge() public {
         oracle.setSymbolPrice("USDC", 0.95e18);
         _bEdge();
-        uint256 marginB = _margin(MARKET_B);
+        uint256 marginB = _backed(MARKET_B);
         _topUpA(2_000e18);
         assertEq(_margin(ETH_PERP), marginBefore + addedValue, "top-up margin released");
         assertEq(_margin(MARKET_B), marginB, "sibling margin changed");
@@ -379,8 +390,8 @@ contract Round36Finding4Test is BaseTest {
     }
 
     function _checkTopUp(uint256 amount, uint256 price) internal returns (bool ok, bool cure, uint256 collected) {
-        uint256 mA = _margin(ETH_PERP);
-        uint256 mB = _margin(MARKET_B);
+        uint256 mA = _backed(ETH_PERP);
+        uint256 mB = _backed(MARKET_B);
         uint256 bal = _bal();
         uint256 reserved = clearingHouse._totalReservedMargin(alice);
         // Free collateral above B's owed units before the top-up (at most what may be collected).

@@ -365,8 +365,9 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
     ///      debt, as removeMargin measures it) may not exceed its initial margin at the index, so a
     ///      top-up only restores what the position needs and a mark pushed up for one block cannot
     ///      enlarge it. While the position's own index cannot be read the top-up stays open, bounded by
-    ///      the full notional at the vAMM's last cached index instead. Profit does not count, so a position in profit but carrying funding debt it
-    ///      cannot pay can still be cured. The amount stays locked in the position (marginLocks):
+    ///      the full notional at the vAMM's last cached index instead. The deposited units pay the position's
+    ///      funding debt first, and only what is left of them is added to the margin and bounded, so a
+    ///      position carrying funding debt its balance cannot pay can always be cured. The amount stays locked in the position (marginLocks):
     ///      removeMargin does not count it towards the initial margin it must leave, so it is released
     ///      only as the position is reduced or closed, or spent as the position's margin falls
     ///      without a size change (funding, fees, a penalty or a surplus draw spend it first).
@@ -383,6 +384,14 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
         IMarketRegistry.Market memory m = IMarketRegistry(marketRegistry).getMarket(marketId);
         uint256 balance = ICollateralVault(vault).balanceOf(msg.sender, m.quoteToken);
         ICollateralVault(vault).depositForMargin(m.quoteToken, amount, msg.sender);
+        // The deposit pays the position's funding debt first, after an underbacked account's margins
+        // are scaled to their backing (ClearingHouseLogic.applyMarginDeposit).
+        balance = abi.decode(
+            _delegate(
+                abi.encodeWithSignature("applyMarginDeposit(address,bytes32,uint256)", msg.sender, marketId, balance)
+            ),
+            (uint256)
+        );
         // Adds the value of what the balance grew by to the margin, bounds the top-up by the position's
         // shortfall from its initial margin at the index and locks it against removeMargin
         // (ClearingHouseViews.lockMarginTopUp).

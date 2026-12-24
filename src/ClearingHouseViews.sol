@@ -663,6 +663,7 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
         // Use real-time collateral value for the margin component
         uint256 nominalAfter = position.margin - amount;
         uint256 marginValueAfter = nominalAfter;
+        uint256 locked = marginLocks[msg.sender][marketId].amount;
         {
             // Value the post-removal state: `amount` leaves the reserved sum together with the margin.
             uint256 reserved = _reservedMarginForToken(msg.sender, m.quoteToken);
@@ -675,6 +676,8 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
                 uint256 vaultValX18 = _quoteValueX18(m.quoteToken, vaultBal);
                 if (vaultValX18 < reserved) {
                     marginValueAfter = Calculations.mulDiv(nominalAfter, vaultValX18, reserved);
+                    // The lock is backed in the same ratio as the margin it is part of.
+                    locked = Calculations.mulDivRoundingUp(locked, vaultValX18, reserved);
                 }
             }
         }
@@ -702,7 +705,7 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
             if (!(imrEquity >= int256(requiredMargin))) revert IMRBreach();
             // Margin that came in through depositMargin stays on top of the initial margin until the
             // position is reduced or closed.
-            if (!(imrEquity - int256(marginLocks[msg.sender][marketId].amount) >= int256(requiredMargin))) {
+            if (!(imrEquity - int256(locked) >= int256(requiredMargin))) {
                 revert MarginTopUpLocked();
             }
         }
@@ -788,13 +791,14 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
     /// @notice Adds a depositMargin top-up to the position's margin, then bounds and locks it. Returns
     ///         the margin added.
     /// @dev Delegatecall target of ClearingHouse.depositMargin, after the vault credited the deposit;
-    ///      `balanceBefore` is the account's balance in the quote token before it. The margin added is
+    ///      `balanceBefore` is the balance ClearingHouseLogic.applyMarginDeposit returned, after the
+    ///      deposit paid the position's funding debt. The margin added is
     ///      the value of what the balance grew by: after a socialization (index below RAY) the vault
     ///      mints the deposit's shares rounded down, so the balance can grow by one unit less than it
     ///      received, and reserving the received amount would leave the other margins short of
     ///      backing. The position's equity after the top-up
     ///      (margin as funding settlement leaves it, plus min(unrealized PnL at the index, 0)) may not
-    ///      exceed its initial margin at the index. The index is used alone: the vAMM mark can be
+    ///      exceed its initial margin at the index, unless nothing was added. The index is used alone: the vAMM mark can be
     ///      pushed up for one block by a second account, which would enlarge the shortfall of every
     ///      holder and let them deposit past the vault's pause and caps. While the index cannot be
     ///      read, the vAMM's cached index at a 100% rate bounds it instead. The amount is then added to
@@ -836,7 +840,8 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
         uint256 absSize = uint256(position.size > 0 ? position.size : -position.size);
         uint256 imrMargin =
             Calculations.mulDiv(Calculations.mulDiv(absSize, riskPrice, 1e18), rateBps, BPS_DENOMINATOR);
-        if (equityAfter > int256(imrMargin)) revert ExceedsMarginTopUp();
+        // A deposit that only paid funding debt (ClearingHouseLogic.applyMarginDeposit) adds nothing.
+        if (valueX18 != 0 && equityAfter > int256(imrMargin)) revert ExceedsMarginTopUp();
         IClearingHouse.MarginLock storage lock = marginLocks[account][marketId];
         lock.amount += valueX18;
         lock.size = absSize;

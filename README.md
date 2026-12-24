@@ -425,8 +425,12 @@ clearingHouse.addMargin(marketId, amount)
 // Deposit quote tokens straight into a position's margin (top-up)
 clearingHouse.depositMargin(marketId, tokenAmount)
 // Works while vault deposits are paused, the caps are full or the quote token is disabled
-// (being retired); reverts if the position's equity after it
-// (margin + min(unrealizedPnL at the index, 0) - funding debt) exceeds IMR * size * index.
+// (being retired). The deposited tokens pay the position's funding debt first (only the deposit
+// pays it, so owed penalty share units already in the balance stay); what is left is added to the
+// margin. On an account whose balance was worth less than its reserved margin on the token, every
+// margin on the token (and its lock) is first scaled down to that backing, so the top-up adds to
+// backed margin and later collateral is free. Reverts if a rest is added and the position's equity
+// after it (margin + min(unrealizedPnL at the index, 0) - funding debt) exceeds IMR * size * index.
 // The index alone bounds it: a mark pushed up for one block cannot enlarge the top-up.
 // While the position's own index cannot be read the top-up stays open (the position cannot be
 // liquidated until the index is back): the bound is then the full notional (100% rate) at the
@@ -444,6 +448,7 @@ clearingHouse.removeMargin(marketId, amount)
 // Checked (unrealizedPnL at the index, funding debt deducted):
 //          remaining margin + min(unrealizedPnL, 0) - locked depositMargin amount
 //              >= IMR * size * max(mark, index)
+//          (on an underbacked account the margin and the lock are both valued at value / reserved)
 //          remaining margin + unrealizedPnL >= MMR, and remaining margin >= liquidation penalty
 // Transfers from position.margin back to vault balance
 ```
