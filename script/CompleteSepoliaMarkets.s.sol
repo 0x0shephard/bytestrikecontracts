@@ -407,10 +407,12 @@ contract CompleteSepoliaMarketsSeed is Script {
         } else if (lPos.size == 0) {
             uint128 matchS = uint128(uint256(sPos.size > 0 ? sPos.size : -sPos.size));
             longSize = SafeOiCaps.singleLegSeedSize(ch, marketId, true, matchS);
+            require(longSize == matchS, "SepoliaSeedBase: insufficient cap headroom to match existing short leg");
             SafeOiCaps.requireSeedSizeBounds(ch, marketId, longSize);
         } else if (sPos.size == 0) {
             uint128 matchL = uint128(uint256(lPos.size > 0 ? lPos.size : -lPos.size));
             shortSize = SafeOiCaps.singleLegSeedSize(ch, marketId, false, matchL);
+            require(shortSize == matchL, "SepoliaSeedBase: insufficient cap headroom to match existing long leg");
             SafeOiCaps.requireSeedSizeBounds(ch, marketId, shortSize);
         }
         _seedSideComplete(ch, marketId, seedVamm, spec.priceX18, liveImr, seedLongPk, seedLong, true, longSize);
@@ -718,29 +720,37 @@ abstract contract SepoliaSeedBase is Script {
         }
         vm.stopBroadcast();
 
-        IClearingHouse.PositionView memory lPos = ch.getPosition(seedLong, marketId);
-        IClearingHouse.PositionView memory sPos = ch.getPosition(seedShort, marketId);
-        uint128 longSize;
-        uint128 shortSize;
-        if (lPos.size == 0 && sPos.size == 0) {
-            uint128 paired = SafeOiCaps.pairedSeedSize(ch, marketId, SEED_SIZE);
-            SafeOiCaps.requireSeedSizeBounds(ch, marketId, paired);
-            longSize = paired;
-            shortSize = paired;
-        } else if (lPos.size == 0) {
-            uint128 matchS = uint128(uint256(sPos.size > 0 ? sPos.size : -sPos.size));
-            longSize = SafeOiCaps.singleLegSeedSize(ch, marketId, true, matchS);
-            SafeOiCaps.requireSeedSizeBounds(ch, marketId, longSize);
-        } else if (sPos.size == 0) {
-            uint128 matchL = uint128(uint256(lPos.size > 0 ? lPos.size : -lPos.size));
-            shortSize = SafeOiCaps.singleLegSeedSize(ch, marketId, false, matchL);
-            SafeOiCaps.requireSeedSizeBounds(ch, marketId, shortSize);
-        }
+        (uint128 longSize, uint128 shortSize) = _resolveSepoliaSeedSizes(ch, marketId, seedLong, seedShort);
 
         _seedSideBase(ch, marketId, seedVamm, spec.priceX18, liveImr, seedLongPk, seedLong, true, longSize);
         _seedSideBase(ch, marketId, seedVamm, spec.priceX18, liveImr, seedShortPk, seedShort, false, shortSize);
 
         console.log("Seeded/skipped:", spec.name);
+    }
+
+    function _resolveSepoliaSeedSizes(ClearingHouse ch, bytes32 marketId, address seedLong, address seedShort)
+        internal
+        view
+        returns (uint128 longSize, uint128 shortSize)
+    {
+        int256 lSize = ch.getPosition(seedLong, marketId).size;
+        int256 sSize = ch.getPosition(seedShort, marketId).size;
+        if (lSize == 0 && sSize == 0) {
+            uint128 paired = SafeOiCaps.pairedSeedSize(ch, marketId, SEED_SIZE);
+            SafeOiCaps.requireSeedSizeBounds(ch, marketId, paired);
+            return (paired, paired);
+        }
+        if (lSize == 0) {
+            uint128 matchS = uint128(uint256(sSize > 0 ? sSize : -sSize));
+            longSize = SafeOiCaps.singleLegSeedSize(ch, marketId, true, matchS);
+            require(longSize == matchS, "SepoliaSeedBase: insufficient cap headroom to match existing short leg");
+            SafeOiCaps.requireSeedSizeBounds(ch, marketId, longSize);
+        } else if (sSize == 0) {
+            uint128 matchL = uint128(uint256(lSize > 0 ? lSize : -lSize));
+            shortSize = SafeOiCaps.singleLegSeedSize(ch, marketId, false, matchL);
+            require(shortSize == matchL, "SepoliaSeedBase: insufficient cap headroom to match existing long leg");
+            SafeOiCaps.requireSeedSizeBounds(ch, marketId, shortSize);
+        }
     }
 
     function _seedSideBase(
@@ -884,12 +894,18 @@ contract SeedSepoliaMarketFreshByIndex is SepoliaSeedBase {
                 ? uint128(uint256(shortPos.size > 0 ? shortPos.size : -shortPos.size))
                 : SEED_SIZE;
             longOpenSize = SafeOiCaps.singleLegSeedSize(ch, marketId, true, targetL);
+            if (shortPos.size != 0) {
+                require(longOpenSize == targetL, "SeedSepoliaMarketFreshByIndex: insufficient cap headroom to match short leg");
+            }
             SafeOiCaps.requireSeedSizeBounds(ch, marketId, longOpenSize);
         } else if (needShortOpen) {
             uint128 targetS = longPos.size != 0
                 ? uint128(uint256(longPos.size > 0 ? longPos.size : -longPos.size))
                 : SEED_SIZE;
             shortOpenSize = SafeOiCaps.singleLegSeedSize(ch, marketId, false, targetS);
+            if (longPos.size != 0) {
+                require(shortOpenSize == targetS, "SeedSepoliaMarketFreshByIndex: insufficient cap headroom to match long leg");
+            }
             SafeOiCaps.requireSeedSizeBounds(ch, marketId, shortOpenSize);
         }
 

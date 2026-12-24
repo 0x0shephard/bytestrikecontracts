@@ -431,6 +431,9 @@ contract InvariantHandler is Test {
                         uint256 toIdx = isLong ? (rx > xT ? rx - xT : 0) : (xT > rx ? xT - rx : 0);
                         uint256 normalRoom = opp
                             + (isLong ? (normalSide > lOI ? normalSide - lOI : 0) : (normalSide > sOI ? normalSide - sOI : 0));
+                        uint256 grossNormalRoom =
+                            uint256(maxGross) + 2 * opp > lOI + sOI ? uint256(maxGross) + 2 * opp - lOI - sOI : 0;
+                        if (grossNormalRoom < normalRoom) normalRoom = grossNormalRoom;
                         uint256 capWithIdx = toIdx > normalRoom ? toIdx : normalRoom;
                         if (capWithIdx < sideRoom) sideRoom = capWithIdx;
                     }

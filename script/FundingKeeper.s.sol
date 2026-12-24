@@ -307,7 +307,7 @@ contract FundingKeeper is Script {
     }
 
     /// @notice Direct helper to sweep all non-reverting pending `(feeRouter, quoteToken)` pairs for
-    ///         `marketIds` (trials as `msg.sender` before executing), returning counts of swept,
+    ///         `marketIds` (trials as `address(this)` before executing), returning counts of swept,
     ///         skipped-reverting, and partial-sweep pairs.
     function sweepFeesAll(address clearingHouse, bytes32[] memory marketIds)
         public

@@ -30,7 +30,6 @@ import {SeedB200ProviderMarkets} from "../../script/DeployB200ProviderMarkets.s.
 import {SeedSepoliaMarketFreshByIndex} from "../../script/CompleteSepoliaMarkets.s.sol";
 import {PostDeploymentSetup} from "../../script/PostDeploymentSetup.s.sol";
 import {DeployWithMocks} from "../../script/DeployWithMocks.s.sol";
-import {SeedAndUnpauseH100} from "../../script/SeedAndUnpauseH100.s.sol";
 import {MockERC20} from "../../script/MockERC20.sol";
 import {ICollateralVault} from "../../src/Interfaces/ICollateralVault.sol";
 import {ERC1967Proxy} from "@openzeppelin/contracts/proxy/ERC1967/ERC1967Proxy.sol";
@@ -72,6 +71,8 @@ contract R10UpgradeChHarness is UpgradeClearingHouse {
 }
 
 contract R10MalformedCapsCH {
+    bool public setCapsCalled;
+
     function marketRiskParams(bytes32) external pure returns (uint256, uint256, uint256, uint256, uint256, uint256) {
         return (1_000, 500, 200, 1_000e18, 0, 1e15);
     }
@@ -79,25 +80,15 @@ contract R10MalformedCapsCH {
     function openInterestCaps(bytes32) external pure returns (uint256, uint256) {
         return (type(uint256).max, type(uint256).max); // malformed > uint128.max words!
     }
+
+    function setOpenInterestCaps(bytes32, uint128, uint128) external {
+        setCapsCalled = true;
+    }
 }
 
 contract R10CutoverMaxAgeHarness is MultisigKeyCutover {
     function requireCuOracleMaxAgePublic(address cuOracle, address registry) external view {
         _requireCuOracleMaxAge(cuOracle, registry);
-    }
-}
-
-contract R10RevertingOracle {
-    function getPrice() external pure returns (uint256) {
-        revert("oracle down");
-    }
-
-    function priceUpdateCount() external pure returns (uint256) {
-        revert("oracle down");
-    }
-
-    function indexSource() external view returns (address, bytes32) {
-        return (address(this), bytes32(0));
     }
 }
 
@@ -706,10 +697,17 @@ contract R10_L1_I3_CapsAndUpgradeTest is Issue1LedgerBase {
         assertEq(n2k, SafeOiCaps.safeMaxNetOI(IVAMM(address(v2000)), 1_000, 200));
         assertEq(g2k, n2k * 2);
 
-        // 2d. Malformed 64-byte openInterestCaps (> uint128.max) handled non-revertingly!
+        // 2d. Malformed 64-byte openInterestCaps (> uint128.max) handled non-revertingly in BOTH tryComputeSafeCaps
+        //     AND _reconcileAndCheckCaps(execute = true) (skips reconcileSafeOiCaps without reverting)!
         R10MalformedCapsCH badCh = new R10MalformedCapsCH();
         (bool okBadCaps,,,,,,,) = upg.tryComputeSafeCaps(address(badCh), ETH_PERP, address(v2000));
         assertTrue(okBadCaps, "malformed openInterestCaps does not revert tryComputeSafeCaps");
+        bytes32[] memory badMids = new bytes32[](1);
+        address[] memory badVs = new address[](1);
+        badMids[0] = ETH_PERP;
+        badVs[0] = address(v2000);
+        upg.reconcileAndCheckPublic(ClearingHouse(payable(address(badCh))), badMids, badVs, true);
+        assertFalse(badCh.setCapsCalled(), "execute=true skips reconcileSafeOiCaps on unreadable caps without reverting");
 
         // 3. Addition overflow (baseReserve + longOI > uint256.max) returns ok=false without reverting
         R10MockLegacyVamm ovfVamm = new R10MockLegacyVamm(type(uint256).max, 1e18, 1, 0, false);
@@ -1088,6 +1086,10 @@ contract R10_I5_I7_SeedAndSetupFixesTest is Issue1LedgerBase {
                 broadcast: false
             })
         );
+        assertEq(sz3, 2e18, "requestedSize lifted to minPositionSize");
+        assertGt(extra3, 0, "extraMarginWad positive on high-IMR market");
+        assertGe(clearingHouse.getPosition(vm.addr(LONG_PK), ETH_PERP).margin, extra3, "high-IMR long margin covers extra");
+        assertGe(clearingHouse.getPosition(vm.addr(SHORT_PK), ETH_PERP).margin, extra3, "high-IMR short margin covers extra");
         // 4. Deployment-like 6-decimal USDC + 1% haircut (haircutBps = 100) at par ($1.00), above par ($1.0005),
         //    and below par ($0.99), plus interrupted rerun reconciliation (after deposit & after open)!
         vm.revertToState(snap);
@@ -1215,6 +1217,102 @@ contract R10_I5_I7_SeedAndSetupFixesTest is Issue1LedgerBase {
         assertGt(clearingHouse.getPosition(vm.addr(LONG_PK), mkt6).margin, longMarginPreRerun, "interrupted long margin restored");
         assertEq(clearingHouse.getPosition(vm.addr(SHORT_PK), mkt6).size, -int256(uint256(0.001 ether)), "interrupted short opened");
         assertGt(clearingHouse.getPosition(vm.addr(SHORT_PK), mkt6).margin, needExtra, "interrupted short margin topped up");
+
+        // 4d. Interrupted after token transfer BEFORE deposit -> ZERO duplicate transfer on rerun!
+        vm.revertToState(snap6);
+        usdc6.mint(vm.addr(LONG_PK), needDep);
+        usdc6.mint(vm.addr(SHORT_PK), needDep);
+        // Deployer (`sm`) has ZERO balance: rerun MUST use existing seed-wallet tokens without transferring!
+        assertEq(usdc6.balanceOf(address(sm)), 0);
+        sm.execute(
+            SeedMarket.SeedParams({
+                chAddr: address(clearingHouse),
+                vaultAddr: address(vault),
+                quoteToken: address(usdc6),
+                marketId: mkt6,
+                requestedSize: 0.001 ether,
+                seedLongPk: LONG_PK,
+                seedShortPk: SHORT_PK,
+                broadcast: false
+            })
+        );
+        assertEq(usdc6.balanceOf(vm.addr(LONG_PK)), 0, "long pre-transferred balance deposited without duplicate transfer");
+        assertEq(usdc6.balanceOf(vm.addr(SHORT_PK)), 0, "short pre-transferred balance deposited without duplicate transfer");
+        assertEq(clearingHouse.getPosition(vm.addr(LONG_PK), mkt6).size, int256(uint256(0.001 ether)));
+        assertEq(clearingHouse.getPosition(vm.addr(SHORT_PK), mkt6).size, -int256(uint256(0.001 ether)));
+
+        // 4e. Sequential seeding of TWO same-quote markets with the SAME seed wallets (reserved margin excluded!)
+        bytes32 mkt6B = keccak256("ETH6B-PERP");
+        vAMM vamm6B = vAMM(
+            address(
+                new ERC1967Proxy(
+                    address(vammImpl),
+                    abi.encodeCall(vAMM.initialize, (address(clearingHouse), address(oracle), 2_000e18, 1_000e18, 1e24, 0, 100, 1e18))
+                )
+            )
+        );
+        vamm6B.setRegistry(address(marketRegistry));
+        vm.startPrank(admin);
+        marketRegistry.addMarket(
+            IMarketRegistry.AddMarketConfig({
+                marketId: mkt6B,
+                vamm: address(vamm6B),
+                feeBps: 20,
+                oracle: address(oracle),
+                feeRouter: address(router6),
+                insuranceFund: address(fund6),
+                baseAsset: address(0xBEEF),
+                quoteToken: address(usdc6),
+                baseUnit: 1e18
+            })
+        );
+        clearingHouse.setRiskParams(mkt6B, 1_000, 500, 200, 1_000e18, 0, 1e15);
+        SafeOiCaps.configureSafeOiCaps(clearingHouse, mkt6B, IVAMM(address(vamm6B)), 1_000, 200);
+        vm.stopPrank();
+        // Now seed mkt6B using the EXACT SAME wallets that already have reserved margin on mkt6!
+        usdc6.mint(address(sm), 100_000e6);
+        (,, uint256 extra6B) = sm.execute(
+            SeedMarket.SeedParams({
+                chAddr: address(clearingHouse),
+                vaultAddr: address(vault),
+                quoteToken: address(usdc6),
+                marketId: mkt6B,
+                requestedSize: 0.001 ether,
+                seedLongPk: LONG_PK,
+                seedShortPk: SHORT_PK,
+                broadcast: false
+            })
+        );
+        assertEq(clearingHouse.getPosition(vm.addr(LONG_PK), mkt6B).size, int256(uint256(0.001 ether)), "second market long opened");
+        assertEq(clearingHouse.getPosition(vm.addr(SHORT_PK), mkt6B).size, -int256(uint256(0.001 ether)), "second market short opened");
+        assertGt(clearingHouse.getPosition(vm.addr(LONG_PK), mkt6B).margin, extra6B, "second market long margin topped up");
+        assertGt(clearingHouse.getPosition(vm.addr(SHORT_PK), mkt6B).margin, extra6B, "second market short margin topped up");
+
+        // 4f. Single-leg recovery reverts rather than opening an unequal leg when cap headroom is insufficient!
+        vm.revertToState(snap6);
+        usdc6.mint(vm.addr(LONG_PK), needDep * 5);
+        vm.startPrank(vm.addr(LONG_PK));
+        usdc6.approve(address(vault), needDep * 5);
+        clearingHouse.deposit(address(usdc6), needDep * 5);
+        clearingHouse.openPosition(mkt6, true, 0.005 ether, type(uint256).max, block.timestamp);
+        vm.stopPrank();
+        // Tighten gross cap so short recovery cannot match existing 0.005 ether long leg
+        vm.prank(admin);
+        clearingHouse.setOpenInterestCaps(mkt6, 0.007 ether, 0.007 ether);
+        usdc6.mint(address(sm), 100_000e6);
+        vm.expectRevert(bytes("SeedMarket: insufficient cap headroom to match existing long leg"));
+        sm.execute(
+            SeedMarket.SeedParams({
+                chAddr: address(clearingHouse),
+                vaultAddr: address(vault),
+                quoteToken: address(usdc6),
+                marketId: mkt6,
+                requestedSize: 0.001 ether,
+                seedLongPk: LONG_PK,
+                seedShortPk: SHORT_PK,
+                broadcast: false
+            })
+        );
     }
 
     function test_R10_I5_SeedWalletSaltStableAcrossNonceChanges() public {
