@@ -17,6 +17,7 @@ import {CuOracleAdapter} from "../../src/Oracle/CuOracleAdapter.sol";
 import {IMarketRegistry} from "../../src/Interfaces/IMarketRegistry.sol";
 import {ICollateralVault} from "../../src/Interfaces/ICollateralVault.sol";
 import {ERC1967Proxy} from "@openzeppelin/contracts/proxy/ERC1967/ERC1967Proxy.sol";
+import {Math} from "@openzeppelin/contracts/utils/math/Math.sol";
 import {Sys} from "./InvariantTypes.sol";
 import {InvariantHandler} from "./InvariantHandler.sol";
 import {Issue1Deploy} from "./Issue1Deploy.sol";
@@ -26,6 +27,19 @@ abstract contract Issue1InvariantBase is Issue1Deploy {
     InvariantHandler internal handler;
 
     uint256 internal constant VAC_EVERY = 32; // vacuity check every this many runs
+    uint256 internal constant Z_X100 = 233; // one-sided 1% normal quantile, times 100
+    // Share of runs with each event, in bps: the lowest share two 64x100 campaigns (seeds 11 and 23)
+    // of each mode reached at e48c162 with the handler's NOGAP trend steps, rounded down to 5%. The
+    // counts are of 65 runs (INV_REPORT counts the replay of the reported run).
+    uint256 internal constant P_LIQ_NOGAP = 6500; // 43 and 46
+    uint256 internal constant P_LIQ_GAP = 7500; // FUNDED 49, 52; EMPTY 54, 51
+    uint256 internal constant P_POT_PAY = 9000; // 60 to 65 in every mode
+    uint256 internal constant P_CLAIM = 9000; // 59 to 65
+    uint256 internal constant P_SHORTFALL_FUNDED = 4500; // 31, 32
+    uint256 internal constant P_SHORTFALL_EMPTY = 4000; // 28, 26
+    uint256 internal constant P_SOC_FUNDED = 2500; // 19, 17
+    uint256 internal constant P_SOC_EMPTY = 4000; // 27, 26
+    uint256 internal constant P_FUND_DRAW = 4500; // 31, 32
 
     function _key() internal pure virtual returns (string memory);
 
@@ -71,13 +85,15 @@ abstract contract Issue1InvariantBase is Issue1Deploy {
     // =====================================================================================
 
     /// Every per-call property checked in the handler (SOLV-2..5, INS-1..3, LIQ-1..4, FUND-1, FUND-4,
-    /// FUND-5, VAULT-1, ECON-1, view mirror, no panics).
-    function invariant_A_noPropertyFailures() public view {
+    /// FUND-5, VAULT-1, ECON-1, view mirror, no panics). Also the vacuity guard's only writer
+    /// (_vacuityAtRunEnd).
+    function invariant_A_noPropertyFailures() public {
         if (handler.failCount() != 0) {
             string[] memory f = handler.failureList();
             for (uint256 i = 0; i < f.length; i++) console.log(f[i]);
         }
         assertEq(handler.failCount(), 0, handler.firstFailure());
+        _vacuityAtRunEnd();
     }
 
     /// SOLV-1: E(q) = T - L - P - S - U + X >= 0 within fill rounding.
@@ -143,15 +159,18 @@ abstract contract Issue1InvariantBase is Issue1Deploy {
         }
     }
 
-    /// SOLV-6 (terminal) and the vacuity guards.
+    /// SOLV-6 (terminal).
     function afterInvariant() external {
-        handler.terminal(uint256(keccak256(abi.encode(handler.gOps(), handler.gFills(), block.timestamp))));
+        handler.terminal(_terminalSeed());
         if (handler.failCount() != 0) {
             string[] memory f = handler.failureList();
             for (uint256 i = 0; i < f.length; i++) console.log(f[i]);
         }
         assertEq(handler.failCount(), 0, handler.firstFailure());
-        _vacuity();
+    }
+
+    function _terminalSeed() internal view returns (uint256) {
+        return uint256(keccak256(abi.encode(handler.gOps(), handler.gFills(), block.timestamp)));
     }
 
     // =====================================================================================
@@ -164,15 +183,54 @@ abstract contract Issue1InvariantBase is Issue1Deploy {
         vm.setEnv(k, vm.toString(total));
     }
 
-    function _vacuity() internal {
-        // Only full-length runs are counted. The shrinker replays shorter candidate sequences through
-        // afterInvariant in the same process; counting them would trip the floors below (a 1-call
-        // candidate has no liquidation) every VAC_EVERY candidates, and the shrinker would keep a
-        // candidate that does not reproduce the original failure. (A handler call that reverts is
-        // not counted, hence the 90% bound.)
+    /// @dev The counters live in environment variables, the only state that outlasts a run. Forge runs
+    ///      each invariant_* function as its own campaign, in parallel, and afterInvariant ends the runs
+    ///      of every one of them: when it kept the counters, seven campaigns did unlocked read-add-write
+    ///      updates of the same variables, so updates were lost and the floors were checked at run
+    ///      counts that skipped or repeated. Only invariant_A_noPropertyFailures counts now, once per
+    ///      run, after the run's last call (the handler has counted `depth` calls), so one campaign
+    ///      writes the variables of its contract, sequentially. That last check replays the terminal
+    ///      sweep afterInvariant will run, on a snapshot it reverts, so the runs are counted with what
+    ///      the sweep liquidates and settles, as they were in afterInvariant.
+    ///      Only full-length runs are counted. The shrinker replays shorter candidate sequences in the
+    ///      same process; counting them would trip the floors below (a 1-call candidate has no
+    ///      liquidation) every VAC_EVERY candidates, and the shrinker would keep a candidate that does
+    ///      not reproduce the original failure. A handler call that reverts is not counted by the
+    ///      handler, so a run with one is skipped; the handler catches every protocol revert.
+    function _vacuityAtRunEnd() internal {
         uint256 entries;
         for (uint256 i = 0; i < 21; i++) entries += handler.calls(i);
-        if (entries * 10 < vm.envOr("FOUNDRY_INVARIANT_DEPTH", uint256(500)) * 9) return;
+        if (entries != vm.envOr("FOUNDRY_INVARIANT_DEPTH", uint256(500))) return;
+        uint256 snap = vm.snapshotState();
+        handler.terminal(_terminalSeed());
+        _vacuity();
+        vm.revertToStateAndDelete(snap);
+    }
+
+    /// @dev One-sided binomial floor: fails when `hits` of `n` runs is below the lower 1% tail of a
+    ///      binomial at the measured rate `pBps` (normal approximation, z = 2.33), so each check fails
+    ///      by chance about 1% of the time at that rate, at any run count, and the floor tightens
+    ///      towards the rate as runs accumulate. A fixed floor at a fraction of the rate instead fails
+    ///      by chance at a rate that depends on the run count (15% of 32 runs at a 23% rate: about 10%).
+    function _assertRate(uint256 hits, uint256 n, uint256 pBps, string memory what) internal pure {
+        int256 lower = int256(n * pBps) - int256(Math.sqrt(n * pBps * (10_000 - pBps)) * Z_X100 / 100);
+        if (int256(hits * 10_000) >= lower) return;
+        revert(
+            string.concat(
+                "VACUITY: ",
+                what,
+                " in ",
+                vm.toString(hits),
+                " of ",
+                vm.toString(n),
+                " runs, below the 1% tail at the measured ",
+                vm.toString(pBps / 100),
+                "%"
+            )
+        );
+    }
+
+    function _vacuity() internal {
         uint256 runs = _acc("runs", 1);
         uint256 rShort = _acc("runsShortfall", handler.nShortfall() > 0 ? 1 : 0);
         uint256 rSoc = _acc("runsSocialized", handler.nSocialized() > 0 ? 1 : 0);
@@ -250,20 +308,18 @@ abstract contract Issue1InvariantBase is Issue1Deploy {
             revert("INV_REPORT: statistics printed above (not a property failure)");
         }
         if (runs % VAC_EVERY != 0) return;
-        // every run must liquidate and move funding through the pots in a meaningful share of runs
-        // NOGAP: positions reach maintenance only through bounded steps along a trend; 64x100 campaigns
-        // reached 23% of runs with a liquidation, so its floor is 15% (40% in the gap modes).
-        uint256 minLiq = _noGap() ? 15 : 40;
-        assertGe(rLiq * 100, runs * minLiq, "VACUITY: liquidations below the mode's floor of runs");
-        assertGe(rPotPay * 100, runs * 25, "VACUITY: pot payments in under 25% of runs");
-        assertGe(rClaim * 100, runs * 10, "VACUITY: funding claims in under 10% of runs");
+        // Each event must occur in a share of the runs consistent with the rate measured for the mode
+        // (_assertRate, rates above).
+        // NOGAP: positions reach maintenance only through bounded steps along a trend.
+        _assertRate(rLiq, runs, _noGap() ? P_LIQ_NOGAP : P_LIQ_GAP, "liquidations");
+        _assertRate(rPotPay, runs, P_POT_PAY, "pot payments");
+        _assertRate(rClaim, runs, P_CLAIM, "funding claims");
         if (!_noGap()) {
-            assertGe(rShort * 100, runs * 25, "VACUITY: shortfalls in under 25% of runs");
-            // FUNDED: the fund absorbs most shortfalls; 64x100 campaigns reached 9.4% of runs with a
-            // socialization, so its floor is 5%. EMPTY: every shortfall beyond the surplus socializes.
-            uint256 minSoc = _funded() ? 5 : 10;
-            assertGe(rSoc * 100, runs * minSoc, "VACUITY: socializations below the mode's floor of runs");
-            if (_funded()) assertGe(rFund * 100, runs * 20, "VACUITY: fund draws in under 20% of runs");
+            _assertRate(rShort, runs, _funded() ? P_SHORTFALL_FUNDED : P_SHORTFALL_EMPTY, "shortfalls");
+            // FUNDED: the fund absorbs most shortfalls. EMPTY: every shortfall beyond the surplus
+            // socializes.
+            _assertRate(rSoc, runs, _funded() ? P_SOC_FUNDED : P_SOC_EMPTY, "socializations");
+            if (_funded()) _assertRate(rFund, runs, P_FUND_DRAW, "fund draws");
         }
     }
 
