@@ -660,6 +660,12 @@ abstract contract ClearingHouseLogicBase {
         return _pnlToQuoteUnits(notionalX18, quoteToken, true);
     }
 
+    /// @dev A trade fee as _routeTradeFee collects it: rounded up to whole token units
+    ///      (_notionalToQuoteUnits), back in 1e18 quote value.
+    function _feeCollectedX18(uint256 feeX18, address quoteToken) internal view returns (uint256) {
+        return Calculations.mulDiv(_notionalToQuoteUnits(feeX18, quoteToken), 1e18, _baseUnitOf(quoteToken));
+    }
+
     function _computeUnrealizedPnL(IClearingHouse.PositionView storage position, uint256 priceX18) internal view returns (int256) {
         int256 size = position.size;
         uint256 entryPrice = position.entryPriceX18;

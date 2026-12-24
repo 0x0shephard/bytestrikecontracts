@@ -457,10 +457,13 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
                     + _sliceLoss(s1 > 0, position.entryPriceX18, openAmt, oraclePrice);
                 // Only what the kept margin is short of the new position's requirement is reserved. A
                 // voluntary flip releases the kept margin above that requirement up to its realized
-                // profit plus its trade fee, so a fully allocated trader's flip can pay the fee.
+                // profit plus its trade fee, so a fully allocated trader's flip can pay the fee. The fee
+                // is counted as it is collected, in whole token units (_feeCollectedX18): released at
+                // its value alone, a 6-decimal fee would free one unit less than it takes.
                 if (marginRequired < position.margin && !isLiquidation) {
                     uint256 release = position.margin - marginRequired;
-                    uint256 cap = creditValue + Calculations.mulDivRoundingUp(absQuote, m.feeBps, BPS_DENOMINATOR);
+                    uint256 cap = creditValue
+                        + _feeCollectedX18(Calculations.mulDivRoundingUp(absQuote, m.feeBps, BPS_DENOMINATOR), m.quoteToken);
                     if (release > cap) release = cap;
                     position.margin -= release;
                     _totalReservedMargin[account] -= release;
