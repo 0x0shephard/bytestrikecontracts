@@ -120,12 +120,16 @@ contract ClearingHouseViews is ClearingHouseLogicBase {
     ///      a trade enters the toward-index check whenever `gross > maxGrossOI` OR
     ///      `(grows && side > maxNetOI && 2 * side > maxGrossOI)` (where `side = max(longOIAfter, shortOIAfter)`
     ///      and `grows = (maxNetOI != 0 && side > sideBefore)`), capping non-toward opens at
-    ///      `T = max(floor(maxGrossOI / 2), maxNetOI)` per side. In that branch, the trade is accepted
+    ///      `T = max(floor(maxGrossOI / 2), maxNetOI)` per side when `maxNetOI != 0` (when
+    ///      `maxNetOI == 0`, `grows` is always `false`, disabling the per-side growth trigger so only
+    ///      `gross > maxGrossOI` enters the toward-index check). In that branch, the trade is accepted
     ///      only if it moved the vAMM mark strictly toward the index without crossing it AND, whenever
     ///      `grows`, satisfies the per-side bound `2 * side <= maxGrossOI + maxNetOI` (i.e.
     ///      `side <= B = floor((maxGrossOI + maxNetOI) / 2)`, matching `SafeOiCaps`'s global cross-book
     ///      bound; when `maxNetOI == 0`, toward-index opens above `maxGrossOI` remain unrestricted).
-    ///      This preserves a centered `B - maxNetOI` reserve for toward-index arbitrage up to `B`,
+    ///      When `maxNetOI != 0`, this preserves a centered `B - T` reserve above the non-toward
+    ///      threshold `T = max(floor(maxGrossOI / 2), maxNetOI)` for toward-index arbitrage up to `B`
+    ///      (which equals `B - maxNetOI` under the default `maxGrossOI = 2 * maxNetOI` ratio),
     ///      though off-center or oscillating index paths can still bring one or both sides to `B`
     ///      until positions close or liquidate (after which no further open on a side at `B` passes).
     ///      For net OI, a trade may increase or flip net OI as long as the post-trade net OI ends within

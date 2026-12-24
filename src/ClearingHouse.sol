@@ -669,9 +669,14 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
 
     /// @notice Sets the aggregate open-interest caps for a market. 0 disables a cap.
     /// @dev Lowering a cap below current OI never traps positions: closes, pure reductions and
-    ///      liquidations are never capped. Above the gross cap, a trade is accepted only if it moves the
-    ///      vAMM mark toward the index without crossing it AND, whenever `maxNetOI != 0` and the trade
-    ///      grows the larger side, satisfies the per-side bound `2 * max(L, S) <= maxGrossOI + maxNetOI`.
+    ///      liquidations are never capped. When `maxGrossOI != 0`, the toward-index check applies both
+    ///      above `maxGrossOI` (`gross > maxGrossOI`) and below `maxGrossOI` whenever
+    ///      `grows && side > maxNetOI && 2 * side > maxGrossOI` (capping non-toward opens at
+    ///      `T = max(floor(maxGrossOI / 2), maxNetOI)` per side when `maxNetOI != 0`): in that branch,
+    ///      a trade is accepted only if it moves the vAMM mark strictly toward the index without
+    ///      crossing it AND, whenever `grows`, satisfies the per-side bound
+    ///      `2 * side <= maxGrossOI + maxNetOI` (preserving toward-index arbitrage up to
+    ///      `B = floor((maxGrossOI + maxNetOI) / 2)`).
     ///      For net OI, a trade may increase or flip net OI whenever `netAfter <= maxNetOI`; only when
     ///      `netAfter > maxNetOI` must net OI not rise and stay on the same side (see
     ///      ClearingHouseViews.checkOpenInterestCaps). `maxGrossOI` caps long OI + short OI and
@@ -852,13 +857,18 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
     ///      balance holds and only the rest is forgiven. Partial reductions do not trigger the
     ///      closing-position penalty collection (though their preceding funding settlement may still
     ///      collect from free collateral), and owed penalty units are reserved ahead of realized
-    ///      losses and fees: outside an active quote-token wipe-out, when `balance <= owed`, any
-    ///      reduction or close that realizes a loss — or incurs a trade fee or unpaid `fundingDebt` not
-    ///      covered by realized profit — reverts `InsufficientQuoteCollateral` or `InsufficientQuoteForFee`
-    ///      until the trader deposits at least `owed - balance + loss + fee + unpaid fundingDebt` (plus
-    ///      any sub-RAY share-index rounding slack or extra collateral needed under a shared
-    ///      multi-position debit cap, via `deposit` while deposits are open) or exits with profit
-    ///      exceeding `owed - balance + fee + unpaid fundingDebt`. On an underbacked account
+    ///      losses and fees: outside an active quote-token wipe-out, when `balance <= owed`, a
+    ///      reduction or close that realizes a loss or incurs a trade fee not covered by realized
+    ///      profit — or a full close whose unpaid `fundingDebt` is not covered by realized profit
+    ///      (partial reductions while carrying unpaid `fundingDebt` fail the preceding liquidation and
+    ///      health checks in `_openPosition` / `_closePosition`) — reverts
+    ///      `InsufficientQuoteCollateral` or `InsufficientQuoteForFee` until the trader deposits
+    ///      enough quote units to cover `owed - balance`, any realized loss/trade fee, and (on a full
+    ///      close) the quote-unit equivalent of unpaid `fundingDebt` net of rounding credit (plus any
+    ///      sub-RAY share-index rounding slack or extra collateral needed under a shared
+    ///      multi-position debit cap, via `deposit` while deposits are open), or closes with realized
+    ///      profit in quote units covering `owed - balance`, the trade fee, and the quote-unit
+    ///      equivalent of unpaid `fundingDebt` net of rounding credit. On an underbacked account
     ///      the released margin backs the other positions first, so such a full close can revert
     ///      although the balance holds the share's units, until the account deposits or closes the
     ///      other positions.
@@ -1464,9 +1474,12 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
     ///      (`vaultLoss > received`, e.g., on sender-surcharge / fee-burning quote tokens), only
     ///      `activeOwner()` may sweep (others revert `SweepBurnsRevenue()`). During an ownership
     ///      handover `activeOwner()` is zero, so nobody can sweep fees on such tokens until the
-    ///      handover ends. Each ledger is pushed on its own, so one that fails (kept booked,
-    ///      FeeSweepFailed) cannot hold back the other; reverts, keeping both booked, when nothing
-    ///      moved and a push failed (e.g. withdrawals of the token paused). With a quote token that
+    ///      handover ends. Normally each ledger is pushed on its own, so one that fails (kept booked,
+    ///      FeeSweepFailed) cannot hold back the other—except in the post-socialization `(1, 1)` dust
+    ///      escape in `ClearingHouseFunding.sweepFees`, which withdraws both units together and
+    ///      invokes both router callbacks directly so either callback reverting reverts both; also
+    ///      reverts, keeping both booked, when nothing moved and a push failed (e.g. withdrawals of
+    ///      the token paused). With a quote token that
     ///      takes a surcharge from the sender, the part of the booked amount the surcharge did not
     ///      leave room to send stays booked (_sendFee); the event carries what left the vault balance.
     ///      Runs in ClearingHouseFunding.sweepFees.

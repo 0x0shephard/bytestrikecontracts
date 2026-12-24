@@ -250,10 +250,11 @@ contract ClearingHouseFunding is ClearingHouseLogicBase {
     /// @dev Brings the market's holding fee index up to the vAMM's funding clock: the current rate is
     ///      accrued over the index-weighted seconds funding has accrued since the last call
     ///      (vAMM.liveIndexSeconds: each live second times the index current in it, as funding
-    ///      prices it), so the underlying WAD fee per unit of base is the rate times the index
-    ///      integrated over time and does not depend on settlement frequency (after a socialized loss
-    ///      cut, however, vault share-burn rounding can still make what the account pays vary by up to
-    ///      1 raw unit per settlement). Time funding skips (market paused, gaps past the 1 hour cap,
+    ///      prices it), so continuously the WAD fee per unit of base is the rate times the index
+    ///      integrated over time (in discrete integer arithmetic, settlement frequency can still
+    ///      affect rounded WAD accrual slightly via floor truncation in `_holdingFeeGrowth` and
+    ///      per-settlement round-up in `_holdingFeeAccrued` in `ClearingHouseLogicBase`, in addition
+    ///      to up-to-1-raw-unit vault share-burn rounding per settlement after a socialized loss cut). Time funding skips (market paused, gaps past the 1 hour cap,
     ///      and oracle outages reflected in oracle history—note that outage time can still be charged
     ///      when the feed call reverted or stopped answering while history still reported live) is not
     ///      charged, and the live time a pause or other vAMM flush accrued before it is. Call after the vAMM's clock
@@ -284,10 +285,11 @@ contract ClearingHouseFunding is ClearingHouseLogicBase {
     ///      The position's holding fee rounding credit (what earlier fee debits' rounding up to whole
     ///      token units took beyond the fee, already at the destination) is taken off the fee first,
     ///      and what this debit's rounding takes beyond it becomes the credit, so repeated settlements
-    ///      take the whole-token round-up once in total; after a socialized loss cut (`_vaultIndex <
-    ///      1e27`), however, vault share-burn rounding in `_chargeFunding` (`_fitDebit`) can still
-    ///      cost up to 1 extra raw unit of balance drop per settlement (the underlying WAD fee itself
-    ///      does not change).
+    ///      take the whole-token round-up once in total; however, settlement frequency can still
+    ///      affect rounded WAD accrual slightly via integer floor truncation in `_holdingFeeGrowth`
+    ///      and per-settlement round-up in `_holdingFeeAccrued` (`ClearingHouseLogicBase`), and after
+    ///      a socialized loss cut (`_vaultIndex < 1e27`), vault share-burn rounding in `_chargeFunding`
+    ///      (`_fitDebit`) can still cost up to 1 extra raw unit of balance drop per settlement.
     function _chargeHoldingFee(
         address account,
         bytes32 marketId,
@@ -508,9 +510,14 @@ contract ClearingHouseFunding is ClearingHouseLogicBase {
 
     /// @notice Sets the aggregate open-interest caps for a market. 0 disables a cap.
     /// @dev Lowering a cap below current OI never traps positions: closes, pure reductions and
-    ///      liquidations are never capped. Above the gross cap, a trade is accepted only if it moves the
-    ///      vAMM mark toward the index without crossing it AND, whenever `maxNetOI != 0` and the trade
-    ///      grows the larger side, satisfies the per-side bound `2 * max(L, S) <= maxGrossOI + maxNetOI`.
+    ///      liquidations are never capped. When `maxGrossOI != 0`, the toward-index check applies both
+    ///      above `maxGrossOI` (`gross > maxGrossOI`) and below `maxGrossOI` whenever
+    ///      `grows && side > maxNetOI && 2 * side > maxGrossOI` (capping non-toward opens at
+    ///      `T = max(floor(maxGrossOI / 2), maxNetOI)` per side when `maxNetOI != 0`): in that branch,
+    ///      a trade is accepted only if it moves the vAMM mark strictly toward the index without
+    ///      crossing it AND, whenever `grows`, satisfies the per-side bound
+    ///      `2 * side <= maxGrossOI + maxNetOI` (preserving toward-index arbitrage up to
+    ///      `B = floor((maxGrossOI + maxNetOI) / 2)`).
     ///      For net OI, a trade may increase or flip net OI whenever `netAfter <= maxNetOI`; only when
     ///      `netAfter > maxNetOI` must net OI not rise and stay on the same side (see
     ///      ClearingHouseViews.checkOpenInterestCaps).
@@ -607,10 +614,11 @@ contract ClearingHouseFunding is ClearingHouseLogicBase {
     ///      FeeSweepFailed and the push's revert data. When no ledger moved anything and a push failed,
     ///      the sweep reverts with the first failure, keeping both booked: a pause, a deny list or a
     ///      refusing fund fails both pushes when both ledgers send the fund a share, so it still
-    ///      reverts. When one ledger's fund share is 0 (too small for the split, or tradeToFundBps 0),
-    ///      that push does not touch the fund and goes through, and the ledger the fund refused stays
-    ///      booked and backed, reported by FeeSweepFailed: nothing is lost. The event carries what left
-    ///      the vault balance for each ledger.
+    ///      reverts. Outside the combined `(1, 1)` dust escape above (where both callbacks run
+    ///      directly so either rejection reverts both), when one ledger's fund share is 0 (too small
+    ///      for the split, or tradeToFundBps 0), that push does not touch the fund and goes through,
+    ///      and the ledger the fund refused stays booked and backed, reported by FeeSweepFailed:
+    ///      nothing is lost. The event carries what left the vault balance for each ledger.
     function sweepFees(address feeRouter, address token) external {
         (uint256 tradeFees, uint256 liqPenalties,) = _livePending(feeRouter, token, 0);
         delete pendingTradeFees[feeRouter][token];

@@ -94,7 +94,7 @@ contract UpgradeVAMMWithReserveProtection is Script {
 
             // Reconcile ClearingHouse OI caps (and log the update or operator warning) for the new
             // reserve depth when listed and controllable; runs only inside this zero-OI + paused branch
-            // (skipped with a warning above when OI is non-zero or the listed market is not paused).
+            // (skipped with a warning below when OI is non-zero or the listed market is not paused).
             _reconcileCapsAfterReset(proxy, oldDefaultGross, oldDefaultNet);
 
             (uint256 baseNow, uint256 quoteNow) = proxy.getReserves();

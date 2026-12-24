@@ -21,34 +21,49 @@ interface IFundingKeeperClearingHouse {
 
 /**
  * @title FundingKeeper
- * @notice Accrues funding on every listed market through ClearingHouse.settleFunding and
- *         acknowledges quote-oracle Chainlink phase upgrades / sequencer phase upgrades beforehand.
- * @dev vAMM accrues at most MAX_FUNDING_ELAPSED (1 hour) per update and moves its funding clock to
- *      now, so funding for any gap past the first hour without an update is never charged. The cap is
- *      kept on purpose: it bounds what the first settlement after an unobserved oracle outage can
+ * @notice Accrues funding on every listed market through ClearingHouse.settleFunding, acknowledges
+ *         quote-oracle Chainlink phase upgrades / sequencer phase upgrades beforehand, and provides
+ *         a separate fee-sweeping workflow (`sweep()` / `sweepFeesAll()`).
+ * @dev vAMM accrues at most MAX_FUNDING_ELAPSED (1 hour) of live time per update—retaining the most
+ *      recent live hour and omitting any older excess seconds—and moves its funding clock to now, so
+ *      funding for live time older than the retained hour without an update is never charged. The cap
+ *      is kept on purpose: it bounds what the first settlement after an unobserved oracle outage can
  *      charge. This keeper must therefore run at least every KEEPER_INTERVAL (30 minutes) so no
  *      market's gap reaches the cap. settleFunding(marketId, address(0)) only advances the market's
- *      funding indices; during a normal outage it accrues up to the moment the feed went down and
- *      skips the rest, except that during an outage with an unacknowledged Chainlink phase upgrade
- *      (when `recordPriceResume` has not yet run), keeper runs DO advance the clock and lose live
- *      time once the old phase goes stale (unless `recordPriceResume` runs promptly once readable,
- *      which `settleAll()` performs automatically below).
- *      Before settling markets, settleAll() inspects the CollateralVault's Oracle via read-only
- *      `staticcall` probes and broadcasts `recordSequencerResume()` or `recordPriceResume(quoteSymbol)`
- *      ONLY when an unacknowledged Chainlink phase mismatch is detected and the feed is readable
- *      (R5-L-9). On normal runs with no phase change—or on mock/legacy oracles that do not implement
- *      those view getters—no extra broadcast transactions are recorded, so `forge script --broadcast`
- *      never fails simulation on a reverting probe.
+ *      funding indices; during a normal outage it accrues up to the moment the feed went down (within
+ *      the retained hour) and skips the rest, except that during an outage with an unacknowledged
+ *      Chainlink phase upgrade (when `recordPriceResume` has not yet run), keeper runs DO advance the
+ *      clock and lose live time once the old phase goes stale (unless `recordPriceResume` runs
+ *      promptly once readable, which both `run()` and `settleAll()` perform automatically below).
+ *      `run()` performs pre-broadcast snapshot trials via `planSettle` (probing the CollateralVault's
+ *      Oracle via read-only `staticcall`s and trialing `recordSequencerResume()`,
+ *      `recordPriceResume(quoteSymbol)`, and each market's `settleFunding` inside `vm.snapshotState`
+ *      before reverting state) and then broadcasts only the succeeding resume and settlement calls
+ *      directly—it does not call `settleAll()`. `settleAll()` is a direct helper (e.g., for tests or
+ *      non-broadcast callers) that executes detected `recordSequencerResume()` /
+ *      `recordPriceResume(quoteSymbol)` calls directly and isolates per-market `settleFunding`
+ *      failures via low-level `.call`. On normal runs with no phase change—or on mock/legacy oracles
+ *      that do not implement those view getters—no extra broadcast transactions are recorded, so
+ *      `forge script --broadcast` never fails simulation on a reverting probe (R5-L-9).
  *      It settles no account: funding moves only through each market's per-market funding pot when
  *      accounts are settled (via permissionless settleFunding(marketId, account), trading/margin
  *      actions, or liquidation). Unpaid funding is carried as `fundingDebt` on the payer and is never
  *      advanced by the insurance fund at settlement; the insurance fund only covers bankrupt
  *      liquidation shortfalls through the shortfall waterfall when an unhealthy payer is liquidated
  *      (such payers are found through isLiquidatable by liquidation keepers; see README, "Funding").
+ *      Fee sweeping (L-3): `sweep()` (`--sig "sweep()"`) is a separate entry point to run after
+ *      `run()` and before bankrupt liquidations; it deduplicates `(feeRouter, quoteToken)` pairs via
+ *      `planSweep` pre-broadcast trials, broadcasts `sweepFees` only for succeeding pairs (warning on
+ *      skipped reverting pairs for owner escalation), and logs warnings on any partial sweep that
+ *      still leaves `pendingTradeFees` or `pendingLiqPenalties` booked. `sweepFeesAll()` provides the
+ *      equivalent direct helper (trialing as `address(this)` before executing).
  *
- *      Run (e.g. from cron every 30 minutes):
+ *      Run funding settlement (e.g. from cron every 30 minutes):
  *        CLEARING_HOUSE=<proxy> MARKET_IDS=<id1>,<id2>,... \
  *        forge script script/FundingKeeper.s.sol --rpc-url $RPC_URL --account <keeper> --broadcast
+ *      Run fee sweeps (after funding settlement, before bankrupt liquidations):
+ *        CLEARING_HOUSE=<proxy> MARKET_IDS=<id1>,<id2>,... \
+ *        forge script script/FundingKeeper.s.sol --sig "sweep()" --rpc-url $RPC_URL --account <keeper> --broadcast
  *      MARKET_IDS must list every market registered in the MarketRegistry.
  */
 contract FundingKeeper is Script {

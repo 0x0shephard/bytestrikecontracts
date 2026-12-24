@@ -11,10 +11,13 @@ import {Ownable2StepUpgradeable} from "@openzeppelin/contracts-upgradeable/acces
 ///      was verified when the transfer started.
 ///      A mistyped transfer can be taken back at once (to zero or the current owner), but the levers
 ///      then stay frozen for HANDOVER_CANCEL_DELAY from the cancellation, whoever owns the proxy by
-///      then, unless the address that accepts is the one whose transfer was taken back (then the
-///      cooldown ends); redirecting a pending transfer directly to another address is always refused
-///      (cancel first). The new owner may accept at any time (Ownable2Step has no delay), which ends
-///      the freeze of an uncancelled transfer.
+///      then, unless the address that accepts is the sole one whose transfer was taken back (then the
+///      cooldown ends — unless transfers to two different addresses were cancelled during the same
+///      cooldown, which sets `handoverCancelledTo` to `HANDOVER_CANCELLED_MIXED` and keeps setters
+///      frozen until `handoverCooldownUntil` even when restarting to one of them); redirecting a
+///      pending transfer directly to another address is always refused (cancel first). The new owner
+///      may accept at any time (Ownable2Step has no delay), which ends the freeze of an uncancelled
+///      transfer.
 ///      The handover state lives in an ERC-7201 namespaced slot, like OpenZeppelin's own owner and
 ///      pending owner, so the proxy's sequential storage layout does not move.
 abstract contract HandoverOwnableUpgradeable is Ownable2StepUpgradeable {
@@ -71,7 +74,7 @@ abstract contract HandoverOwnableUpgradeable is Ownable2StepUpgradeable {
 
     /// @notice The pending owner whose transfer was taken back during the current cooldown
     ///         (HANDOVER_CANCELLED_MIXED once transfers to different addresses were taken back). Its
-    ///         acceptance of a later transfer ends the cooldown.
+    ///         acceptance of a later transfer ends the cooldown (unless set to HANDOVER_CANCELLED_MIXED).
     function handoverCancelledTo() public view returns (address) {
         return _getHandoverStorage().handoverCancelledTo;
     }
@@ -86,7 +89,9 @@ abstract contract HandoverOwnableUpgradeable is Ownable2StepUpgradeable {
     ///         HANDOVER_CANCEL_DELAY from the cancellation); redirecting directly to another address is
     ///         refused (cancel first). After cancelling, another address may be nominated during cooldown,
     ///         but its owner levers stay frozen until the cooldown ends (only the cancelled recipient's
-    ///         acceptance clears the cooldown early).
+    ///         acceptance clears the cooldown early, unless transfers to two different addresses were
+    ///         cancelled during the same cooldown, which sets `HANDOVER_CANCELLED_MIXED` and keeps
+    ///         setters frozen until `handoverCooldownUntil` even when restarting to one of them).
     function transferOwnership(address newOwner) public virtual override onlyOwner {
         address pending = pendingOwner();
         HandoverOwnableStorage storage $ = _getHandoverStorage();
@@ -116,9 +121,11 @@ abstract contract HandoverOwnableUpgradeable is Ownable2StepUpgradeable {
         acceptOwnership();
     }
 
-    /// @notice Accepts the pending transfer. When the new owner is the address whose transfer was taken
-    ///         back during the current cooldown, the cooldown ends: it only keeps the outgoing owner, or
-    ///         an address it redirected to, from acting after a cancel.
+    /// @notice Accepts the pending transfer. When the new owner is the sole address whose transfer was
+    ///         taken back during the current cooldown (`handoverCancelledTo == msg.sender`, i.e., not
+    ///         `HANDOVER_CANCELLED_MIXED` after cancelling transfers to two different addresses), the
+    ///         cooldown ends: it only keeps the outgoing owner, or an address it redirected to, from
+    ///         acting after a cancel (or until `handoverCooldownUntil` once mixed cancellations occurred).
     function acceptOwnership() public virtual override {
         super.acceptOwnership();
         HandoverOwnableStorage storage $ = _getHandoverStorage();

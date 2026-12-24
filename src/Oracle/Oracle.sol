@@ -193,10 +193,11 @@ contract Oracle is HandoverOwnable {
      *      sequencer grace period, so traders can top up positions the index moved while getPrice
      *      reverted. The later of the recovery found on the current feed (_resumeTime) and
      *      priceRestoredAt, which keeps a recovery across feed and stale period changes and past the
-     *      scan's round limit. On an unacknowledged phase mismatch (`_latestPhase != feedPhase`),
-     *      returns `block.timestamp` (when `_within != 0`) even if the price is currently unreadable,
-     *      including when a nonzero `feedPhase` was recorded and `latestRoundData()` reverts (yielding
-     *      `_latestPhase == 0 != feedPhase` and reporting a recovery "now").
+     *      scan's round limit. On an unacknowledged phase mismatch (`_latestPhase != feedPhase`) with
+     *      a non-zero `priceStalePeriods[_tokenSymbol]`, returns `block.timestamp` (when `_within != 0`)
+     *      even if the price is currently unreadable, including when a nonzero `feedPhase` was recorded
+     *      and `latestRoundData()` reverts (yielding `_latestPhase == 0 != feedPhase` and reporting a
+     *      recovery "now").
      * @param _tokenSymbol The symbol of the token (e.g., "USDC").
      * @param _within How far back, in seconds, a recovery is still reported.
      * @return The time of the latest recovery within `_within`, or 0.
@@ -216,11 +217,13 @@ contract Oracle is HandoverOwnable {
      *         after RESUME_LOOKBACK_ROUNDS later rounds. Callable by anyone; keepers should call this
      *         whenever LiquidationReactionWindow() is observed after a Chainlink phase upgrade. Has no
      *         effect on `feedPhase` while the price is unreadable or the sequencer is down/in grace.
-     *         Note: if a non-zero `feedPhase` was previously recorded and `latestRoundData()` reverts,
-     *         `_resumeTime` returns `block.timestamp` (via `_latestPhase == 0 != feedPhase`), so
-     *         `recordPriceResume` records `priceRestoredAt = block.timestamp` — starting the reaction
-     *         window at the call timestamp rather than at actual recovery time (a call more than the
-     *         reaction window before recovery leaves no window on recovery).
+     *         Note: if a non-zero `feedPhase` and a non-zero `priceStalePeriods[_tokenSymbol]` are set
+     *         and `latestRoundData()` reverts, `_resumeTime` returns `block.timestamp` (via
+     *         `_latestPhase == 0 != feedPhase`), so `recordPriceResume` records `priceRestoredAt =
+     *         block.timestamp` — starting the reaction window at the call timestamp rather than at
+     *         actual recovery time (a call more than the reaction window before recovery leaves no
+     *         window on recovery; when `priceStalePeriods[_tokenSymbol] == 0`, `_resumeTime` returns 0
+     *         and no call-time reaction window is recorded).
      * @param _tokenSymbol The symbol of the token (e.g., "USDC").
      */
     function recordPriceResume(string memory _tokenSymbol) external {

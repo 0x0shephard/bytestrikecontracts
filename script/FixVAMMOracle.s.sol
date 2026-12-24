@@ -38,7 +38,7 @@ contract FixVAMMOracle is Script {
         console.log("Deployer:", deployer);
         console.log("vAMM:", VAMM);
         console.log("Target Oracle:", CHAINLINK_ORACLE);
-        console.log("  (Chainlink Oracle with ETH at $3.79)");
+        console.log("  (Retired legacy test oracle with ETH at $3.79)");
         console.log("");
 
         // Check current

@@ -81,10 +81,11 @@ interface IBudgetedSender {
 ///        proportional surcharge rounded up, its own message, and a balance of one unit (zero moves
 ///        free and so shows nothing; one unit costs two). Where zero moves are refused outright (the
 ///        fee router's pulls: InsuranceFund refuses a zero amount), the flat-surcharge window is a
-///        balance of at most the surcharge, not below it. ClearingHouse sweeps each fee ledger on
-///        its own, so such a ledger stays booked without holding back the other
-///        (ClearingHouseFunding.sweepFees); an insurance payout of such a balance reverts until the
-///        fund is topped up.
+///        balance of at most the surcharge, not below it. ClearingHouse normally sweeps each fee
+///        ledger on its own, so such a ledger stays booked without holding back the other (except
+///        in the post-socialization `(1, 1)` dust escape in `ClearingHouseFunding.sweepFees`, which
+///        invokes both callbacks directly so either rejection reverts both); an insurance payout of
+///        such a balance reverts until the fund is topped up.
 ///      - Under a surcharge rounded up and reported with the token's own message, the rounding a
 ///        measured move does not rule out: e.g. 101 from a balance of 106 under 5% rounded up (100
 ///        costs 105, which leaves 101 possible; 101 fails as it costs 107). The failure right above

@@ -17,8 +17,8 @@ interface ICuOracle {
 /**
  * @title SetupCuOracleETH
  * @notice DEPRECATED (legacy testnet maintenance script targeting a retired Sepolia `CuOracle`
- *         address with a placeholder `$3.79` ETH price and referencing a non-existent
- *         `RevealCuOracleETH` follow-up script; do not run on live deployments).
+ *         address with a placeholder `$3.79` ETH price, paired with the equally deprecated
+ *         `script/RevealCuOracleETH.s.sol` follow-up script; do not run on live deployments).
  *         Commits an ETH price in CuOracle.
  */
 contract SetupCuOracleETH is Script {
@@ -84,6 +84,6 @@ contract SetupCuOracleETH is Script {
         console.log("=========================================");
         console.log("");
         console.log("IMPORTANT: Wait at least 1 second, then run:");
-        console.log("  RevealCuOracleETH script to reveal the price");
+        console.log("  script/RevealCuOracleETH.s.sol (also deprecated) to reveal the price");
     }
 }

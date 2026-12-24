@@ -11,8 +11,10 @@ import {Vm} from "forge-std/Vm.sol";
 ///         fee-adjusted fill expected at the vAMM's reserves when the script runs: ClearingHouse applies
 ///         a trade's limit to the quote plus the fee (buying base) or the quote less the fee (selling base).
 /// @dev Batch seed scripts (`SeedMoreMarkets`, `CompleteSepoliaMarketsSeed`, `SeedB200ProviderMarkets`)
-///      pause newly listed (or existing) markets before seed trades and unpause each market right before
-///      its seed wallets trade; once unpaused (or on single-market listings left unpaused after price
+///      pause newly listed markets before seed trades (while their companion Phase A prep scripts
+///      `CompleteSepoliaMarkets` and `DeployB200ProviderMarkets`, not `SeedMoreMarkets`, pause
+///      already-existing unpaused markets) and unpause each paused market right before its seed
+///      wallets trade; once unpaused (or on single-market listings left unpaused after price
 ///      revelation), the market is open to allowlisted traders once risk params are configured (or to
 ///      everyone when the allowlist is not enforced; existing holders retain the quote-token deposit
 ///      exception) while the seed wallets trade in separate transactions. Note that

@@ -155,8 +155,8 @@ contract PostDeploymentSetup is Script, DeployConfig {
             console.log("ClearingHouse not configured (deploy it first)");
         }
         console.log("\n  Remember to:");
-        console.log("1. Seed the InsuranceFund, set vAMM reserve floors (OI caps are configured automatically when ETH-PERP is added above; review/tighten if needed), and unpause ETH-PERP if paused");
-        console.log("2. Whitelist liquidators (setWhitelistedLiquidator) and start the funding keeper");
+        console.log("1. Seed the InsuranceFund and set vAMM reserve floors (OI caps are configured automatically when ETH-PERP is added above; review/tighten if needed)");
+        console.log("2. Whitelist liquidators (setWhitelistedLiquidator), start the funding keeper, verify launch readiness, and only then unpause ETH-PERP if paused");
         console.log("3. Test trading functionality");
         console.log("4. Hand ownership/admin authority to the multisigs (MultisigKeyCutover)");
         console.log("========================================\n");

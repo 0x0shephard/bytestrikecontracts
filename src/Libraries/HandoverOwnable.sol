@@ -32,7 +32,7 @@ abstract contract HandoverOwnable is Ownable2Step {
     uint256 public handoverCooldownUntil;
     /// @notice The pending owner whose transfer was taken back during the current cooldown
     ///         (HANDOVER_CANCELLED_MIXED once transfers to different addresses were taken back). Its
-    ///         acceptance of a later transfer ends the cooldown.
+    ///         acceptance of a later transfer ends the cooldown (unless set to HANDOVER_CANCELLED_MIXED).
     address public handoverCancelledTo;
     /// @notice Monotonic handover counter, packed with handoverCancelledTo (0 extra slots).
     uint96 public handoverNonce;
@@ -58,7 +58,9 @@ abstract contract HandoverOwnable is Ownable2Step {
     ///         HANDOVER_CANCEL_DELAY from the cancellation); redirecting directly to another address is
     ///         refused (cancel first). After cancelling, another address may be nominated during cooldown,
     ///         but its owner levers stay frozen until the cooldown ends (only the cancelled recipient's
-    ///         acceptance clears the cooldown early).
+    ///         acceptance clears the cooldown early, unless transfers to two different addresses were
+    ///         cancelled during the same cooldown, which sets `HANDOVER_CANCELLED_MIXED` and keeps
+    ///         setters frozen until `handoverCooldownUntil` even when restarting to one of them).
     function transferOwnership(address newOwner) public virtual override onlyOwner {
         address pending = pendingOwner();
         if (pending != address(0)) {
@@ -87,9 +89,11 @@ abstract contract HandoverOwnable is Ownable2Step {
         acceptOwnership();
     }
 
-    /// @notice Accepts the pending transfer. When the new owner is the address whose transfer was taken
-    ///         back during the current cooldown, the cooldown ends: it only keeps the outgoing owner, or
-    ///         an address it redirected to, from acting after a cancel.
+    /// @notice Accepts the pending transfer. When the new owner is the sole address whose transfer was
+    ///         taken back during the current cooldown (`handoverCancelledTo == msg.sender`, i.e., not
+    ///         `HANDOVER_CANCELLED_MIXED` after cancelling transfers to two different addresses), the
+    ///         cooldown ends: it only keeps the outgoing owner, or an address it redirected to, from
+    ///         acting after a cancel (or until `handoverCooldownUntil` once mixed cancellations occurred).
     function acceptOwnership() public virtual override {
         super.acceptOwnership();
         if (handoverCancelledTo == msg.sender) {

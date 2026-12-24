@@ -179,15 +179,20 @@ interface IClearingHouseAdmin is IOwnableDirect {
 /// default admin transfer is pending (AdminHandoverRules). The retiring key cannot redirect a pending
 /// transfer directly to another address (it must cancel first); it can cancel a transfer at once (for a
 /// mistyped address), after which levers stay frozen for 7 days (HANDOVER_CANCEL_DELAY) from the
-/// cancellation, unless the address that finally accepts is the one whose transfer was taken
-/// back (a cancel and a restart to the same multisig leaves the multisig nothing frozen once it
-/// accepts; the acceptance and the verifier require every accepted contract to have no transfer
-/// pending and no cooldown left). Prices keep flowing: CuOracle publishers and the ORACLE_PUBLISHER this run
+/// cancellation, unless the address that finally accepts is the sole one whose transfer was taken
+/// back during that cooldown (a cancel and a restart to the same multisig leaves the multisig
+/// nothing frozen once it accepts — unless transfers to two different addresses were cancelled
+/// during the same cooldown, which sets `HANDOVER_CANCELLED_MIXED` /
+/// `ADMIN_HANDOVER_CANCELLED_MIXED` and keeps setters frozen until cooldown expiry even when
+/// restarting to one of them; the acceptance and the verifier require every accepted contract to
+/// have no transfer pending and no cooldown left). Prices keep flowing: CuOracle publishers and the ORACLE_PUBLISHER this run
 /// names on every MultiAssetOracle / UpdatableETHOracle are not owner levers, and the run first requires
 /// every market's index to be readable. Each CuOracle's accepted anchor publisher keeps moving the
 /// publishers' band, but bounded: it commits in its own slot (no precedence over the publisher, which
 /// cannot block it either), each reveal moves the anchor by at most maxPriceMoveBps, within half of it of
-/// the publisher's latest price, at most once per HANDOVER_ANCHOR_STEP_INTERVAL (10 minutes), and at most
+/// the latest non-superseded publisher price while that publisher satisfies `_boundsAnchorStep`
+/// (active `allowedRoles`, non-anchor, non-suspended) and published within the 1-hour
+/// `HANDOVER_PUBLISHER_PRICE_TTL`, at most once per HANDOVER_ANCHOR_STEP_INTERVAL (10 minutes), and at most
 /// maxHandoverDriftBps (default 50%) from the anchor at the window's start. With the default 190 bps (1.9%) band a
 /// 40% fall takes 27 steps (the index reaches it 4 h 20 min after the first; positions underwater only
 /// at the real price become liquidatable that much later) and a 40% rise 18 steps (2 h 50 min). Against
@@ -209,9 +214,13 @@ interface IClearingHouseAdmin is IOwnableDirect {
 /// and a bounded-adapter eviction-hold cap on the shared publisher slot (which limits one abandoned commit,
 /// though two publishers taking turns can each start a new hold), rather than a single shared `minTimeInterval`
 /// clock.
-/// Preflight requires every bounded adapter on a CuOracle to have `maxAge >= 2 * (HANDOVER_ANCHOR_STEP_INTERVAL +
-/// minCommitRevealDelay)` so the suspended-publisher lockout spans consecutive anchor steps without requiring
-/// extra refreshes (R5-L-7). An anchor publisher reveal at exactly the current anchor (a refresh) is not a step: it
+/// Preflight (`_requireCuOracleMaxAge`) enforces three bounds on every CuOracle with a bounded
+/// adapter (`minAge = minActiveMaxAge(cuOracle) != 0`, `step = HANDOVER_ANCHOR_STEP_INTERVAL`,
+/// `delay = minCommitRevealDelay`, `hold = min(2 * delay + 60, min(minAge / 2, 3600) - delay)`):
+/// (1) `minAge >= 2 * (step + delay)` so the suspended-publisher lockout spans consecutive anchor
+/// steps without extra refreshes (R5-L-7), (2) `minAge >= 2 * (step + hold)` for late-reveal
+/// handover margin, and (3) `2 * max(minTimeInterval, delay) + hold + delay <= minAge` (when
+/// `minTimeInterval()` is present) for the eviction-hold cadence margin. An anchor publisher reveal at exactly the current anchor (a refresh) is not a step: it
 /// is exempt from the 10-minute interval and does not restart it, so if ORACLE_PUBLISHER falls silent the
 /// anchor publisher keeps every market fresh by refreshing at least once per maxAge - minCommitRevealDelay
 /// of the shortest adapter (suspending the publisher first if its last price is over half a band away).

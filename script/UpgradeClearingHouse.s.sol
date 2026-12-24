@@ -65,15 +65,24 @@ interface IMarketCount {
  *     ClearingHouseLiquidation itself) and upgrades the proxy.
  *  5. Checkpoints each market's holding fee clock (`settleFunding(marketId, address(0))`, which
  *     settles no account) for markets with a non-zero holding-fee rate so the new index starts from
- *     the vAMM's clock at the upgrade (markets whose holding-fee rate is 0 skip the clock write and
- *     have their clock initialized later when `setHoldingFeeRate` sets a non-zero rate).
+ *     the vAMM's clock at the upgrade (markets whose holding-fee rate is 0 skip the clock write in
+ *     `_accrueHoldingFee` and have their clock initialized whenever `setHoldingFeeRate` is next
+ *     called while `rateBpsPerYear == 0`, regardless of whether the new rate is zero or non-zero).
+ *  6. Reconciles OI caps and runs post-upgrade readiness checks (`_reconcileAndCheckCaps`): when
+ *     `chDone`, reconciles unsafe/unset OI caps via `SafeOiCaps.reconcileSafeOiCaps`; when
+ *     `!chDone`, prints `ClearingHouse.setOpenInterestCaps` calldata for any market whose caps fail
+ *     the sweep bound; and in both cases emits non-reverting readiness warnings when live OI exceeds
+ *     the custody bound `M`, ClearingHouse and vAMM OI counters disagree, or cap/OI getters are
+ *     unreadable/invalid.
  *  If the broadcaster does not own a vAMM proxy, that vAMM is skipped and its upgrade calldata is
  *  printed, while later vAMMs still owned by the broadcaster are still upgraded in the same loop.
  *  The ClearingHouse proxy upgrade and holding-fee checkpoints are withheld unless every vAMM was
  *  upgraded and the broadcaster owns the ClearingHouse; otherwise the script prints the
  *  ClearingHouse `upgradeToAndCall` calldata for the owner multisig to execute after the remaining
  *  vAMM upgrades, followed by a textual instruction to call `settleFunding(marketId, address(0))`
- *  for each market's holding-fee checkpoint (it does not encode individual checkpoint calldata).
+ *  for each market's holding-fee checkpoint (it does not encode individual checkpoint calldata),
+ *  and calls `_reconcileAndCheckCaps(..., false)` to print any required `setOpenInterestCaps`
+ *  calldata and non-reverting OI readiness warnings.
  *
  *  Sign with --account <keystore-name> --sender <address> (or --ledger).
  *  Env: CLEARING_HOUSE_PROXY (required; no default address); MARKET_IDS (optional comma-separated
@@ -204,7 +213,7 @@ contract UpgradeClearingHouse is Script {
             proxy.upgradeToAndCall(address(newImpl), "");
             console.log("ClearingHouse upgraded.");
             // 5. Checkpoint each market's holding fee clock (markets with a 0 holding-fee rate skip
-            //    the clock write until `setHoldingFeeRate` sets a non-zero rate).
+            //    the clock write until `setHoldingFeeRate` is next called while `rateBpsPerYear == 0`).
             for (uint256 i = 0; i < marketIds.length; i++) {
                 proxy.settleFunding(marketIds[i], address(0));
             }
