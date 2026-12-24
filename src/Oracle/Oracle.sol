@@ -397,9 +397,11 @@ contract Oracle is HandoverOwnable {
 
     /// @dev Per-phase answer bounds for historical round replay. On proxies that expose
     ///      `phaseAggregators(phase)`, a zero address or unreadable/malformed bounds (codeless
-    ///      aggregator, non-OOG reverting call, non-32-byte return, or non-`int192` value) marks
-    ///      that phase broken (0 credit) rather than applying the live aggregator's bounds; proxies
-    ///      that do not implement `phaseAggregators` fall back to `_answerBounds(priceFeed)`.
+    ///      aggregator, failed bounds call where `_requireGas` passes, non-32-byte return, or
+    ///      non-`int192` value) marks that phase broken (0 credit) rather than applying the live
+    ///      aggregator's bounds; failed calls that leave less than half the pre-call gas revert
+    ///      with `Oracle_ProbeOutOfGas()` via `_requireGas`. Proxies that do not implement
+    ///      `phaseAggregators` fall back to `_answerBounds(priceFeed)`.
     function _answerBoundsForPhase(AggregatorV3Interface priceFeed, uint16 phase)
         internal
         view
@@ -417,10 +419,10 @@ contract Oracle is HandoverOwnable {
     }
 
     /// @dev Reads a single `int192` bound word (`minAnswer` / `maxAnswer`) from `aggregatorAddr`.
-    ///      Failed calls return `(false, 0)` only when `_requireGas(g)` passes — gas-starved/OOG
-    ///      calls revert with `Oracle_ProbeOutOfGas()`; non-OOG reverting calls, non-32-byte
-    ///      returns, and values outside `[type(int192).min, type(int192).max]` return `(false, 0)`
-    ///      so `_readAggBounds` marks the aggregator broken.
+    ///      Failed calls revert with `Oracle_ProbeOutOfGas()` via `_requireGas(g)` whenever less
+    ///      than half the pre-call gas remains (regardless of failure cause); otherwise failed
+    ///      calls, non-32-byte returns, and values outside `[type(int192).min, type(int192).max]`
+    ///      return `(false, 0)` so `_readAggBounds` marks the aggregator broken.
     function _readAggBoundWord(address aggregatorAddr, bytes4 selector) internal view returns (bool ok, int256 val) {
         uint256 g = gasleft();
         uint256 retLen;
@@ -443,9 +445,10 @@ contract Oracle is HandoverOwnable {
     }
 
     /// @dev Reads `minAnswer` and `maxAnswer` from `aggregatorAddr`. Codeless aggregators
-    ///      (`aggregatorAddr.code.length == 0`), non-OOG reverting calls (gas-starved/OOG calls
-    ///      revert with `Oracle_ProbeOutOfGas()` via `_requireGas`), non-32-byte returns, and
-    ///      non-`int192` bounds all return `broken = true` (zero credit).
+    ///      (`aggregatorAddr.code.length == 0`), failed bounds calls where `_requireGas` passes
+    ///      (failed calls leaving less than half the pre-call gas revert with
+    ///      `Oracle_ProbeOutOfGas()` via `_requireGas`), non-32-byte returns, and non-`int192`
+    ///      bounds all return `broken = true` (zero credit).
     function _readAggBounds(address aggregatorAddr)
         internal
         view
