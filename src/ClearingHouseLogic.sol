@@ -447,9 +447,22 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
             // margin untouched, so only the maintenance check applies. A reduction whose loss exceeds
             // the slice's margin takes the excess from the remaining size and is checked in full,
             // except when a wipeout pure reduction settled the remainder from the trader's wallet
-            // (`walletPaid`), which still must pass the maintenance check below.
+            // (`walletPaid`), which still must pass the maintenance check below. The fixed rounding
+            // charge on the realized PnL (2 * ceil(closed / 1e18) + 1 value-wei, above), as collected
+            // in whole quote units, is not counted against the slice: it exceeds the margin of a
+            // slice of a few wei and would hold a tiny close of a position below its initial margin
+            // to the full check.
             bool onlyReduces = s0 != 0 && (s0 > 0) == (s1 > 0) && absS1 < absS0
-                && (realized >= 0 || lossMargin <= sliceMargin || (pureReduction && walletPaid));
+                && (
+                    realized >= 0
+                        || lossMargin
+                            <= sliceMargin
+                                + Calculations.mulDiv(
+                                    _pnlToQuoteUnits(2 * ((absS0 - absS1 + 1e18 - 1) / 1e18) + 1, m.quoteToken, true),
+                                    1e18,
+                                    _baseUnitOf(m.quoteToken)
+                                ) || (pureReduction && walletPaid)
+                );
             int256 shortfall = int256(requiredMargin) - int256(marginValue)
                 - (unrealizedPnL < 0 ? unrealizedPnL : int256(0)) + int256(position.fundingDebt);
             if (shortfall > 0 && !onlyReduces) revert IMRBreach();

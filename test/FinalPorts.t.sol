@@ -56,3 +56,194 @@ contract FinalPortsLegacyFeeTest is BaseTest {
         _check(false, 3);
     }
 }
+
+/// @notice Audit finding 93: a close of a few wei of a position whose equity sits below its initial
+///         margin is not held to the initial margin check by the fixed rounding charge its realized
+///         PnL carries, which exceeds the closed slice's margin of 0 wei.
+contract FinalPortsTinyCloseTest is BaseTest {
+    bytes32 internal constant CHEAP = keccak256("CHEAP-PERP");
+    vAMM internal cheapVamm;
+    MockOracle internal cheapIndex;
+
+    function setUp() public override {
+        super.setUp();
+        vm.startPrank(admin);
+        cheapIndex = new MockOracle(0.5e18, 18);
+        cheapIndex.setMarketRegistry(address(marketRegistry));
+        cheapVamm = vAMM(
+            address(
+                new ERC1967Proxy(
+                    address(new vAMM()),
+                    abi.encodeCall(
+                        vAMM.initialize,
+                        (address(clearingHouse), address(cheapIndex), 0.5e18, 1_000e18, LIQUIDITY_INDEX, 0, 100, 1e18)
+                    )
+                )
+            )
+        );
+        cheapVamm.setRegistry(address(marketRegistry));
+        marketRegistry.addMarket(
+            IMarketRegistry.AddMarketConfig({
+                marketId: CHEAP,
+                vamm: address(cheapVamm),
+                oracle: address(cheapIndex),
+                baseAsset: address(weth),
+                quoteToken: address(usdc),
+                baseUnit: 1e18,
+                feeBps: TRADE_FEE_BPS,
+                feeRouter: address(feeRouter),
+                insuranceFund: address(insuranceFund)
+            })
+        );
+        clearingHouse.setRiskParams(CHEAP, IMR_BPS, MMR_BPS, LIQUIDATION_PENALTY_BPS, PENALTY_CAP, 0, 0);
+        vm.stopPrank();
+        fundAndDeposit(alice, 1_000e18);
+    }
+
+    /// The long's equity is below its initial margin only from its own open's price impact at the
+    /// index; closing 3 wei realizes no curve loss, only the rounding charge.
+    function test_TinyPartialCloseBelowInitialMarginPasses() public {
+        vm.startPrank(alice);
+        clearingHouse.openPosition(CHEAP, true, 10e18, 0, block.timestamp);
+        vm.roll(block.number + 1);
+        clearingHouse.closePosition(CHEAP, 3, 0, block.timestamp);
+        assertEq(clearingHouse.getPosition(alice, CHEAP).size, 10e18 - 3);
+        clearingHouse.closePosition(CHEAP, 1e18, 0, block.timestamp);
+        vm.stopPrank();
+        assertEq(clearingHouse.getPosition(alice, CHEAP).size, 9e18 - 3);
+    }
+}
+
+/// @notice BaseTest plus a market quoted in a 6-decimal token (USDC6, $1, no haircut): 10% initial and
+///         5% maintenance margin, no liquidation penalty, `FEE6_BPS` trade fee. Alice holds 50,000 USDC6.
+abstract contract FinalPortsSixDecimalBase is BaseTest {
+    bytes32 internal constant M6 = keccak256("ETH-USDC6");
+    uint256 internal constant U6 = 1e6;
+    uint256 internal constant UNIT6_X18 = 1e12;
+    uint16 internal constant FEE6_BPS = 30;
+
+    MockERC20 internal usdc6;
+    vAMM internal vamm6;
+    FeeRouter internal router6;
+    InsuranceFund internal fund6;
+
+    function setUp() public virtual override {
+        super.setUp();
+        vm.startPrank(admin);
+        usdc6 = new MockERC20("USD Coin 6", "USDC6", 6);
+        oracle.setSymbolPrice("USDC6", 1e18);
+        vault.registerCollateral(
+            ICollateralVault.CollateralConfig({
+                token: address(usdc6),
+                baseUnit: U6,
+                haircutBps: 0,
+                liqIncentiveBps: 200,
+                cap: type(uint256).max,
+                accountCap: type(uint256).max,
+                enabled: true,
+                depositPaused: false,
+                withdrawPaused: false,
+                oracleSymbol: "USDC6"
+            })
+        );
+        MockOracle index6 = new MockOracle(INITIAL_ETH_PRICE, 18);
+        index6.setMarketRegistry(address(marketRegistry));
+        vamm6 = vAMM(
+            address(
+                new ERC1967Proxy(
+                    address(new vAMM()),
+                    abi.encodeCall(
+                        vAMM.initialize,
+                        (
+                            address(clearingHouse),
+                            address(index6),
+                            INITIAL_ETH_PRICE,
+                            INITIAL_BASE_RESERVE,
+                            LIQUIDITY_INDEX,
+                            VAMM_FEE_BPS,
+                            FUNDING_MAX_BPS_PER_HOUR,
+                            FUNDING_K
+                        )
+                    )
+                )
+            )
+        );
+        fund6 = new InsuranceFund(address(usdc6), address(clearingHouse));
+        router6 = new FeeRouter(address(usdc6), address(fund6), treasury, address(clearingHouse), 5_000, 5_000);
+        fund6.setFeeRouter(address(router6), true);
+        vamm6.setRegistry(address(marketRegistry));
+        marketRegistry.addMarket(
+            IMarketRegistry.AddMarketConfig({
+                marketId: M6,
+                vamm: address(vamm6),
+                oracle: address(index6),
+                baseAsset: address(weth),
+                quoteToken: address(usdc6),
+                baseUnit: 1e18,
+                feeBps: FEE6_BPS,
+                feeRouter: address(router6),
+                insuranceFund: address(fund6)
+            })
+        );
+        clearingHouse.setRiskParams(M6, 1_000, 500, 0, 0, 0, 0);
+        vm.stopPrank();
+
+        usdc6.mint(alice, 50_000 * U6);
+        vm.startPrank(alice);
+        usdc6.approve(address(vault), 50_000 * U6);
+        clearingHouse.deposit(address(usdc6), 50_000 * U6);
+        vm.stopPrank();
+    }
+}
+
+/// @notice The same tiny close on a 6-decimal quote token, where the rounding charge is collected as a
+///         whole token unit (1e12 value-wei) rather than a few value-wei.
+contract FinalPortsTinyCloseSixDecimalTest is FinalPortsSixDecimalBase {
+    bytes32 internal constant CHEAP6 = keccak256("CHEAP-USDC6");
+
+    function setUp() public override {
+        super.setUp();
+        vm.startPrank(admin);
+        MockOracle cheapIndex = new MockOracle(0.5e18, 18);
+        cheapIndex.setMarketRegistry(address(marketRegistry));
+        vAMM cheapVamm = vAMM(
+            address(
+                new ERC1967Proxy(
+                    address(new vAMM()),
+                    abi.encodeCall(
+                        vAMM.initialize,
+                        (address(clearingHouse), address(cheapIndex), 0.5e18, 1_000e18, LIQUIDITY_INDEX, 0, 100, 1e18)
+                    )
+                )
+            )
+        );
+        cheapVamm.setRegistry(address(marketRegistry));
+        marketRegistry.addMarket(
+            IMarketRegistry.AddMarketConfig({
+                marketId: CHEAP6,
+                vamm: address(cheapVamm),
+                oracle: address(cheapIndex),
+                baseAsset: address(weth),
+                quoteToken: address(usdc6),
+                baseUnit: 1e18,
+                feeBps: TRADE_FEE_BPS,
+                feeRouter: address(router6),
+                insuranceFund: address(fund6)
+            })
+        );
+        clearingHouse.setRiskParams(CHEAP6, IMR_BPS, MMR_BPS, LIQUIDATION_PENALTY_BPS, PENALTY_CAP, 0, 0);
+        vm.stopPrank();
+    }
+
+    function test_TinyPartialCloseBelowInitialMarginPassesSixDecimals() public {
+        vm.startPrank(alice);
+        clearingHouse.openPosition(CHEAP6, true, 10e18, 0, block.timestamp);
+        vm.roll(block.number + 1);
+        clearingHouse.closePosition(CHEAP6, 3, 0, block.timestamp);
+        assertEq(clearingHouse.getPosition(alice, CHEAP6).size, 10e18 - 3);
+        clearingHouse.closePosition(CHEAP6, 1e18, 0, block.timestamp);
+        vm.stopPrank();
+        assertEq(clearingHouse.getPosition(alice, CHEAP6).size, 9e18 - 3);
+    }
+}
+
