@@ -282,3 +282,90 @@ contract FinalPortsSixDecimalLimitTest is FinalPortsSixDecimalBase {
         assertLe(curveQuote + seized * UNIT6_X18, limit);
     }
 }
+
+/// @dev Prices only USDC.
+contract FinalPortsStrictOracle {
+    function getPrice(string memory symbol) external pure returns (uint256) {
+        if (keccak256(bytes(symbol)) == keccak256(bytes("USDC"))) return 1e18;
+        revert("no feed");
+    }
+}
+
+/// @dev A clearing house double reporting open interest per quote token.
+contract FinalPortsOpenInterestCH {
+    address public vault;
+    mapping(address => bool) public oi;
+
+    function setVault(address v) external {
+        vault = v;
+    }
+
+    function setOpenInterest(address token, bool on) external {
+        oi[token] = on;
+    }
+
+    function hasOpenInterest(address token) external view returns (bool) {
+        return oi[token];
+    }
+
+    function pokeQuoteMarkets(address) external {}
+}
+
+/// @notice Audit finding 103: setOracle requires a price for a token with no liability while a market
+///         quoted in it still has open interest (its holders wiped out while positions stay open).
+contract FinalPortsSetOracleOpenInterestTest is Test {
+    function test_SetOracleRequiresPriceForTokenWithOpenInterest() public {
+        CollateralVault cv = new CollateralVault();
+        FinalPortsOpenInterestCH ch = new FinalPortsOpenInterestCH();
+        ch.setVault(address(cv));
+        cv.setClearinghouse(address(ch));
+        MockERC20 tok = new MockERC20("Wiped", "RET", 6);
+        cv.registerCollateral(
+            ICollateralVault.CollateralConfig({
+                token: address(tok),
+                baseUnit: 1e6,
+                haircutBps: 0,
+                liqIncentiveBps: 0,
+                cap: 0,
+                accountCap: 0,
+                enabled: true,
+                depositPaused: false,
+                withdrawPaused: false,
+                oracleSymbol: "RET"
+            })
+        );
+        assertEq(cv.totalBalances(address(tok)), 0);
+        FinalPortsStrictOracle strict = new FinalPortsStrictOracle();
+
+        ch.setOpenInterest(address(tok), true);
+        vm.expectRevert(bytes("CV: oracle cannot price"));
+        cv.setOracle(address(strict));
+
+        ch.setOpenInterest(address(tok), false);
+        cv.setOracle(address(strict));
+        assertEq(cv.oracle(), address(strict));
+    }
+
+    /// Before a clearing house is wired, no token can have open interest and none needs a price.
+    function test_SetOracleWithoutClearingHouse() public {
+        CollateralVault cv = new CollateralVault();
+        MockERC20 tok = new MockERC20("Fresh", "RET", 6);
+        cv.registerCollateral(
+            ICollateralVault.CollateralConfig({
+                token: address(tok),
+                baseUnit: 1e6,
+                haircutBps: 0,
+                liqIncentiveBps: 0,
+                cap: 0,
+                accountCap: 0,
+                enabled: true,
+                depositPaused: false,
+                withdrawPaused: false,
+                oracleSymbol: "RET"
+            })
+        );
+        FinalPortsStrictOracle strict = new FinalPortsStrictOracle();
+        cv.setOracle(address(strict));
+        assertEq(cv.oracle(), address(strict));
+    }
+}

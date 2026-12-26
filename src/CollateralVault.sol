@@ -215,7 +215,8 @@ contract CollateralVault is ICollateralVault, IBudgetedSender, AdminHandoverRule
 
     /// @notice Set the global Oracle contract used for valuation.
     /// @dev The oracle cannot be zero, and it must return a non-zero price now for the symbol of every
-    ///      registered token the vault owes to a holder (a positive liability, totalBalances): valuing
+    ///      registered token the vault owes to a holder (a positive liability, totalBalances), or on
+    ///      which a market still has open interest (ClearingHouse.hasOpenInterest): valuing
     ///      a credited balance through an oracle that cannot price it reverts top-ups, closes,
     ///      liquidations and withdrawals for its holders. Which tokens need a price is read from the
     ///      vault's own ledger, never from its raw token balance: tokens sent to the vault outside
@@ -230,7 +231,7 @@ contract CollateralVault is ICollateralVault, IBudgetedSender, AdminHandoverRule
         for (uint256 i = 0; i < n; i++) {
             address t = registeredTokens[i];
             string memory sym = collateralConfigs[t].oracleSymbol;
-            if (_liability(t) != 0) _requirePrice(_oracle, sym);
+            if (_liability(t) != 0 || (clearinghouse != address(0) && _openInterest(t))) _requirePrice(_oracle, sym);
             if (oldOracle != address(0)) _preserveRecovery(t, oldOracle, sym, _oracle, sym);
         }
         oracle = _oracle;
@@ -574,7 +575,7 @@ contract CollateralVault is ICollateralVault, IBudgetedSender, AdminHandoverRule
             // them after either branch below).
             if (
                 Math.mulDiv(totalShares[token] + _stale[token].value, newIndex, RAY) < dust
-                    && IVaultClearingHouse(clearinghouse).hasOpenInterest(token)
+                    && _openInterest(token)
             ) newIndex = 0;
         }
         if (newIndex == 0) {
@@ -644,6 +645,11 @@ contract CollateralVault is ICollateralVault, IBudgetedSender, AdminHandoverRule
     /// @inheritdoc ICollateralVault
     function burnDust(address user, address token) external override {
         _debit(user, token, 0);
+    }
+
+    /// @dev Whether a market quoted in `token` has open interest (ClearingHouse.hasOpenInterest).
+    function _openInterest(address token) private view returns (bool) {
+        return IVaultClearingHouse(clearinghouse).hasOpenInterest(token);
     }
 
     function _liability(address token) internal view returns (uint256) {
