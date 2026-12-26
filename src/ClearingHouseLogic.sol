@@ -449,18 +449,22 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
             // except when a wipeout pure reduction settled the remainder from the trader's wallet
             // (`walletPaid`), which still must pass the maintenance check below. The fixed rounding
             // charge on the realized PnL (2 * ceil(closed / 1e18) + 1 value-wei, above), as collected
-            // in whole quote units, is not counted against the slice: it exceeds the margin of a
-            // slice of a few wei and would hold a tiny close of a position below its initial margin
-            // to the full check.
+            // in whole quote units and as margin at the backing the loss was charged at (lossMargin),
+            // is not counted against the slice: it exceeds the margin of a slice of a few wei and
+            // would hold a tiny close of a position below its initial margin to the full check.
             bool onlyReduces = s0 != 0 && (s0 > 0) == (s1 > 0) && absS1 < absS0
                 && (
                     realized >= 0
                         || lossMargin
                             <= sliceMargin
-                                + Calculations.mulDiv(
-                                    _pnlToQuoteUnits(2 * ((absS0 - absS1 + 1e18 - 1) / 1e18) + 1, m.quoteToken, true),
-                                    1e18,
-                                    _baseUnitOf(m.quoteToken)
+                                + _chargeMargin(
+                                    Calculations.mulDiv(
+                                        _pnlToQuoteUnits(2 * ((absS0 - absS1 + 1e18 - 1) / 1e18) + 1, m.quoteToken, true),
+                                        1e18,
+                                        _baseUnitOf(m.quoteToken)
+                                    ),
+                                    pureReduction && pre[1] < pre[2] ? pre[1] : lossValue,
+                                    lossReserved
                                 ) || (pureReduction && walletPaid)
                 );
             int256 shortfall = int256(requiredMargin) - int256(marginValue)
@@ -861,6 +865,12 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
     function _imrPrice(address vamm, uint256 oraclePrice) internal view returns (uint256) {
         uint256 markPrice = _markPrice(IVAMM(vamm));
         return markPrice > oraclePrice ? markPrice : oraclePrice;
+    }
+
+    /// @dev Margin `v` of value takes when charged to a balance worth `backing` against `reserved`
+    ///      margin, rounded up as _marginUsed rounds it.
+    function _chargeMargin(uint256 v, uint256 backing, uint256 reserved) internal pure returns (uint256) {
+        return backing != 0 && backing < reserved ? Calculations.mulDivRoundingUp(v, reserved, backing) : v;
     }
 
     /// @dev Loss at `indexX18` of `qty` base just filled at `pxX18` on the long (`isLong`) or short
