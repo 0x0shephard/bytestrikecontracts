@@ -285,7 +285,10 @@ contract vAMM is Initializable, UUPSUpgradeable, HandoverOwnableUpgradeable, IVA
 		require(baseAmount > 0, "amount=0");
 		uint256 X = reserveBase;
 		uint256 Y = reserveQuote;
-		uint256 fee_ = feeBps;
+		// The swap fee is fixed at 0 (initialize and setParams refuse any other), so the stored feeBps
+		// is not read: a proxy initialized with a fee before that rule prices as every other vAMM, as
+		// ClearingHouseLogicBase._maxBandFillBase and ClearingHouseViews._maxBandMarkBase assume.
+		uint256 fee_ = 0;
 		uint256 requestedBase = uint256(baseAmount);
 
 		// Clamp voluntary swaps (`useFloor == true`) to available capacity at the reserve
@@ -343,7 +346,10 @@ contract vAMM is Initializable, UUPSUpgradeable, HandoverOwnableUpgradeable, IVA
 		require(baseAmount > 0, "amount=0");
 		uint256 X = reserveBase;
 		uint256 Y = reserveQuote;
-		uint256 fee_ = feeBps;
+		// The swap fee is fixed at 0 (initialize and setParams refuse any other), so the stored feeBps
+		// is not read: a proxy initialized with a fee before that rule prices as every other vAMM, as
+		// ClearingHouseLogicBase._maxBandFillBase and ClearingHouseViews._maxBandMarkBase assume.
+		uint256 fee_ = 0;
 
 		// Uniswap v2 formula (solve for quote out given base in):
 		// out = dy = Y * dx * (10000 - fee) / (X * 10000 + dx * (10000 - fee))
