@@ -247,3 +247,38 @@ contract FinalPortsTinyCloseSixDecimalTest is FinalPortsSixDecimalBase {
     }
 }
 
+/// @notice Audit finding 88 on a 6-decimal quote token: fillOpen checks amountLimit against the trade
+///         fee in the whole token units it collects, so the quote plus the fee taken never exceeds it.
+contract FinalPortsSixDecimalLimitTest is FinalPortsSixDecimalBase {
+    uint128 internal constant SIZE = 1e18 + 7;
+
+    /// @dev The curve quote of buying SIZE and its fee at the market rate (X18, not unit-rounded).
+    function _quoteAndFee() internal view returns (uint256 curveQuote, uint256 feeX18) {
+        (uint256 x, uint256 y) = vamm6.getReserves();
+        curveQuote = Calculations.mulDivRoundingUp(uint256(SIZE), y * 10_000, x - uint256(SIZE));
+        curveQuote = Calculations.mulDivRoundingUp(curveQuote, 1, 10_000);
+        feeX18 = Calculations.mulDivRoundingUp(curveQuote, FEE6_BPS, 10_000);
+    }
+
+    /// A limit that covers the fee's value but not the whole unit collected for it is refused.
+    function test_SixDecimalLimitBelowUnitRoundedFeeRefused() public {
+        (uint256 curveQuote, uint256 feeX18) = _quoteAndFee();
+        assertGt(feeX18 % UNIT6_X18, 0);
+        vm.prank(alice);
+        vm.expectRevert(bytes("slippage"));
+        clearingHouse.openPosition(M6, true, SIZE, curveQuote + feeX18, block.timestamp);
+    }
+
+    /// A limit that covers the unit-rounded fee passes, and the fee collected is exactly that.
+    function test_SixDecimalFeeCollectedWithinLimit() public {
+        (uint256 curveQuote, uint256 feeX18) = _quoteAndFee();
+        uint256 feeUnits = (feeX18 + UNIT6_X18 - 1) / UNIT6_X18;
+        uint256 limit = curveQuote + feeUnits * UNIT6_X18;
+        uint256 balBefore = vault.balanceOf(alice, address(usdc6));
+        vm.prank(alice);
+        clearingHouse.openPosition(M6, true, SIZE, limit, block.timestamp);
+        uint256 seized = balBefore - vault.balanceOf(alice, address(usdc6));
+        assertEq(seized, feeUnits);
+        assertLe(curveQuote + seized * UNIT6_X18, limit);
+    }
+}
