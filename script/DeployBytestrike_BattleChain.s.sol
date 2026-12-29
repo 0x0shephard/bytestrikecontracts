@@ -10,6 +10,7 @@ import { MockERC20 } from "./MockERC20.sol";
 import { MockOracle } from "../test/mocks/MockOracle.sol";
 import { CuOracle } from "../src/Oracle/CuOracle.sol";
 import { CuOracleAdapter } from "../src/Oracle/CuOracleAdapter.sol";
+import { SafeOiCaps } from "./SafeOiCaps.sol";
 import { MarketRegistry } from "../src/MarketRegistry.sol";
 import { CollateralVault } from "../src/CollateralVault.sol";
 import { ClearingHouse } from "../src/ClearingHouse.sol";
@@ -129,7 +130,7 @@ contract DeployBytestrike_BattleChain is BCScript {
         // ===== 3. CuOracle (commit/reveal, GPU compute unit index price) =====
         // minTimeInterval = 1 second for testnet flexibility.
         CuOracle cuOracle = new CuOracle(deployer, 1);
-        require(cuOracle.maxPriceMoveBps() <= LIQ_PENALTY_BPS, "CuOracle maxPriceMoveBps exceeds LIQ_PENALTY_BPS");
+        SafeOiCaps.requireSafePriceStep(cuOracle, MMR_BPS, LIQ_PENALTY_BPS);
         cuOracle.registerAsset(CU_ASSET_ID);
         console.log("CuOracle deployed at:", address(cuOracle));
 

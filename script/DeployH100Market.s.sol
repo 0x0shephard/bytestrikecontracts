@@ -5,6 +5,7 @@ import {Script} from "forge-std/Script.sol";
 import {console} from "forge-std/console.sol";
 import {CuOracle} from "../src/Oracle/CuOracle.sol";
 import {CuOracleAdapter} from "../src/Oracle/CuOracleAdapter.sol";
+import {SafeOiCaps} from "./SafeOiCaps.sol";
 import {MarketRegistry} from "../src/MarketRegistry.sol";
 import {ClearingHouse} from "../src/ClearingHouse.sol";
 import {vAMM} from "../src/vAMM.sol";
@@ -94,7 +95,7 @@ contract DeployH100Market is Script {
         // 3. CuOracleAdapter for H100 (maxAge=0 disables staleness check on testnet)
         CuOracleAdapter h100Adapter = new CuOracleAdapter(address(CU_ORACLE), H100_ASSET_ID, 0);
         require(CU_ORACLE.marketRegistry() == address(REGISTRY), "CuOracle must name the registry first");
-        require(CU_ORACLE.maxPriceMoveBps() <= LIQ_PENALTY_BPS, "CuOracle maxPriceMoveBps exceeds LIQ_PENALTY_BPS");
+        SafeOiCaps.requireSafePriceStep(CU_ORACLE, MMR_BPS, LIQ_PENALTY_BPS);
         console.log("H100 CuOracleAdapter: ", address(h100Adapter));
 
         // 4. New vAMM proxy — reuses the existing vAMM impl, fresh storage/state
