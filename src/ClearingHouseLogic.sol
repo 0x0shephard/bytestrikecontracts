@@ -789,7 +789,9 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
         uint256 feeBalBefore;
         bool feeSeized;
         if (tradeFee > 0 && m.feeRouter != address(0)) {
-            uint256 feeUnits = _pnlToQuoteUnits(tradeFee, m.quoteToken, true);
+            // A reduction on an under-backed account pays the fee rounded down, so the whole-unit round-up
+            // cannot fail the backing checks below on a close that releases less than one unit of margin.
+            uint256 feeUnits = _pnlToQuoteUnits(tradeFee, m.quoteToken, !short);
             if (feeUnits > 0) {
                 uint256 spendable = _spendableUnits(
                     account, m.quoteToken, marketId, _vaultBalance(account, m.quoteToken)
