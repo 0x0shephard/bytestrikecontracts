@@ -443,10 +443,12 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
         // the token).
         _settleAccountFunding(msg.sender, bytes32(uint256(uint160(token))), 4);
 
-        if (
-            _reservedMarginForToken(msg.sender, token) > 0
-                && ICollateralVault(vault).balanceOf(msg.sender, token) < amount
-        ) revert InsufficientBalance();
+        if (_reservedMarginForToken(msg.sender, token) > 0) {
+            // An account with positions on the token waits out the liquidation reaction window, as
+            // removeMargin does, so it cannot pull collateral while liquidations are held.
+            _delegateTo(_liquidation, abi.encodeWithSignature("checkLiquidationWindow(address)", token));
+            if (ICollateralVault(vault).balanceOf(msg.sender, token) < amount) revert InsufficientBalance();
+        }
 
         // withdrawFor returns actual received amount (fee-on-transfer support)
         uint256 received = ICollateralVault(vault).withdrawFor(msg.sender, token, amount, msg.sender);
