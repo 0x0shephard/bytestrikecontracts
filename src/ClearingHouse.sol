@@ -366,11 +366,8 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
             revert TraderNotAllowed();
         }
         if (!(amount > 0)) revert AmountZero();
-        // The event carries what the balance grew by: at a loss index below 1e27 the credit's shares
-        // can be worth a unit less than the tokens received.
-        uint256 before = ICollateralVault(vault).balanceOf(msg.sender, token);
-        ICollateralVault(vault).deposit(token, amount, msg.sender);
-        emit CollateralDeposited(msg.sender, token, ICollateralVault(vault).balanceOf(msg.sender, token) - before);
+        uint256 received = ICollateralVault(vault).deposit(token, amount, msg.sender);
+        emit CollateralDeposited(msg.sender, token, received);
     }
 
     function _hasActiveMarketOnQuote(address account, address token) internal view returns (bool) {
@@ -417,9 +414,7 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
         if (positions[msg.sender][marketId].size == 0) revert NoPosition();
         IMarketRegistry.Market memory m = IMarketRegistry(marketRegistry).getMarket(marketId);
         uint256 balance = ICollateralVault(vault).balanceOf(msg.sender, m.quoteToken);
-        ICollateralVault(vault).depositForMargin(m.quoteToken, amount, msg.sender);
-        // What the balance grew by (net of a transfer fee and the share rounding), for the event
-        uint256 received = ICollateralVault(vault).balanceOf(msg.sender, m.quoteToken) - balance;
+        uint256 received = ICollateralVault(vault).depositForMargin(m.quoteToken, amount, msg.sender);
         // Adds the value of what the balance grew by to the margin, bounds the top-up by the position's
         // shortfall from its initial margin at the index and locks it against removeMargin
         // (ClearingHouseLiquidation.lockMarginTopUp).
