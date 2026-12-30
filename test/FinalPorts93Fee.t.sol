@@ -86,7 +86,7 @@ contract FinalPorts93FeeTest is FinalPortsSixDecimalBase {
         }
     }
 
-    /// The rounded-down fee is still charged on a close large enough to owe whole units.
+    /// An under-backed close large enough to owe whole units pays the fee.
     function test_UnderbackedCloseStillPaysTheFee() public {
         _underback();
         uint256 routerBefore = vault.balanceOf(address(router6), address(usdc6))
