@@ -141,7 +141,12 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
                 )
             );
             filled = uint256(baseDelta >= 0 ? baseDelta : -baseDelta);
-            normX18 = preX == 0 ? 1e18 : Calculations.mulDiv(filled, 1e18, preX);
+            // Scaled so the block lock's 1e15 (0.1%) trips at feeBps / 10_000 of the reserve on a market
+            // with a fee below 10 bps (a same-block sandwich needs a fill above that to pay), and at
+            // once on a zero-fee market.
+            normX18 = preX == 0 || m.feeBps == 0
+                ? 1e18
+                : Calculations.mulDiv(filled, m.feeBps < 10 ? 1e19 / m.feeBps : 1e18, preX);
         }
 
         // Hoist _lossRoom above _chargeLiquidationPenalty so penalty margin releases are room-bounded.
