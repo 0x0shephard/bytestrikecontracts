@@ -1638,7 +1638,8 @@ contract R3_WipeoutLiqTest is BaseTest {
 
     /// forge-config: default.isolate = true
     function test_R3_M5_NormalizedVolumeThresholdBoundaryBlock0ZeroFeeAndHighReserve() public {
-        // --- Part A: Exact 1e15 threshold boundary (< 1e15 vs >= 1e15) + cumulative crossing ---
+        // --- Part A: Exact lock boundary + cumulative crossing. ETH_PERP's fee is 10 bps, so a fill counts
+        //     filled * 2e18 / preX (half the fee's share of the reserve trips the 1e15 lock) ---
         fundAndDeposit(alice, 1_500 * USDC_UNIT);
         vm.prank(alice);
         clearingHouse.openPosition(ETH_PERP, true, 10e18, 0, block.timestamp);
@@ -1655,10 +1656,11 @@ contract R3_WipeoutLiqTest is BaseTest {
         vm.roll(100);
         uint256 snapBoundary = vm.snapshotState();
 
-        // A1: Exactly 1 wei below 1e15 normalized volume -> does NOT lock same-block trades
+        // A1: 1 wei below the boundary -> does NOT lock same-block trades
         (uint256 preX,) = vamm.getReserves();
-        uint128 justBelow = uint128(Calculations.mulDiv(preX, 1e15, 1e18) - 1);
-        assertEq(Calculations.mulDiv(justBelow, 1e18, preX), 1e15 - 1, "exact 1e15 - 1 normX18");
+        uint128 justBelow = uint128(Calculations.mulDiv(preX, 5e14, 1e18) - 1);
+        assertLt(Calculations.mulDiv(justBelow, 2e18, preX), 1e15, "normX18 below 1e15");
+        assertGe(Calculations.mulDiv(justBelow + 2, 2e18, preX), 1e15, "not at the boundary");
 
         vm.prank(liquidator);
         clearingHouse.liquidate(alice, ETH_PERP, justBelow, 0);
@@ -1666,7 +1668,7 @@ contract R3_WipeoutLiqTest is BaseTest {
         uint256 snapAfterBelow = vm.snapshotState();
         vm.prank(bob);
         clearingHouse.closePosition(ETH_PERP, 1e18, 0, block.timestamp);
-        assertEq(_absSize(bob, ETH_PERP), 0, "M-5: normX18 == 1e15 - 1 does NOT lock same-block trade");
+        assertEq(_absSize(bob, ETH_PERP), 0, "M-5: normX18 just below 1e15 does NOT lock same-block trade");
 
         // A2: A tiny second liquidation in the SAME block pushes cumulative sum >= 1e15 -> LOCKS same-block trades!
         vm.revertToState(snapAfterBelow);
@@ -1680,10 +1682,10 @@ contract R3_WipeoutLiqTest is BaseTest {
         clearingHouse.openPosition(ETH_PERP, false, 0.5e18, 0, block.timestamp);
         vm.stopPrank();
 
-        // A3: Single liquidation at exact 1e15 threshold -> LOCKS same-block trades immediately
+        // A3: Single liquidation at the exact boundary -> LOCKS same-block trades immediately
         vm.revertToState(snapBoundary);
-        uint128 exactThresh = uint128(Calculations.mulDivRoundingUp(preX, 1e15, 1e18));
-        assertGe(Calculations.mulDiv(exactThresh, 1e18, preX), 1e15, "normX18 >= 1e15");
+        uint128 exactThresh = uint128(Calculations.mulDivRoundingUp(preX, 5e14, 1e18));
+        assertGe(Calculations.mulDiv(exactThresh, 2e18, preX), 1e15, "normX18 >= 1e15");
         vm.prank(liquidator);
         clearingHouse.liquidate(alice, ETH_PERP, exactThresh, 0);
 
@@ -1695,7 +1697,7 @@ contract R3_WipeoutLiqTest is BaseTest {
         vm.revertToState(snapBoundary);
         vm.roll(0);
         vm.prank(liquidator);
-        clearingHouse.liquidate(alice, ETH_PERP, 0.2e18, 0); // normX18 ~ 2e14 < 1e15
+        clearingHouse.liquidate(alice, ETH_PERP, 0.2e18, 0); // normX18 ~ 4e14 < 1e15
         uint256 snapBlk0 = vm.snapshotState();
         vm.prank(bob);
         clearingHouse.closePosition(ETH_PERP, 1e18, 0, block.timestamp);
@@ -1748,7 +1750,7 @@ contract R3_WipeoutLiqTest is BaseTest {
         vm.expectRevert(ClearingHouse.SameBlockPostLiquidationTrade.selector);
         clearingHouse.closePosition(zeroFeeMkt, 1e18, 0, block.timestamp);
 
-        // --- Part D: High-reserve market (preX == 1_000_000e18 -> 100e18 fill is 1e14 < 1e15!) ---
+        // --- Part D: High-reserve market (preX == 1_000_000e18 -> 100e18 fill is 2e14 < 1e15 at 10 bps) ---
         vm.revertToState(snapBoundary);
         bytes32 hiResMkt = keccak256("M5-HI-RES");
         (MockOracle hiOracle,) = _deployUsdcMarket(
@@ -1766,15 +1768,15 @@ contract R3_WipeoutLiqTest is BaseTest {
         hiOracle.setPrice(1_920e18);
 
         vm.roll(300);
-        // 100 ETH fill on 1,000,000 ETH reserve -> normX18 = 1e14 < 1e15 -> NOT locked
+        // 100 ETH fill on 1,000,000 ETH reserve -> normX18 = 2e14 < 1e15 -> NOT locked
         vm.prank(liquidator);
         clearingHouse.liquidate(hAlice, hiResMkt, 100e18, 0);
         uint256 snapHi = vm.snapshotState();
         vm.prank(hBob);
         clearingHouse.closePosition(hiResMkt, 1e18, 0, block.timestamp);
-        assertEq(_absSize(hBob, hiResMkt), 0, "M-5 high-reserve: 100 ETH (1e14 norm) does NOT lock");
+        assertEq(_absSize(hBob, hiResMkt), 0, "M-5 high-reserve: 100 ETH (2e14 norm) does NOT lock");
 
-        // 1,000 ETH more -> cumulative normX18 ~ 1.1e15 >= 1e15 -> LOCKED
+        // 1,000 ETH more -> cumulative normX18 ~ 2.2e15 >= 1e15 -> LOCKED
         vm.revertToState(snapHi);
         vm.prank(liquidator);
         clearingHouse.liquidate(hAlice, hiResMkt, 1_000e18, 0);
