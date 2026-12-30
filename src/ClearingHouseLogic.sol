@@ -785,16 +785,6 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
             tradeFee = Calculations.mulDivRoundingUp(absQuote, m.feeBps, BPS_DENOMINATOR);
         }
         bool short = pureReduction && pre[1] < pre[2];
-        // An under-backed pure reduction may not lower the account's backing ratio. It is checked on
-        // the trade alone, before the fee: the fee is rounded up to a whole unit, which can exceed
-        // what a close of a few wei releases.
-        if (short) {
-            uint256[3] memory post = _reductionBacking(account, m.quoteToken, marketId);
-            if (
-                (pre[0] < pre[2] && post[0] < Calculations.mulDiv(pre[0], post[2], pre[2]))
-                    || post[1] + pre[2] + 2 < pre[1] + post[2]
-            ) revert InsufficientQuoteCollateral();
-        }
         uint256 feeShBefore;
         uint256 feeBalBefore;
         bool feeSeized;
@@ -815,7 +805,17 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
                 feeSeized = true;
             }
         }
-        if (!short) {
+        if (short) {
+            // An under-backed pure reduction may not lower the account's backing ratio, its fee
+            // included. The fee is rounded up to a whole quote unit, which can exceed what a close
+            // of a few wei releases, so the check allows that one unit.
+            uint256 unit = feeSeized ? 1e18 / _baseUnitOf(m.quoteToken) + 1 : 0;
+            uint256[3] memory post = _reductionBacking(account, m.quoteToken, marketId);
+            if (
+                (pre[0] < pre[2] && post[0] + unit < Calculations.mulDiv(pre[0], post[2], pre[2]))
+                    || post[1] + unit + pre[2] + 2 < pre[1] + post[2]
+            ) revert InsufficientQuoteCollateral();
+        } else {
             if (flip && flipExcess != 0) {
                 uint256[3] memory post = _reductionBacking(account, m.quoteToken, marketId);
                 if (post[2] > post[1]) {
