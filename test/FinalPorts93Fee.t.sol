@@ -2,9 +2,11 @@
 pragma solidity 0.8.28;
 
 import {FinalPortsSixDecimalBase} from "./FinalPorts.t.sol";
+import {IMarketRegistry} from "../src/Interfaces/IMarketRegistry.sol";
 
 /// #93: a tiny close on an under-backed account on a market with a trade fee. The fee's whole-unit
 /// round-up used to fail the backing checks, so a few-wei close reverted InsufficientQuoteCollateral.
+/// The check now runs on the trade before the fee, and the fee is still rounded up (#76, #88).
 contract FinalPorts93FeeTest is FinalPortsSixDecimalBase {
     function _underback() internal {
         vm.prank(alice);
@@ -18,11 +20,58 @@ contract FinalPorts93FeeTest is FinalPortsSixDecimalBase {
         assertLt(vault.balanceOf(alice, address(usdc6)) * 1e12, clearingHouse.getPosition(alice, M6).margin, "underbacked");
     }
 
+    /// alice's vault shares after closing `size`, with the market fee and with the fee set to 0. Shares,
+    /// not balances: below a loss index of 1e27 a one-unit transfer can round to no balance change.
+    function _sharesWithAndWithoutFee(uint128 size, uint256 times) internal returns (uint256 withFee, uint256 noFee) {
+        uint256 snap = vm.snapshotState();
+        for (uint256 i = 0; i < times; i++) {
+            vm.prank(alice);
+            clearingHouse.closePosition(M6, size, 0, block.timestamp);
+        }
+        withFee = vault.sharesOf(alice, address(usdc6));
+        vm.revertToState(snap);
+        IMarketRegistry.Market memory m = marketRegistry.getMarket(M6);
+        vm.startPrank(admin);
+        marketRegistry.grantRole(marketRegistry.PARAM_ADMIN_ROLE(), admin);
+        marketRegistry.setMarketParams(M6, 0, m.feeRouter, m.insuranceFund);
+        vm.stopPrank();
+        for (uint256 i = 0; i < times; i++) {
+            vm.prank(alice);
+            clearingHouse.closePosition(M6, size, 0, block.timestamp);
+        }
+        noFee = vault.sharesOf(alice, address(usdc6));
+        vm.revertToState(snap);
+    }
+
     function test_TinyCloseWithFeeOnUnderbackedAccountPasses() public {
         _underback();
         vm.prank(alice);
         clearingHouse.closePosition(M6, 3, 0, block.timestamp);
         assertEq(clearingHouse.getPosition(alice, M6).size, int256(2e18 - 3));
+    }
+
+    /// A tiny close of an under-backed account still pays the fee, rounded up.
+    function test_TinyUnderbackedClosePaysTheFee() public {
+        _underback();
+        (uint256 withFee, uint256 noFee) = _sharesWithAndWithoutFee(3, 1);
+        assertGt(noFee, withFee, "fee paid");
+    }
+
+    /// Splitting a close into tiny slices pays the fee on every slice.
+    function test_SplitTinyClosesPayTheFee() public {
+        _underback();
+        (uint256 withFee1, uint256 noFee1) = _sharesWithAndWithoutFee(1e11, 1);
+        (uint256 withFee10, uint256 noFee10) = _sharesWithAndWithoutFee(1e11, 10);
+        assertGe(noFee10 - withFee10, 10 * (noFee1 - withFee1) - 10, "each slice pays");
+        assertGt(noFee1, withFee1);
+    }
+
+    /// The amountLimit check and the collected fee agree on a tiny under-backed close.
+    function test_TinyCloseWithAmountLimitPasses() public {
+        _underback();
+        vm.prank(alice);
+        clearingHouse.closePosition(M6, 1e11, 1, block.timestamp);
+        assertEq(clearingHouse.getPosition(alice, M6).size, int256(2e18 - 1e11));
     }
 
     function test_EveryCloseSizeWithFeeOnUnderbackedAccountPasses() public {

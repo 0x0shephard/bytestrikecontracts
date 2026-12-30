@@ -459,7 +459,7 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
                             <= sliceMargin
                                 + _chargeMargin(
                                     Calculations.mulDiv(
-                                        _pnlToQuoteUnits(2 * ((absS0 - absS1 + 1e18 - 1) / 1e18) + 1, m.quoteToken, true),
+                                        _pnlToQuoteUnits(2 * ((absS0 - absS1 + 1e18 - 1) / 1e18) + 1, m.quoteToken, true) + 1,
                                         1e18,
                                         _baseUnitOf(m.quoteToken)
                                     ),
@@ -785,13 +785,21 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
             tradeFee = Calculations.mulDivRoundingUp(absQuote, m.feeBps, BPS_DENOMINATOR);
         }
         bool short = pureReduction && pre[1] < pre[2];
+        // An under-backed pure reduction may not lower the account's backing ratio. It is checked on
+        // the trade alone, before the fee: the fee is rounded up to a whole unit, which can exceed
+        // what a close of a few wei releases.
+        if (short) {
+            uint256[3] memory post = _reductionBacking(account, m.quoteToken, marketId);
+            if (
+                (pre[0] < pre[2] && post[0] < Calculations.mulDiv(pre[0], post[2], pre[2]))
+                    || post[1] + pre[2] + 2 < pre[1] + post[2]
+            ) revert InsufficientQuoteCollateral();
+        }
         uint256 feeShBefore;
         uint256 feeBalBefore;
         bool feeSeized;
         if (tradeFee > 0 && m.feeRouter != address(0)) {
-            // A reduction on an under-backed account pays the fee rounded down, so the whole-unit round-up
-            // cannot fail the backing checks below on a close that releases less than one unit of margin.
-            uint256 feeUnits = _pnlToQuoteUnits(tradeFee, m.quoteToken, !short);
+            uint256 feeUnits = _pnlToQuoteUnits(tradeFee, m.quoteToken, true);
             if (feeUnits > 0) {
                 uint256 spendable = _spendableUnits(
                     account, m.quoteToken, marketId, _vaultBalance(account, m.quoteToken)
@@ -807,13 +815,7 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
                 feeSeized = true;
             }
         }
-        if (short) {
-            uint256[3] memory post = _reductionBacking(account, m.quoteToken, marketId);
-            if (
-                (pre[0] < pre[2] && post[0] < Calculations.mulDiv(pre[0], post[2], pre[2]))
-                    || post[1] + pre[2] + 2 < pre[1] + post[2]
-            ) revert InsufficientQuoteCollateral();
-        } else {
+        if (!short) {
             if (flip && flipExcess != 0) {
                 uint256[3] memory post = _reductionBacking(account, m.quoteToken, marketId);
                 if (post[2] > post[1]) {
