@@ -1731,11 +1731,16 @@ contract R3_WipeoutLiqTest is BaseTest {
 
         vm.roll(200);
         vm.prank(liquidator);
-        clearingHouse.liquidate(zAlice, zeroFeeMkt, 0.2e18, 0); // < 1e15
+        clearingHouse.liquidate(zAlice, zeroFeeMkt, 0.2e18, 0); // below the 10 bps threshold
         uint256 snapZF = vm.snapshotState();
+        // A zero-fee market has no fee to price a sandwich out, so any fill locks the block (#105).
+        vm.prank(zBob);
+        vm.expectRevert(ClearingHouse.SameBlockPostLiquidationTrade.selector);
+        clearingHouse.closePosition(zeroFeeMkt, 1e18, 0, block.timestamp);
+        vm.roll(201);
         vm.prank(zBob);
         clearingHouse.closePosition(zeroFeeMkt, 1e18, 0, block.timestamp);
-        assertEq(_absSize(zBob, zeroFeeMkt), 0, "M-5 zero-fee: dust does not lock");
+        assertEq(_absSize(zBob, zeroFeeMkt), 0, "M-5 zero-fee: unlocks next block");
         vm.revertToState(snapZF);
         vm.prank(liquidator);
         clearingHouse.liquidate(zAlice, zeroFeeMkt, 1e18, 0); // cumulative >= 1e15
