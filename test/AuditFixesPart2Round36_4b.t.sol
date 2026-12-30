@@ -167,9 +167,10 @@ abstract contract Round36Finding4bBase is BaseTest {
     }
 
     // The largest margin top-up A admits, in steps of 10, starting at `start`. Records the margin
-    // A held before, the value the top-up added and the penalty routed by the call.
+    // A held before (as the top-up rebases it when the account is underbacked at par), the value
+    // the top-up added and the penalty routed by the call.
     function _topUpA(uint256 start) internal returns (uint256 amount) {
-        marginBefore = _margin(ETH_PERP);
+        marginBefore = rebasedMargin(alice, _margin(ETH_PERP), _bal());
         amount = start;
         vm.recordLogs();
         while (true) {
@@ -197,7 +198,7 @@ contract Round36Finding4bTest is Round36Finding4bBase {
     bytes4 internal constant NOT_COVERED = bytes4(keccak256("PenaltyShareNotCovered()"));
 
     function _cureAt(uint256 quotePrice) internal {
-        oracle.setSymbolPrice("USDC", quotePrice);
+        setQuoteMarginValue(quotePrice);
         _bEdge();
         _topUpA(2_000e18);
         assertFalse(clearingHouse.isLiquidatable(alice, ETH_PERP), "A not cured");

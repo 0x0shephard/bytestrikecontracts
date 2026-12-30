@@ -214,7 +214,7 @@ contract Round35Finding4Test is BaseTest {
 
         uint256 entryA = clearingHouse.getPosition(alice, ETH_PERP).entryPriceX18;
         uint256 entryB = clearingHouse.getPosition(alice, MARKET_B).entryPriceX18;
-        oracle.setSymbolPrice("USDC", quotePx);
+        setQuoteMarginValue(quotePx);
         uint256 pB = uint256(int256(entryB) + bOffset);
         oracleB.setPrice(pB);
         if (bOffset > 0) _moveMarkTo(vammB, MARKET_B, pB);
@@ -271,7 +271,7 @@ contract Round35Finding4Test is BaseTest {
         for (uint256 t = 0; t < topUps.length; t++) {
             uint256 snap = vm.snapshotState();
             uint256 owedB = _setupOwedB(6e18, 40e18, topUps[t]);
-            oracle.setSymbolPrice("USDC", quotePx);
+            setQuoteMarginValue(quotePx);
             (uint256 paid, uint256 drawnPaid) = _sweepA(6e18, owedB, 30e18);
             paidTotal += paid;
             drawnTotal += drawnPaid;

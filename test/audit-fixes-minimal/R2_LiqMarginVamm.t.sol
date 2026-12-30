@@ -275,7 +275,7 @@ contract R2_LiqMarginVammTest is BaseTest {
         vm.stopPrank();
     }
 
-    function test_CL10_DepositMarginRebasesUnderbackedAndCapsDepegTopUp() public {
+    function test_CL10_DepositMarginRebasesUnderbackedAndDepegKeepsMarginValue() public {
         bytes32 btcPerp = keccak256("CL10-DEPEG-BTC");
         _deployUsdcMarket(
             btcPerp, INITIAL_ETH_PRICE, INITIAL_BASE_RESERVE, TRADE_FEE_BPS, FUNDING_K, IMR_BPS, MMR_BPS, LIQUIDATION_PENALTY_BPS
@@ -315,31 +315,21 @@ contract R2_LiqMarginVammTest is BaseTest {
 
         assertGe(m1BackedAfter - m1BackedBefore, 99e18, "rebased depositMargin must not dilute into sibling");
 
-        // Case 2: Under quote depeg (USDC = $0.50), nominal margin addition and lock stay bounded by live value
+        // Case 2: A quote depeg (USDC = $0.50) does not mark margin down (audit finding 7): the
+        // position's health is what it is at par, so a top-up above the IMR is refused as at par.
         vm.revertToState(snap);
-        oracle.setSymbolPrice("USDC", 0.5e18);
         oracle.setPrice(1_700e18);
-
-        m1Before = clearingHouse.getPosition(alice, ETH_PERP).margin;
-        resBefore = clearingHouse._totalReservedMargin(alice);
-        valBefore = vault.getTokenValueX18(address(usdc), vault.balanceOf(alice, address(usdc)));
-        m1BackedBefore = Calculations.mulDiv(m1Before, valBefore, resBefore);
+        uint256 ratioAtPar = clearingHouse.getMarginRatio(alice, ETH_PERP);
+        oracle.setSymbolPrice("USDC", 0.5e18);
+        assertEq(clearingHouse.getMarginRatio(alice, ETH_PERP), ratioAtPar, "depeg moved the margin ratio");
+        assertFalse(clearingHouse.isLiquidatable(alice, ETH_PERP), "depeg made the position liquidatable");
 
         usdc.mint(alice, 200 * USDC_UNIT);
         vm.startPrank(alice);
         usdc.approve(address(vault), 200 * USDC_UNIT);
+        vm.expectRevert(ClearingHouse.ExceedsMarginTopUp.selector);
         clearingHouse.depositMargin(ETH_PERP, 200 * USDC_UNIT);
         vm.stopPrank();
-
-        m1After = clearingHouse.getPosition(alice, ETH_PERP).margin;
-        resAfter = clearingHouse._totalReservedMargin(alice);
-        valAfter = vault.getTokenValueX18(address(usdc), vault.balanceOf(alice, address(usdc)));
-        m1BackedAfter = Calculations.mulDiv(m1After, valAfter, resAfter);
-
-        (uint256 locked,) = clearingHouse.marginLocks(alice, ETH_PERP);
-        assertEq(locked, 200e18, "non-diluting nominal lock equals par-at-1 cap (200e18)");
-        assertEq(m1After, m1Before + 200e18, "nominal margin addition preserves full $100 backed value without sibling dilution");
-        assertGe(m1BackedAfter - m1BackedBefore, 99e18, "full $100 live value backs target position under 50% depeg");
     }
 
     // -------------------------------------------------------------------------
@@ -358,9 +348,9 @@ contract R2_LiqMarginVammTest is BaseTest {
         if (free > 0) clearingHouse.addMargin(ETH_PERP, free);
         vm.stopPrank();
 
-        // Oracle falls to $1,820 and USDC depegs to $0.80 -> underbacked (value < reserved)
+        // Oracle falls to $1,820 and USDC margin is valued at 0.80 (a 20% haircut) -> underbacked (value < reserved)
         oracle.setPrice(1_820e18);
-        oracle.setSymbolPrice("USDC", 0.8e18);
+        setQuoteMarginValue(0.8e18);
         assertTrue(clearingHouse.isLiquidatable(alice, ETH_PERP), "alice should be liquidatable");
 
         uint256 keeperBefore = vault.balanceOf(liquidator, address(usdc));

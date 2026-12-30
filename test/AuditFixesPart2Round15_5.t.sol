@@ -212,9 +212,12 @@ contract AuditFixesPart2Round15_5Test is Test {
 
     function test_PartialLiquidationDrawsSiblingSurplusWithQuoteBelowPar() public {
         _build(0);
-        // the quote token prints below par: the balance is worth less than the reserved margin, and
-        // the sibling's surplus also covers that gap
-        quoteOracle.setSymbolPrice("USDC", 0.995e18);
+        // the balance is worth 0.995 per token, less than the reserved margin, and the sibling's
+        // surplus also covers that gap (margin is valued at par less the haircut, whatever the quote
+        // price, so the value is set as the equivalent haircut)
+        ICollateralVault.CollateralConfig memory cfg = vault.getConfig(address(usdc));
+        cfg.haircutBps = 50;
+        vault.setCollateralParams(address(usdc), cfg);
         assertLt(_freeValue(), 0, "balance still covers the reserved margin");
         _liquidateHalf();
     }
@@ -248,12 +251,15 @@ contract AuditFixesPart2Round15_5Test is Test {
         assertGe(_freeValue(), int256(_owedValue(TARGET)), "owed shares not free");
     }
 
-    // Auditor follow-up: at 0.98 the balance is worth less than the reserved margin, so a draw
+    // Auditor follow-up: at 0.98 per token (set as a 2% haircut, margin being valued at par less the
+    // haircut) the balance is worth less than the reserved margin, so a draw
     // sized to the penalty alone would first fill that gap and leave the penalty on the remainder.
     // The gap is part of the amount requested, so every partial size goes through.
     function test_PartialSizesGoThroughWhenQuoteBelowParLeavesMarginUnbacked() public {
         _build(0);
-        quoteOracle.setSymbolPrice("USDC", 0.98e18);
+        ICollateralVault.CollateralConfig memory cfg = vault.getConfig(address(usdc));
+        cfg.haircutBps = 200;
+        vault.setCollateralParams(address(usdc), cfg);
         int256 gap = -_freeValue();
         assertGt(gap, 30e18, "balance still covers the reserved margin");
         assertTrue(ch.isLiquidatable(alice, TARGET), "target long not liquidatable");

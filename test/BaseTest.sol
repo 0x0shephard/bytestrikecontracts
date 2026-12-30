@@ -197,6 +197,34 @@ abstract contract BaseTest is Test {
 
     // ============ Helper Functions ============
 
+    /// @notice Sets what one USDC backs as margin to `priceX18`. Margin is valued at par less the
+    ///         collateral haircut, whatever the quote price (audit finding 7), so a value below par
+    ///         is set as the equivalent haircut, 1 - priceX18, with the price at par; a value at or
+    ///         above par sets that price and clears the haircut. 0 sets the price to 0 (an outage)
+    ///         and leaves the haircut.
+    function setQuoteMarginValue(uint256 priceX18) public {
+        if (priceX18 == 0) {
+            oracle.setSymbolPrice("USDC", 0);
+            return;
+        }
+        oracle.setSymbolPrice("USDC", priceX18 < 1e18 ? 1e18 : priceX18);
+        ICollateralVault.CollateralConfig memory cfg = vault.getConfig(address(usdc));
+        cfg.haircutBps = priceX18 < 1e18 ? uint16((1e18 - priceX18) * 10_000 / 1e18) : 0;
+        vm.prank(admin);
+        vault.setCollateralParams(address(usdc), cfg);
+    }
+
+    /// @notice `margin` (a USDC position margin of `account`) as depositMargin leaves it before adding
+    ///         the top-up: when the account's balance before the deposit, valued at par less the
+    ///         haircut, is below its reserved margin, ClearingHouseLiquidation._rebaseMargins scales
+    ///         every margin in the token down by that value over the reserved margin.
+    function rebasedMargin(address account, uint256 margin, uint256 balanceBefore) public view returns (uint256) {
+        uint256 reserved = clearingHouse._totalReservedMargin(account);
+        ICollateralVault.CollateralConfig memory cfg = vault.getConfig(address(usdc));
+        uint256 parValue = balanceBefore * 1e18 / cfg.baseUnit * (10_000 - cfg.haircutBps) / 10_000;
+        return reserved == 0 || parValue >= reserved ? margin : margin * parValue / reserved;
+    }
+
     /// @notice Fund a user with USDC
     function fundUser(address user, uint256 usdcAmount) public {
         usdc.mint(user, usdcAmount);

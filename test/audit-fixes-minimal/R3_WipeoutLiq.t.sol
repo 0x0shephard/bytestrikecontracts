@@ -1844,7 +1844,7 @@ contract R3_WipeoutLiqTest is BaseTest {
         vm.stopPrank();
 
         oracle.setPrice(1_820e18);
-        oracle.setSymbolPrice("USDC", 0.8e18); // underbacked
+        setQuoteMarginValue(0.8e18); // underbacked (20% haircut)
         assertTrue(clearingHouse.isLiquidatable(alice, ETH_PERP));
         uint256 ratioSingleBefore = getMarginRatio(alice);
         uint256 keeperBefore = vault.balanceOf(liquidator, address(usdc));
@@ -1875,7 +1875,7 @@ contract R3_WipeoutLiqTest is BaseTest {
 
         btcOracle.setPrice(2_300e18); // BTC deeply healthy
         oracle.setPrice(1_820e18);
-        oracle.setSymbolPrice("USDC", 0.8e18); // vault value ~720 < R ~900 (multi-market underbacked)
+        setQuoteMarginValue(0.8e18); // vault value ~720 < R ~900 (multi-market underbacked)
         assertTrue(clearingHouse.isLiquidatable(carol, ETH_PERP), "carol ETH liquidatable");
         assertFalse(clearingHouse.isLiquidatable(carol, BTC_PERP), "carol BTC healthy");
 

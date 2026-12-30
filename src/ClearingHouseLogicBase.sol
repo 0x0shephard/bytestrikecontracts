@@ -625,26 +625,27 @@ abstract contract ClearingHouseLogicBase {
         if (gasleft() < gasBefore / 2) revert OracleProbeOutOfGas();
     }
 
-    /// @dev Value of a quote-token amount as margin: the vault's haircut oracle value, with the token
-    ///      price capped at par (1e18 per whole token, before the haircut). Realized PnL and funding
-    ///      are debited at par, so a token must not back more margin than it pays at that rate.
+    /// @dev Value of a quote-token amount as margin: par (1e18 per whole token) less the haircut, the
+    ///      rate at which realized PnL and funding are debited (_parValueX18).
     ///      A balance the vault values at 0 while a whole token still has a value is dust and is
     ///      valued at 0; only a token that cannot be priced reverts.
     function _quoteValueX18(address quoteToken, uint256 amount) internal view returns (uint256) {
         return _parValueX18(quoteToken, amount, true);
     }
 
-    /// @dev Value of credited tokens (realized profit or funding credit) as margin: the same par-capped
+    /// @dev Value of credited tokens (realized profit or funding credit) as margin: the same par
     ///      value, but a credit the vault values at zero (dust after the haircut) backs no margin
     ///      instead of reverting, so a dust credit cannot block the settlement that carries it.
     function _creditValueX18(address quoteToken, uint256 amount) internal view returns (uint256) {
         return _parValueX18(quoteToken, amount, false);
     }
 
-    /// @dev Par-capped USD valuation of quote collateral (accepted stablecoin depeg discount policy, #7 SW-04b):
-    ///      margin collateral is valued at min(oraclePrice, 1e18) * (1 - haircutBps/10000), while realized PnL,
-    ///      funding, trade fees, and liquidation penalties settle at 1:1 quote-token par (_pnlToQuoteUnits).
-    ///      Markets using non-USD quote tokens (e.g. WETH) should publish quote-denominated indices.
+    /// @dev Margin value of quote collateral: par less the haircut, amount * (1 - haircutBps/10000) in
+    ///      quote units (#7 SW-04b). Every market's index is published in its quote token, so the quote
+    ///      token is the unit of account for margin as for realized PnL, funding, trade fees and
+    ///      liquidation penalties (_pnlToQuoteUnits): a quote depeg does not mark margin down. The
+    ///      oracle price is still read, so a token that cannot be priced still values at 0 (or reverts
+    ///      when `strict`).
     function _parValueX18(address quoteToken, uint256 amount, bool strict) private view returns (uint256) {
         if (amount == 0) return 0;
         (bool hit, uint256 bu, uint256 h, uint256 px) = _cachedQuote(quoteToken);
@@ -670,8 +671,7 @@ abstract contract ClearingHouseLogicBase {
             }
             return 0;
         }
-        uint256 par = Calculations.mulDiv(Calculations.mulDiv(1e18, amount, bu), BPS_DENOMINATOR - h, BPS_DENOMINATOR);
-        return v < par ? v : par;
+        return Calculations.mulDiv(Calculations.mulDiv(1e18, amount, bu), BPS_DENOMINATOR - h, BPS_DENOMINATOR);
     }
 
     /// @dev CollateralVault.getTokenValueX18's arithmetic: price times amount over the base unit, less
@@ -682,15 +682,14 @@ abstract contract ClearingHouseLogicBase {
     }
 
     /// @dev Fewest token units _quoteValueX18 values at `valueX18` or more. It inverts the valuation's
-    ///      floored steps exactly: with the price capped at par p and the haircut h, the value of u
-    ///      units is at least V iff floor(p * u / baseUnit) >= ceil(V / (1 - h)), iff
-    ///      u >= ceil(ceil(V / (1 - h)) * baseUnit / p). The valuation's floors make it superadditive,
+    ///      floored steps exactly: at par p = 1e18 and the haircut h, the value of u units is at least
+    ///      V iff floor(p * u / baseUnit) >= ceil(V / (1 - h)), iff u >= ceil(ceil(V / (1 - h)) * baseUnit / p). The valuation's floors make it superadditive,
     ///      so a balance's average rate cannot size what may leave it; this can.
     function _unitsWorth(address quoteToken, uint256 valueX18) internal view returns (uint256) {
         if (valueX18 == 0) return 0;
-        (uint256 bu, uint256 h, uint256 px) = _quoteParams(quoteToken);
+        (uint256 bu, uint256 h,) = _quoteParams(quoteToken);
         return Calculations.mulDivRoundingUp(
-            Calculations.mulDivRoundingUp(valueX18, BPS_DENOMINATOR, BPS_DENOMINATOR - h), bu, px < 1e18 ? px : 1e18
+            Calculations.mulDivRoundingUp(valueX18, BPS_DENOMINATOR, BPS_DENOMINATOR - h), bu, 1e18
         );
     }
 
@@ -1191,7 +1190,7 @@ abstract contract ClearingHouseLogicBase {
     /// @dev Converts realized PnL, funding, trade fees, and liquidation penalties (1e18 quote value)
     ///      to quote-token units at a fixed rate of one whole token (`baseUnit`, i.e. 10**decimals) per
     ///      1e18 of quote value, independent of the live quote-token oracle. Profits round down, losses,
-    ///      fees, and penalties round up. Margin valuation uses the live oracle price capped at par.
+    ///      fees, and penalties round up. Margin is valued at the same par rate, less the haircut.
     function _pnlToQuoteUnits(uint256 amountX18, address quoteToken, bool roundUp) internal view returns (uint256) {
         if (amountX18 == 0) return 0;
         uint256 baseUnit = _baseUnitOf(quoteToken);

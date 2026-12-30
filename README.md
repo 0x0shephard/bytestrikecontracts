@@ -772,13 +772,13 @@ Flow:
    at most 1 raw unit less after a socialized loss where `lossIndex < 1e27` for share-rounding
    tolerance) or it reverts with `PenaltyShareNotCovered`, also during that sibling's index outage.
    So no state the owner can pick (a sibling deep under water, a paused or stale sibling, a quote
-   price below par, a haircut raise, a socialized cut) makes a voluntary close pay less than the
+   depeg, a haircut raise, a socialized cut) makes a voluntary close pay less than the
    share (beyond at most 1 raw unit of share-rounding tolerance when `lossIndex < 1e27`). Provided the trade's realized loss and fee fit in the balance above the owed units, the
    owner can reduce the position without this check down to 1 base unit (a position owing a share
    is exempt from minPositionSize on closePosition, and keeps the share on the remainder), top up
    any position, deposit, or close the other positions first; a liquidation is never blocked by it.
-   On an underbacked account (the balance worth less than the reserved margin, e.g. the quote token
-   below par) the margin such a close releases first goes to back the other positions, and since an
+   On an underbacked account (the balance worth less than the reserved margin, e.g. after a haircut
+   raise or a socialized cut) the margin such a close releases first goes to back the other positions, and since an
    open position's share is collected from free collateral only (so a top-up keeps its margin), this
    close can revert although the balance holds the share's units. Reducing to 1 base unit does not
    avoid it, because the last close is the same close; depositing enough to back the other positions
@@ -848,8 +848,8 @@ Flow:
    never take more than the units the penalty was converted to, whatever the quote price does in
    between.
    Every check that keeps owed shares out of free collateral values the balance without the owed
-   units, exactly as it values the balance (the quote price capped at par, less the haircut): it
-   reserves what those units take from the balance's value at the live price, no more and no
+   units, exactly as it values the balance (at par, less the haircut): it
+   reserves what those units take from the balance's value, no more and no
    less, and paying an owed unit leaves that value unchanged. On `withdraw` (mode 3) without
    reserved margin, the units are compared as raw units so the balance is not valued and no quote
    price is needed (trading, funding, and `addMargin` still require a live quote price).
@@ -1025,7 +1025,7 @@ position.lastFundingReceiveIndex = receiveIndex
 
 **Funding debt**: a funding debit larger than what the paying position can pay (its backed margin plus the account's free collateral, net of any owed protocol penalty shares via `balance - owed` and `_unowedSpend`) is kept on the position as `fundingDebt` (with its surplus share in `fundingDebtSurplus`), netted against later funding, retried at every settlement, and subtracted from equity in every margin check. However, a funding epoch roll (triggered when `fundingPot == 0` during a wipe-out or at reopen) cancels **both** unpaid receiver claims **and** payer funding debt owed to receivers (including payers who could pay); across an epoch roll, `fundingDebtSurplus` does **not** unconditionally survive in full — voided pre-roll receive funding and claim credit are netted against pre-roll debt first, and surviving `fundingDebtSurplus` is capped at the remaining net `due` (0 if pre-roll credit covers or exceeds pre-roll debt; `ClearingHouseLogicBase._effectivePosition`). A position carrying funding debt, or whose pending funding would leave it with debt, is liquidatable. Outside a wipe-out, a voluntary **full** `closePosition` with `equity >= MMR` is allowed and settles the debt from margin + realized profit (reverting `InsufficientQuoteCollateral` if profit + margin + free balance cannot cover both unpaid `fundingDebt` and any owed protocol penalty share; partial closes, positions with `equity < MMR`, and a second debt-only sibling on the same quote token still revert, `L-2`; see also `I-14` under Closing a Position step 2); during an active wipe-out, **for positions whose equity remains `>= MMR`**, unpaid funding debt can only be exited via a full `closePosition` (since `openPosition` reverts with `HasLiquidatablePosition()` when any same-quote position is liquidatable after settlement, whereas both `closePosition` and pure-reduction `openPosition` pull remaining realized losses from the trader's wallet when health checks pass), which pulls any remaining deficit from the trader's wallet (positions with `equity < MMR` revert with `PositionLiquidatable` on `closePosition` or `HasLiquidatablePosition` on `openPosition` instead). A partial liquidation retries funding debt within the applicable debit cap and retains any unpaid debt on the remaining position; a liquidation closing the side collects funding debt from the account's whole quote balance, drops any unpaid `fundingDebtSurplus` (the protocol's surplus share) before invoking the waterfall (`ClearingHouseLogic._settleFundingDebt`), and passes only the remaining receiver-side deficit to the funding shortfall waterfall, which pays the market's pot.
 
-**Paying at par from a balance valued below par.** Funding, the holding fee, funding debt and realized losses are paid in tokens at par, while the balance backs margin at its own rate, min(price, 1) * (1 - haircut). Every value cap on such a debit (the paying position's backed margin plus free collateral, further bounded by un-owed balance units `balance - owed` and per-position `_unowedSpend` caps whenever protocol penalty shares are owed on the quote token) is converted to tokens at that rate, and the margin a debit uses is the nominal margin of the tokens it took: their value at that rate while the balance covers the reserved margin, or tokens * reserved / balance while it does not (so the other positions keep their backing ratio). A capped funding debit consumes the whole paying margin only when `owed == 0`; otherwise `_marginUsed` determines the reduction. Below par or under a haircut a debit therefore lowers the paying margin by less than its par amount, exactly as much as it lowers the balance's value, and a healthy position is not pushed below maintenance by its own funding. The health views replay the same rule.
+**Paying at par from a balance valued below par.** Funding, the holding fee, funding debt and realized losses are paid in tokens at par, while the balance backs margin at par less the collateral haircut, (1 - haircut) per whole token, whatever the quote token's USD price (Issue #7). Every value cap on such a debit (the paying position's backed margin plus free collateral, further bounded by un-owed balance units `balance - owed` and per-position `_unowedSpend` caps whenever protocol penalty shares are owed on the quote token) is converted to tokens at that rate, and the margin a debit uses is the nominal margin of the tokens it took: their value at that rate while the balance covers the reserved margin, or tokens * reserved / balance while it does not (so the other positions keep their backing ratio). A capped funding debit consumes the whole paying margin only when `owed == 0`; otherwise `_marginUsed` determines the reduction. Under a haircut a debit therefore lowers the paying margin by less than its par amount, exactly as much as it lowers the balance's value, and a healthy position is not pushed below maintenance by its own funding. The health views replay the same rule.
 
 **Funding pots and claims.** Routine funding moves through a per-market pot (`fundingPot(marketId)`, in quote token units) rather than drawing the insurance fund directly (no funding advances); however, a bankrupt payer's unpaid receiver-side funding-debt **liquidation shortfall** does draw the insurance fund (and the rest of the shortfall waterfall) to cover the market's pot (`toPot`):
 - A payer's settled debit goes into the pot (its surplus share, protocol income, to `fundingSurplus`). A debit rounded up to whole token units credits what it took beyond the debit to the position (`fundingRoundCreditX18`, held in the pot and tracked in aggregate `roundCreditTotalX18`), and the position's next debit, a close or flip paying its funding debt included, is reduced by that credit first. The surplus share is booked in whole units only from unprotected pot capacity above aggregate rounding credits (`_bookPot`); any unbooked remainder stays carried in `fundingSurplusCarryX18` (any socialized protected pot units present cancel the whole-unit part of unbooked carry via `left % unitX18`, retaining the sub-unit remainder while the cancelled protocol-share units remain in `fundingPot` without an owner; see Known Design Trade-Offs).
@@ -2593,11 +2593,13 @@ penalty shares (`I-3` / `I-5` / `I-14`).
 - **Quote-token valuation and stablecoin depeg policy (`_parValueX18`, Issue #7 SW-04b).** Realized PnL,
   funding, trade fees, and liquidation penalties settle at 1:1 quote-token par (`_pnlToQuoteUnits`), so
   non-USD quote tokens (such as WETH) retain full fee and penalty precision when markets publish
-  quote-denominated indices (`Base/Quote`). Margin collateral valuation retains the protocol's par-capped
-  USD discount policy (`min(oraclePrice, 1e18) * (1 - haircutBps / 10000)`): stablecoin quote tokens
-  trading below $1 are conservatively discounted for margin backing while PnL/funding remain in native
-  quote units. **Quote denomination must be chosen when a market is listed, and a live market's index
-  must NEVER be re-denominated** (re-denominating a live index reprices every open position by the
+  quote-denominated indices (`Base/Quote`). Margin collateral is valued in the same unit, at par less
+  the haircut (`amount * (1 - haircutBps / 10000)` in quote units): every market's index is published in
+  its quote token, so a quote depeg moves the index and the vAMM mark together and does not mark margin
+  down a second time. The quote oracle price is still read, so a token that cannot be priced still
+  values at 0 (or reverts where valuation is strict). **Every market's index must be published in its
+  quote token, quote denomination is chosen when a market is listed, and a live market's index must
+  NEVER be re-denominated** (re-denominating a live index reprices every open position by the
   depeg ratio and can liquidate one side). During a sustained stablecoin depeg, limit new exposure with
   `setOpenInterestCaps(marketId, safeNet, safeNet)` where
   `M = floor(X0 * (r - 1) / (r + 1))`, `r = sqrt((10_000 + imrBps) / (10_000 + liqPenaltyBps))`,

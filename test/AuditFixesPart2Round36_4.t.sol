@@ -175,9 +175,10 @@ contract Round36Finding4Test is BaseTest {
     }
 
     // The largest margin top-up A admits, in steps of 10, starting at `start`. Records the margin
-    // A held before, the value the top-up added and the penalty routed by the call.
+    // A held before (as the top-up rebases it when the account is underbacked at par), the value
+    // the top-up added and the penalty routed by the call.
     function _topUpA(uint256 start) internal returns (uint256 amount) {
-        marginBefore = _margin(ETH_PERP);
+        marginBefore = rebasedMargin(alice, _margin(ETH_PERP), _bal());
         amount = start;
         vm.recordLogs();
         while (true) {
@@ -196,8 +197,8 @@ contract Round36Finding4Test is BaseTest {
     // The inverted PoC: with B holding a large surplus, the curing top-up keeps all its margin, the
     // owed shares stay owed (no free collateral pays them), and A stays healthy through a 1% fall.
     function test_CuringTopUpKeepsMargin_SiblingSurplus() public {
-        oracle.setSymbolPrice("USDC", 0.95e18);
-        uint256 marginB = _margin(MARKET_B);
+        setQuoteMarginValue(0.95e18);
+        uint256 marginB = rebasedMargin(alice, _margin(MARKET_B), _bal());
         _topUpA(2_000e18);
         assertGt(addedValue, 0, "nothing added");
         assertEq(_margin(ETH_PERP), marginBefore + addedValue, "top-up margin released");
@@ -213,9 +214,9 @@ contract Round36Finding4Test is BaseTest {
 
     // The inverted PoC with B at the edge of health: nothing is collected and nothing is released.
     function test_CuringTopUpKeepsMargin_SiblingAtEdge() public {
-        oracle.setSymbolPrice("USDC", 0.95e18);
+        setQuoteMarginValue(0.95e18);
         _bEdge();
-        uint256 marginB = _margin(MARKET_B);
+        uint256 marginB = rebasedMargin(alice, _margin(MARKET_B), _bal());
         _topUpA(2_000e18);
         assertEq(_margin(ETH_PERP), marginBefore + addedValue, "top-up margin released");
         assertEq(_margin(MARKET_B), marginB, "sibling margin changed");
@@ -231,7 +232,7 @@ contract Round36Finding4Test is BaseTest {
     // With free collateral, the curing top-up collects A's share from it, never more than the free
     // collateral above B's owed units, and still releases no margin.
     function test_CuringTopUpCollectsFromFreeCollateralOnly() public {
-        oracle.setSymbolPrice("USDC", 0.95e18);
+        setQuoteMarginValue(0.95e18);
         vm.prank(alice);
         clearingHouse.deposit(address(usdc), 1_000e18);
         uint256 marginB = _margin(MARKET_B);
@@ -251,7 +252,7 @@ contract Round36Finding4Test is BaseTest {
     // addMargin from free collateral cures A: its margin grows by exactly the amount, and A's share
     // is paid only from the free collateral left after it.
     function test_CuringAddMarginKeepsMargin() public {
-        oracle.setSymbolPrice("USDC", 1e18);
+        setQuoteMarginValue(1e18);
         vm.prank(alice);
         clearingHouse.deposit(address(usdc), 2_000e18);
         uint256 marginB = _margin(MARKET_B);
@@ -271,7 +272,7 @@ contract Round36Finding4Test is BaseTest {
     // An owner's withdrawal (settlement mode 0) ends the episodes of healthy A and B: the shares are
     // paid from free collateral only and no margin moves.
     function test_WithdrawEndsEpisodeFromFreeCollateralOnly() public {
-        oracle.setSymbolPrice("USDC", 0.95e18);
+        setQuoteMarginValue(0.95e18);
         _topUpA(2_000e18);
         assertEq(clearingHouse.liquidationPenaltyOwedUnits(alice, ETH_PERP), owedA, "share of A changed");
         vm.prank(alice);
@@ -292,10 +293,10 @@ contract Round36Finding4Test is BaseTest {
 
     // A share the top-up left owed is still collected in full when a liquidation closes A.
     function test_ClosingLiquidationStillCollectsShare() public {
-        oracle.setSymbolPrice("USDC", 0.95e18);
+        setQuoteMarginValue(0.95e18);
         _topUpA(2_000e18);
         assertEq(clearingHouse.liquidationPenaltyOwedUnits(alice, ETH_PERP), owedA, "share of A changed");
-        oracle.setSymbolPrice("USDC", 1e18);
+        setQuoteMarginValue(1e18);
         uint256 p = indexA;
         while (!clearingHouse.isLiquidatable(alice, ETH_PERP)) {
             p -= 10e18;
@@ -314,10 +315,10 @@ contract Round36Finding4Test is BaseTest {
 
     // A share the top-up left owed is collected in full when the owner closes A beside open B.
     function test_FullCloseStillCollectsShare() public {
-        oracle.setSymbolPrice("USDC", 0.95e18);
+        setQuoteMarginValue(0.95e18);
         _topUpA(2_000e18);
         assertEq(clearingHouse.liquidationPenaltyOwedUnits(alice, ETH_PERP), owedA, "share of A changed");
-        oracle.setSymbolPrice("USDC", 1e18);
+        setQuoteMarginValue(1e18);
         uint128 size = uint128(uint256(getPosition(alice).size));
         vm.recordLogs();
         vm.prank(alice);
@@ -356,7 +357,7 @@ contract Round36Finding4Test is BaseTest {
             for (uint256 j = 0; j < sizes.length; j++) {
                 for (uint256 k = 0; k < extras.length; k++) {
                     vm.revertToState(snap);
-                    oracle.setSymbolPrice("USDC", prices[i]);
+                    setQuoteMarginValue(prices[i]);
                     if (bState == 0) {
                         _bEdge();
                     } else if (bState == 1) {
@@ -378,8 +379,8 @@ contract Round36Finding4Test is BaseTest {
     }
 
     function _checkTopUp(uint256 amount, uint256 price) internal returns (bool ok, bool cure, uint256 collected) {
-        uint256 mA = _margin(ETH_PERP);
-        uint256 mB = _margin(MARKET_B);
+        uint256 mA = rebasedMargin(alice, _margin(ETH_PERP), _bal());
+        uint256 mB = rebasedMargin(alice, _margin(MARKET_B), _bal());
         uint256 bal = _bal();
         uint256 reserved = clearingHouse._totalReservedMargin(alice);
         // Free collateral above B's owed units before the top-up (at most what may be collected).
