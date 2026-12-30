@@ -151,7 +151,7 @@ contract InvariantHandler is Test {
     uint256 public nDepositPausedRevert; // deposits refused after a wipe-out paused the token
     uint256 public nDepositReopen; // admin reopened deposits once the token's book was closed
     uint256 public nUnderbackedCure;
-    uint256 public nUnderbackedDepeg; // of which the quote token was below par (depeg-driven underbacking) // terminal: a stuck underbacked position closed after a top-up deposit
+    uint256 public nUnderbackedDepeg; // of which the quote token was below par (a depeg alone no longer underbacks) // terminal: a stuck underbacked position closed after a top-up deposit
     uint256 public nStrandedClaim;
     uint256 public nBurnDust;
     uint256 public nProfitHaircut;
@@ -1083,20 +1083,15 @@ contract InvariantHandler is Test {
         for (uint256 j = 0; j < 3; j++) {
             if (mTok[j] == t) reserved += ch.getPosition(a, ids[j]).margin;
         }
-        // valued as the margin checks value it: the oracle price, capped at par, less the haircut (a
-        // quote-token depeg underbacks an account just as a socialization does)
+        // valued as the margin checks value it: at par less the haircut, whatever the oracle price
+        // (audit finding 7), so a haircut raise or a socialization underbacks an account
         uint256 bal = vault.balanceOf(a, tk);
         uint256 owed;
         for (uint256 j = 0; j < 3; j++) {
             if (mTok[j] == t) owed += ch.liquidationPenaltyOwedUnits(a, ids[j]);
         }
         uint256 unowed = bal > owed ? bal - owed : 0;
-        uint256 value;
-        if (unowed != 0) {
-            value = vault.getTokenValueX18(tk, unowed);
-            uint256 par = unowed * 1e18 / unit[t] * (10_000 - vault.getConfig(tk).haircutBps) / 10_000;
-            if (value > par) value = par;
-        }
+        uint256 value = unowed * 1e18 / unit[t] * (10_000 - vault.getConfig(tk).haircutBps) / 10_000;
         if (value >= reserved) return;
         if (qOracle.getPrice(t == 0 ? "USDC" : "QT2") < 1e18) nUnderbackedDepeg++;
         _reopenWipedVault(t);
@@ -2063,11 +2058,8 @@ contract InvariantHandler is Test {
     function _freeValue(address a, uint256 t) internal view returns (uint256) {
         uint256 bal = vault.balanceOf(a, address(tok[t]));
         if (bal == 0) return 0;
-        uint256 v = vault.getTokenValueX18(address(tok[t]), bal);
-        uint256 par = bal * 1e18 / unit[t];
         ICollateralVault.CollateralConfig memory cfg = vault.getConfig(address(tok[t]));
-        par = par * (10_000 - cfg.haircutBps) / 10_000;
-        if (v > par) v = par;
+        uint256 v = bal * 1e18 / unit[t] * (10_000 - cfg.haircutBps) / 10_000;
         uint256 reserved;
         for (uint256 m = 0; m < 3; m++) {
             if (mTok[m] == t) reserved += ch.getPosition(a, ids[m]).margin;

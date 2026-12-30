@@ -726,8 +726,8 @@ contract R2_LiqMarginVammTest is BaseTest {
         if (free > 0) clearingHouse.addMargin(ETH_PERP, free);
         vm.stopPrank();
 
-        // USDC depegs to $0.90 -> underbacked ($900 < $1,000), healthy, well above newReq (~$100)
-        oracle.setSymbolPrice("USDC", 0.9e18);
+        // USDC margin is valued at 0.90 (a 10% haircut) -> underbacked ($900 < $1,000), healthy, well above newReq (~$100)
+        setQuoteMarginValue(0.9e18);
         assertFalse(clearingHouse.isLiquidatable(alice, ETH_PERP), "alice is healthy");
 
         // Flip from +2 ETH to -0.5 ETH succeeds directly with feeBps == 0

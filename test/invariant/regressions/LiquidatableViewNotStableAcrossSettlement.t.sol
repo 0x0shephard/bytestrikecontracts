@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.28;
 
+import {ICollateralVault} from "../../../src/Interfaces/ICollateralVault.sol";
 import {RegressionBase} from "./RegressionBase.sol";
 import {ClearingHouse} from "../../../src/ClearingHouse.sol";
 
@@ -55,9 +56,12 @@ contract LiquidatableViewNotStableAcrossSettlementTest is RegressionBase {
         _setIndex(0, 2_600e18);
         _restore(0);
 
-        // 3. USDC trades at 0.05: A's balance value is far below its reserved margin.
+        // 3. USDC backs margin at 0.05 (a 95% haircut): A's balance value is far below its reserved
+        //    margin.
+        ICollateralVault.CollateralConfig memory cfg = sys.vault.getConfig(address(sys.tok[0]));
+        cfg.haircutBps = 9_500;
         vm.prank(sys.admin);
-        sys.qOracle.setSymbolPrice("USDC", 0.05e18);
+        sys.vault.setCollateralParams(address(sys.tok[0]), cfg);
 
         // 4. The holding fee accrues for 1500 hours (the vAMM accrues at most one hour per update;
         //    another account's settlement pokes it): more than one settlement (a pass and a retry, each

@@ -99,10 +99,10 @@ contract AuditFixesPart2QuoteValueParTest is BaseTest {
         vm.expectRevert(ClearingHouse.InsufficientQuoteBalance.selector);
         clearingHouse.addMargin(ETH_PERP, 1e18);
 
-        // below par the oracle price still applies
+        // below par nothing changes: the balance still backs margin at par less the haircut
         oracle.setSymbolPrice("USDC", 0.98e18);
         vm.prank(alice);
-        vm.expectRevert();
+        vm.expectRevert(ClearingHouse.InsufficientQuoteBalance.selector);
         clearingHouse.addMargin(ETH_PERP, 1e18);
     }
 }

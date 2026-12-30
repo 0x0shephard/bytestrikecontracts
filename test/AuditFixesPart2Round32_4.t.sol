@@ -193,8 +193,8 @@ contract AuditFixesPart2Round32_4Test is BaseTest {
         uint256 owed = clearingHouse.liquidationPenaltyOwedUnits(alice, ETH_PERP);
         assertGt(owed, 0, "no owed share");
 
-        // The quote token falls to 0.8 and the position recovers
-        oracle.setSymbolPrice("USDC", 0.8e18);
+        // The quote token backs margin at 0.8 (a 20% haircut) and the position recovers
+        setQuoteMarginValue(0.8e18);
         setOraclePrice(INITIAL_ETH_PRICE);
         assertFalse(isLiquidatable(alice), "still liquidatable");
         uint256 before = vault.balanceOf(alice, address(usdc));

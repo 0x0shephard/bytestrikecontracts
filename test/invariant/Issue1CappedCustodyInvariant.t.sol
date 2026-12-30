@@ -51,16 +51,14 @@ contract Issue1CappedCustodyInvariantTest is Issue1InvariantBase {
         vm.stopPrank();
     }
 
-    /// @dev Mirrors `ClearingHouseLogicBase._unitsWorth`: fewest quote-token units whose par-capped
-    ///      haircut valuation is at least `valueX18`.
+    /// @dev Mirrors `ClearingHouseLogicBase._unitsWorth`: fewest quote-token units whose valuation at
+    ///      par less the haircut is at least `valueX18`.
     function _unitsWorth(address tk, uint256 valueX18) internal view returns (uint256) {
         if (valueX18 == 0) return 0;
         ICollateralVault.CollateralConfig memory cfg = sys.vault.getConfig(tk);
-        uint256 px = sys.qOracle.getPrice(cfg.oracleSymbol);
-        if (px == 0) return 0;
-        uint256 p = px < 1e18 ? px : 1e18;
+        if (sys.qOracle.getPrice(cfg.oracleSymbol) == 0) return 0;
         return Calculations.mulDivRoundingUp(
-            Calculations.mulDivRoundingUp(valueX18, 10_000, 10_000 - cfg.haircutBps), cfg.baseUnit, p
+            Calculations.mulDivRoundingUp(valueX18, 10_000, 10_000 - cfg.haircutBps), cfg.baseUnit, 1e18
         );
     }
 

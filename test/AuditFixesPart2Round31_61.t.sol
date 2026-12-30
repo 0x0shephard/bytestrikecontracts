@@ -687,7 +687,7 @@ contract Round31UnderbackedSurplusDrawKeepsDonorHealthyTest is BaseTest {
         clearingHouse.withdraw(address(usdc), free0);
         uint256 bal0 = getCollateralBalance(victim);
 
-        oracle.setSymbolPrice("USDC", 0.6e18);
+        setQuoteMarginValue(0.6e18);
         uint256 V0 = vault.getTokenValueX18(address(usdc), bal0);
         oracleC.setPrice(8_000e18);
         IClearingHouse.PositionView memory posC = clearingHouse.getPosition(victim, MARKET_C);

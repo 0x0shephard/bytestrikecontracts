@@ -58,8 +58,9 @@ contract ReexpressedReview59eTest is BaseTest {
     }
 
     function test_PendingCreditReadsAtItsSettledValue() public {
-        // the quote token drops to 0.90: a funding credit now backs 10% less margin than its amount
-        oracle.setSymbolPrice("USDC", 0.9e18);
+        // the quote token backs margin at 0.90 (a 10% haircut): a funding credit backs 10% less margin
+        // than its amount
+        setQuoteMarginValue(0.9e18);
 
         // the index rises against the short until the settled position is liquidatable
         uint256 index = INITIAL_ETH_PRICE;

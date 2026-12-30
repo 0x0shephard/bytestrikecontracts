@@ -297,9 +297,9 @@ contract AuditFixesPart2MarginTest is BaseTest {
         clearingHouse.addMargin(ETH_PERP, free - 1 ether);
         vm.stopPrank();
 
-        // quote token depegs: the vault balance is now worth less than the reserved margin
-        vm.prank(admin);
-        oracle.setSymbolPrice("USDC", 0.9e18);
+        // the quote token backs margin at 0.9 (a 10% haircut): the balance is now worth less than the
+        // reserved margin
+        setQuoteMarginValue(0.9e18);
         uint256 vaultValue = (getCollateralBalance(alice) * 9) / 10;
         uint256 reserved = clearingHouse._totalReservedMargin(alice);
         assertLt(vaultValue, reserved);
