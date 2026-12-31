@@ -626,16 +626,15 @@ abstract contract ClearingHouseLogicBase {
     }
 
     /// @dev Value of a quote-token amount as margin: par (1e18 per whole token) less the haircut, the
-    ///      rate at which realized PnL and funding are debited (_parValueX18).
-    ///      A balance the vault values at 0 while a whole token still has a value is dust and is
-    ///      valued at 0; only a token that cannot be priced reverts.
+    ///      rate at which realized PnL and funding are debited (_parValueX18). Only a token that cannot
+    ///      be priced reverts.
     function _quoteValueX18(address quoteToken, uint256 amount) internal view returns (uint256) {
         return _parValueX18(quoteToken, amount, true);
     }
 
     /// @dev Value of credited tokens (realized profit or funding credit) as margin: the same par
-    ///      value, but a credit the vault values at zero (dust after the haircut) backs no margin
-    ///      instead of reverting, so a dust credit cannot block the settlement that carries it.
+    ///      value, but a credit whose token cannot be priced backs no margin instead of reverting, so
+    ///      it cannot block the settlement that carries it.
     function _creditValueX18(address quoteToken, uint256 amount) internal view returns (uint256) {
         return _parValueX18(quoteToken, amount, false);
     }
@@ -644,41 +643,17 @@ abstract contract ClearingHouseLogicBase {
     ///      quote units (#7 SW-04b). Every market's index is published in its quote token, so the quote
     ///      token is the unit of account for margin as for realized PnL, funding, trade fees and
     ///      liquidation penalties (_pnlToQuoteUnits): a quote depeg does not mark margin down. The
-    ///      oracle price is still read, so a token that cannot be priced still values at 0 (or reverts
-    ///      when `strict`).
+    ///      oracle price is still read, so a token that cannot be priced values at 0 (or reverts when
+    ///      `strict`). Any balance of a priced token is valued at par, however small, so _unitsWorth
+    ///      is its exact inverse at every price.
     function _parValueX18(address quoteToken, uint256 amount, bool strict) private view returns (uint256) {
         if (amount == 0) return 0;
-        (bool hit, uint256 bu, uint256 h, uint256 px) = _cachedQuote(quoteToken);
-        uint256 v;
-        if (hit && px != 0) {
-            // CollateralVault.getTokenValueX18, from the cached base unit, haircut and price.
-            v = _haircutValue(px, amount, bu, h);
-        } else {
-            v = _tokenValue(quoteToken, amount);
-            ICollateralVault.CollateralConfig memory cfg = _vaultConfig(quoteToken);
-            (bu, h) = (cfg.baseUnit, cfg.haircutBps);
-        }
-        if (v == 0) {
-            if (
-                strict
-                    && (
-                        hit && px != 0
-                            ? _haircutValue(px, bu, bu, h)
-                            : _tokenValue(quoteToken, bu)
-                    ) == 0
-            ) {
-                revert QuoteTokenValuationUnavailable();
-            }
+        (uint256 bu, uint256 h, uint256 px) = _quoteParams(quoteToken);
+        if (bu == 0 || px == 0) {
+            if (strict) revert QuoteTokenValuationUnavailable();
             return 0;
         }
         return Calculations.mulDiv(Calculations.mulDiv(1e18, amount, bu), BPS_DENOMINATOR - h, BPS_DENOMINATOR);
-    }
-
-    /// @dev CollateralVault.getTokenValueX18's arithmetic: price times amount over the base unit, less
-    ///      the haircut.
-    function _haircutValue(uint256 px, uint256 amount, uint256 bu, uint256 h) private pure returns (uint256 v) {
-        v = Calculations.mulDiv(px, amount, bu);
-        if (h != 0) v = Calculations.mulDiv(v, BPS_DENOMINATOR - h, BPS_DENOMINATOR);
     }
 
     /// @dev Fewest token units _quoteValueX18 values at `valueX18` or more. It inverts the valuation's
@@ -1337,10 +1312,6 @@ abstract contract ClearingHouseLogicBase {
 
     function _markPrice(IVAMM vamm) internal view returns (uint256) {
         return _vammUint(address(vamm), IVAMM.getMarkPrice.selector);
-    }
-
-    function _tokenValue(address token, uint256 amount) internal view returns (uint256) {
-        return ICollateralVault(vault).getTokenValueX18(token, amount);
     }
 
     function _marketActive(bytes32 marketId) internal view returns (bool) {

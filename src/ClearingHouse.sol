@@ -624,8 +624,8 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
     /// @dev Effective margin (margin valued at the backing collateral as settling the account's
     ///      funding now would leave it, net of the funding debt left, plus unrealized PnL at the index)
     ///      and maintenance margin of an open position. Pending funding is counted as the settlement
-    ///      pays it, so keepers and UIs see the liquidation status without a prior settleFunding, and a
-    ///      depeg of the quote token lowers the margin's value.
+    ///      pays it, so keepers and UIs see the liquidation status without a prior settleFunding. Margin
+    ///      is valued at par less the collateral haircut, so a quote depeg does not lower it (#7).
     function _marginState(address account, bytes32 marketId)
         internal
         view

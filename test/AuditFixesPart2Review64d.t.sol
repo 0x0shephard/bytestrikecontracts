@@ -119,11 +119,10 @@ contract AuditFixesPart2Review64dTest is BaseTest {
     function test_UnpricedQuoteTokenStillReverts() public {
         liquidateFully(alice, ETH_PERP, restorer);
         fundAndDeposit(alice, 1);
-        // the quote token's price is unavailable: its balance cannot be valued, so the check reverts
+        // the quote token's price is unavailable (the collateral oracle reads 0): its balance cannot
+        // be valued, so the check reverts
         vm.mockCall(
-            address(vault),
-            abi.encodeWithSelector(ICollateralVault.getTokenValueX18.selector),
-            abi.encode(uint256(0))
+            address(oracle), abi.encodeWithSignature("getPrice(string)", "USDC"), abi.encode(uint256(0))
         );
         vm.expectRevert(ClearingHouse.QuoteTokenValuationUnavailable.selector);
         clearingHouse.isLiquidatable(alice, MARKET_B);
