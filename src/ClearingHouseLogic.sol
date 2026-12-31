@@ -177,6 +177,12 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
                 (lossCapUnits, lossNet, lossSelfU, lossTotalU) = _debitCapUnits(
                     account, marketId, m.quoteToken, position.margin, lossAvailable, lossValue, lossReserved, lossOwed
                 );
+                // A loss whose whole units exceed the cap only by its round-up may also burn the one
+                // extra unit a sub-RAY loss index takes; the backing checks below allow only that.
+                if (lossCapUnits <= lossUnits && lossUnits <= lossCapUnits + 1) {
+                    uint256 unowed = _subFloor(lossAvailable, lossOwed);
+                    lossCapUnits = lossUnits + 1 < unowed ? lossUnits + 1 : unowed;
+                }
                 if (lossOwed == 0 || lossNet >= lossReserved) {
                     _clearUnowedSpend(account, m.quoteToken);
                 }
@@ -237,6 +243,10 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
         uint256 creditedUnits;
         uint256 haircutUnits;
         bool walletPaid;
+        // On a pure reduction: the value the realized loss's debit took beyond the loss itself (its
+        // round-up to a whole unit and a sub-RAY burn), which the backing checks allow. On a flip:
+        // the kept margin above the new position's requirement (set below).
+        uint256 flipExcess;
         if (realized != 0) {
             // Normally only a liquidation may realize a loss beyond the account's vault balance or the
             // cap above; during a quote-token wipe-out (`wipedOut`), however, a voluntary pure reduction
@@ -249,6 +259,7 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
                 creditedUnits = moved;
                 creditValue = _creditValueX18(m.quoteToken, moved);
             } else if (!isLiquidation) {
+                if (pureReduction) flipExcess = _debitSlack(m.quoteToken, moved, uint256(-realized));
                 // Voluntary trades settle realized loss completely (vault + optional wallet top-up during
                 // wipe-out). Margin is charged only for the actual vault balance drop (`moved`), never
                 // for tokens pulled directly from the wallet.
@@ -315,7 +326,6 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
             }
         }
 
-        uint256 flipExcess;
         if (s0 == 0 || ((s0 > 0 && baseDelta > 0) || (s0 < 0 && baseDelta < 0))) {
             uint256 oraclePrice = _getRiskPrice(m);
             uint256 imrPrice = _imrPrice(m.vamm, oraclePrice);
@@ -414,7 +424,9 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
         // realizes a loss may not lower value / reserved margin.
         if (!isLiquidation && realized < 0 && lossValue < lossReserved) {
             (uint256 valueAfter, uint256 reservedAfter) = _quoteBacking(account, m.quoteToken);
-            if (valueAfter * lossReserved < lossValue * reservedAfter) revert BackingRatioLowered();
+            if ((valueAfter + (pureReduction ? flipExcess : 0)) * lossReserved < lossValue * reservedAfter) {
+                revert BackingRatioLowered();
+            }
         }
 
         if (!isLiquidation && absBaseDelta > 0) {
@@ -769,6 +781,16 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
         if (!ok) assembly ("memory-safe") { revert(add(ret, 32), mload(ret)) }
     }
 
+    /// @dev Value a debit of `exactX18` took beyond itself when `units` left the balance, valued as the
+    ///      backing checks value the balance (par less the haircut): its round-up to a whole unit and
+    ///      the extra unit a sub-RAY loss index burns, plus 1 wei for the valuation's floor.
+    function _debitSlack(address quoteToken, uint256 units, uint256 exactX18) internal view returns (uint256) {
+        (, uint256 h,) = _quoteParams(quoteToken);
+        return _subFloor(
+            _quoteValueX18(quoteToken, units) + 1, Calculations.mulDiv(exactX18, BPS_DENOMINATOR - h, BPS_DENOMINATOR)
+        );
+    }
+
     function _chargeAndCheckTradeFee(
         address account,
         bytes32 marketId,
@@ -787,13 +809,13 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
         bool short = pureReduction && pre[1] < pre[2];
         uint256 feeShBefore;
         uint256 feeBalBefore;
+        uint256 slack = short ? flipExcess : 0;
         bool feeSeized;
         if (tradeFee > 0 && m.feeRouter != address(0)) {
             uint256 feeUnits = _pnlToQuoteUnits(tradeFee, m.quoteToken, true);
             if (feeUnits > 0) {
-                uint256 spendable = _spendableUnits(
-                    account, m.quoteToken, marketId, _vaultBalance(account, m.quoteToken)
-                );
+                uint256 bal = _vaultBalance(account, m.quoteToken);
+                uint256 spendable = _spendableUnits(account, m.quoteToken, marketId, bal);
                 (uint256 take,) = _fitDebit(account, m.quoteToken, feeUnits, spendable);
                 if (take < feeUnits) {
                     if (short) revert InsufficientQuoteCollateral();
@@ -803,17 +825,16 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
                 feeBalBefore = _vaultBalance(m.feeRouter, m.quoteToken);
                 ICollateralVault(vault).seize(account, m.feeRouter, m.quoteToken, feeUnits);
                 feeSeized = true;
+                if (short) slack += _debitSlack(m.quoteToken, bal - _vaultBalance(account, m.quoteToken), tradeFee);
             }
         }
         if (short) {
-            // An under-backed pure reduction may not lower the account's backing ratio, its fee
-            // included. The fee is rounded up to a whole quote unit, which can exceed what a close
-            // of a few wei releases, so the check allows that one unit.
-            uint256 unit = feeSeized ? 1e18 / _baseUnitOf(m.quoteToken) + 1 : 0;
+            // An under-backed pure reduction may not lower the account's backing ratio, its loss and
+            // fee included, beyond the rounding of their debits (`slack`).
             uint256[3] memory post = _reductionBacking(account, m.quoteToken, marketId);
             if (
-                (pre[0] < pre[2] && post[0] + unit < Calculations.mulDiv(pre[0], post[2], pre[2]))
-                    || post[1] + unit + pre[2] + 2 < pre[1] + post[2]
+                (pre[0] < pre[2] && post[0] + slack < Calculations.mulDiv(pre[0], post[2], pre[2]))
+                    || post[1] + slack + pre[2] + 2 < pre[1] + post[2]
             ) revert InsufficientQuoteCollateral();
         } else {
             if (flip && flipExcess != 0) {
