@@ -89,6 +89,7 @@ interface IVAMM {
 
     /// @notice Get current virtual reserves
     function getReserves() external view returns (uint256 base, uint256 quote);
+    function blockStartState() external view returns (uint256 base, bool sold, bool bought);
     /// @notice Base reserve floor; the floored buyBase never takes the base reserve below it (0 = none).
     function minReserveBase() external view returns (uint256);
     /// @notice Quote reserve floor; the floored sellBase never takes the quote reserve below it (0 = none).

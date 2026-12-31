@@ -126,6 +126,13 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
                         || uint256(tradeSize) * BPS_DENOMINATOR < absSizeBefore
                 ) revert RemainingBelowMinLiquidateFull();
             }
+            // Measured against the base reserve before the block's first swap when that is smaller,
+            // so a same-block front-run cannot dilute the volume. Any earlier swap in this block in
+            // the fill's direction (a liquidation sells base when closing a long) is flagged in bit
+            // 255 for ClearingHouse.liquidate, whatever flowed the other way.
+            (uint256 xs, bool sold, bool bought) = IVAMM(m.vamm).blockStartState();
+            if (closingLong ? sold : bought) normX18 = 1 << 255;
+            if (xs < preX) preX = xs;
             (int256 baseDelta, int256 quoteDelta, ) =
                 IVAMM(m.vamm).liquidationSwap(!closingLong, tradeSize, amountLimit);
             _delegateTo(
@@ -143,9 +150,8 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
             filled = uint256(baseDelta >= 0 ? baseDelta : -baseDelta);
             // Scaled so the block lock's 1e15 (0.1%) trips at half the fee's share of the reserve
             // (feeBps / 20_000) on a market with a fee below 20 bps, and at once on a zero-fee market.
-            // preX already includes any same-block front-run of up to twice the reserve, and a
-            // sandwich around a fill below half the fee's share of that reserve does not pay.
-            normX18 = preX == 0 || m.feeBps == 0
+            // Below that, a sandwich around the fill does not pay even with a fee-free back-run.
+            normX18 |= preX == 0 || m.feeBps == 0
                 ? 1e18
                 : Calculations.mulDiv(filled, m.feeBps < 20 ? 2e19 / m.feeBps : 1e18, preX);
         }
@@ -218,6 +224,8 @@ contract ClearingHouseLiquidation is ClearingHouseLogicBase {
             routeAmount,
             shortfallStats[m.quoteToken].fromInsurance - insuranceBefore
         );
+        // Pure reductions trade fee-free during a wipe-out, so any fill then locks the block.
+        if (_wipedOut(m.quoteToken)) normX18 |= 1e18;
         _clearQuoteParams();
     }
 

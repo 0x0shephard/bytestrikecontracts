@@ -129,6 +129,14 @@ contract vAMM is Initializable, UUPSUpgradeable, HandoverOwnableUpgradeable, IVA
 	uint64 private _fundingRunSeconds;
 	uint192 private _fundingRunKey;
 
+	// ========= Block-start base reserve (appended storage) =========
+	/// @dev The base reserve before the first swap of a block (low 190 bits), whether a swap in that
+	///      block sold base (bit 190) or bought base (bit 191), and the block's number plus one in the top
+	///      64 bits (_blockNumber). ClearingHouse measures a liquidation against it, so a same-block
+	///      trade before the liquidation can neither dilute the measured volume nor go unseen
+	///      (blockStartState).
+	uint256 private _blockStartBase;
+
 	// ========= Events =========
 	event Initialized(
 		address indexed owner,
@@ -321,6 +329,7 @@ contract vAMM is Initializable, UUPSUpgradeable, HandoverOwnableUpgradeable, IVA
 		_accrueFunding();
 
 		// Update reserves (v2 style: reserves add gross input, subtract output)
+		_noteBlockStart(X, 1 << 191);
 		_checkReserveBounds(X, Y + grossQuoteIn);
 		reserveQuote = Y + grossQuoteIn;
 		reserveBase = X - uint256(baseAmount);
@@ -395,6 +404,7 @@ contract vAMM is Initializable, UUPSUpgradeable, HandoverOwnableUpgradeable, IVA
 		_accrueFunding();
 
 		// Update reserves
+		_noteBlockStart(X, 1 << 190);
 		_checkReserveBounds(X + grossBaseIn, Y);
 		reserveBase = X + grossBaseIn;
 		reserveQuote = Y - quoteOut;
@@ -1314,6 +1324,7 @@ contract vAMM is Initializable, UUPSUpgradeable, HandoverOwnableUpgradeable, IVA
 
 		reserveBase = newBaseReserve;
 		reserveQuote = newQuoteReserve;
+		delete _blockStartBase;
 		lastResetTimestamp = uint64(block.timestamp);
 
 		emit ReservesReset(newPriceX18, newBaseReserve, newQuoteReserve);
@@ -1332,6 +1343,30 @@ contract vAMM is Initializable, UUPSUpgradeable, HandoverOwnableUpgradeable, IVA
 	}
 
 	/// @notice Returns the current virtual base and quote reserves used for pricing.
+	/// @notice Base reserve before this block's first swap (the current reserve if none has run), and
+	///         whether a swap in this block sold or bought base.
+	function blockStartState() external view returns (uint256 base, bool sold, bool bought) {
+		uint256 w = _blockStartBase;
+		if (w >> 192 != _blockNumber() + 1) return (reserveBase, false, false);
+		return (w & ((1 << 190) - 1), (w >> 190) & 1 != 0, (w >> 191) & 1 != 0);
+	}
+
+	function _noteBlockStart(uint256 x, uint256 side) private {
+		uint256 tag = (_blockNumber() + 1) << 192;
+		uint256 w = _blockStartBase;
+		if (w >> 192 != tag >> 192) _blockStartBase = tag | side | x;
+		else if (w & side == 0) _blockStartBase = w | side;
+	}
+
+	/// @dev ClearingHouse's block number: the L2 block on Arbitrum, where block.number is L1's.
+	function _blockNumber() private view returns (uint256) {
+		if (block.chainid == 42161 || block.chainid == 421614 || block.chainid == 42170) {
+			(bool ok, bytes memory ret) = address(0x64).staticcall(abi.encodeWithSignature("arbBlockNumber()"));
+			if (ok && ret.length >= 32) return abi.decode(ret, (uint256));
+		}
+		return block.number;
+	}
+
 	function getReserves() external view returns (uint256 base, uint256 quote) {
 		return (reserveBase, reserveQuote);
 	}
