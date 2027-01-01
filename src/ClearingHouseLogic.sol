@@ -139,8 +139,15 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
             // (some in the trader's favour), and the division above truncates toward zero. Realized
             // PnL is lowered by that bound so the trader is never booked more than the curve's quote
             // amounts give; with an 18-decimal quote token nothing later absorbs the error, and it
-            // would accrue as liabilities without tokens.
-            realized -= int256(2 * ((reduceAmt + 1e18 - 1) / 1e18) + 1);
+            // would accrue as liabilities without tokens. With a coarser quote token the whole-unit
+            // rounding of every debit and credit absorbs it, so a voluntary reduction with no loss
+            // before the charge realizes none, rather than a whole unit for a few value-wei (#93).
+            int256 charge = int256(2 * ((reduceAmt + 1e18 - 1) / 1e18) + 1);
+            if (realized < 0 || realized >= charge || flips || isLiquidation || _baseUnitOf(m.quoteToken) >= 1e18) {
+                realized -= charge;
+            } else {
+                realized = 0;
+            }
 
             if (absS1 == 0) {
                 position.entryPriceX18 = 0;
@@ -177,12 +184,6 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
                 (lossCapUnits, lossNet, lossSelfU, lossTotalU) = _debitCapUnits(
                     account, marketId, m.quoteToken, position.margin, lossAvailable, lossValue, lossReserved, lossOwed
                 );
-                // A loss whose whole units exceed the cap only by its round-up may also burn the one
-                // extra unit a sub-RAY loss index takes; the backing checks below allow only that.
-                if (lossCapUnits <= lossUnits && lossUnits <= lossCapUnits + 1) {
-                    uint256 unowed = _subFloor(lossAvailable, lossOwed);
-                    lossCapUnits = lossUnits + 1 < unowed ? lossUnits + 1 : unowed;
-                }
                 if (lossOwed == 0 || lossNet >= lossReserved) {
                     _clearUnowedSpend(account, m.quoteToken);
                 }
@@ -243,9 +244,7 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
         uint256 creditedUnits;
         uint256 haircutUnits;
         bool walletPaid;
-        // On a pure reduction: the value the realized loss's debit took beyond the loss itself (its
-        // round-up to a whole unit and a sub-RAY burn), which the backing checks allow. On a flip:
-        // the kept margin above the new position's requirement (set below).
+        // On a flip: the kept margin above the new position's requirement (set below).
         uint256 flipExcess;
         if (realized != 0) {
             // Normally only a liquidation may realize a loss beyond the account's vault balance or the
@@ -259,7 +258,6 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
                 creditedUnits = moved;
                 creditValue = _creditValueX18(m.quoteToken, moved);
             } else if (!isLiquidation) {
-                if (pureReduction) flipExcess = _debitSlack(m.quoteToken, moved, uint256(-realized));
                 // Voluntary trades settle realized loss completely (vault + optional wallet top-up during
                 // wipe-out). Margin is charged only for the actual vault balance drop (`moved`), never
                 // for tokens pulled directly from the wallet.
@@ -424,7 +422,7 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
         // realizes a loss may not lower value / reserved margin.
         if (!isLiquidation && realized < 0 && lossValue < lossReserved) {
             (uint256 valueAfter, uint256 reservedAfter) = _quoteBacking(account, m.quoteToken);
-            if ((valueAfter + (pureReduction ? flipExcess : 0)) * lossReserved < lossValue * reservedAfter) {
+            if (valueAfter * lossReserved < lossValue * reservedAfter) {
                 revert BackingRatioLowered();
             }
         }
@@ -461,7 +459,8 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
             // except when a wipeout pure reduction settled the remainder from the trader's wallet
             // (`walletPaid`), which still must pass the maintenance check below. The fixed rounding
             // charge on the realized PnL (2 * ceil(closed / 1e18) + 1 value-wei, above), as collected
-            // in whole quote units and as margin at the backing the loss was charged at (lossMargin),
+            // in whole quote units valued as the balance is (par less the haircut) and as margin at
+            // the backing the loss was charged at (lossMargin),
             // is not counted against the slice: it exceeds the margin of a slice of a few wei and
             // would hold a tiny close of a position below its initial margin to the full check.
             bool onlyReduces = s0 != 0 && (s0 > 0) == (s1 > 0) && absS1 < absS0
@@ -470,10 +469,9 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
                         || lossMargin
                             <= sliceMargin
                                 + _chargeMargin(
-                                    Calculations.mulDiv(
-                                        _pnlToQuoteUnits(2 * ((absS0 - absS1 + 1e18 - 1) / 1e18) + 1, m.quoteToken, true) + 1,
-                                        1e18,
-                                        _baseUnitOf(m.quoteToken)
+                                    _creditValueX18(
+                                        m.quoteToken,
+                                        _pnlToQuoteUnits(2 * ((absS0 - absS1 + 1e18 - 1) / 1e18) + 1, m.quoteToken, true) + 1
                                     ),
                                     pureReduction && pre[1] < pre[2] ? pre[1] : lossValue,
                                     lossReserved
@@ -809,7 +807,7 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
         bool short = pureReduction && pre[1] < pre[2];
         uint256 feeShBefore;
         uint256 feeBalBefore;
-        uint256 slack = short ? flipExcess : 0;
+        uint256 slack;
         bool feeSeized;
         if (tradeFee > 0 && m.feeRouter != address(0)) {
             uint256 feeUnits = _pnlToQuoteUnits(tradeFee, m.quoteToken, true);
@@ -830,7 +828,8 @@ contract ClearingHouseLogic is ClearingHouseLogicBase {
         }
         if (short) {
             // An under-backed pure reduction may not lower the account's backing ratio, its loss and
-            // fee included, beyond the rounding of their debits (`slack`).
+            // fee included, beyond the fee debit's rounding (`slack`): the loss's margin charge
+            // (lossMargin) already keeps the ratio, so its rounding is never counted again (#93).
             uint256[3] memory post = _reductionBacking(account, m.quoteToken, marketId);
             if (
                 (pre[0] < pre[2] && post[0] + slack < Calculations.mulDiv(pre[0], post[2], pre[2]))
