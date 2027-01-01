@@ -145,14 +145,16 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
     /// @dev Deprecated: markets whose closed position once kept an owed protocol share. A closing
     ///      position's share is now collected or forgiven when it closes. Never read or written.
     mapping(address account => mapping(address quoteToken => bytes32[] marketIds)) internal _deprecatedClosedShareMarkets; // slot 30
-    /// @dev Packed per-market block liquidation accumulator: `(blockTag << 192) | flags | cumNormVolX18`,
-    ///      where `blockTag = _currentBlock() + 1` (for block-0 safety), `cumNormVolX18` (low 64 bits)
-    ///      is the cumulative normalized liquidation volume in that block (ClearingHouseLiquidation:
-    ///      `filled / min(preX, block-start base reserve)`, scaled by `20 / feeBps` below 20 bps, 1e18
-    ///      on a zero-fee or wiped-out market; capped at 1e18), and bit 190 / 191 marks a long / short
-    ///      liquidation a same-block trade in its direction preceded. Once the volume is `>= 1e15`,
-    ///      opens and closes on `marketId` revert for the rest of the block, and so does an
-    ///      opposite-side liquidation after a marked one.
+    /// @dev Packed per-market block liquidation accumulator:
+    ///      `(blockTag << 192) | flags | shortVolX18 << 64 | longVolX18`, where
+    ///      `blockTag = _currentBlock() + 1` (for block-0 safety) and `longVolX18` / `shortVolX18` are
+    ///      the cumulative normalized volume of the block's long / short liquidations
+    ///      (ClearingHouseLiquidation: `filled / min(preX, lowest base reserve a swap of the block
+    ///      started from)`, scaled by `20 / feeBps` below 20 bps, 1e18 on a zero-fee or wiped-out
+    ///      market; each capped at 1e18). Bit 190 / 191 marks a long / short liquidation that a
+    ///      same-block swap in its direction (a trade or another liquidation) preceded. Once the two
+    ///      volumes sum to `>= 1e15`, opens and closes on `marketId` revert for the rest of the block;
+    ///      a liquidation reverts once the opposite side is marked and its own volume is `>= 1e15`.
     mapping(bytes32 marketId => uint256 blockNumberPlusOne) internal _lastLiquidationBlock; // slot 31
     /// @dev Wipe-out epoch and signed wipe-out hole (`int128`, token units: `> 0` unfunded hole,
     ///      `< 0` over-haircut credit) per quote token.
@@ -1006,10 +1008,12 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
     ///      opens/closes in the same transaction (`SameBlockPostLiquidationTrade`), while a
     ///      block-scoped normalized volume accumulator (`_lastLiquidationBlock`) locks opens and closes
     ///      for the rest of the block once cumulative normalized liquidation volume reaches `1e15`:
-    ///      `0.1%` of the smaller of the pre-trade and block-start base reserve at a fee of 20 bps or
-    ///      more, half the fee's share below, and any fill on a zero-fee or wiped-out market. Once
-    ///      locked, an opposite-side liquidation reverts in that block if a trade in the locking
-    ///      direction preceded a liquidation in it (the fee-free back-run of a sandwich). Uncapped partial liquidations also enforce minimum size rules
+    ///      `0.1%` of the smaller of the pre-trade base reserve and the lowest one any swap of the
+    ///      block started from at a fee of 20 bps or more, half the fee's share below, and any fill on
+    ///      a zero-fee or wiped-out market. Volume is kept per side: a liquidation reverts in the block
+    ///      once the opposite side's own volume reaches `1e15` and a same-block swap (a trade or another
+    ///      liquidation) in that side's direction preceded one of its liquidations (the fee-free
+    ///      back-run of a sandwich); same-side liquidations and partial slices are never blocked. Uncapped partial liquidations also enforce minimum size rules
     ///      (reverting `RemainingBelowMinLiquidateFull` if `< minPositionSize`, `<= 1` base unit, or
     ///      `< 0.01%` of pre-trade size, and `MustLiquidateMore` if already underwater with zero vault
     ///      balance). The realized loss, and the funding debt the close settles, are taken from the
@@ -1057,17 +1061,20 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
             tstore(txKey, tag)
         }
         // Below the block tag: bit 190 (closing a long) or 191 (closing a short) marks a liquidation
-        // that a same-block trade in its direction preceded, and the low 64 bits the normalized volume.
-        // Once that volume locks the block, the opposite side cannot be liquidated in it after such a
-        // front-run, so it cannot be the fee-free back-run of a sandwich.
+        // that a same-block swap in its direction preceded; bits 0-63 hold the long liquidations'
+        // normalized volume and bits 64-127 the shorts'. Once one side's own volume reaches the lock
+        // threshold after such a front-run, the other side cannot be liquidated in the block, so it
+        // cannot be the fee-free back-run of a sandwich; a side's dust never blocks the other (#105).
         uint256 w = _lastLiquidationBlock[marketId];
         if ((w >> 192) != blockTag) w = 0;
-        uint256 sum = uint64(w);
-        if (sum >= 1e15 && (w >> (szBefore > 0 ? 191 : 190)) & 1 != 0) revert SameBlockPostLiquidationTrade();
-        sum += uint128(r);
-        if (sum > 1e18) sum = 1e18;
-        _lastLiquidationBlock[marketId] =
-            (blockTag << 192) | (uint192(w) >> 64 << 64) | ((r >> 255) << (szBefore > 0 ? 190 : 191)) | sum;
+        uint256 own = szBefore > 0 ? 0 : 64;
+        if (uint64(w >> (64 - own)) >= 1e15 && (w >> (191 - own / 64)) & 1 != 0) {
+            revert SameBlockPostLiquidationTrade();
+        }
+        uint256 vol = uint64(w >> own) + uint128(r);
+        if (vol > 1e18) vol = 1e18;
+        _lastLiquidationBlock[marketId] = (blockTag << 192) | ((r >> 255) << (190 + own / 64))
+            | (uint192(w) & ~(uint256(type(uint64).max) << own)) | (vol << own);
     }
 
     function _tradeLocked(bytes32 marketId) internal view returns (bool) {
@@ -1078,7 +1085,7 @@ contract ClearingHouse is Initializable, HandoverOwnableUpgradeable, UUPSUpgrade
         }
         uint256 blockTag = _currentBlock() + 1;
         uint256 w = _lastLiquidationBlock[marketId];
-        return (prior >> 1) == blockTag || ((w >> 192) == blockTag && uint64(w) >= 1e15);
+        return (prior >> 1) == blockTag || ((w >> 192) == blockTag && uint64(w) + uint64(w >> 64) >= 1e15);
     }
 
     /// @notice Effective liquidation price band for a market, in bps.

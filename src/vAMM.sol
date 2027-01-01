@@ -130,10 +130,10 @@ contract vAMM is Initializable, UUPSUpgradeable, HandoverOwnableUpgradeable, IVA
 	uint192 private _fundingRunKey;
 
 	// ========= Block-start base reserve (appended storage) =========
-	/// @dev The base reserve before the first swap of a block (low 190 bits), whether a swap in that
-	///      block sold base (bit 190) or bought base (bit 191), and the block's number plus one in the top
-	///      64 bits (_blockNumber). ClearingHouse measures a liquidation against it, so a same-block
-	///      trade before the liquidation can neither dilute the measured volume nor go unseen
+	/// @dev The lowest base reserve a swap of a block started from (low 190 bits), whether a swap in
+	///      that block sold base (bit 190) or bought base (bit 191), and the block's number plus one in
+	///      the top 64 bits (_blockNumber). ClearingHouse measures a liquidation against it, so a
+	///      same-block swap before the liquidation can neither dilute the measured volume nor go unseen
 	///      (blockStartState).
 	uint256 private _blockStartBase;
 
@@ -1342,20 +1342,27 @@ contract vAMM is Initializable, UUPSUpgradeable, HandoverOwnableUpgradeable, IVA
 		);
 	}
 
-	/// @notice Returns the current virtual base and quote reserves used for pricing.
-	/// @notice Base reserve before this block's first swap (the current reserve if none has run), and
-	///         whether a swap in this block sold or bought base.
+	/// @notice Lowest base reserve any swap in this block started from (the current reserve if none
+	///         has run), and whether a swap in this block sold or bought base.
 	function blockStartState() external view returns (uint256 base, bool sold, bool bought) {
 		uint256 w = _blockStartBase;
 		if (w >> 192 != _blockNumber() + 1) return (reserveBase, false, false);
 		return (w & ((1 << 190) - 1), (w >> 190) & 1 != 0, (w >> 191) & 1 != 0);
 	}
 
+	/// @dev Records, before a swap, its side and its starting base reserve `x` when lower than the
+	///      block's lowest so far, so a buy that shrinks the reserve ahead of a sell front-run cannot
+	///      leave a larger reserve to measure a liquidation against (#105).
 	function _noteBlockStart(uint256 x, uint256 side) private {
 		uint256 tag = (_blockNumber() + 1) << 192;
 		uint256 w = _blockStartBase;
-		if (w >> 192 != tag >> 192) _blockStartBase = tag | side | x;
-		else if (w & side == 0) _blockStartBase = w | side;
+		if (w >> 192 != tag >> 192) {
+			_blockStartBase = tag | side | x;
+		} else {
+			uint256 low = w & ((1 << 190) - 1);
+			uint256 nw = (w | side) - (x < low ? low - x : 0);
+			if (nw != w) _blockStartBase = nw;
+		}
 	}
 
 	/// @dev ClearingHouse's block number: the L2 block on Arbitrum, where block.number is L1's.
@@ -1367,6 +1374,7 @@ contract vAMM is Initializable, UUPSUpgradeable, HandoverOwnableUpgradeable, IVA
 		return block.number;
 	}
 
+	/// @notice Returns the current virtual base and quote reserves used for pricing.
 	function getReserves() external view returns (uint256 base, uint256 quote) {
 		return (reserveBase, reserveQuote);
 	}
